@@ -31,11 +31,15 @@ fn get_device_identity(app: tauri::AppHandle) -> Result<DeviceIdentityResponse, 
         .app_data_dir()
         .map_err(|e| format!("cannot find app data dir: {e}"))?;
     let identity = keys::load_or_create_identity(&data_dir)?;
+    // Compute the pairing URL before moving the fields out: moving
+    // `device_id` / `display_name` first would leave `identity` partially
+    // moved and unborrowable (E0382).
+    let pairing_url = identity.pairing_url();
     Ok(DeviceIdentityResponse {
         device_id: identity.device_id,
         display_name: identity.display_name,
         kind: DeviceKind::Desktop.as_str().to_string(),
-        pairing_url: identity.pairing_url(),
+        pairing_url,
     })
 }
 
@@ -51,13 +55,20 @@ async fn scan_for_phones(timeout_secs: u64) -> Result<Vec<DiscoveredPhone>, Stri
 /// TLS-connect to a hub phone and authenticate; returns the status the
 /// first attempt resolves to (connected, or failed with the reason).
 /// Later changes arrive via the `connection-state` event.
+///
+/// Two Tauri rules for async commands, both bitten by the first version:
+/// an async command must return a `Result` (E0277), and it must not hold
+/// a borrow of the IPC message across an `.await` — so the `Arc` is
+/// cloned out of `State` before awaiting (E0597). The frontend contract
+/// is unchanged: Tauri unwraps `Ok(status)` to the status object.
 #[tauri::command]
 async fn connect_to_phone(
     host: String,
     port: u16,
     manager: tauri::State<'_, Arc<ChannelManager>>,
-) -> ConnectionStatus {
-    manager.connect(host, port).await
+) -> Result<ConnectionStatus, String> {
+    let manager = manager.inner().clone();
+    Ok(manager.connect(host, port).await)
 }
 
 /// Close the channel and stop reconnecting.

@@ -516,3 +516,34 @@ export function CloseCircleIcon(props: IconProps) {
     </Base>
   );
 }
+
+/**
+ * Chevron up / down — simple stroke chevrons (24x24 viewBox), drawn for
+ * the picker drawer's expand handle. No source drawable: a chevron is
+ * two line segments, so these are written directly.
+ */
+export function ChevronUpIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 24 24" fill="none" stroke="currentColor">
+      <path
+        d="M6 15l6-6 6 6"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </Base>
+  );
+}
+
+export function ChevronDownIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 24 24" fill="none" stroke="currentColor">
+      <path
+        d="M6 9l6 6 6-6"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </Base>
+  );
+}

@@ -6,7 +6,15 @@ import {
 } from "../lib/emojiData";
 import { STICKER_EMOJIS, stickerSvgUrl } from "../lib/twemoji";
 import { fetchTrending, hasKlipyKey, searchGifs, type KlipyGif } from "../lib/klipy";
-import { CloseDrawerIcon, EmojiIcon, GifIcon, StickerIcon } from "./icons";
+import { loadJson, saveJson } from "../lib/prefs";
+import {
+  ChevronDownIcon,
+  ChevronUpIcon,
+  CloseDrawerIcon,
+  EmojiIcon,
+  GifIcon,
+  StickerIcon,
+} from "./icons";
 
 /**
  * Emoji / GIF / sticker drawer: a bottom panel below the message list,
@@ -36,6 +44,14 @@ interface PickerDrawerProps {
 export function PickerDrawer({ onInsertEmoji, onSelectGif, onSelectSticker, onClose }: PickerDrawerProps) {
   const [tab, setTab] = useState<PickerTab>("emoji");
   const [query, setQuery] = useState("");
+  // Expanded = half the window instead of 300px, for a bigger view of
+  // the grid. Persisted: once expanded it stays expanded.
+  const [expanded, setExpanded] = useState<boolean>(() =>
+    loadJson<boolean>("relay.pickerExpanded", false) === true,
+  );
+  useEffect(() => {
+    saveJson("relay.pickerExpanded", expanded);
+  }, [expanded]);
 
   // Like mobile: a blank query shows the sectioned grid; a non-blank one
   // collapses it into a flat list of keyword matches.
@@ -58,7 +74,23 @@ export function PickerDrawer({ onInsertEmoji, onSelectGif, onSelectSticker, onCl
   );
 
   return (
-    <div className="picker-drawer" aria-label="Emoji, GIF and sticker picker">
+    <div
+      className={`picker-drawer${expanded ? " expanded" : ""}`}
+      aria-label="Emoji, GIF and sticker picker"
+    >
+      {/* Expand handle, centred at the top of the drawer: half the window
+          up, or back down to 300px. The drawer grows smoothly (300ms,
+          like the panels). */}
+      <button
+        type="button"
+        className="picker-expand-handle"
+        onClick={() => setExpanded((v) => !v)}
+        aria-label={expanded ? "Collapse picker" : "Expand picker"}
+        title={expanded ? "Collapse picker" : "Expand picker"}
+        aria-expanded={expanded}
+      >
+        {expanded ? <ChevronDownIcon size={20} /> : <ChevronUpIcon size={20} />}
+      </button>
       <div className="picker-tabs" role="tablist" aria-label="Picker tabs">
         <PickerTabButton
           active={tab === "emoji"}

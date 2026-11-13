@@ -24,6 +24,18 @@ pub enum DeviceKind {
     Tablet,
 }
 
+impl DeviceKind {
+    /// Lowercase wire/pairing form ("desktop" | "phone" | "tablet"), as it
+    /// appears in the `hello` message and the pairing URL.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeviceKind::Desktop => "desktop",
+            DeviceKind::Phone => "phone",
+            DeviceKind::Tablet => "tablet",
+        }
+    }
+}
+
 /// One device paired with the hub phone.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinkedDevice {

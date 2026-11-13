@@ -286,7 +286,9 @@ input {
   gap: 12px;
   height: 36px;
   padding: 0 10px;
-  border-radius: 8px;
+  /* Fully rounded (half the 36px height), like the category pills —
+     the hover background is a pill, not a rounded square. */
+  border-radius: 18px;
   font-size: 14px;
   text-align: left;
   white-space: nowrap;
@@ -350,6 +352,16 @@ input {
 
 .sidebar-rail .sidebar-bottom {
   padding: 0;
+  /* The gear must not move when the sidebar collapses: in the full
+     panel its centre sits 32px from the left edge (12px bottom padding
+     + 10px action padding + half the 20px icon box) and 30px from the
+     bottom (12px panel padding + half the 36px row). The rail centres
+     its 32px button at 36px / 28px instead, so the bottom row is nudged
+     to the same spot: 16px left margin (button spans 16–48px, centre
+     32px) + 2px bottom margin (centre 30px up). */
+  align-self: flex-start;
+  margin-left: 16px;
+  margin-bottom: 2px;
 }
 
 /* ---------- Conversation list ---------- */
@@ -1469,6 +1481,29 @@ input {
   border-top: 1px solid var(--outline);
   background: var(--canvas);
   flex-shrink: 0;
+  transition: height 300ms ease;
+}
+
+/* Expanded (via the handle at the top): half the window, for a bigger
+   view of the emoji / GIF / sticker grid. */
+.picker-drawer.expanded {
+  height: 50vh;
+}
+
+/* The expand handle: a slim full-width strip at the top of the drawer
+   with a centred chevron (up = expand, down = collapse). */
+.picker-expand-handle {
+  height: 26px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface-variant);
+}
+
+.picker-expand-handle:hover {
+  background: var(--surface-raised);
+  color: var(--on-surface);
 }
 
 .picker-tabs {
@@ -1646,6 +1681,11 @@ input {
   overflow-y: auto;
   overflow-x: hidden;
   display: flex;
+  /* The columns must size to their content, not stretch to the drawer's
+     height: with the default `stretch`, each column is squeezed to the
+     ~200px viewport and its tiles shrink to fit it (thin strips, the
+     round-4 bug) instead of the masonry scrolling. */
+  align-items: flex-start;
   gap: 8px;
   padding: 4px 16px 8px;
 }
@@ -1667,6 +1707,9 @@ input {
   border-radius: 12px;
   overflow: hidden;
   cursor: pointer;
+  /* Never let a flex parent squash the tile: its height comes from the
+     image's aspect ratio, and the masonry scrolls instead. */
+  flex-shrink: 0;
 }
 
 .gif-item img {
@@ -1774,7 +1817,8 @@ input {
   gap: 12px;
   height: 34px;
   padding: 0 10px;
-  border-radius: 8px;
+  /* Fully rounded (half the 34px height), like the category pills. */
+  border-radius: 17px;
   font-size: 14px;
   text-align: left;
 }
@@ -2414,4 +2458,168 @@ input {
 .settings-select:focus-visible {
   outline: 2px solid var(--brand);
   outline-offset: 1px;
+}
+
+/* ---------- Link device (Settings → Linked devices) ---------- */
+
+/* Text button in a settings row (Disconnect). */
+.link-text-button {
+  flex-shrink: 0;
+  padding: 8px 4px;
+  color: var(--brand);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.link-text-button:hover {
+  color: var(--brand-pressed);
+}
+
+/* "Show pairing QR" toggle: a left-aligned brand-coloured text button. */
+.link-qr-toggle {
+  align-self: flex-start;
+  padding: 4px 0;
+  color: var(--brand);
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.link-qr-toggle:hover {
+  color: var(--brand-pressed);
+}
+
+.link-qr-block {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 0;
+}
+
+/* The QR stays dark-on-light in both themes, so it always scans. */
+.link-qr-tile {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #ffffff;
+  border-radius: 16px;
+  padding: 16px;
+}
+
+.link-qr {
+  display: block;
+  width: 220px;
+  height: 220px;
+}
+
+.link-qr-loading {
+  width: 252px;
+  height: 252px;
+  color: #6b6b6b;
+  font-size: 14px;
+}
+
+.link-qr-instructions {
+  margin: 0;
+  max-width: 340px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--on-surface-variant);
+}
+
+/* Primary pill button, same shape as the empty-state Link device button. */
+.link-scan-button {
+  align-self: flex-start;
+  height: 40px;
+  padding: 0 24px;
+  border-radius: 20px;
+  background: var(--brand);
+  color: var(--on-brand);
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.1s ease;
+}
+
+.link-scan-button:hover:not(:disabled) {
+  background: var(--brand-pressed);
+}
+
+.link-scan-button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* Discovered phones: full-width rows, tap one to connect. */
+.link-phone-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+}
+
+.link-phone-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 12px;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--on-surface);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.link-phone-row:hover:not(:disabled) {
+  background: var(--surface-high);
+}
+
+.link-phone-row:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+
+.link-phone-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.link-phone-name {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.link-phone-host {
+  font-size: 13px;
+  color: var(--on-surface-variant);
+}
+
+.link-phone-action {
+  flex-shrink: 0;
+  color: var(--brand);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+/* Small note text under the scan button (empty state, errors). */
+.link-note {
+  margin: 0;
+  font-size: 13px;
+  color: var(--on-surface-variant);
+}
+
+.link-error-text {
+  color: var(--danger);
 }

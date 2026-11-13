@@ -1,0 +1,805 @@
+//! The encrypted channel to the hub phone: TLS (TOFU-pinned) + WebSocket +
+//! Ed25519 challenge/response auth, with heartbeat and reconnect.
+//!
+//! Wire contract: ARCHITECTURE.md ("Transport and encryption (Slice 1)").
+//! The phone is the server (`wss://<host>:47831/sync`); this app is the
+//! client. The TLS certificate is transport-only — device authentication
+//! is the Ed25519 challenge/response below, a separate key system.
+//!
+//! Self-contained Relay code: the only thing shared with the hub phone is
+//! the wire protocol spec.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use futures_util::{SinkExt, StreamExt};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, Error as RustlsError, SignatureScheme};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+use tokio::time::{interval, timeout};
+use tokio_tungstenite::{
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config, tungstenite::Message,
+};
+
+use crate::keys::{self, DeviceIdentity};
+use crate::sync::DeviceKind;
+
+/// WebSocket path on the hub.
+const SYNC_PATH: &str = "/sync";
+/// How often the client sends `ping`.
+const PING_INTERVAL: Duration = Duration::from_secs(30);
+/// A `pong` not seen within this long after its `ping` means a dead channel.
+const PONG_TIMEOUT: Duration = Duration::from_secs(10);
+/// The hub closes sockets that have not completed auth within 10s; the
+/// client gives up on the same budget.
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Reconnect backoff steps (seconds), capped at the last value.
+const BACKOFF_SECS: &[u64] = &[1, 2, 5, 10, 30];
+/// How long `connect_to_phone` waits for the first attempt to resolve
+/// before returning the current status.
+const FIRST_ATTEMPT_WAIT: Duration = Duration::from_secs(20);
+/// How often the session loop checks for a missed pong.
+const PONG_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The live WebSocket to the hub (TLS stream over TCP).
+type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Connection state, serialized exactly as the frontend expects
+/// ("disconnected" | "connecting" | "connected" | "failed").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectionState {
+    Disconnected,
+    Connecting,
+    Connected,
+    Failed,
+}
+
+/// The status object returned by the commands and emitted as the
+/// `connection-state` event payload on every change.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConnectionStatus {
+    pub state: ConnectionState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hub_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hub_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ConnectionStatus {
+    fn disconnected() -> Self {
+        Self {
+            state: ConnectionState::Disconnected,
+            hub_name: None,
+            hub_id: None,
+            error: None,
+        }
+    }
+
+    fn connecting() -> Self {
+        Self {
+            state: ConnectionState::Connecting,
+            hub_name: None,
+            hub_id: None,
+            error: None,
+        }
+    }
+
+    fn connected(hub_id: String, hub_name: String) -> Self {
+        Self {
+            state: ConnectionState::Connected,
+            hub_name: Some(hub_name),
+            hub_id: Some(hub_id),
+            error: None,
+        }
+    }
+
+    fn failed(error: String) -> Self {
+        Self {
+            state: ConnectionState::Failed,
+            hub_name: None,
+            hub_id: None,
+            error: Some(error),
+        }
+    }
+}
+
+/// Install the process-default rustls crypto provider (ring), once.
+/// `ClientConfig::builder()` needs one; calling this again later is a
+/// harmless no-op. Runs at startup and again before the first connect.
+pub fn install_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+/// rustls verifier implementing trust-on-first-use fingerprint pinning.
+///
+/// The hub uses a self-signed certificate; there is no CA to check
+/// against. Instead the SHA-256 fingerprint of the certificate is pinned
+/// on first connect and stored next to the device key. A later mismatch
+/// is a hard refusal. Hostname checking is deliberately skipped: the
+/// fingerprint IS the identity check. There is no unencrypted fallback.
+#[derive(Debug)]
+struct TofuVerifier {
+    /// Fingerprint pinned on an earlier connect, if any.
+    pinned: Option<[u8; 32]>,
+    /// Where a newly pinned fingerprint is stored.
+    data_dir: PathBuf,
+    /// Crypto provider used for handshake signature verification.
+    provider: Arc<CryptoProvider>,
+}
+
+impl TofuVerifier {
+    fn new(data_dir: PathBuf, provider: Arc<CryptoProvider>) -> Self {
+        let pinned = keys::load_pinned_fingerprint(&data_dir);
+        Self {
+            pinned,
+            data_dir,
+            provider,
+        }
+    }
+}
+
+impl ServerCertVerifier for TofuVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        let fingerprint: [u8; 32] = Sha256::digest(end_entity.as_ref()).into();
+        match self.pinned {
+            None => {
+                // First connect: pin and persist. A persistence failure
+                // must not silently leave us unpinned, so fail the
+                // handshake rather than continuing without a pin.
+                keys::store_pinned_fingerprint(&self.data_dir, &fingerprint)
+                    .map_err(RustlsError::General)?;
+                Ok(ServerCertVerified::assertion())
+            }
+            Some(pinned) if pinned == fingerprint => Ok(ServerCertVerified::assertion()),
+            Some(_) => Err(RustlsError::General(
+                "hub TLS certificate fingerprint does not match the pinned fingerprint".to_string(),
+            )),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// TLS client config for one connect attempt: TOFU verifier, TLS 1.2
+/// minimum (rustls default versions are 1.3 + 1.2), no client cert.
+fn tls_config(data_dir: &Path) -> Result<ClientConfig, String> {
+    install_crypto_provider();
+    let provider = CryptoProvider::get_default()
+        .cloned()
+        .ok_or_else(|| "no TLS crypto provider available".to_string())?;
+    let verifier = TofuVerifier::new(data_dir.to_path_buf(), provider);
+    Ok(ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth())
+}
+
+/// `wss://host:port/sync`, bracketing IPv6 literals.
+fn ws_url(host: &str, port: u16) -> String {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("wss://[{host}]:{port}{SYNC_PATH}")
+    } else {
+        format!("wss://{host}:{port}{SYNC_PATH}")
+    }
+}
+
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Auth-failure error strings lead with the protocol reason code verbatim
+/// so the frontend can match `unknown_device` (and friends) and show
+/// friendly guidance without a second round-trip.
+fn auth_failed_message(reason: &str) -> String {
+    match reason {
+        "unknown_device" => "unknown_device: this device isn't paired on the hub phone yet — scan the pairing QR first"
+            .to_string(),
+        "bad_signature" => {
+            "bad_signature: the hub rejected this device's signature — re-pair from the hub phone"
+                .to_string()
+        }
+        "revoked" => {
+            "revoked: this device was removed from the hub phone — re-pair to link it again"
+                .to_string()
+        }
+        "protocol" => "protocol: the hub rejected the connection for a protocol error".to_string(),
+        other => format!("{other}: the hub refused authentication"),
+    }
+}
+
+/// Human-readable form of a WebSocket/TLS connect failure, calling out a
+/// fingerprint mismatch (the phone's certificate changed) distinctly.
+fn describe_ws_error(error: &tokio_tungstenite::tungstenite::Error) -> String {
+    use tokio_tungstenite::tungstenite::Error;
+    match error {
+        Error::Io(e) => {
+            let text = e.to_string();
+            if text.contains("fingerprint does not match") {
+                "hub TLS certificate changed: its fingerprint does not match the pinned one — re-pair from the hub phone to trust the new certificate"
+                    .to_string()
+            } else {
+                format!("cannot reach the hub: {text}")
+            }
+        }
+        Error::Tls(e) => format!("TLS error: {e}"),
+        Error::Http(response) => {
+            format!("hub rejected the connection (HTTP {})", response.status())
+        }
+        other => format!("connection failed: {other}"),
+    }
+}
+
+fn message_type(value: &serde_json::Value) -> Option<&str> {
+    value.get("type").and_then(serde_json::Value::as_str)
+}
+
+async fn send_json(ws: &mut WsStream, value: &serde_json::Value) -> Result<(), String> {
+    let text = serde_json::to_string(value).map_err(|e| format!("cannot encode message: {e}"))?;
+    ws.send(Message::text(text))
+        .await
+        .map_err(|e| format!("cannot send to hub: {e}"))?;
+    Ok(())
+}
+
+async fn answer_ping(ws: &mut WsStream, ping: &serde_json::Value) -> Result<(), String> {
+    let t = ping
+        .get("t")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let pong = serde_json::json!({ "type": "pong", "t": t });
+    send_json(ws, &pong).await
+}
+
+/// Read the next JSON text message. WS-level pings are answered here;
+/// anything else that is not a JSON text message ends the read with an
+/// error (a close or a dropped socket is a dead channel).
+async fn next_json(ws: &mut WsStream) -> Result<serde_json::Value, String> {
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => {
+                return serde_json::from_str(text.as_str())
+                    .map_err(|e| format!("protocol: hub sent invalid JSON: {e}"));
+            }
+            Some(Ok(Message::Binary(_))) => {
+                return Err("protocol: hub sent a binary message".to_string());
+            }
+            Some(Ok(Message::Ping(payload))) => {
+                ws.send(Message::Pong(payload))
+                    .await
+                    .map_err(|e| format!("connection to hub lost: {e}"))?;
+            }
+            Some(Ok(Message::Close(_))) => {
+                return Err("hub closed the connection".to_string());
+            }
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(format!("connection to hub lost: {e}")),
+            None => return Err("connection to hub lost".to_string()),
+        }
+    }
+}
+
+/// Run hello -> challenge -> auth -> auth_ok over an open socket.
+/// Returns (hub_id, hub_name) on success.
+async fn authenticate(
+    ws: &mut WsStream,
+    identity: &DeviceIdentity,
+) -> Result<(String, String), String> {
+    let hello = serde_json::json!({
+        "type": "hello",
+        "protocol": 1,
+        "device_id": identity.device_id,
+        "kind": DeviceKind::Desktop.as_str(),
+        "name": identity.display_name,
+    });
+    send_json(ws, &hello).await?;
+
+    // Expect `challenge` next (a stray `ping` is answered, not fatal).
+    let challenge_b64 = loop {
+        let value = next_json(ws).await?;
+        match message_type(&value) {
+            Some("challenge") => {
+                break value
+                    .get("challenge")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| "protocol: challenge message has no challenge".to_string())?
+                    .to_string();
+            }
+            Some("ping") => {
+                answer_ping(ws, &value).await?;
+            }
+            Some("error") => {
+                return Err(format!(
+                    "hub error during auth: {}",
+                    value
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown error")
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "protocol: expected a challenge, got {}",
+                    other.unwrap_or("a message with no type")
+                ));
+            }
+        }
+    };
+
+    let challenge = URL_SAFE_NO_PAD
+        .decode(challenge_b64.as_bytes())
+        .map_err(|_| "protocol: challenge is not valid base64url".to_string())?;
+    if challenge.len() != 32 {
+        return Err("protocol: challenge is not 32 bytes".to_string());
+    }
+    // The signature covers the RAW challenge bytes, not the base64 text.
+    let signature = URL_SAFE_NO_PAD.encode(identity.sign(&challenge));
+    let auth = serde_json::json!({
+        "type": "auth",
+        "device_id": identity.device_id,
+        "signature": signature,
+    });
+    send_json(ws, &auth).await?;
+
+    loop {
+        let value = next_json(ws).await?;
+        match message_type(&value) {
+            Some("auth_ok") => {
+                let hub_id = value
+                    .get("hub_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let hub_name = value
+                    .get("hub_name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("SMS Relay")
+                    .to_string();
+                return Ok((hub_id, hub_name));
+            }
+            Some("auth_failed") => {
+                let reason = value
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("protocol");
+                return Err(auth_failed_message(reason));
+            }
+            Some("ping") => {
+                answer_ping(ws, &value).await?;
+            }
+            Some("error") => {
+                return Err(format!(
+                    "hub error during auth: {}",
+                    value
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown error")
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "protocol: expected auth_ok, got {}",
+                    other.unwrap_or("a message with no type")
+                ));
+            }
+        }
+    }
+}
+
+/// One connect + auth attempt. On success returns the live stream and the
+/// hub's identity; on failure returns a human-readable error string.
+async fn attempt_connect(
+    host: &str,
+    port: u16,
+    identity: &DeviceIdentity,
+    data_dir: &Path,
+) -> Result<(WsStream, String, String), String> {
+    let url = ws_url(host, port);
+    let config = tls_config(data_dir)?;
+    let (mut ws, _response) = connect_async_tls_with_config(
+        url.as_str(),
+        None,
+        false,
+        Some(Connector::Rustls(Arc::new(config))),
+    )
+    .await
+    .map_err(|e| describe_ws_error(&e))?;
+
+    // Auth phase inside the 10s budget (the hub closes unauthenticated
+    // sockets after 10s).
+    match timeout(AUTH_TIMEOUT, authenticate(&mut ws, identity)).await {
+        Ok(result) => result.map(|(hub_id, hub_name)| (ws, hub_id, hub_name)),
+        Err(_) => {
+            let _ = ws.close(None).await;
+            Err("auth timed out: the hub did not answer within 10s".to_string())
+        }
+    }
+}
+
+/// Why an authenticated session ended.
+enum SessionEnd {
+    /// Socket dropped or pong missed: reconnect with backoff.
+    Dropped(String),
+    /// Hub sent `revoked`: stop reconnecting entirely.
+    Revoked,
+}
+
+/// Run an authenticated session: heartbeat + inbound messages until the
+/// socket drops, the pong times out, or the hub revokes us.
+async fn run_session(ws: &mut WsStream) -> SessionEnd {
+    let mut ping_timer = interval(PING_INTERVAL);
+    // The first tick fires immediately; skip it so the first ping goes
+    // out after a full interval.
+    ping_timer.tick().await;
+    let mut pong_check = interval(PONG_CHECK_INTERVAL);
+    let mut pending_ping: Option<(u64, Instant)> = None;
+
+    loop {
+        tokio::select! {
+            _ = ping_timer.tick() => {
+                let t = unix_millis();
+                let ping = serde_json::json!({ "type": "ping", "t": t });
+                if send_json(ws, &ping).await.is_err() {
+                    return SessionEnd::Dropped("connection to hub lost".to_string());
+                }
+                pending_ping = Some((t, Instant::now()));
+            }
+            _ = pong_check.tick() => {
+                if let Some((_, sent)) = pending_ping {
+                    if sent.elapsed() > PONG_TIMEOUT {
+                        return SessionEnd::Dropped(
+                            "hub stopped answering pings".to_string(),
+                        );
+                    }
+                }
+            }
+            msg = ws.next() => {
+                match msg {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(value) =
+                            serde_json::from_str::<serde_json::Value>(text.as_str())
+                        {
+                            match message_type(&value) {
+                                Some("pong") => {
+                                    pending_ping = None;
+                                }
+                                Some("ping") => {
+                                    if answer_ping(ws, &value).await.is_err() {
+                                        return SessionEnd::Dropped(
+                                            "connection to hub lost".to_string(),
+                                        );
+                                    }
+                                }
+                                Some("revoked") => return SessionEnd::Revoked,
+                                Some("error") => {
+                                    // A hub-side error note; the channel stays up.
+                                    eprintln!(
+                                        "hub error: {}",
+                                        value
+                                            .get("message")
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or("unknown error")
+                                    );
+                                }
+                                // Unknown future message type: ignore.
+                                _ => {}
+                            }
+                        }
+                        // Invalid JSON mid-session: ignore, channel stays up.
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if ws.send(Message::Pong(payload)).await.is_err() {
+                            return SessionEnd::Dropped("connection to hub lost".to_string());
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => {
+                        return SessionEnd::Dropped("hub closed the connection".to_string());
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => {
+                        return SessionEnd::Dropped(format!("connection to hub lost: {e}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Target hub for (re)connects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HubTarget {
+    host: String,
+    port: u16,
+}
+
+struct Inner {
+    status: ConnectionStatus,
+    /// Known hub: auto-reconnect only runs while this is set.
+    hub: Option<HubTarget>,
+    /// The running connect/session task, if any.
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Owns the channel to the hub phone: connection state, the background
+/// connect/session task, and the `connection-state` event.
+///
+/// Kept in Tauri managed state as `Arc<ChannelManager>` (see `lib.rs`
+/// `setup`); the background task holds a clone so it can publish status
+/// changes.
+pub struct ChannelManager {
+    app: AppHandle,
+    inner: Mutex<Inner>,
+    /// Broadcasts every status change; `connect` waits on it for the
+    /// first attempt to resolve.
+    status_tx: watch::Sender<ConnectionStatus>,
+}
+
+impl ChannelManager {
+    pub fn new(app: AppHandle) -> Self {
+        let initial = ConnectionStatus::disconnected();
+        let (status_tx, _rx) = watch::channel(initial.clone());
+        Self {
+            app,
+            inner: Mutex::new(Inner {
+                status: initial,
+                hub: None,
+                task: None,
+            }),
+            status_tx,
+        }
+    }
+
+    /// Current status (what `get_connection_status` returns).
+    pub fn status(&self) -> ConnectionStatus {
+        self.lock_inner().status.clone()
+    }
+
+    /// Connect to a hub: TLS + auth, then keep the session alive with
+    /// reconnects until `disconnect` or revocation.
+    ///
+    /// Returns the status the first attempt resolves to (connected, or
+    /// failed with the reason). The background task keeps retrying after
+    /// that; later outcomes arrive via the `connection-state` event.
+    pub async fn connect(self: &Arc<Self>, host: String, port: u16) -> ConnectionStatus {
+        // Already on this hub? Report the live status.
+        {
+            let inner = self.lock_inner();
+            if inner.hub.as_ref()
+                == Some(&HubTarget {
+                    host: host.clone(),
+                    port,
+                })
+                && matches!(
+                    inner.status.state,
+                    ConnectionState::Connected | ConnectionState::Connecting
+                )
+            {
+                return inner.status.clone();
+            }
+        }
+
+        // Switching hubs (or reconnecting after a failure): stop the old
+        // task first.
+        self.stop_task();
+
+        let data_dir = match self.app_data_dir() {
+            Ok(dir) => dir,
+            Err(error) => {
+                let status = ConnectionStatus::failed(error);
+                self.set_status(status.clone());
+                return status;
+            }
+        };
+        let identity = match keys::load_or_create_identity(&data_dir) {
+            Ok(identity) => identity,
+            Err(error) => {
+                let status = ConnectionStatus::failed(error);
+                self.set_status(status.clone());
+                return status;
+            }
+        };
+
+        let target = HubTarget { host, port };
+        self.lock_inner().hub = Some(target.clone());
+        self.set_status(ConnectionStatus::connecting());
+
+        let mut status_rx = self.status_tx.subscribe();
+        let manager = Arc::clone(self);
+        let task = tokio::spawn(async move {
+            manager.run_loop(target, identity, data_dir).await;
+        });
+        self.lock_inner().task = Some(task);
+
+        // Wait for the first attempt to resolve (connected / failed) so
+        // the command returns the real outcome instead of "connecting".
+        let _ = timeout(
+            FIRST_ATTEMPT_WAIT,
+            status_rx.wait_for(|s| s.state != ConnectionState::Connecting),
+        )
+        .await;
+        self.status()
+    }
+
+    /// Close the channel and stop reconnecting.
+    pub fn disconnect(&self) {
+        self.stop_task();
+        self.lock_inner().hub = None;
+        self.set_status(ConnectionStatus::disconnected());
+    }
+
+    fn app_data_dir(&self) -> Result<PathBuf, String> {
+        self.app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("cannot find app data dir: {e}"))
+    }
+
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Record a new status, notify waiters, and emit `connection-state`.
+    /// Called on EVERY state change.
+    fn set_status(&self, status: ConnectionStatus) {
+        self.lock_inner().status = status.clone();
+        let _ = self.status_tx.send(status.clone());
+        let _ = self.app.emit("connection-state", status);
+    }
+
+    /// Abort the background task, if any, without touching status/hub.
+    fn stop_task(&self) {
+        if let Some(task) = self.lock_inner().task.take() {
+            task.abort();
+        }
+    }
+
+    /// Background task: connect, run the session, reconnect with backoff.
+    /// Runs until the hub is forgotten (disconnect), the device is
+    /// revoked, or the task is aborted.
+    async fn run_loop(
+        self: Arc<Self>,
+        target: HubTarget,
+        identity: DeviceIdentity,
+        data_dir: PathBuf,
+    ) {
+        let mut backoff_idx = 0usize;
+        loop {
+            // Stop if the hub was forgotten while we were working.
+            if self.lock_inner().hub.as_ref() != Some(&target) {
+                return;
+            }
+            if self.status().state != ConnectionState::Connecting {
+                self.set_status(ConnectionStatus::connecting());
+            }
+
+            match attempt_connect(&target.host, target.port, &identity, &data_dir).await {
+                Ok((mut ws, hub_id, hub_name)) => {
+                    backoff_idx = 0;
+                    self.set_status(ConnectionStatus::connected(hub_id, hub_name));
+                    match run_session(&mut ws).await {
+                        SessionEnd::Revoked => {
+                            // Revoked: drop to disconnected and STOP
+                            // reconnecting. The hub deleted our key; only
+                            // a fresh pairing can link us again.
+                            {
+                                let mut inner = self.lock_inner();
+                                inner.hub = None;
+                                inner.task = None;
+                            }
+                            let mut status = ConnectionStatus::disconnected();
+                            status.error = Some(auth_failed_message("revoked"));
+                            self.set_status(status);
+                            return;
+                        }
+                        SessionEnd::Dropped(error) => {
+                            self.set_status(ConnectionStatus::failed(error));
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.set_status(ConnectionStatus::failed(error));
+                }
+            }
+
+            // Reconnect with backoff (1s, 2s, 5s, 10s, 30s cap) — but
+            // only while a hub is still known.
+            if self.lock_inner().hub.as_ref() != Some(&target) {
+                return;
+            }
+            let delay = BACKOFF_SECS[backoff_idx.min(BACKOFF_SECS.len() - 1)];
+            backoff_idx = backoff_idx.saturating_add(1);
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_errors_lead_with_reason_code() {
+        assert!(auth_failed_message("unknown_device").starts_with("unknown_device:"));
+        assert!(auth_failed_message("bad_signature").starts_with("bad_signature:"));
+        assert!(auth_failed_message("revoked").starts_with("revoked:"));
+        assert!(auth_failed_message("protocol").starts_with("protocol:"));
+    }
+
+    #[test]
+    fn ws_url_brackets_ipv6() {
+        assert_eq!(ws_url("192.168.1.5", 47831), "wss://192.168.1.5:47831/sync");
+        assert_eq!(ws_url("phone.local", 47831), "wss://phone.local:47831/sync");
+        assert_eq!(ws_url("::1", 47831), "wss://[::1]:47831/sync");
+    }
+
+    #[test]
+    fn status_serializes_like_frontend_expects() {
+        let status = ConnectionStatus::connected("hub-1".into(), "SMS Relay".into());
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["state"], "connected");
+        assert_eq!(json["hub_id"], "hub-1");
+        assert_eq!(json["hub_name"], "SMS Relay");
+        assert!(json.get("error").is_none());
+
+        let status = ConnectionStatus::failed("unknown_device: nope".into());
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["state"], "failed");
+        assert_eq!(json["error"], "unknown_device: nope");
+        assert!(json.get("hub_id").is_none());
+    }
+}

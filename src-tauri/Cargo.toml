@@ -23,6 +23,22 @@ tauri-plugin-opener = "2"
 tauri-plugin-sql = { version = "2", features = ["sqlite"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Slice 1 — LAN discovery, pairing keys, encrypted channel. All local
+# libraries with no telemetry and no network use of their own (the app
+# makes a no-tracking claim). The only network traffic is the
+# phone↔desktop channel itself plus user-initiated GIF search.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", features = ["ring", "tls12"] }
+sha2 = "0.10"
+mdns-sd = "0.21"
+ed25519-dalek = "2"
+uuid = { version = "1", features = ["v4"] }
+hostname = "0.4"
+base64 = "0.22"
+urlencoding = "2"
+getrandom = "0.3"
+futures-util = { version = "0.3", features = ["sink"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

@@ -1,4 +1,18 @@
+import { useEffect, useState } from "react";
+import { toDataURL } from "qrcode";
 import { CATEGORY_LABELS, CATEGORY_ORDER, type MessageCategory } from "../lib/categories";
+import {
+  connectToPhone,
+  disconnectFromPhone,
+  getDeviceIdentity,
+  isTauri,
+  isUnknownDevice,
+  scanForPhones,
+  shortDeviceId,
+  type ConnectionStatus,
+  type DeviceIdentity,
+  type DiscoveredPhone,
+} from "../lib/link";
 import {
   TEXT_SCALE_FACTORS,
   type ListDensityOption,
@@ -31,6 +45,8 @@ interface SettingsViewProps {
   onPreviewModeChange: (value: PreviewModeOption) => void;
   mutedCategories: MessageCategory[];
   onToggleMutedCategory: (category: MessageCategory) => void;
+  connection: ConnectionStatus;
+  onConnectionChange: (status: ConnectionStatus) => void;
   onBack: () => void;
 }
 
@@ -102,6 +118,8 @@ export function SettingsView({
   onPreviewModeChange,
   mutedCategories,
   onToggleMutedCategory,
+  connection,
+  onConnectionChange,
   onBack,
 }: SettingsViewProps) {
   return (
@@ -114,15 +132,10 @@ export function SettingsView({
       </header>
 
       <div className="settings-body">
-        <section className="settings-group">
-          <h3>Linked devices</h3>
-          <div className="settings-card">
-            <SettingRow
-              title="This device"
-              subtitle="Pairing is managed from the hub phone — open Linked devices in the mobile app's Settings to link or remove devices."
-            />
-          </div>
-        </section>
+        <LinkedDevicesSection
+          connection={connection}
+          onConnectionChange={onConnectionChange}
+        />
 
         <section className="settings-group">
           <h3>Appearance</h3>
@@ -289,6 +302,10 @@ export function SettingsView({
           <div className="settings-card">
             <SettingRow title="Relay Desktop" subtitle="Version 0.1.0 — scaffold build" />
             <SettingRow title="License" subtitle="License checks arrive in a later phase" />
+            <SettingRow
+              title="Privacy"
+              subtitle="No ads, no trackers, no analytics, no Google services"
+            />
           </div>
         </section>
       </div>
@@ -418,5 +435,280 @@ function SettingRow({
       </div>
       {control}
     </div>
+  );
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** Plain-language line for the Connection row, including failure detail. */
+function connectionStatusText(status: ConnectionStatus): string {
+  switch (status.state) {
+    case "connected":
+      return `Connected to ${status.hub_name ?? "your phone"}`;
+    case "connecting":
+      return "Connecting…";
+    case "failed":
+      if (isUnknownDevice(status)) {
+        return "Couldn't connect — this device isn't paired on your phone yet. Scan the pairing QR first, then try again.";
+      }
+      return status.error
+        ? `Couldn't connect — ${status.error}`
+        : "Couldn't connect. Try again.";
+    default:
+      return "Disconnected";
+  }
+}
+
+/**
+ * Settings → Linked devices: this device's identity, the pairing QR, LAN
+ * discovery, and the live connection state. Everything shown here is real
+ * — discovery lists only phones the scan actually found, and the status
+ * comes from the backend (App owns it; connect/disconnect results feed
+ * back through onConnectionChange, and the "connection-state" event
+ * keeps it live). Outside the desktop app the section says so honestly
+ * instead of pretending to link.
+ */
+function LinkedDevicesSection({
+  connection,
+  onConnectionChange,
+}: {
+  connection: ConnectionStatus;
+  onConnectionChange: (status: ConnectionStatus) => void;
+}) {
+  const available = isTauri();
+  const [identity, setIdentity] = useState<DeviceIdentity | null>(null);
+  const [identityError, setIdentityError] = useState<string | null>(null);
+  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
+  // The QR is the first thing an unlinked user needs, so it starts open
+  // until the device is connected.
+  const [qrOpen, setQrOpen] = useState(connection.state !== "connected");
+  const [scanning, setScanning] = useState(false);
+  const [scanDone, setScanDone] = useState(false);
+  const [phones, setPhones] = useState<DiscoveredPhone[]>([]);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [connectingHost, setConnectingHost] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  // This device's identity, loaded once when the section opens.
+  useEffect(() => {
+    if (!available) return;
+    let cancelled = false;
+    getDeviceIdentity()
+      .then((value) => {
+        if (!cancelled) setIdentity(value);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setIdentityError(errorMessage(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [available]);
+
+  // Render the pairing QR from the identity's pairing URL — dark modules
+  // on a white tile, rendered at 2x the displayed size so it stays crisp.
+  useEffect(() => {
+    if (!identity) return;
+    let cancelled = false;
+    toDataURL(identity.pairing_url, {
+      width: 440,
+      margin: 2,
+      errorCorrectionLevel: "M",
+      color: { dark: "#000000", light: "#ffffff" },
+    })
+      .then((url) => {
+        if (!cancelled) setQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setQrDataUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [identity]);
+
+  const handleScan = async () => {
+    setScanning(true);
+    setScanError(null);
+    setActionError(null);
+    try {
+      const found = await scanForPhones(5);
+      setPhones(found);
+      setScanDone(true);
+    } catch (err) {
+      setScanError(errorMessage(err));
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleConnect = async (phone: DiscoveredPhone) => {
+    setConnectingHost(phone.host);
+    setActionError(null);
+    try {
+      const status = await connectToPhone(phone.host, phone.port);
+      onConnectionChange(status);
+    } catch (err) {
+      // The command itself failed (no bridge, backend error) — report it
+      // as a failed connection rather than swallowing it.
+      onConnectionChange({ state: "failed", error: errorMessage(err) });
+    } finally {
+      setConnectingHost(null);
+    }
+  };
+
+  const handleDisconnect = async () => {
+    setActionError(null);
+    try {
+      await disconnectFromPhone();
+      onConnectionChange({ state: "disconnected" });
+    } catch (err) {
+      setActionError(errorMessage(err));
+    }
+  };
+
+  const busy = scanning || connectingHost !== null || connection.state === "connecting";
+
+  return (
+    <section className="settings-group">
+      <h3>Linked devices</h3>
+      <div className="settings-card">
+        {!available ? (
+          <SettingRow
+            title="This device"
+            subtitle="Linking needs the desktop app — this preview can't reach your phone. Open Relay Desktop to link a device."
+          />
+        ) : (
+          <>
+            <SettingRow
+              title={identity ? identity.display_name : "This device"}
+              subtitle={
+                identityError ??
+                (identity
+                  ? `Device ID ${shortDeviceId(identity.device_id)}`
+                  : "Loading…")
+              }
+            />
+            <SettingRow
+              title="Connection"
+              subtitle={connectionStatusText(connection)}
+              control={
+                connection.state === "connected" ? (
+                  <button
+                    type="button"
+                    className="link-text-button"
+                    onClick={handleDisconnect}
+                  >
+                    Disconnect
+                  </button>
+                ) : undefined
+              }
+            />
+            {actionError && (
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <span className="settings-row-subtitle link-error-text">
+                    {actionError}
+                  </span>
+                </div>
+              </div>
+            )}
+            <div className="settings-row settings-row-stack">
+              <button
+                type="button"
+                className="link-qr-toggle"
+                onClick={() => setQrOpen((v) => !v)}
+                aria-expanded={qrOpen}
+              >
+                {qrOpen ? "Hide pairing QR" : "Show pairing QR"}
+              </button>
+              {qrOpen && (
+                <div className="link-qr-block">
+                  {identityError ? (
+                    <p className="link-note link-error-text">{identityError}</p>
+                  ) : qrDataUrl ? (
+                    <span className="link-qr-tile">
+                      <img
+                        className="link-qr"
+                        src={qrDataUrl}
+                        alt="Pairing QR code"
+                      />
+                    </span>
+                  ) : (
+                    <span className="link-qr-tile link-qr-loading">
+                      Loading QR…
+                    </span>
+                  )}
+                  <p className="link-qr-instructions">
+                    On your phone: Settings → Linked devices → Link a
+                    device, then scan this code.
+                  </p>
+                </div>
+              )}
+            </div>
+            <div className="settings-row settings-row-stack">
+              <div className="settings-row-text">
+                <span className="settings-row-title">Connect to your phone</span>
+                <span className="settings-row-subtitle">
+                  Searches your Wi-Fi for a phone running Relay.
+                </span>
+              </div>
+              <button
+                type="button"
+                className="link-scan-button"
+                onClick={handleScan}
+                disabled={busy}
+              >
+                {scanning ? "Searching…" : "Find your phone"}
+              </button>
+              {scanError && (
+                <p className="link-note link-error-text">{scanError}</p>
+              )}
+              {phones.length > 0 && (
+                <div className="link-phone-list">
+                  {phones.map((phone) => {
+                    const rowBusy =
+                      connectingHost === phone.host ||
+                      connection.state === "connecting";
+                    const isCurrent =
+                      connection.state === "connected" &&
+                      connection.hub_id === phone.hub_id;
+                    return (
+                      <button
+                        key={phone.hub_id}
+                        type="button"
+                        className="link-phone-row"
+                        onClick={() => handleConnect(phone)}
+                        disabled={busy}
+                      >
+                        <span className="link-phone-text">
+                          <span className="link-phone-name">{phone.name}</span>
+                          <span className="link-phone-host">{phone.host}</span>
+                        </span>
+                        <span className="link-phone-action">
+                          {isCurrent
+                            ? "Connected"
+                            : rowBusy
+                              ? "Connecting…"
+                              : "Connect"}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              {scanDone && !scanning && phones.length === 0 && !scanError && (
+                <p className="link-note">
+                  No phone found — make sure Relay is open on your phone
+                  and both are on the same Wi-Fi.
+                </p>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+    </section>
   );
 }

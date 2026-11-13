@@ -9,6 +9,11 @@ import { ScheduleDialog } from "./components/ScheduleDialog";
 import { SyncDialog } from "./components/SyncDialog";
 import { MOCK_CONVERSATIONS, MOCK_MESSAGES } from "./lib/mockData";
 import { CATEGORY_ORDER, classifyConversation, type MessageCategory } from "./lib/categories";
+import {
+  getConnectionStatus,
+  onConnectionState,
+  type ConnectionStatus,
+} from "./lib/link";
 import { loadJson, loadStringArray, saveJson } from "./lib/prefs";
 import type {
   Conversation,
@@ -194,6 +199,40 @@ function App() {
         typeof (v as ScheduledMessage).sendAt === "number",
     );
   });
+
+  // Link state: the live phone connection, owned here so every view sees
+  // the same status. Initial status on mount, then the backend's
+  // "connection-state" event on every change. Outside the desktop app
+  // there is no bridge, so this stays "disconnected" and Settings says
+  // so honestly.
+  const [connection, setConnection] = useState<ConnectionStatus>({
+    state: "disconnected",
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    getConnectionStatus()
+      .then((status) => {
+        if (!cancelled) setConnection(status);
+      })
+      .catch(() => {
+        // No bridge (plain browser / preview) — stays disconnected.
+      });
+    onConnectionState((status) => {
+      if (!cancelled) setConnection(status);
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {
+        // No bridge — no live updates.
+      });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   // Sync progress: null when idle. The real sync engine (phone transport)
   // replaces the simulated import below; the dialog and its triggers stay.
@@ -614,6 +653,8 @@ function App() {
           onPreviewModeChange={setPreviewMode}
           mutedCategories={mutedCategories}
           onToggleMutedCategory={toggleMutedCategory}
+          connection={connection}
+          onConnectionChange={setConnection}
           onBack={() => setView("chat")}
         />
       ) : (

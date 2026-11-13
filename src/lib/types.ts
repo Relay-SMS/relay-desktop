@@ -51,7 +51,38 @@ export type SortOrder = "recent" | "unread";
 /** What the middle column shows: the conversation list, or a side view. */
 export type ListView = "conversations" | "scheduled" | "archived";
 
+/** A message waiting to be sent at `sendAt` (mock phase: sending at the
+ * time arrives with phone sync — for now the item waits in the Scheduled
+ * view and can be cancelled). The conversation title is captured at
+ * schedule time so the row renders without a conversation lookup. */
+export interface ScheduledMessage {
+  id: string;
+  conversationId: string;
+  title: string;
+  body: string;
+  /** Unix milliseconds of the scheduled send time. */
+  sendAt: number;
+}
+
 export type MessageStatus = "sending" | "sent" | "delivered" | "read" | "failed";
+
+/**
+ * An image attached to a message: a GIF from Klipy or a Twemoji sticker.
+ * Mobile sends both as MMS image attachments; on desktop the image URL is
+ * the Klipy download URL (GIFs animate natively in the webview <img>) or
+ * the bundled Twemoji SVG path (stickers, vector-crisp). `width`/`height`
+ * are the intrinsic size: the GIF's own aspect ratio, or 1:1 for a
+ * sticker. Optional — mock messages carry none.
+ */
+export interface MessageAttachment {
+  kind: "gif" | "sticker";
+  /** Image URL: Klipy download URL, or `/twemoji/<codepoint>.svg`. */
+  url: string;
+  width: number;
+  height: number;
+  /** Alt text / title (the GIF title, or the sticker emoji). */
+  title?: string;
+}
 
 export interface Message {
   id: string;
@@ -65,6 +96,8 @@ export interface Message {
   senderName?: string;
   /** The user's own quick reaction on this message, if any. */
   reaction?: string;
+  /** Image attachment (GIF or sticker), if any. */
+  attachment?: MessageAttachment;
   /**
    * Reply quote, set when this message was sent as a reply. A snapshot
    * (sender + quoted text) so the quote still renders if the original

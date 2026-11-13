@@ -4,6 +4,7 @@ import {
   EMOJI_SECTIONS,
   emojiMatchesQuery,
 } from "../lib/emojiData";
+import { STICKER_EMOJIS, stickerSvgUrl } from "../lib/twemoji";
 import { fetchTrending, hasKlipyKey, searchGifs, type KlipyGif } from "../lib/klipy";
 import { CloseDrawerIcon, EmojiIcon, GifIcon, StickerIcon } from "./icons";
 
@@ -20,17 +21,19 @@ import { CloseDrawerIcon, EmojiIcon, GifIcon, StickerIcon } from "./icons";
  * baked in (local builds), the tab keeps its honest stub note instead of
  * calling the network.
  *
- * Stickers are still a stub: they arrive with phone sync.
+ * Stickers are mobile's expressive subset (STICKER_EMOJIS, 38 Twemoji
+ * graphics from `public/twemoji/`); tapping one stages it like a GIF.
  */
 type PickerTab = "emoji" | "gif" | "sticker";
 
 interface PickerDrawerProps {
   onInsertEmoji: (emoji: string) => void;
   onSelectGif: (gif: KlipyGif) => void;
+  onSelectSticker: (emoji: string) => void;
   onClose: () => void;
 }
 
-export function PickerDrawer({ onInsertEmoji, onSelectGif, onClose }: PickerDrawerProps) {
+export function PickerDrawer({ onInsertEmoji, onSelectGif, onSelectSticker, onClose }: PickerDrawerProps) {
   const [tab, setTab] = useState<PickerTab>("emoji");
   const [query, setQuery] = useState("");
 
@@ -122,17 +125,62 @@ export function PickerDrawer({ onInsertEmoji, onSelectGif, onClose }: PickerDraw
 
       {tab === "gif" && <GifTab onSelectGif={onSelectGif} />}
 
-      {tab === "sticker" && (
+      {tab === "sticker" && <StickerTab onSelectSticker={onSelectSticker} />}
+    </div>
+  );
+}
+
+/**
+ * Sticker tab (mobile's StickerGrid, round 13): the expressive subset
+ * (STICKER_EMOJIS) rendered sticker-sized from the bundled Twemoji SVGs.
+ * Live search filters by keyword, same as the emoji tab.
+ */
+function StickerTab({
+  onSelectSticker,
+}: {
+  onSelectSticker: (emoji: string) => void;
+}) {
+  const [query, setQuery] = useState("");
+
+  const stickers = useMemo(() => {
+    const q = query.trim();
+    if (!q) return STICKER_EMOJIS;
+    return STICKER_EMOJIS.filter((e) => emojiMatchesQuery(e, q));
+  }, [query]);
+
+  return (
+    <>
+      <div className="picker-search-wrap">
+        <input
+          className="picker-search"
+          type="search"
+          placeholder="Search stickers"
+          value={query}
+          onChange={(e) => setQuery(e.currentTarget.value)}
+          aria-label="Search stickers"
+        />
+      </div>
+      {stickers.length === 0 ? (
         <div className="picker-stub">
-          <StickerIcon size={40} className="picker-stub-icon" />
-          <p className="picker-stub-title">Stickers are coming</p>
-          <p className="picker-stub-text">
-            Stickers arrive with phone sync — your sticker packs will show up
-            here once the phone is linked.
-          </p>
+          <p className="picker-stub-text">No stickers match that search.</p>
+        </div>
+      ) : (
+        <div className="sticker-grid">
+          {stickers.map((emoji) => (
+            <button
+              key={emoji}
+              type="button"
+              className="sticker-button"
+              onClick={() => onSelectSticker(emoji)}
+              aria-label={`Send sticker ${emoji}`}
+              title={emoji}
+            >
+              <img src={stickerSvgUrl(emoji)} alt={emoji} loading="lazy" />
+            </button>
+          ))}
         </div>
       )}
-    </div>
+    </>
   );
 }
 
@@ -240,27 +288,38 @@ function GifTab({ onSelectGif }: { onSelectGif: (gif: KlipyGif) => void }) {
             </div>
           ) : (
             <div className="gif-masonry">
-              {state.gifs.map((gif) => (
-                <button
-                  key={gif.id}
-                  type="button"
-                  className="gif-item"
-                  onClick={() => onSelectGif(gif)}
-                  aria-label={gif.title || "GIF"}
-                  title={gif.title || "GIF"}
-                >
-                  <img
-                    src={gif.thumbnailUrl}
-                    alt={gif.title || "GIF"}
-                    loading="lazy"
-                    style={{
-                      aspectRatio:
-                        gif.width > 0 && gif.height > 0
-                          ? `${gif.width} / ${gif.height}`
-                          : "1 / 1",
-                    }}
-                  />
-                </button>
+              {/* Two explicit columns, not CSS multicol: a multicol container
+                  inside the fixed-height drawer spills its columns sideways
+                  (horizontal scrollbar) and squashes the tiles in WebKit.
+                  Items alternate down the two stacks; each tile keeps its
+                  GIF's own aspect ratio. */}
+              {[0, 1].map((col) => (
+                <div key={col} className="gif-column">
+                  {state.gifs
+                    .filter((_, i) => i % 2 === col)
+                    .map((gif) => (
+                      <button
+                        key={gif.id}
+                        type="button"
+                        className="gif-item"
+                        onClick={() => onSelectGif(gif)}
+                        aria-label={gif.title || "GIF"}
+                        title={gif.title || "GIF"}
+                      >
+                        <img
+                          src={gif.thumbnailUrl}
+                          alt={gif.title || "GIF"}
+                          loading="lazy"
+                          style={{
+                            aspectRatio:
+                              gif.width > 0 && gif.height > 0
+                                ? `${gif.width} / ${gif.height}`
+                                : "1 / 1",
+                          }}
+                        />
+                      </button>
+                    ))}
+                </div>
               ))}
             </div>
           )}

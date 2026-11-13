@@ -115,6 +115,16 @@ export function SettingsView({
 
       <div className="settings-body">
         <section className="settings-group">
+          <h3>Linked devices</h3>
+          <div className="settings-card">
+            <SettingRow
+              title="This device"
+              subtitle="Pairing is managed from the hub phone — open Linked devices in the mobile app's Settings to link or remove devices."
+            />
+          </div>
+        </section>
+
+        <section className="settings-group">
           <h3>Appearance</h3>
           <div className="settings-card">
             <RadioRow
@@ -146,29 +156,25 @@ export function SettingsView({
                 />
               }
             />
-            <CardLabel>Message text size</CardLabel>
-            {TEXT_SCALE_OPTIONS.map((option) => (
-              <RadioRow
-                key={option.value}
-                label={option.label}
-                subtitle="Messages, typing field and conversation list"
-                subtitleStyle={{
-                  fontSize: `${Math.round(13 * TEXT_SCALE_FACTORS[option.value])}px`,
-                }}
-                selected={textScale === option.value}
-                onSelect={() => onTextScaleChange(option.value)}
-              />
-            ))}
-            <CardLabel>List density</CardLabel>
-            {DENSITY_OPTIONS.map((option) => (
-              <RadioRow
-                key={option.value}
-                label={option.label}
-                subtitle={option.subtitle}
-                selected={density === option.value}
-                onSelect={() => onDensityChange(option.value)}
-              />
-            ))}
+            <SelectRow
+              title="Message text size"
+              subtitle="Messages, typing field and conversation list"
+              subtitleStyle={{
+                fontSize: `${Math.round(13 * TEXT_SCALE_FACTORS[textScale])}px`,
+              }}
+              value={textScale}
+              options={TEXT_SCALE_OPTIONS}
+              onChange={onTextScaleChange}
+            />
+            <SelectRow
+              title="List density"
+              subtitle={
+                DENSITY_OPTIONS.find((o) => o.value === density)?.subtitle
+              }
+              value={density}
+              options={DENSITY_OPTIONS}
+              onChange={onDensityChange}
+            />
           </div>
         </section>
 
@@ -247,16 +253,16 @@ export function SettingsView({
                 />
               }
             />
-            <CardLabel>Message preview</CardLabel>
-            {PREVIEW_MODE_OPTIONS.map((option) => (
-              <RadioRow
-                key={option.value}
-                label={option.label}
-                subtitle={option.subtitle}
-                selected={previewMode === option.value}
-                onSelect={() => onPreviewModeChange(option.value)}
-              />
-            ))}
+            <SelectRow
+              title="Message preview"
+              subtitle={
+                PREVIEW_MODE_OPTIONS.find((o) => o.value === previewMode)
+                  ?.subtitle
+              }
+              value={previewMode}
+              options={PREVIEW_MODE_OPTIONS}
+              onChange={onPreviewModeChange}
+            />
             <CardLabel>Muted categories</CardLabel>
             {CATEGORY_ORDER.map((category) => {
               const isMuted = mutedCategories.includes(category);
@@ -279,16 +285,6 @@ export function SettingsView({
         </section>
 
         <section className="settings-group">
-          <h3>Linked devices</h3>
-          <div className="settings-card">
-            <SettingRow
-              title="This device"
-              subtitle="Pairing is managed from the hub phone — open Linked devices in the mobile app's Settings to link or remove devices."
-            />
-          </div>
-        </section>
-
-        <section className="settings-group">
           <h3>About</h3>
           <div className="settings-card">
             <SettingRow title="Relay Desktop" subtitle="Version 0.1.0 — scaffold build" />
@@ -296,6 +292,49 @@ export function SettingsView({
           </div>
         </section>
       </div>
+    </div>
+  );
+}
+
+/** One row with a dropdown picker — for option lists too long to show as
+ * radio rows (text size, density, message preview). */
+function SelectRow<T extends string>({
+  title,
+  subtitle,
+  subtitleStyle,
+  value,
+  options,
+  onChange,
+}: {
+  title: string;
+  subtitle?: string;
+  subtitleStyle?: React.CSSProperties;
+  value: T;
+  options: { value: T; label: string }[];
+  onChange: (value: T) => void;
+}) {
+  return (
+    <div className="settings-row">
+      <div className="settings-row-text">
+        <span className="settings-row-title">{title}</span>
+        {subtitle && (
+          <span className="settings-row-subtitle" style={subtitleStyle}>
+            {subtitle}
+          </span>
+        )}
+      </div>
+      <select
+        className="settings-select"
+        value={value}
+        aria-label={title}
+        onChange={(e) => onChange(e.currentTarget.value as T)}
+      >
+        {options.map((option) => (
+          <option key={option.value} value={option.value}>
+            {option.label}
+          </option>
+        ))}
+      </select>
     </div>
   );
 }

@@ -31,6 +31,10 @@ interface SidebarProps {
   onNewGroup: () => void;
   onOpenScheduled: () => void;
   onOpenArchived: () => void;
+  /** Tallies on the Scheduled / Archived rows (shown only when > 0, like
+   * the category unread tallies). Optional until App wires them. */
+  scheduledCount?: number;
+  archivedCount?: number;
   onOpenSettings: () => void;
   sort: SortOrder;
   onSortChange: (sort: SortOrder) => void;
@@ -61,6 +65,8 @@ export function Sidebar({
   onNewGroup,
   onOpenScheduled,
   onOpenArchived,
+  scheduledCount,
+  archivedCount,
   onOpenSettings,
   sort,
   onSortChange,
@@ -121,7 +127,7 @@ export function Sidebar({
         <div className="sidebar-actions">
           <SidebarAction
             icon={<CheckmarkIcon size={20} />}
-            label="Mark all as read"
+            label="Mark all read"
             onClick={onMarkAllRead}
           />
           <SidebarAction
@@ -137,12 +143,14 @@ export function Sidebar({
           <SidebarAction
             icon={<ScheduleIcon size={20} />}
             label="Scheduled"
+            count={scheduledCount}
             active={listView === "scheduled"}
             onClick={onOpenScheduled}
           />
           <SidebarAction
             icon={<ArchiveIcon size={20} />}
             label="Archived"
+            count={archivedCount}
             active={listView === "archived"}
             onClick={onOpenArchived}
           />
@@ -188,7 +196,7 @@ export function Sidebar({
         </button>
         <div className="sidebar-rail-actions">
           <RailButton
-            label="Mark all as read"
+            label="Mark all read"
             onClick={onMarkAllRead}
             icon={<CheckmarkIcon size={22} />}
           />
@@ -230,11 +238,15 @@ export function Sidebar({
 function SidebarAction({
   icon,
   label,
+  count,
   active,
   onClick,
 }: {
   icon: React.ReactNode;
   label: string;
+  /** Right-aligned tally, shown only when > 0 (same style as the
+   * category unread tallies). */
+  count?: number;
   active?: boolean;
   onClick: () => void;
 }) {
@@ -245,7 +257,10 @@ function SidebarAction({
       onClick={onClick}
     >
       <span className="sidebar-action-icon">{icon}</span>
-      <span>{label}</span>
+      <span className="sidebar-action-label">{label}</span>
+      {count !== undefined && count > 0 && (
+        <span className="sidebar-category-unread">{count}</span>
+      )}
     </button>
   );
 }

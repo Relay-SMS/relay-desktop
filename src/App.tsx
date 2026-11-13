@@ -5,6 +5,7 @@ import { DetailPane } from "./components/DetailPane";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar, type CategoryTabData } from "./components/Sidebar";
 import { Dialog } from "./components/Dialog";
+import { ScheduleDialog } from "./components/ScheduleDialog";
 import { SyncDialog } from "./components/SyncDialog";
 import { MOCK_CONVERSATIONS, MOCK_MESSAGES } from "./lib/mockData";
 import { CATEGORY_ORDER, classifyConversation, type MessageCategory } from "./lib/categories";
@@ -15,6 +16,7 @@ import type {
   ListView,
   Message,
   PreviewModeOption,
+  ScheduledMessage,
   SortOrder,
   TextScaleOption,
   ThemePreference,
@@ -26,6 +28,7 @@ type DialogState =
   | { kind: "create-contact" }
   | { kind: "new-group" }
   | { kind: "export-pdf" }
+  | { kind: "schedule"; conversationId: string }
   | { kind: "delete-conversation"; id: string };
 
 const THEME_STORAGE_KEY = "relay.theme";
@@ -47,6 +50,7 @@ const NOTIFICATIONS_STORAGE_KEY = "relay.notifications";
 const PREVIEW_MODE_STORAGE_KEY = "relay.previewMode";
 const MUTED_CATEGORIES_STORAGE_KEY = "relay.mutedCategories";
 const SELECTED_CATEGORY_STORAGE_KEY = "relay.selectedCategory";
+const SCHEDULED_STORAGE_KEY = "relay.scheduled";
 
 const TEXT_SCALES: TextScaleOption[] = ["xs", "s", "medium", "l", "xl", "xxl"];
 const DENSITIES: ListDensityOption[] = ["comfort", "standard", "compact"];
@@ -176,6 +180,20 @@ function App() {
     loadJson<boolean>(SIDEBAR_STORAGE_KEY, false),
   );
   const [dialog, setDialog] = useState<DialogState | null>(null);
+  const [scheduled, setScheduled] = useState<ScheduledMessage[]>(() => {
+    const stored = loadJson<unknown>(SCHEDULED_STORAGE_KEY, []);
+    if (!Array.isArray(stored)) return [];
+    return stored.filter(
+      (v): v is ScheduledMessage =>
+        !!v &&
+        typeof v === "object" &&
+        typeof (v as ScheduledMessage).id === "string" &&
+        typeof (v as ScheduledMessage).conversationId === "string" &&
+        typeof (v as ScheduledMessage).title === "string" &&
+        typeof (v as ScheduledMessage).body === "string" &&
+        typeof (v as ScheduledMessage).sendAt === "number",
+    );
+  });
 
   // Sync progress: null when idle. The real sync engine (phone transport)
   // replaces the simulated import below; the dialog and its triggers stay.
@@ -296,6 +314,9 @@ function App() {
   useEffect(() => {
     saveJson(MUTED_CATEGORIES_STORAGE_KEY, mutedCategories);
   }, [mutedCategories]);
+  useEffect(() => {
+    saveJson(SCHEDULED_STORAGE_KEY, scheduled);
+  }, [scheduled]);
 
   const dark = theme === "dark" || (theme === "system" && systemDark);
 
@@ -384,16 +405,24 @@ function App() {
   // Mock send: appends locally and bumps the conversation to the top.
   // The sync phase replaces this with a send-request to the hub phone.
   // `replyTo` carries the reply quote for messages sent as replies.
+  // `attachment` carries a staged GIF or sticker through to the message.
   const sendMessage = (
     conversationId: string,
     body: string,
     replyTo?: Message["replyTo"],
+    attachment?: Message["attachment"],
   ) => {
     const now = Date.now();
     // Mirror mobile (SendSmsUseCase): a non-blank signature is appended
-    // to every outgoing message after a "--" separator line.
+    // to every outgoing TEXT message after a "--" separator line. Media
+    // sends (SendMediaMmsUseCase) carry no signature, so a message with
+    // an attachment keeps its body as typed — a GIF-only send stays
+    // caption-free.
     const sig = signature.trim();
-    const finalBody = sig.length > 0 ? `${body}\n--\n${sig}` : body;
+    const finalBody =
+      attachment === undefined && sig.length > 0
+        ? `${body}\n--\n${sig}`
+        : body;
     const message: Message = {
       id: `local-${now}`,
       conversationId,
@@ -402,15 +431,26 @@ function App() {
       timestamp: now,
       status: "sent",
       ...(replyTo !== undefined ? { replyTo } : {}),
+      ...(attachment !== undefined ? { attachment } : {}),
     };
     setMessagesById((prev) => ({
       ...prev,
       [conversationId]: [...(prev[conversationId] ?? []), message],
     }));
+    // An attachment-only message has no text for the list preview — the
+    // kind label stands in (like mobile's attachment labels).
+    const preview =
+      finalBody.trim().length > 0
+        ? finalBody
+        : attachment?.kind === "sticker"
+          ? "Sticker"
+          : attachment?.kind === "gif"
+            ? "GIF"
+            : finalBody;
     setConversations((prev) =>
       prev.map((c) =>
         c.id === conversationId
-          ? { ...c, lastMessage: finalBody, lastMessageAt: now }
+          ? { ...c, lastMessage: preview, lastMessageAt: now }
           : c,
       ),
     );
@@ -472,6 +512,33 @@ function App() {
     ? conversations.find((c) => c.id === dialog.id)
     : undefined;
 
+  const scheduleTarget = dialog?.kind === "schedule"
+    ? conversations.find((c) => c.id === dialog.conversationId)
+    : undefined;
+
+  /** Schedule a message from the detail pane: it waits in the Scheduled
+   * view (and the list switches there so it can be seen landing). The
+   * actual send at the chosen time arrives with phone sync. */
+  const scheduleMessage = (conversationId: string, body: string, sendAt: number) => {
+    const target = conversations.find((c) => c.id === conversationId);
+    if (!target) return;
+    setScheduled((prev) => [
+      ...prev,
+      {
+        id: `scheduled-${Date.now()}`,
+        conversationId,
+        title: target.title,
+        body,
+        sendAt,
+      },
+    ]);
+    setListView("scheduled");
+  };
+
+  const cancelScheduled = (id: string) => {
+    setScheduled((prev) => prev.filter((s) => s.id !== id));
+  };
+
   return (
     <div
       className={`app${amoled ? " amoled" : ""}`}
@@ -493,6 +560,8 @@ function App() {
           onNewGroup={() => setDialog({ kind: "new-group" })}
           onOpenScheduled={() => setListView("scheduled")}
           onOpenArchived={() => setListView("archived")}
+          scheduledCount={scheduled.length}
+          archivedCount={archivedIds.length}
           onOpenSettings={() => setView("settings")}
           sort={sort}
           onSortChange={setSort}
@@ -516,6 +585,8 @@ function App() {
           onSelect={selectConversation}
           onCloseView={() => setListView("conversations")}
           actions={listActions}
+          scheduled={scheduled}
+          onCancelScheduled={cancelScheduled}
         />
       </div>
 
@@ -556,6 +627,7 @@ function App() {
             onReact={reactToMessage}
             onDeleteMessage={deleteMessage}
             onForward={sendMessage}
+            onScheduleMessage={scheduleMessage}
             onOpenConversation={selectConversation}
             detailOpen={detailOpen}
             onToggleDetail={() => setDetailOpen((v) => !v)}
@@ -566,7 +638,10 @@ function App() {
               conversation={selected}
               blocked={selected ? blockedIds.includes(selected.id) : false}
               showAvatars={showAvatars}
-              onSchedule={() => setListView("scheduled")}
+              onSchedule={() =>
+                selected &&
+                setDialog({ kind: "schedule", conversationId: selected.id })
+              }
               onExportPdf={() => setDialog({ kind: "export-pdf" })}
               onToggleBlock={() =>
                 selected && setBlockedIds((prev) => toggleInList(prev, selected.id))
@@ -597,6 +672,15 @@ function App() {
         <Dialog
           title="Export to PDF"
           body="PDF export needs your messages synced from the phone — it arrives with phone sync."
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog?.kind === "schedule" && scheduleTarget && (
+        <ScheduleDialog
+          conversationTitle={scheduleTarget.title}
+          onSchedule={(body, sendAt) =>
+            scheduleMessage(scheduleTarget.id, body, sendAt)
+          }
           onClose={() => setDialog(null)}
         />
       )}

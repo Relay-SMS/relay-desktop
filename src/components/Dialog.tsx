@@ -12,6 +12,8 @@ interface DialogProps {
   cancelLabel?: string;
   /** The primary button is destructive (Delete). */
   destructive?: boolean;
+  /** Disables the primary button (e.g. until a form in `children` is valid). */
+  confirmDisabled?: boolean;
   onConfirm?: () => void;
   onClose: () => void;
 }
@@ -28,6 +30,7 @@ export function Dialog({
   confirmLabel,
   cancelLabel,
   destructive,
+  confirmDisabled,
   onConfirm,
   onClose,
 }: DialogProps) {
@@ -61,6 +64,7 @@ export function Dialog({
             <button
               type="button"
               className={`dialog-button primary${destructive ? " destructive" : ""}`}
+              disabled={confirmDisabled}
               onClick={() => {
                 onConfirm?.();
                 onClose();

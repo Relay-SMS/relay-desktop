@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
-import type { Conversation, ListView } from "../lib/types";
-import { GROUP_ORDER, formatListTime, groupFor, type DateGroup } from "../lib/dateGroups";
+import type { Conversation, ListView, ScheduledMessage } from "../lib/types";
+import { GROUP_ORDER, formatListTime, formatTime, groupFor, type DateGroup } from "../lib/dateGroups";
 import type { MessageCategory } from "../lib/categories";
 import { Avatar } from "./Avatar";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
@@ -38,6 +38,10 @@ interface ConversationListProps {
   /** Back to the conversation list from the Scheduled/Archived views. */
   onCloseView: () => void;
   actions: ConversationListActions;
+  /** Messages waiting for their send time (the Scheduled view). */
+  scheduled: ScheduledMessage[];
+  /** Cancel a scheduled message (removes it from the Scheduled view). */
+  onCancelScheduled: (id: string) => void;
 }
 
 /**
@@ -55,9 +59,10 @@ interface ConversationListProps {
  * the Pinned section and do not participate in multi-select; their
  * right-click menu offers only Unblock and Delete.
  *
- * Scheduled and Archived are separate list views: Scheduled has no mock
- * data yet, so it shows an empty state; Archived lists the archived
- * conversations, with Unarchive in their context menu.
+ * Scheduled and Archived are separate list views: Scheduled lists the
+ * messages waiting for their send time (soonest first), with a cancel
+ * button on each; Archived lists the archived conversations, with
+ * Unarchive in their context menu.
  */
 export function ConversationList({
   conversations,
@@ -75,6 +80,8 @@ export function ConversationList({
   onSelect,
   onCloseView,
   actions,
+  scheduled,
+  onCancelScheduled,
 }: ConversationListProps) {
   const [menu, setMenu] = useState<{ x: number; y: number; id: string } | null>(null);
   const [multiSelected, setMultiSelected] = useState<Set<string> | null>(null);
@@ -98,6 +105,18 @@ export function ConversationList({
     }
     return list;
   }, [conversations, listView, category, categoryById, trimmed]);
+
+  // Scheduled messages, soonest first, filtered by the search pill
+  // (title or message body) like the conversation list.
+  const filteredScheduled = useMemo(() => {
+    const sorted = [...scheduled].sort((a, b) => a.sendAt - b.sendAt);
+    if (!trimmed) return sorted;
+    return sorted.filter(
+      (s) =>
+        s.title.toLowerCase().includes(trimmed) ||
+        s.body.toLowerCase().includes(trimmed),
+    );
+  }, [scheduled, trimmed]);
 
   // Mirror mobile: blocked conversations are partitioned out and render
   // at the bottom under a BLOCKED header. `filter` is stable, so the sort
@@ -336,7 +355,7 @@ export function ConversationList({
         className={`conversation-list${previewLines === 1 ? " preview-1" : ""}`}
         role="list"
       >
-        {listView === "scheduled" && (
+        {listView === "scheduled" && filteredScheduled.length === 0 && (
           <div className="empty-state">
             <span className="empty-state-icon">
               <ScheduleIcon size={48} />
@@ -347,6 +366,28 @@ export function ConversationList({
             </p>
           </div>
         )}
+
+        {listView === "scheduled" &&
+          filteredScheduled.map((item) => (
+            <div key={item.id} className="scheduled-row">
+              <div className="scheduled-row-body">
+                <div className="scheduled-row-title">{item.title}</div>
+                <div className="scheduled-row-text">{item.body}</div>
+                <div className="scheduled-row-time">
+                  Sends {formatSendTime(item.sendAt)}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="scheduled-row-cancel"
+                onClick={() => onCancelScheduled(item.id)}
+                aria-label={`Cancel scheduled message to ${item.title}`}
+                title="Cancel"
+              >
+                ×
+              </button>
+            </div>
+          ))}
 
         {listView === "archived" && filtered.length === 0 && (
           <div className="empty-state">
@@ -483,4 +524,20 @@ function ConversationRow({
       </span>
     </button>
   );
+}
+
+/** "Today at 8:00 PM" / "Tomorrow at 9:00 AM" / "11/14 at 12:00 PM". */
+function formatSendTime(sendAt: number): string {
+  const date = new Date(sendAt);
+  const now = new Date();
+  const tomorrow = new Date(now);
+  tomorrow.setDate(now.getDate() + 1);
+  const sameDay = (a: Date, b: Date) =>
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate();
+  const time = formatTime(date);
+  if (sameDay(date, now)) return `Today at ${time}`;
+  if (sameDay(date, tomorrow)) return `Tomorrow at ${time}`;
+  return `${date.getMonth() + 1}/${date.getDate()} at ${time}`;
 }

@@ -1,6 +1,8 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import type { Conversation, Message } from "../lib/types";
+import type { Conversation, Message, MessageAttachment } from "../lib/types";
 import { formatTime } from "../lib/dateGroups";
+import { detectOtpCode } from "../lib/categories";
+import { isEmojiOnlyMessage, stickerSvgUrl } from "../lib/twemoji";
 import { loadJson, saveJson } from "../lib/prefs";
 import type { KlipyGif } from "../lib/klipy";
 import {
@@ -10,17 +12,20 @@ import {
 } from "../lib/emojiData";
 import { Avatar } from "./Avatar";
 import { Dialog } from "./Dialog";
+import { ScheduleDialog } from "./ScheduleDialog";
 import { PickerDrawer } from "./PickerDrawer";
 import {
   AddCircleIcon,
   ArrowBackIcon,
+  CloseCircleIcon,
+  CopyIcon,
   EmojiIcon,
   MicIcon,
   MoreVertIcon,
   PhoneIcon,
   RelayLogo,
+  ScheduleIcon,
   SearchIcon,
-  SendIcon,
 } from "./icons";
 
 interface ThreadViewProps {
@@ -34,11 +39,23 @@ interface ThreadViewProps {
     conversationId: string,
     body: string,
     replyTo?: Message["replyTo"],
+    attachment?: MessageAttachment,
   ) => void;
   onReact: (conversationId: string, messageId: string, emoji: string) => void;
   onDeleteMessage: (conversationId: string, messageId: string) => void;
-  /** Mock forward: appends the body to the target conversation. */
-  onForward: (conversationId: string, body: string) => void;
+  /** Mock forward: appends the body (and any attachment) to the target conversation. */
+  onForward: (
+    conversationId: string,
+    body: string,
+    replyTo?: Message["replyTo"],
+    attachment?: MessageAttachment,
+  ) => void;
+  /** Schedule the composer's text (the alarm-clock button when typing). */
+  onScheduleMessage: (
+    conversationId: string,
+    body: string,
+    sendAt: number,
+  ) => void;
   /** Open a conversation (used after forwarding). */
   onOpenConversation: (conversationId: string) => void;
   detailOpen: boolean;
@@ -59,6 +76,49 @@ function quickReactionEmojis(recents: string[]): string[] {
   return [...new Set([...recents, ...DEFAULT_RECENTS])].slice(0, 6);
 }
 
+/** One staged attachment in the composer. Files are mock-only names (real
+ * file sending arrives with sync); a GIF or sticker carries what the
+ * message needs to render it. */
+type StagedItem =
+  | { kind: "file"; name: string }
+  | { kind: "gif"; gif: KlipyGif }
+  | { kind: "sticker"; emoji: string };
+
+/** The message attachment for a staged GIF or sticker (files have none). */
+function stagedAttachment(item: StagedItem): MessageAttachment | undefined {
+  if (item.kind === "gif") {
+    return {
+      kind: "gif",
+      url: item.gif.downloadUrl,
+      width: item.gif.width,
+      height: item.gif.height,
+      title: item.gif.title,
+    };
+  }
+  if (item.kind === "sticker") {
+    return {
+      kind: "sticker",
+      url: stickerSvgUrl(item.emoji),
+      width: 1,
+      height: 1,
+      title: item.emoji,
+    };
+  }
+  return undefined;
+}
+
+/** List/quote label for an attachment-only message ("GIF" / "Sticker"). */
+function attachmentLabel(attachment: MessageAttachment): string {
+  return attachment.kind === "sticker" ? "Sticker" : "GIF";
+}
+
+/** Display name for a staged chip. */
+function stagedLabel(item: StagedItem): string {
+  if (item.kind === "file") return item.name;
+  if (item.kind === "gif") return item.gif.title || "GIF";
+  return `Sticker ${item.emoji}`;
+}
+
 function loadRecents(): string[] {
   const value = loadJson<unknown>(RECENT_REACTIONS_KEY, DEFAULT_RECENTS);
   return Array.isArray(value) &&
@@ -69,12 +129,35 @@ function loadRecents(): string[] {
 }
 
 /** conversationId → pinned messageId, one pin per conversation (like mobile). */
-function loadPinned(): Record<string, string> {
+/** One pin per conversation: which message, and when it was pinned (the
+ * banner shows the pin date, like mobile's `pinnedAt`). */
+interface PinnedEntry {
+  messageId: string;
+  pinnedAt: number;
+}
+
+function loadPinned(): Record<string, PinnedEntry> {
   const value = loadJson<unknown>(PINNED_MESSAGES_KEY, {});
   if (value && typeof value === "object" && !Array.isArray(value)) {
-    const out: Record<string, string> = {};
+    const out: Record<string, PinnedEntry> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (typeof v === "string") out[k] = v;
+      // Legacy form (round 3): a bare message id — the pin date falls
+      // back to the message's own timestamp at render time.
+      if (typeof v === "string") {
+        out[k] = { messageId: v, pinnedAt: 0 };
+      } else if (
+        v &&
+        typeof v === "object" &&
+        typeof (v as PinnedEntry).messageId === "string"
+      ) {
+        out[k] = {
+          messageId: (v as PinnedEntry).messageId,
+          pinnedAt:
+            typeof (v as PinnedEntry).pinnedAt === "number"
+              ? (v as PinnedEntry).pinnedAt
+              : 0,
+        };
+      }
     }
     return out;
   }
@@ -107,6 +190,7 @@ export function ThreadView({
   onReact,
   onDeleteMessage,
   onForward,
+  onScheduleMessage,
   onOpenConversation,
   detailOpen,
   onToggleDetail,
@@ -116,7 +200,8 @@ export function ThreadView({
   const [pickerOpen, setPickerOpen] = useState(false);
   const [attachOpen, setAttachOpen] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
-  const [staged, setStaged] = useState<string[]>([]);
+  const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [staged, setStaged] = useState<StagedItem[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [phoneNoteOpen, setPhoneNoteOpen] = useState(false);
@@ -129,8 +214,21 @@ export function ThreadView({
   const [forwardMessage, setForwardMessage] = useState<Message | null>(null);
   const [pendingDelete, setPendingDelete] = useState<Message | null>(null);
   const [pendingUnpin, setPendingUnpin] = useState(false);
+  const [copiedOtpId, setCopiedOtpId] = useState<string | null>(null);
+  const otpCopyTimerRef = useRef<number | null>(null);
   const [pinnedByConversation, setPinnedByConversation] =
-    useState<Record<string, string>>(loadPinned);
+    useState<Record<string, PinnedEntry>>(loadPinned);
+  // The banner shows the pinned message — or, while it animates out,
+  // the last pinned one (mobile's `lastPinned` pattern: unpinning clears
+  // the pin immediately, so without this the exit animation would have
+  // nothing to draw).
+  const [shownPinned, setShownPinned] = useState<{
+    message: Message;
+    pinnedAt: number;
+  } | null>(null);
+  const [pinExiting, setPinExiting] = useState(false);
+  const pinExitTimer = useRef<number | null>(null);
+  const pinWasVisible = useRef(false);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -275,18 +373,59 @@ export function ThreadView({
     );
   }
 
-  const pinnedMessageId = pinnedByConversation[conversation.id];
+  const pinnedEntry = pinnedByConversation[conversation.id];
+  const pinnedMessageId = pinnedEntry?.messageId;
   const pinnedMessage = pinnedMessageId
     ? messages.find((m) => m.id === pinnedMessageId)
     : undefined;
+  // Legacy pins (stored before pinnedAt existed) fall back to the
+  // message's own timestamp for the banner date.
+  const pinnedAt = pinnedEntry?.pinnedAt || pinnedMessage?.timestamp || 0;
+
+  // Banner visibility, like mobile: shown while a message is pinned and
+  // search is closed. Hiding (unpin, or search opening) plays the exit
+  // animation on the last pinned message before clearing it.
+  const bannerVisible = pinnedMessage != null && !searchOpen;
+  useEffect(() => {
+    if (bannerVisible && pinnedMessage) {
+      if (pinExitTimer.current !== null) {
+        window.clearTimeout(pinExitTimer.current);
+      }
+      setPinExiting(false);
+      setShownPinned({ message: pinnedMessage, pinnedAt });
+      pinWasVisible.current = true;
+    } else if (pinWasVisible.current) {
+      pinWasVisible.current = false;
+      setPinExiting(true);
+      if (pinExitTimer.current !== null) {
+        window.clearTimeout(pinExitTimer.current);
+      }
+      pinExitTimer.current = window.setTimeout(() => {
+        setShownPinned(null);
+        setPinExiting(false);
+      }, 300);
+    }
+    return () => {
+      if (pinExitTimer.current !== null) {
+        window.clearTimeout(pinExitTimer.current);
+      }
+    };
+  }, [bannerVisible, pinnedMessage, pinnedAt]);
 
   const send = () => {
     const body = draft.trim();
-    if (!body) return;
+    // One image attachment per message (mock phase): the first staged
+    // GIF or sticker rides along; file chips are mock-only and clear.
+    // A GIF/sticker-only message (no text) sends fine.
+    const attachment = staged
+      .map(stagedAttachment)
+      .find((a) => a !== undefined);
+    if (!body && !attachment) return;
     onSend(
       conversation.id,
       body,
       replyTo ? { sender: replyTo.sender, body: replyTo.body } : undefined,
+      attachment,
     );
     setDraft("");
     setReplyTo(null);
@@ -297,11 +436,27 @@ export function ThreadView({
 
   const stageFiles = (files: FileList | null) => {
     if (!files) return;
-    setStaged((prev) => [...prev, ...Array.from(files, (f) => f.name)]);
+    setStaged((prev) => [
+      ...prev,
+      ...Array.from(
+        files,
+        (f): StagedItem => ({ kind: "file", name: f.name }),
+      ),
+    ]);
   };
 
+  // Like mobile (ThreadScreen): a GIF or sticker tap stages the file
+  // through the attachment path and closes the panel — the staged chip
+  // sits in the composer bar above, and Send dispatches it with the
+  // message.
   const stageGif = (gif: KlipyGif) => {
-    setStaged((prev) => [...prev, gif.title || "GIF"]);
+    setStaged((prev) => [...prev, { kind: "gif", gif }]);
+    setPickerOpen(false);
+  };
+
+  const stageSticker = (emoji: string) => {
+    setStaged((prev) => [...prev, { kind: "sticker", emoji }]);
+    setPickerOpen(false);
   };
 
   const openPopup = (message: Message, el: HTMLElement) => {
@@ -345,13 +500,50 @@ export function ThreadView({
     setPopup(null);
   };
 
+  // Detected login codes per message — incoming only, like mobile (a code
+  // the user sent needs no copying). Memoized so the scan runs once per
+  // message list, not on every keystroke (mobile caches the same way).
+  const otpById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of messages) {
+      if (m.isOutgoing) continue;
+      const code = detectOtpCode(m.body);
+      if (code !== null) map.set(m.id, code);
+    }
+    return map;
+  }, [messages]);
+
+  // Copies the code and flips the pill to "Copied" for a beat (desktop has
+  // no toast; the pill itself is the confirmation, like mobile's toast).
+  const copyOtp = async (messageId: string, code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+    } catch {
+      const area = document.createElement("textarea");
+      area.value = code;
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand("copy");
+      document.body.removeChild(area);
+    }
+    setCopiedOtpId(messageId);
+    if (otpCopyTimerRef.current !== null) {
+      window.clearTimeout(otpCopyTimerRef.current);
+    }
+    otpCopyTimerRef.current = window.setTimeout(() => setCopiedOtpId(null), 1500);
+  };
+
   const startReply = (message: Message) => {
     setReplyTo({
       messageId: message.id,
       sender: message.isOutgoing
         ? "You"
         : (message.senderName ?? conversation.title),
-      body: message.body,
+      // An attachment-only message has no text to quote — the kind label
+      // stands in, like mobile's attachment labels.
+      body:
+        message.body ||
+        (message.attachment ? attachmentLabel(message.attachment) : ""),
     });
     setPopup(null);
     window.setTimeout(() => inputRef.current?.focus(), 0);
@@ -364,7 +556,12 @@ export function ThreadView({
 
   const forwardTo = (targetId: string) => {
     if (!forwardMessage) return;
-    onForward(targetId, forwardMessage.body);
+    onForward(
+      targetId,
+      forwardMessage.body,
+      undefined,
+      forwardMessage.attachment,
+    );
     setForwardMessage(null);
     // Like mobile, forwarding opens the target thread.
     onOpenConversation(targetId);
@@ -374,11 +571,14 @@ export function ThreadView({
   // conversation — pinning another message replaces the current pin.
   const togglePin = (message: Message) => {
     setPopup(null);
-    if (pinnedByConversation[conversation.id] === message.id) {
+    if (pinnedByConversation[conversation.id]?.messageId === message.id) {
       setPendingUnpin(true);
     } else {
       setPinnedByConversation((prev) => {
-        const next = { ...prev, [conversation.id]: message.id };
+        const next = {
+          ...prev,
+          [conversation.id]: { messageId: message.id, pinnedAt: Date.now() },
+        };
         saveJson(PINNED_MESSAGES_KEY, next);
         return next;
       });
@@ -399,7 +599,9 @@ export function ThreadView({
     if (!pendingDelete) return;
     onDeleteMessage(conversation.id, pendingDelete.id);
     // Deleting the pinned message clears the pin with it.
-    if (pinnedByConversation[conversation.id] === pendingDelete.id) {
+    if (
+      pinnedByConversation[conversation.id]?.messageId === pendingDelete.id
+    ) {
       setPinnedByConversation((prev) => {
         const next = { ...prev };
         delete next[conversation.id];
@@ -410,12 +612,11 @@ export function ThreadView({
     setPendingDelete(null);
   };
 
-  const jumpToPinned = () => {
-    if (!pinnedMessage) return;
-    const el = document.getElementById(`message-${pinnedMessage.id}`);
+  const jumpToPinned = (message: Message) => {
+    const el = document.getElementById(`message-${message.id}`);
     if (!el) return;
     el.scrollIntoView({ block: "center", behavior: "smooth" });
-    setHighlightedId(pinnedMessage.id);
+    setHighlightedId(message.id);
     if (highlightTimer.current !== null) {
       window.clearTimeout(highlightTimer.current);
     }
@@ -432,7 +633,7 @@ export function ThreadView({
     : undefined;
   const popupPinned =
     popupMessage !== undefined &&
-    pinnedByConversation[conversation.id] === popupMessage.id;
+    pinnedByConversation[conversation.id]?.messageId === popupMessage.id;
 
   return (
     <div className="thread-pane">
@@ -521,32 +722,69 @@ export function ThreadView({
         </div>
       )}
 
-      {/* Pinned-message banner, like mobile: tap jumps to the message,
-          X unpins (with a confirm). Hidden while searching. */}
-      {pinnedMessage && !searchOpen && (
-        <div className="pinned-banner">
-          <button
-            type="button"
-            className="pinned-banner-content"
-            onClick={jumpToPinned}
+      <div className="message-list-wrap">
+        {/* Pinned-message banner, like mobile: a rounded brand-blue bubble
+            floating over the top of the list (the first message peeks out
+            from behind it). Tap jumps to the message, X unpins (with a
+            confirm). It slides up into place when pinned and flies up out
+            when unpinned — `shownPinned` keeps the last pinned message
+            drawn through the exit animation. Hidden while searching. */}
+        {shownPinned && (
+          <div
+            className={`pinned-banner${pinExiting ? " exiting" : ""}`}
+            onClick={() => jumpToPinned(shownPinned.message)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                jumpToPinned(shownPinned.message);
+              }
+            }}
+            role="button"
+            tabIndex={0}
             title="Jump to pinned message"
           >
-            <span className="pinned-banner-label">Pinned</span>
-            <span className="pinned-banner-text">{pinnedMessage.body}</span>
-          </button>
-          <button
-            type="button"
-            className="pinned-banner-close"
-            onClick={() => setPendingUnpin(true)}
-            aria-label="Unpin message"
-            title="Unpin message"
-          >
-            ×
-          </button>
-        </div>
-      )}
+            <div className="pinned-banner-body">
+              <div className="pinned-banner-sender-row">
+                <span className="pinned-banner-sender">
+                  {shownPinned.message.isOutgoing
+                    ? "You"
+                    : (shownPinned.message.senderName ?? conversation.title)}
+                </span>
+                <button
+                  type="button"
+                  className="pinned-banner-close"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setPendingUnpin(true);
+                  }}
+                  aria-label="Unpin message"
+                  title="Unpin message"
+                >
+                  <CloseCircleIcon size={24} />
+                </button>
+              </div>
+              <div className="pinned-banner-preview-row">
+                <span className="pinned-banner-text">
+                  {shownPinned.message.body ||
+                    (shownPinned.message.attachment
+                      ? attachmentLabel(shownPinned.message.attachment)
+                      : "")}
+                </span>
+                <span className="pinned-banner-date">
+                  Pinned ·{" "}
+                  {(() => {
+                    const at = new Date(
+                      shownPinned.pinnedAt || shownPinned.message.timestamp,
+                    );
+                    return `${at.getMonth() + 1}/${at.getDate()} at ${formatTime(at)}`;
+                  })()}
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
 
-      <div className="message-list" ref={listRef}>
+        <div className="message-list" ref={listRef}>
         {visibleMessages.length === 0 && searchQuery.trim() && (
           <div className="empty-state">
             <p className="empty-title">No matches</p>
@@ -555,14 +793,23 @@ export function ThreadView({
             </p>
           </div>
         )}
-        {visibleMessages.map((message) => (
+        {visibleMessages.map((message) => {
+          // Round 17 — a message that is only emoji (1–3) renders big
+          // with no bubble background; the timestamp stays below the
+          // emoji. Media messages never take the big-emoji path (mobile
+          // renders them through its media bubble instead).
+          const bigEmoji =
+            message.attachment === undefined &&
+            isEmojiOnlyMessage(message.body);
+          const hasCaption = message.body.trim().length > 0;
+          return (
           <div
             key={message.id}
             id={`message-${message.id}`}
             className={`message-row${message.isOutgoing ? " outgoing" : " incoming"}${highlightedId === message.id ? " flash" : ""}`}
           >
             <div
-              className="bubble"
+              className={`bubble${bigEmoji ? " big-emoji" : ""}${message.attachment ? " bubble-media" : ""}`}
               onClick={(e) => openPopup(message, e.currentTarget)}
             >
               {message.senderName && (
@@ -574,8 +821,68 @@ export function ThreadView({
                   <div className="bubble-quote-body">{message.replyTo.body}</div>
                 </div>
               )}
-              <div className="bubble-body">{message.body}</div>
-              <div className="bubble-meta">
+              {/* GIFs animate natively in the webview <img> (mobile needs
+                  a GIF decoder; the browser does not). Stickers are the
+                  bundled Twemoji SVG, vector-crisp at the 240px thread
+                  size (mobile renders the same SVG at 512px, round 16). */}
+              {message.attachment && (
+                <img
+                  className={`bubble-image${message.attachment.kind === "sticker" ? " sticker" : ""}`}
+                  src={message.attachment.url}
+                  alt={
+                    message.attachment.title ||
+                    attachmentLabel(message.attachment)
+                  }
+                  style={
+                    message.attachment.kind === "gif" &&
+                    message.attachment.width > 0 &&
+                    message.attachment.height > 0
+                      ? {
+                          aspectRatio: `${message.attachment.width} / ${message.attachment.height}`,
+                        }
+                      : undefined
+                  }
+                />
+              )}
+              {hasCaption && <div className="bubble-body">{message.body}</div>}
+              {/* Mobile's OTP copy pill: the code + copy icon under the
+                  text, incoming only. stopPropagation keeps the tap from
+                  opening the bubble menu (mobile's inner clickable wins
+                  the same way). Text bubbles only — a media caption
+                  carries no pill, like mobile. */}
+              {!message.attachment && otpById.get(message.id) && (
+                <button
+                  type="button"
+                  className="otp-pill"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void copyOtp(
+                      message.id,
+                      otpById.get(message.id) as string,
+                    );
+                  }}
+                  aria-label={
+                    copiedOtpId === message.id
+                      ? "Code copied"
+                      : `Copy code ${otpById.get(message.id)}`
+                  }
+                  title="Copy code"
+                >
+                  <span>
+                    {copiedOtpId === message.id
+                      ? "Copied"
+                      : otpById.get(message.id)}
+                  </span>
+                  <CopyIcon size={14} />
+                </button>
+              )}
+              {/* No caption on a media message: the time overlays the
+                  image's bottom-right corner (white on a dark scrim),
+                  like mobile's media bubble. Otherwise it sits below the
+                  text as usual. */}
+              <div
+                className={`bubble-meta${message.attachment && !hasCaption ? " overlay" : ""}`}
+              >
                 {formatTime(new Date(message.timestamp))}
                 {message.isOutgoing && message.id === lastOutgoing?.id && (
                   <span className="bubble-status"> · {statusLabel(message.status)}</span>
@@ -597,7 +904,9 @@ export function ThreadView({
               )}
             </div>
           </div>
-        ))}
+          );
+        })}
+        </div>
       </div>
 
       {popup && popupMessage && (
@@ -700,14 +1009,20 @@ export function ThreadView({
                 </button>
               </div>
               {/* Menu order mirrors mobile's BubbleMenu, minus Translate
-                  and Starred (Kristin's exclusions). */}
-              <button
-                type="button"
-                className="bubble-menu-item"
-                onClick={() => void copyMessage(popupMessage.body)}
-              >
-                Copy
-              </button>
+                  and Starred (Kristin's exclusions) — and minus React:
+                  the + in the reaction row above already opens the full
+                  grid, so a second way in is redundant. Copy is offered
+                  only when there is text to copy (mobile passes no
+                  onCopy for a caption-less media message). */}
+              {popupMessage.body.trim().length > 0 && (
+                <button
+                  type="button"
+                  className="bubble-menu-item"
+                  onClick={() => void copyMessage(popupMessage.body)}
+                >
+                  Copy
+                </button>
+              )}
               <button
                 type="button"
                 className="bubble-menu-item"
@@ -721,13 +1036,6 @@ export function ThreadView({
                 onClick={() => startReply(popupMessage)}
               >
                 Reply
-              </button>
-              <button
-                type="button"
-                className="bubble-menu-item"
-                onClick={() => setPopup({ ...popup, picker: true })}
-              >
-                React
               </button>
               <button
                 type="button"
@@ -758,20 +1066,35 @@ export function ThreadView({
             inputRef.current?.focus();
           }}
           onSelectGif={stageGif}
+          onSelectSticker={stageSticker}
           onClose={() => setPickerOpen(false)}
         />
       )}
 
       {staged.length > 0 && (
         <div className="staged-row" aria-label="Staged attachments">
-          {staged.map((name, i) => (
-            <span key={`${name}-${i}`} className="staged-chip">
-              <span className="staged-chip-name">{name}</span>
+          {staged.map((item, i) => (
+            <span key={`${item.kind}-${i}`} className="staged-chip">
+              {item.kind === "gif" && (
+                <img
+                  className="staged-chip-thumb"
+                  src={item.gif.thumbnailUrl}
+                  alt={item.gif.title || "GIF"}
+                />
+              )}
+              {item.kind === "sticker" && (
+                <img
+                  className="staged-chip-thumb"
+                  src={stickerSvgUrl(item.emoji)}
+                  alt={item.emoji}
+                />
+              )}
+              <span className="staged-chip-name">{stagedLabel(item)}</span>
               <button
                 type="button"
                 className="staged-chip-remove"
                 onClick={() => setStaged((prev) => prev.filter((_, j) => j !== i))}
-                aria-label={`Remove ${name}`}
+                aria-label={`Remove ${stagedLabel(item)}`}
               >
                 ×
               </button>
@@ -920,16 +1243,35 @@ export function ThreadView({
                 <MicIcon size={24} />
               </button>
             ) : (
+              /* No physical send button on desktop — Enter sends (the form
+                 submits). Once text is typed, this spot becomes the
+                 schedule button instead: the alarm clock opens the
+                 schedule flow for the typed text, like mobile's
+                 long-press on send. */
               <button
-                type="submit"
-                className="send-button"
-                aria-label="Send message"
+                type="button"
+                className="schedule-button"
+                onClick={() => setScheduleOpen(true)}
+                aria-label="Schedule message"
+                title="Schedule this message"
               >
-                <SendIcon size={22} />
+                <ScheduleIcon size={24} />
               </button>
             )}
           </form>
         </>
+      )}
+
+      {scheduleOpen && (
+        <ScheduleDialog
+          conversationTitle={conversation.title}
+          initialBody={draft}
+          onSchedule={(body, sendAt) => {
+            onScheduleMessage(conversation.id, body, sendAt);
+            setDraft("");
+          }}
+          onClose={() => setScheduleOpen(false)}
+        />
       )}
 
       {forwardMessage && (

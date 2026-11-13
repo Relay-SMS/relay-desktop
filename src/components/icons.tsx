@@ -478,3 +478,41 @@ export function ArchiveIcon(props: IconProps) {
     </Base>
   );
 }
+
+/**
+ * Copy — `Icons.Outlined.ContentCopy` (Material icons extended 1.7.8).
+ * Path data transcribed from the library jar's bytecode
+ * (material-icons-extended-android-1.7.8.jar, ContentCopyKt PathBuilder
+ * calls), like the send icon. The OTP copy pill in ThreadView.
+ */
+export function CopyIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 24 24">
+      <path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z" />
+    </Base>
+  );
+}
+
+/**
+ * Close circle (outline) — Kristin's own icon
+ * (`ic_close_circle_outline.xml`, 25x25 viewBox): circle + X, strokes
+ * only. Path data copied verbatim; the black strokes become
+ * `currentColor`. The pinned banner's unpin button, like mobile.
+ */
+export function CloseCircleIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 25 25" fill="none" stroke="currentColor">
+      <path
+        d="M21.875,12.5 C21.875,7.32422,17.6758,3.125,12.5,3.125 C7.32422,3.125,3.125,7.32422,3.125,12.5 C3.125,17.6758,7.32422,21.875,12.5,21.875 C17.6758,21.875,21.875,17.6758,21.875,12.5 Z"
+        strokeWidth="1.5625"
+        strokeMiterlimit="10"
+      />
+      <path
+        d="M15.625,15.625 L12.5,12.5 M12.5,12.5 L9.375,9.375 M12.5,12.5 L9.375,15.625 M12.5,12.5 L15.625,9.375"
+        strokeWidth="1.5625"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </Base>
+  );
+}

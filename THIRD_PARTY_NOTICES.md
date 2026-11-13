@@ -30,6 +30,16 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## Twemoji graphics
+
+The sticker artwork (38 Twemoji graphics in `public/twemoji/`) is from
+Twemoji (jdecked/twemoji fork, Unicode 17), Copyright Twitter, Inc. and
+contributors, licensed under Creative Commons Attribution 4.0
+International (CC-BY 4.0). Source: https://github.com/jdecked/twemoji —
+licence text: https://creativecommons.org/licenses/by/4.0/legalcode
+
+Only the graphics are bundled; the Twemoji code (MIT) is not used.
+
 ## Relay's own icons
 
 The remaining icons in this app (including the Relay bubble logo, the

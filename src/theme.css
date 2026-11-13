@@ -16,6 +16,7 @@
   --surface-raised: #e9e9e9;
   --on-surface: #1b1b1b;
   --on-surface-variant: #6b6b6b;
+  --on-surface-60: rgba(27, 27, 27, 0.6);
   --outline: #e0e0e0;
   --brand: #1e4fd8;
   --brand-pressed: #1740a8;
@@ -40,6 +41,7 @@
   --surface-raised: #333333;
   --on-surface: #ffffff;
   --on-surface-variant: #9a9a9a;
+  --on-surface-60: rgba(255, 255, 255, 0.6);
   --outline: #383838;
   --brand: #1e4fd8;
   --brand-pressed: #1740a8;
@@ -303,6 +305,12 @@ input {
   flex-shrink: 0;
 }
 
+/* The label takes the free space so a tally (Scheduled / Archived)
+   sits at the row's right edge, like the category unread tallies. */
+.sidebar-action-label {
+  flex: 1;
+}
+
 .sidebar-check-spacer {
   width: 20px;
   flex-shrink: 0;
@@ -362,7 +370,9 @@ input {
 .search-icon {
   position: absolute;
   left: 27px;
-  top: 50%;
+  /* The wrap's padding is 17px top / 12px bottom, so plain 50% sits 2.5px
+     above the 44px pill's center — the +2.5px puts the icon on the pill. */
+  top: calc(50% + 2.5px);
   transform: translateY(-50%);
   display: flex;
   color: var(--on-surface-variant);
@@ -388,10 +398,16 @@ input {
 .search-close {
   position: absolute;
   right: 27px;
-  top: 50%;
+  /* Same +2.5px as .search-icon: the wrap's 17px/12px padding puts plain
+     50% above the pill's center. */
+  top: calc(50% + 2.5px);
   transform: translateY(-50%);
   display: flex;
+  padding: 0;
+  border: none;
+  background: transparent;
   color: var(--on-surface-variant);
+  cursor: pointer;
 }
 
 .search-close:hover {
@@ -835,6 +851,85 @@ input {
   color: var(--bubble-meta-incoming);
 }
 
+/* Round 17 — big emoji: a message that is only emoji (1–3) renders at
+   64px with NO bubble background (mobile's BIG_EMOJI_FONT_SIZE_SP). The
+   timestamp stays below the emoji, and an outgoing big emoji reads in
+   the surface colour, not white — with no blue bubble behind it, white
+   would be invisible in light mode. The 64px size is fixed, not scaled
+   by the text-size setting, like mobile. */
+.message-row.outgoing .bubble.big-emoji,
+.message-row.incoming .bubble.big-emoji {
+  background: transparent;
+}
+
+.message-row.outgoing .bubble.big-emoji {
+  color: var(--on-surface);
+}
+
+.bubble.big-emoji .bubble-body {
+  font-size: 64px;
+  line-height: 1.15;
+}
+
+.message-row.outgoing .bubble.big-emoji .bubble-meta {
+  color: var(--bubble-meta-incoming);
+}
+
+.message-row.outgoing .bubble.big-emoji .bubble-quote {
+  border-left-color: var(--brand);
+}
+
+/* Media bubble (GIF / sticker), like mobile's MediaAttachmentBubble: the
+   image fills the bubble edge to edge in mobile's 240×320 box, with the
+   caption below it. No padding on the bubble itself; the text parts
+   carry their own. */
+.bubble.bubble-media {
+  padding: 0;
+  overflow: hidden;
+}
+
+.bubble-image {
+  display: block;
+  width: 240px;
+  max-width: 100%;
+  max-height: 320px;
+  object-fit: cover;
+}
+
+.bubble-image.sticker {
+  width: 240px;
+  height: 240px;
+  object-fit: contain;
+}
+
+.bubble-media .bubble-sender {
+  padding: 10px 14px 0;
+}
+
+.bubble-media .bubble-quote {
+  margin: 10px 14px 0;
+}
+
+.bubble-media .bubble-body {
+  padding: 8px 14px 0;
+}
+
+.bubble-media .bubble-meta:not(.overlay) {
+  padding: 2px 14px 10px;
+}
+
+/* No caption on a media message: the time overlays the image's
+   bottom-right corner, white on a dark scrim — mobile's media bubble. */
+.bubble-meta.overlay {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  background: rgba(0, 0, 0, 0.5);
+  color: #fff;
+  border-radius: 8px;
+  padding: 2px 6px;
+}
+
 .reaction-chip {
   position: absolute;
   bottom: -12px;
@@ -970,61 +1065,119 @@ input {
 /* Pinned-message banner, like mobile: a band under the header; tap the
    text to jump to the message, X to unpin (with a confirm). No divider
    line — the raised background is the separation. */
+/* The message list plus its floating overlays (the pinned banner). */
+.message-list-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+/* Pinned-message banner, like mobile: a rounded brand-blue bubble
+   floating over the top of the list (the first message peeks out from
+   behind it), not a band in the flow. Enter: slides up into place;
+   exit: flies up out through the top — mobile's AnimatedVisibility
+   transitions (slideInVertically + fadeIn / slideOutVertically +
+   fadeOut), 300ms like the rest of the app. */
+@keyframes pinned-in {
+  from {
+    transform: translateY(100%);
+    opacity: 0;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+@keyframes pinned-out {
+  to {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+}
+
 .pinned-banner {
+  position: absolute;
+  top: 4px;
+  left: 12px;
+  right: 12px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  background: var(--brand);
+  color: var(--on-brand);
+  border-radius: 16px;
+  padding: 8px 16px 12px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+  cursor: pointer;
+  animation: pinned-in 300ms ease-out;
+}
+
+.pinned-banner.exiting {
+  animation: pinned-out 300ms ease-in forwards;
+}
+
+.pinned-banner-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.pinned-banner-sender-row {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px 8px 20px;
-  background: var(--surface-high);
-  flex-shrink: 0;
 }
 
-.pinned-banner-content {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
+.pinned-banner-sender {
   flex: 1;
   min-width: 0;
-  text-align: left;
-  border-radius: 8px;
-  padding: 4px 8px;
-}
-
-.pinned-banner-content:hover {
-  background: var(--surface-raised);
-}
-
-.pinned-banner-label {
-  font-size: 12px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--brand);
-  flex-shrink: 0;
-}
-
-.pinned-banner-text {
   font-size: 13px;
-  color: var(--on-surface-variant);
+  font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .pinned-banner-close {
-  width: 28px;
-  height: 28px;
+  width: 32px;
+  height: 32px;
   border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 18px;
-  color: var(--on-surface-variant);
+  color: var(--on-brand);
   flex-shrink: 0;
+  cursor: pointer;
 }
 
 .pinned-banner-close:hover {
-  background: var(--surface-raised);
+  background: rgba(255, 255, 255, 0.15);
+}
+
+.pinned-banner-preview-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.pinned-banner-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 15px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pinned-banner-date {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.7);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* Jump-to-pinned flash: a brief brand ring around the bubble. */
@@ -1167,7 +1320,7 @@ input {
   color: var(--on-surface-variant);
 }
 
-.send-button,
+.schedule-button,
 .mic-button {
   width: 46px;
   height: 46px;
@@ -1181,12 +1334,12 @@ input {
   transition: transform 0.1s ease, background 0.1s ease;
 }
 
-.send-button:hover,
+.schedule-button:hover,
 .mic-button:hover {
   background: var(--brand-pressed);
 }
 
-.send-button:active,
+.schedule-button:active,
 .mic-button:active {
   transform: scale(0.96);
 }
@@ -1262,6 +1415,15 @@ input {
 
 .staged-chip-remove:hover {
   background: var(--surface-raised);
+}
+
+/* Thumbnail on a staged GIF/sticker chip (files keep the name only). */
+.staged-chip-thumb {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  object-fit: cover;
+  flex-shrink: 0;
 }
 
 .voice-stub {
@@ -1401,6 +1563,36 @@ input {
   text-align: center;
 }
 
+/* Sticker grid (mobile's StickerGrid): adaptive 96px cells, 80px artwork
+   from the bundled Twemoji SVGs. */
+.sticker-grid {
+  flex: 1;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+  gap: 2px;
+  padding: 4px 12px 16px;
+  align-content: start;
+}
+
+.sticker-button {
+  aspect-ratio: 1;
+  padding: 8px;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sticker-button:hover {
+  background: var(--surface-high);
+}
+
+.sticker-button img {
+  width: 80px;
+  height: 80px;
+}
+
 .picker-stub {
   flex: 1;
   display: flex;
@@ -1444,23 +1636,37 @@ input {
   background: var(--brand-pressed);
 }
 
-/* GIF masonry: two columns, per-GIF height from its own aspect ratio. */
+/* GIF masonry: two explicit flex columns, per-GIF height from its own
+   aspect ratio. (CSS multicol spilled sideways in the fixed-height
+   drawer — horizontal scrollbar, squashed tiles — so the columns are
+   real elements now, split alternately in GifTab.) */
 .gif-masonry {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  column-count: 2;
-  column-gap: 8px;
+  overflow-x: hidden;
+  display: flex;
+  gap: 8px;
   padding: 4px 16px 8px;
+}
+
+.gif-column {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .gif-item {
   display: block;
   width: 100%;
-  break-inside: avoid;
-  margin-bottom: 8px;
   padding: 0;
+  border: none;
+  background: transparent;
   border-radius: 12px;
   overflow: hidden;
+  cursor: pointer;
 }
 
 .gif-item img {
@@ -1785,8 +1991,136 @@ input {
   color: var(--on-brand);
 }
 
+.dialog-button.primary:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 .dialog-button.primary.destructive {
   background: var(--danger);
+}
+
+/* ---------- Schedule dialog ---------- */
+
+/* The message to schedule: a bordered textarea, not a pill — it can hold
+   more than one line. */
+.schedule-message-input {
+  width: 100%;
+  min-height: 72px;
+  resize: vertical;
+  border: 1px solid var(--outline);
+  border-radius: 12px;
+  padding: 10px 12px;
+  font-size: 14px;
+  line-height: 1.4;
+  background: var(--surface);
+  color: var(--on-surface);
+  margin-bottom: 16px;
+  box-sizing: border-box;
+}
+
+.schedule-message-input:focus {
+  outline: none;
+  border-color: var(--brand);
+}
+
+.schedule-presets {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 20px;
+}
+
+.schedule-preset {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 4px;
+  border-radius: 8px;
+  text-align: left;
+}
+
+.schedule-preset:hover {
+  background: var(--surface-raised);
+}
+
+.schedule-preset-label {
+  font-size: 14px;
+}
+
+.schedule-custom-input {
+  margin-left: 34px;
+  padding: 8px 10px;
+  border: 1px solid var(--outline);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--on-surface);
+  color-scheme: light dark;
+  font-size: 14px;
+}
+
+.schedule-custom-input:focus {
+  outline: none;
+  border-color: var(--brand);
+}
+
+/* ---------- Scheduled rows (the Scheduled list view) ---------- */
+
+.scheduled-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px 16px;
+  border-radius: 12px;
+}
+
+.scheduled-row:hover {
+  background: var(--surface-raised);
+}
+
+.scheduled-row-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.scheduled-row-title {
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.scheduled-row-text {
+  font-size: 13px;
+  color: var(--on-surface-variant);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin-top: 2px;
+}
+
+.scheduled-row-time {
+  font-size: 12px;
+  color: var(--brand);
+  margin-top: 4px;
+}
+
+.scheduled-row-cancel {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  color: var(--on-surface-variant);
+  flex-shrink: 0;
+}
+
+.scheduled-row-cancel:hover {
+  background: var(--surface-high);
 }
 
 /* ---------- Settings ---------- */
@@ -2033,4 +2367,51 @@ input {
   margin: 0;
   font-size: 14px;
   color: var(--on-surface-variant);
+}
+
+/* OTP copy pill — mirrors mobile's OtpCodePill: a border-only, fully
+   rounded pill under the text, incoming messages only. */
+.otp-pill {
+  margin-top: 12px;
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 15px;
+  border-radius: 999px;
+  border: 1px solid var(--on-surface-60);
+  background: transparent;
+  color: var(--on-surface);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.otp-pill:hover {
+  background: rgba(128, 128, 128, 0.12);
+}
+
+/* Dropdown picker inside a settings row (text size, density, message
+   preview). Native select, styled to the card, with a chevron. */
+.settings-select {
+  flex-shrink: 0;
+  max-width: 55%;
+  padding: 8px 32px 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--outline);
+  background-color: var(--surface);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239a9a9a' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  color: var(--on-surface);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+  appearance: none;
+}
+
+.settings-select:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 1px;
 }

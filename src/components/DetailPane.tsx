@@ -12,6 +12,8 @@ import {
 interface DetailPaneProps {
   conversation: Conversation | null;
   blocked: boolean;
+  /** Settings → Conversations: hide the contact photo (and its camera badge) when off. */
+  showAvatars: boolean;
   onSchedule: () => void;
   onExportPdf: () => void;
   onToggleBlock: () => void;
@@ -30,6 +32,7 @@ interface DetailPaneProps {
 export function DetailPane({
   conversation,
   blocked,
+  showAvatars,
   onSchedule,
   onExportPdf,
   onToggleBlock,
@@ -63,25 +66,27 @@ export function DetailPane({
   return (
     <aside className="detail-pane" aria-label="Details">
       <div className="detail-contact">
-        <div className="detail-avatar-wrap" ref={photoRef}>
-          <Avatar title={conversation.title} size={80} />
-          <button
-            type="button"
-            className="detail-photo-badge"
-            onClick={() => setPhotoNoteOpen((v) => !v)}
-            aria-label="Change contact photo"
-            aria-expanded={photoNoteOpen}
-            title="Change contact photo"
-          >
-            <CameraIcon size={16} />
-          </button>
-          {photoNoteOpen && (
-            <div className="detail-photo-note">
-              Contact photos live on the hub phone — changing one from here
-              arrives with phone sync.
-            </div>
-          )}
-        </div>
+        {showAvatars && (
+          <div className="detail-avatar-wrap" ref={photoRef}>
+            <Avatar title={conversation.title} size={80} />
+            <button
+              type="button"
+              className="detail-photo-badge"
+              onClick={() => setPhotoNoteOpen((v) => !v)}
+              aria-label="Change contact photo"
+              aria-expanded={photoNoteOpen}
+              title="Change contact photo"
+            >
+              <CameraIcon size={16} />
+            </button>
+            {photoNoteOpen && (
+              <div className="detail-photo-note">
+                Contact photos live on the hub phone — changing one from here
+                arrives with phone sync.
+              </div>
+            )}
+          </div>
+        )}
         <div className="detail-name">{conversation.title}</div>
         <div className="detail-sub">
           {conversation.isGroup

@@ -4,7 +4,7 @@ import { GROUP_ORDER, formatListTime, groupFor, type DateGroup } from "../lib/da
 import type { MessageCategory } from "../lib/categories";
 import { Avatar } from "./Avatar";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
-import { ScheduleIcon, SearchIcon, TrashIcon, VolumeMuteIcon } from "./icons";
+import { ArchiveIcon, CloseDrawerIcon, ScheduleIcon, SearchIcon, VolumeMuteIcon } from "./icons";
 
 export interface ConversationListActions {
   onTogglePin: (id: string) => void;
@@ -30,7 +30,13 @@ interface ConversationListProps {
   pinnedIds: string[];
   mutedIds: string[];
   blockedIds: string[];
+  /** Settings → Conversations: hide avatars in list rows when off. */
+  showAvatars: boolean;
+  /** Settings → Conversations: clamp the preview to 1 or 2 lines. */
+  previewLines: 1 | 2;
   onSelect: (id: string) => void;
+  /** Back to the conversation list from the Scheduled/Archived views. */
+  onCloseView: () => void;
   actions: ConversationListActions;
 }
 
@@ -64,7 +70,10 @@ export function ConversationList({
   pinnedIds,
   mutedIds,
   blockedIds,
+  showAvatars,
+  previewLines,
   onSelect,
+  onCloseView,
   actions,
 }: ConversationListProps) {
   const [menu, setMenu] = useState<{ x: number; y: number; id: string } | null>(null);
@@ -223,6 +232,7 @@ export function ConversationList({
       selected: conversation.id === selectedId,
       blocked: isBlocked,
       muted: mutedSet.has(conversation.id),
+      showAvatars,
       multiSelect: multiSelected !== null && !isBlocked,
       multiChecked: multiSelected?.has(conversation.id) ?? false,
       onClick: () => {
@@ -239,7 +249,7 @@ export function ConversationList({
 
   return (
     <div className="list-pane">
-      <div className="search-wrap">
+      <div className={`search-wrap${listView !== "conversations" ? " has-close" : ""}`}>
         <span className="search-icon" aria-hidden="true">
           <SearchIcon size={19} />
         </span>
@@ -257,6 +267,17 @@ export function ConversationList({
           onChange={(e) => onQueryChange(e.currentTarget.value)}
           aria-label="Search conversations"
         />
+        {listView !== "conversations" && (
+          <button
+            type="button"
+            className="search-close"
+            onClick={onCloseView}
+            aria-label="Back to conversations"
+            title="Back to conversations"
+          >
+            <CloseDrawerIcon size={22} />
+          </button>
+        )}
       </div>
 
       {multiSelected !== null && (
@@ -311,7 +332,10 @@ export function ConversationList({
         </div>
       )}
 
-      <div className="conversation-list" role="list">
+      <div
+        className={`conversation-list${previewLines === 1 ? " preview-1" : ""}`}
+        role="list"
+      >
         {listView === "scheduled" && (
           <div className="empty-state">
             <span className="empty-state-icon">
@@ -327,7 +351,7 @@ export function ConversationList({
         {listView === "archived" && filtered.length === 0 && (
           <div className="empty-state">
             <span className="empty-state-icon">
-              <TrashIcon size={48} />
+              <ArchiveIcon size={48} />
             </span>
             <p className="empty-title">Nothing archived</p>
             <p className="empty-body">
@@ -398,6 +422,7 @@ function ConversationRow({
   selected,
   blocked,
   muted,
+  showAvatars,
   multiSelect,
   multiChecked,
   onClick,
@@ -407,6 +432,7 @@ function ConversationRow({
   selected: boolean;
   blocked: boolean;
   muted: boolean;
+  showAvatars: boolean;
   multiSelect: boolean;
   multiChecked: boolean;
   onClick: () => void;
@@ -427,9 +453,9 @@ function ConversationRow({
         >
           {multiChecked ? "✓" : ""}
         </span>
-      ) : (
+      ) : showAvatars ? (
         <Avatar title={conversation.title} />
-      )}
+      ) : null}
       <span className="row-text">
         <span className="row-top">
           <span className="row-title">{conversation.title}</span>

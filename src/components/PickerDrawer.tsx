@@ -1,11 +1,18 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import {
+  EMOJI_GRID_EMOJIS,
+  EMOJI_SECTIONS,
+  emojiMatchesQuery,
+} from "../lib/emojiData";
 import { fetchTrending, hasKlipyKey, searchGifs, type KlipyGif } from "../lib/klipy";
 import { CloseDrawerIcon, EmojiIcon, GifIcon, StickerIcon } from "./icons";
 
 /**
  * Emoji / GIF / sticker drawer: a bottom panel below the message list,
- * like the mobile picker's drawer. The emoji tab is a working grid
- * (native emoji rendering; tapping one inserts it into the draft).
+ * like the mobile picker's drawer. The emoji tab is the full mobile grid
+ * (487 emojis in titled sections, native emoji rendering; tapping one
+ * inserts it into the draft). Search matches English keywords, like
+ * mobile — typing "cry" finds 😭 and 😢.
  *
  * GIF search is Klipy (the only GIF provider), direct client-side calls
  * only — no caching, no proxying, per Klipy's rules. The "Search KLIPY"
@@ -17,17 +24,6 @@ import { CloseDrawerIcon, EmojiIcon, GifIcon, StickerIcon } from "./icons";
  */
 type PickerTab = "emoji" | "gif" | "sticker";
 
-const EMOJIS = [
-  "😀", "😁", "😂", "🤣", "😊", "😍", "😘", "🥰",
-  "😎", "🤔", "😅", "😭", "😡", "😴", "🤯", "🥳",
-  "👍", "👎", "👏", "🙏", "💪", "👋", "✌️", "🤞",
-  "❤️", "🧡", "💛", "💚", "💙", "💜", "🖤", "🤍",
-  "🔥", "🎉", "🎂", "🍕", "☕", "🍺", "⚽", "🎵",
-  "🚗", "✈️", "🏠", "🌞", "🌙", "⭐", "💡", "🎁",
-  "🐶", "🐱", "🦊", "🐼", "🦁", "🐸", "🦄", "🐝",
-  "🌸", "🌹", "🍀", "🌊", "⛄", "🎄", "🎃", "💀",
-];
-
 interface PickerDrawerProps {
   onInsertEmoji: (emoji: string) => void;
   onSelectGif: (gif: KlipyGif) => void;
@@ -38,12 +34,25 @@ export function PickerDrawer({ onInsertEmoji, onSelectGif, onClose }: PickerDraw
   const [tab, setTab] = useState<PickerTab>("emoji");
   const [query, setQuery] = useState("");
 
-  const filteredEmojis = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return EMOJIS;
-    // No emoji names are stored — match the query against the emoji itself.
-    return EMOJIS.filter((e) => e.includes(q));
-  }, [query]);
+  // Like mobile: a blank query shows the sectioned grid; a non-blank one
+  // collapses it into a flat list of keyword matches.
+  const trimmedQuery = query.trim();
+  const searchResults = useMemo(() => {
+    if (!trimmedQuery) return null;
+    return EMOJI_GRID_EMOJIS.filter((e) => emojiMatchesQuery(e, trimmedQuery));
+  }, [trimmedQuery]);
+
+  const renderEmojiButton = (emoji: string, key: string) => (
+    <button
+      key={key}
+      type="button"
+      className="emoji-button"
+      onClick={() => onInsertEmoji(emoji)}
+      aria-label={`Insert ${emoji}`}
+    >
+      {emoji}
+    </button>
+  );
 
   return (
     <div className="picker-drawer" aria-label="Emoji, GIF and sticker picker">
@@ -91,20 +100,22 @@ export function PickerDrawer({ onInsertEmoji, onSelectGif, onClose }: PickerDraw
             />
           </div>
           <div className="emoji-grid">
-            {filteredEmojis.map((emoji) => (
-              <button
-                key={emoji}
-                type="button"
-                className="emoji-button"
-                onClick={() => onInsertEmoji(emoji)}
-                aria-label={`Insert ${emoji}`}
-              >
-                {emoji}
-              </button>
-            ))}
-            {filteredEmojis.length === 0 && (
-              <p className="picker-stub-text">No emoji match that search.</p>
-            )}
+            {searchResults === null
+              ? EMOJI_SECTIONS.map((section) => (
+                  <Fragment key={section.title}>
+                    <h3 className="emoji-section-header">{section.title}</h3>
+                    {section.emojis.map((emoji) =>
+                      renderEmojiButton(emoji, `${section.title}-${emoji}`),
+                    )}
+                  </Fragment>
+                ))
+              : searchResults.length === 0
+                ? (
+                  <p className="picker-stub-text">No emoji match that search.</p>
+                )
+                : (
+                  searchResults.map((emoji) => renderEmojiButton(emoji, emoji))
+                )}
           </div>
         </>
       )}

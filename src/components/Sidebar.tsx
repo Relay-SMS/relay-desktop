@@ -3,12 +3,12 @@ import { CATEGORY_LABELS } from "../lib/categories";
 import type { ListView, SortOrder } from "../lib/types";
 import {
   AddContactIcon,
+  ArchiveIcon,
   CheckmarkIcon,
   MoreVertIcon,
   NewGroupIcon,
   ScheduleIcon,
   SettingsIcon,
-  TrashIcon,
 } from "./icons";
 
 export interface CategoryTabData {
@@ -21,6 +21,8 @@ interface SidebarProps {
   tabs: CategoryTabData[];
   selectedCategory: MessageCategory | null;
   onSelectCategory: (category: MessageCategory | null) => void;
+  /** Settings → Conversations: hide the Categories section when off. */
+  showCategories: boolean;
   collapsed: boolean;
   onToggleCollapse: () => void;
   listView: ListView;
@@ -50,6 +52,7 @@ export function Sidebar({
   tabs,
   selectedCategory,
   onSelectCategory,
+  showCategories,
   collapsed,
   onToggleCollapse,
   listView,
@@ -70,7 +73,11 @@ export function Sidebar({
         inert={collapsed}
       >
         <div className="sidebar-header">
-          <span className="sidebar-section-title">Categories</span>
+          {/* Keep an empty title span when categories are hidden so the
+              collapse button stays put (space-between layout). */}
+          <span className="sidebar-section-title">
+            {showCategories ? "Categories" : ""}
+          </span>
           <button
             type="button"
             className="icon-button"
@@ -82,7 +89,9 @@ export function Sidebar({
           </button>
         </div>
 
-        <div className="sidebar-categories" role="tablist" aria-label="Conversation categories">
+        <div className="sidebar-scroll">
+          {showCategories && (
+            <div className="sidebar-categories" role="tablist" aria-label="Conversation categories">
           {tabs.map((tab) => {
             const isSelected = tab.category === selectedCategory;
             const label = tab.category === null ? "All" : CATEGORY_LABELS[tab.category];
@@ -105,7 +114,8 @@ export function Sidebar({
               </button>
             );
           })}
-        </div>
+          </div>
+          )}
 
         <div className="sidebar-section-title sidebar-section">Actions</div>
         <div className="sidebar-actions">
@@ -131,7 +141,7 @@ export function Sidebar({
             onClick={onOpenScheduled}
           />
           <SidebarAction
-            icon={<TrashIcon size={20} />}
+            icon={<ArchiveIcon size={20} />}
             label="Archived"
             active={listView === "archived"}
             onClick={onOpenArchived}
@@ -150,6 +160,7 @@ export function Sidebar({
             label="Unread first"
             onClick={() => onSortChange("unread")}
           />
+        </div>
         </div>
 
         <div className="sidebar-bottom">
@@ -201,7 +212,7 @@ export function Sidebar({
             label="Archived"
             onClick={onOpenArchived}
             active={listView === "archived"}
-            icon={<TrashIcon size={22} />}
+            icon={<ArchiveIcon size={22} />}
           />
         </div>
         <div className="sidebar-bottom">

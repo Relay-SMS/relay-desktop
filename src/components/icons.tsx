@@ -448,3 +448,33 @@ export function VolumeMuteIcon(props: IconProps) {
     </Base>
   );
 }
+
+/**
+ * Archive (outline) — Kristin's own SVG
+ * (~/workspace/user/files/archive-outline.svg), 17x17 viewBox. The
+ * Archived action + archived empty state. Path data copied verbatim;
+ * the authored #999999 strokes become `currentColor`.
+ */
+export function ArchiveIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 17 17" fill="none" stroke="currentColor">
+      <path
+        d="M2.65625 5.04688V13.5469C2.6573 13.8988 2.79757 14.236 3.04641 14.4848C3.29525 14.7337 3.63246 14.8739 3.98438 14.875H13.0156C13.3675 14.8739 13.7047 14.7337 13.9536 14.4848C14.2024 14.236 14.3427 13.8988 14.3438 13.5469V5.04688"
+        strokeWidth="1.125"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M2.52344 2.125H14.4766C14.99 2.125 15.4062 2.54124 15.4062 3.05469V3.85156C15.4062 4.36501 14.99 4.78125 14.4766 4.78125H2.52344C2.00999 4.78125 1.59375 4.36501 1.59375 3.85156V3.05469C1.59375 2.54124 2.00999 2.125 2.52344 2.125Z"
+        strokeWidth="1.125"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M10.625 10.0938L8.5 12.2188L6.375 10.0938M8.5 11.4846V7.4375"
+        strokeWidth="1.125"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </Base>
+  );
+}

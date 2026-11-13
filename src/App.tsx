@@ -1,18 +1,22 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ConversationList, type ConversationListActions } from "./components/ConversationList";
 import { ThreadView } from "./components/ThreadView";
 import { DetailPane } from "./components/DetailPane";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar, type CategoryTabData } from "./components/Sidebar";
 import { Dialog } from "./components/Dialog";
+import { SyncDialog } from "./components/SyncDialog";
 import { MOCK_CONVERSATIONS, MOCK_MESSAGES } from "./lib/mockData";
 import { CATEGORY_ORDER, classifyConversation, type MessageCategory } from "./lib/categories";
 import { loadJson, loadStringArray, saveJson } from "./lib/prefs";
 import type {
   Conversation,
+  ListDensityOption,
   ListView,
   Message,
+  PreviewModeOption,
   SortOrder,
+  TextScaleOption,
   ThemePreference,
 } from "./lib/types";
 
@@ -32,6 +36,21 @@ const ARCHIVED_STORAGE_KEY = "relay.archived";
 const BLOCKED_STORAGE_KEY = "relay.blocked";
 const DETAIL_STORAGE_KEY = "relay.detailOpen";
 const SIDEBAR_STORAGE_KEY = "relay.sidebarCollapsed";
+const AMOLED_STORAGE_KEY = "relay.amoled";
+const TEXT_SCALE_STORAGE_KEY = "relay.textScale";
+const DENSITY_STORAGE_KEY = "relay.density";
+const SHOW_AVATARS_STORAGE_KEY = "relay.showAvatars";
+const SHOW_CATEGORIES_STORAGE_KEY = "relay.showCategories";
+const PREVIEW_LINES_STORAGE_KEY = "relay.previewLines";
+const SIGNATURE_STORAGE_KEY = "relay.signature";
+const NOTIFICATIONS_STORAGE_KEY = "relay.notifications";
+const PREVIEW_MODE_STORAGE_KEY = "relay.previewMode";
+const MUTED_CATEGORIES_STORAGE_KEY = "relay.mutedCategories";
+const SELECTED_CATEGORY_STORAGE_KEY = "relay.selectedCategory";
+
+const TEXT_SCALES: TextScaleOption[] = ["xs", "s", "medium", "l", "xl", "xxl"];
+const DENSITIES: ListDensityOption[] = ["comfort", "standard", "compact"];
+const PREVIEW_MODES: PreviewModeOption[] = ["always", "when-unlocked", "never"];
 
 function loadTheme(): ThemePreference {
   try {
@@ -50,6 +69,51 @@ function systemPrefersDark(): boolean {
   );
 }
 
+/** Stored enum readers: an unknown value falls back to the default, like mobile's enumOr. */
+function loadTextScale(): TextScaleOption {
+  const stored = loadJson<unknown>(TEXT_SCALE_STORAGE_KEY, "medium");
+  return typeof stored === "string" &&
+    (TEXT_SCALES as string[]).includes(stored)
+    ? (stored as TextScaleOption)
+    : "medium";
+}
+
+function loadDensity(): ListDensityOption {
+  const stored = loadJson<unknown>(DENSITY_STORAGE_KEY, "standard");
+  return typeof stored === "string" &&
+    (DENSITIES as string[]).includes(stored)
+    ? (stored as ListDensityOption)
+    : "standard";
+}
+
+function loadPreviewMode(): PreviewModeOption {
+  const stored = loadJson<unknown>(PREVIEW_MODE_STORAGE_KEY, "always");
+  return typeof stored === "string" &&
+    (PREVIEW_MODES as string[]).includes(stored)
+    ? (stored as PreviewModeOption)
+    : "always";
+}
+
+function loadPreviewLines(): 1 | 2 {
+  const stored = loadJson<unknown>(PREVIEW_LINES_STORAGE_KEY, 2);
+  return stored === 1 ? 1 : 2;
+}
+
+/** The last-selected category (`null` = All), like mobile's persisted selectedCategory. */
+function loadSelectedCategory(): MessageCategory | null {
+  const stored = loadJson<unknown>(SELECTED_CATEGORY_STORAGE_KEY, null);
+  return typeof stored === "string" &&
+    (CATEGORY_ORDER as string[]).includes(stored)
+    ? (stored as MessageCategory)
+    : null;
+}
+
+function loadMutedCategories(): MessageCategory[] {
+  return loadStringArray(MUTED_CATEGORIES_STORAGE_KEY).filter(
+    (v): v is MessageCategory => (CATEGORY_ORDER as string[]).includes(v),
+  );
+}
+
 function toggleInList(list: string[], id: string): string[] {
   return list.includes(id) ? list.filter((v) => v !== id) : [...list, id];
 }
@@ -65,7 +129,31 @@ function App() {
   // state until the user picks a conversation.
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
-  const [category, setCategory] = useState<MessageCategory | null>(null);
+  const [category, setCategory] = useState<MessageCategory | null>(loadSelectedCategory);
+  // Settings carried over from mobile (Settings → Appearance /
+  // Conversations / Notifications). All persisted; see SettingsView.
+  const [amoled, setAmoled] = useState<boolean>(() =>
+    loadJson<boolean>(AMOLED_STORAGE_KEY, false),
+  );
+  const [textScale, setTextScale] = useState<TextScaleOption>(loadTextScale);
+  const [density, setDensity] = useState<ListDensityOption>(loadDensity);
+  const [showAvatars, setShowAvatars] = useState<boolean>(() =>
+    loadJson<boolean>(SHOW_AVATARS_STORAGE_KEY, true),
+  );
+  const [showCategories, setShowCategories] = useState<boolean>(() =>
+    loadJson<boolean>(SHOW_CATEGORIES_STORAGE_KEY, true),
+  );
+  const [previewLines, setPreviewLines] = useState<1 | 2>(loadPreviewLines);
+  const [signature, setSignature] = useState<string>(() =>
+    loadJson<string>(SIGNATURE_STORAGE_KEY, ""),
+  );
+  const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(() =>
+    loadJson<boolean>(NOTIFICATIONS_STORAGE_KEY, true),
+  );
+  const [previewMode, setPreviewMode] = useState<PreviewModeOption>(loadPreviewMode);
+  const [mutedCategories, setMutedCategories] = useState<MessageCategory[]>(
+    loadMutedCategories,
+  );
   const [sort, setSort] = useState<SortOrder>(() =>
     loadJson<SortOrder>(SORT_STORAGE_KEY, "recent") === "unread" ? "unread" : "recent",
   );
@@ -88,6 +176,60 @@ function App() {
     loadJson<boolean>(SIDEBAR_STORAGE_KEY, false),
   );
   const [dialog, setDialog] = useState<DialogState | null>(null);
+
+  // Sync progress: null when idle. The real sync engine (phone transport)
+  // replaces the simulated import below; the dialog and its triggers stay.
+  const [sync, setSync] = useState<{ imported: number; total: number } | null>(null);
+  const syncRunningRef = useRef(false);
+
+  const startSync = useCallback(() => {
+    if (syncRunningRef.current) return;
+    const total = Object.values(messagesById).reduce((n, list) => n + list.length, 0);
+    if (total === 0) return;
+    syncRunningRef.current = true;
+    // Simulated import: advances in chunks so the dialog reads like a real
+    // sync. The real transport will report actual imported/total instead.
+    const step = Math.max(1, Math.ceil(total / 40));
+    let imported = 0;
+    setSync({ imported: 0, total });
+    const timer = window.setInterval(() => {
+      imported = Math.min(total, imported + step);
+      setSync({ imported, total });
+      if (imported >= total) {
+        window.clearInterval(timer);
+        // Let the finished count sit for a beat, then dismiss.
+        window.setTimeout(() => {
+          setSync(null);
+          syncRunningRef.current = false;
+        }, 400);
+      }
+    }, 60);
+  }, [messagesById]);
+
+  // Sync on launch, and again whenever the connection drops and comes back.
+  useEffect(() => {
+    const timer = window.setTimeout(() => startSync(), 300);
+    return () => window.clearTimeout(timer);
+  }, [startSync]);
+
+  useEffect(() => {
+    let wasOnline = navigator.onLine;
+    const onOffline = () => {
+      wasOnline = false;
+    };
+    const onOnline = () => {
+      if (!wasOnline) {
+        wasOnline = true;
+        startSync();
+      }
+    };
+    window.addEventListener("offline", onOffline);
+    window.addEventListener("online", onOnline);
+    return () => {
+      window.removeEventListener("offline", onOffline);
+      window.removeEventListener("online", onOnline);
+    };
+  }, [startSync]);
 
   // Follow the OS theme live while the System choice is active.
   useEffect(() => {
@@ -121,6 +263,39 @@ function App() {
   useEffect(() => {
     saveJson(SIDEBAR_STORAGE_KEY, sidebarCollapsed);
   }, [sidebarCollapsed]);
+  useEffect(() => {
+    saveJson(SELECTED_CATEGORY_STORAGE_KEY, category);
+  }, [category]);
+  useEffect(() => {
+    saveJson(AMOLED_STORAGE_KEY, amoled);
+  }, [amoled]);
+  useEffect(() => {
+    saveJson(TEXT_SCALE_STORAGE_KEY, textScale);
+  }, [textScale]);
+  useEffect(() => {
+    saveJson(DENSITY_STORAGE_KEY, density);
+  }, [density]);
+  useEffect(() => {
+    saveJson(SHOW_AVATARS_STORAGE_KEY, showAvatars);
+  }, [showAvatars]);
+  useEffect(() => {
+    saveJson(SHOW_CATEGORIES_STORAGE_KEY, showCategories);
+  }, [showCategories]);
+  useEffect(() => {
+    saveJson(PREVIEW_LINES_STORAGE_KEY, previewLines);
+  }, [previewLines]);
+  useEffect(() => {
+    saveJson(SIGNATURE_STORAGE_KEY, signature);
+  }, [signature]);
+  useEffect(() => {
+    saveJson(NOTIFICATIONS_STORAGE_KEY, notificationsEnabled);
+  }, [notificationsEnabled]);
+  useEffect(() => {
+    saveJson(PREVIEW_MODE_STORAGE_KEY, previewMode);
+  }, [previewMode]);
+  useEffect(() => {
+    saveJson(MUTED_CATEGORIES_STORAGE_KEY, mutedCategories);
+  }, [mutedCategories]);
 
   const dark = theme === "dark" || (theme === "system" && systemDark);
 
@@ -176,6 +351,18 @@ function App() {
   const selected = conversations.find((c) => c.id === selectedId) ?? null;
   const selectedMessages = selectedId ? (messagesById[selectedId] ?? []) : [];
 
+  // Mirror mobile: with "Show categories" off, filtering is off too and
+  // the list shows every conversation unfiltered. The stored category is
+  // kept, so filtering resumes with it when the toggle comes back on.
+  const effectiveCategory = showCategories ? category : null;
+
+  const toggleMutedCategory = (muted: MessageCategory) =>
+    setMutedCategories((prev) =>
+      prev.includes(muted)
+        ? prev.filter((c) => c !== muted)
+        : [...prev, muted],
+    );
+
   const selectConversation = (id: string) => {
     setSelectedId(id);
     setView("chat");
@@ -196,15 +383,25 @@ function App() {
 
   // Mock send: appends locally and bumps the conversation to the top.
   // The sync phase replaces this with a send-request to the hub phone.
-  const sendMessage = (conversationId: string, body: string) => {
+  // `replyTo` carries the reply quote for messages sent as replies.
+  const sendMessage = (
+    conversationId: string,
+    body: string,
+    replyTo?: Message["replyTo"],
+  ) => {
     const now = Date.now();
+    // Mirror mobile (SendSmsUseCase): a non-blank signature is appended
+    // to every outgoing message after a "--" separator line.
+    const sig = signature.trim();
+    const finalBody = sig.length > 0 ? `${body}\n--\n${sig}` : body;
     const message: Message = {
       id: `local-${now}`,
       conversationId,
-      body,
+      body: finalBody,
       isOutgoing: true,
       timestamp: now,
       status: "sent",
+      ...(replyTo !== undefined ? { replyTo } : {}),
     };
     setMessagesById((prev) => ({
       ...prev,
@@ -213,7 +410,7 @@ function App() {
     setConversations((prev) =>
       prev.map((c) =>
         c.id === conversationId
-          ? { ...c, lastMessage: body, lastMessageAt: now }
+          ? { ...c, lastMessage: finalBody, lastMessageAt: now }
           : c,
       ),
     );
@@ -276,12 +473,18 @@ function App() {
     : undefined;
 
   return (
-    <div className="app" data-theme={dark ? "dark" : "light"}>
+    <div
+      className={`app${amoled ? " amoled" : ""}`}
+      data-theme={dark ? "dark" : "light"}
+      data-text-scale={textScale}
+      data-density={density}
+    >
       <div className={`sidebar-wrap${sidebarCollapsed ? " collapsed" : ""}`}>
         <Sidebar
           tabs={tabs}
           selectedCategory={category}
           onSelectCategory={selectCategory}
+          showCategories={showCategories}
           collapsed={sidebarCollapsed}
           onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
           listView={listView}
@@ -303,12 +506,15 @@ function App() {
           selectedId={selectedId}
           query={query}
           onQueryChange={setQuery}
-          category={category}
+          category={effectiveCategory}
           categoryById={categoryById}
           pinnedIds={pinnedIds}
           mutedIds={mutedIds}
           blockedIds={blockedIds}
+          showAvatars={showAvatars}
+          previewLines={previewLines}
           onSelect={selectConversation}
+          onCloseView={() => setListView("conversations")}
           actions={listActions}
         />
       </div>
@@ -317,6 +523,26 @@ function App() {
         <SettingsView
           theme={theme}
           onThemeChange={setTheme}
+          amoled={amoled}
+          onAmoledChange={setAmoled}
+          textScale={textScale}
+          onTextScaleChange={setTextScale}
+          density={density}
+          onDensityChange={setDensity}
+          showAvatars={showAvatars}
+          onShowAvatarsChange={setShowAvatars}
+          showCategories={showCategories}
+          onShowCategoriesChange={setShowCategories}
+          previewLines={previewLines}
+          onPreviewLinesChange={setPreviewLines}
+          signature={signature}
+          onSignatureChange={setSignature}
+          notificationsEnabled={notificationsEnabled}
+          onNotificationsEnabledChange={setNotificationsEnabled}
+          previewMode={previewMode}
+          onPreviewModeChange={setPreviewMode}
+          mutedCategories={mutedCategories}
+          onToggleMutedCategory={toggleMutedCategory}
           onBack={() => setView("chat")}
         />
       ) : (
@@ -324,17 +550,22 @@ function App() {
           <ThreadView
             conversation={selected}
             messages={selectedMessages}
+            conversations={conversations.filter((c) => !archivedSet.has(c.id))}
+            showAvatars={showAvatars}
             onSend={sendMessage}
             onReact={reactToMessage}
             onDeleteMessage={deleteMessage}
+            onForward={sendMessage}
+            onOpenConversation={selectConversation}
             detailOpen={detailOpen}
             onToggleDetail={() => setDetailOpen((v) => !v)}
             onOpenSettings={() => setView("settings")}
           />
-          <div className={`detail-wrap${detailOpen ? "" : " closed"}`}>
+          <div className={`detail-wrap${detailOpen && selected ? "" : " closed"}`}>
             <DetailPane
               conversation={selected}
               blocked={selected ? blockedIds.includes(selected.id) : false}
+              showAvatars={showAvatars}
               onSchedule={() => setListView("scheduled")}
               onExportPdf={() => setDialog({ kind: "export-pdf" })}
               onToggleBlock={() =>
@@ -379,6 +610,7 @@ function App() {
           onClose={() => setDialog(null)}
         />
       )}
+      {sync && <SyncDialog imported={sync.imported} total={sync.total} />}
     </div>
   );
 }

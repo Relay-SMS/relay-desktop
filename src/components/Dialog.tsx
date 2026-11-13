@@ -2,7 +2,10 @@ import { useEffect } from "react";
 
 interface DialogProps {
   title: string;
-  body: string;
+  /** Plain-text body. Omit when rendering `children` instead. */
+  body?: string;
+  /** Custom content (e.g. a picker list) rendered in place of `body`. */
+  children?: React.ReactNode;
   /** Label for the primary button. Omit for an info-only dialog. */
   confirmLabel?: string;
   /** Label for the secondary button. Defaults to "Cancel" with a confirm button, "OK" without. */
@@ -21,6 +24,7 @@ interface DialogProps {
 export function Dialog({
   title,
   body,
+  children,
   confirmLabel,
   cancelLabel,
   destructive,
@@ -44,7 +48,7 @@ export function Dialog({
     >
       <div className="dialog-card" role="dialog" aria-modal="true" aria-label={title}>
         <h2 className="dialog-title">{title}</h2>
-        <p className="dialog-body">{body}</p>
+        {children ?? (body !== undefined && <p className="dialog-body">{body}</p>)}
         <div className="dialog-actions">
           <button
             type="button"

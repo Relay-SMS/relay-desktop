@@ -71,8 +71,10 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VITE_KLIPY_API_KEY: ${{ secrets.KLIPY_API_KEY }}
         with:
           args: --target ${{ matrix.target }}
+
 
       - name: Upload installers
         uses: actions/upload-artifact@v4

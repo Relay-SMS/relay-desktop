@@ -1,8 +1,9 @@
 /**
- * Mock conversations and messages for the scaffold shell. All names and
- * texts are fictional placeholders so the three panes can be seen and
- * clicked through before phone sync lands; the sync phase replaces this
- * module with reads from the local SQLite cache (see `db.ts`).
+ * Mock conversations and messages for the scaffold shell. All names,
+ * numbers and texts are fictional placeholders so the three panes can be
+ * seen and clicked through before phone sync lands; the sync phase
+ * replaces this module with reads from the local SQLite cache (see
+ * `db.ts`). Phone numbers are fictional 555 numbers.
  */
 import type { Conversation, Message } from "./types";
 
@@ -17,6 +18,7 @@ export const MOCK_CONVERSATIONS: Conversation[] = [
     title: "Maya Chen",
     isGroup: false,
     participants: ["Maya Chen"],
+    phoneNumber: "(555) 014-8821",
     lastMessage: "Perfect, see you at seven!",
     lastMessageAt: now - 12 * minute,
     unread: 2,
@@ -26,9 +28,21 @@ export const MOCK_CONVERSATIONS: Conversation[] = [
     title: "Jordan Lee",
     isGroup: false,
     participants: ["Jordan Lee"],
+    phoneNumber: "(555) 017-4309",
     lastMessage: "Sent you the photos from the hike",
     lastMessageAt: now - 2 * hour,
     unread: 0,
+  },
+  {
+    id: "delivery",
+    title: "Parcel Delivery",
+    isGroup: false,
+    participants: ["Parcel Delivery"],
+    phoneNumber: "77212",
+    isContact: false,
+    lastMessage: "Your package is out for delivery and will arrive today by 8 PM.",
+    lastMessageAt: now - 5 * hour,
+    unread: 1,
   },
   {
     id: "family",
@@ -40,10 +54,22 @@ export const MOCK_CONVERSATIONS: Conversation[] = [
     unread: 1,
   },
   {
+    id: "deals",
+    title: "Daily Deals",
+    isGroup: false,
+    participants: ["Daily Deals"],
+    phoneNumber: "DEALS",
+    isContact: false,
+    lastMessage: "FLASH SALE: 50% off everything, today only! Shop now. Reply STOP to opt out.",
+    lastMessageAt: now - 1 * day - 1 * hour,
+    unread: 3,
+  },
+  {
     id: "dentist",
     title: "Riverside Dentist",
     isGroup: false,
     participants: ["Riverside Dentist"],
+    phoneNumber: "(555) 011-7780",
     lastMessage: "Reminder: your appointment is Thursday at 10:00 AM. Reply C to confirm.",
     lastMessageAt: now - 3 * day,
     unread: 0,
@@ -53,8 +79,32 @@ export const MOCK_CONVERSATIONS: Conversation[] = [
     title: "Bank Alerts",
     isGroup: false,
     participants: ["Bank Alerts"],
+    phoneNumber: "87263",
+    isContact: false,
     lastMessage: "Your verification code is 482913. Never share this code.",
     lastMessageAt: now - 4 * day,
+    unread: 0,
+  },
+  {
+    id: "roofing",
+    title: "Maria — Roofing Pros",
+    isGroup: false,
+    participants: ["Maria — Roofing Pros"],
+    phoneNumber: "(555) 019-3345",
+    isContact: false,
+    lastMessage:
+      "Hi, it's Maria with Roofing Pros. We're doing no-cost roof inspections in your area this week. Interested in a free estimate?",
+    lastMessageAt: now - 2 * day,
+    unread: 1,
+  },
+  {
+    id: "unknown",
+    title: "Unknown",
+    isGroup: false,
+    participants: ["Unknown"],
+    isContact: false,
+    lastMessage: "Hello? Is anyone there?",
+    lastMessageAt: now - 6 * day,
     unread: 0,
   },
   {
@@ -62,6 +112,7 @@ export const MOCK_CONVERSATIONS: Conversation[] = [
     title: "Sam Rivera",
     isGroup: false,
     participants: ["Sam Rivera"],
+    phoneNumber: "(555) 013-9024",
     lastMessage: "The tickets are booked!",
     lastMessageAt: now - 12 * day,
     unread: 0,
@@ -80,6 +131,7 @@ export const MOCK_CONVERSATIONS: Conversation[] = [
     title: "Pharmacy",
     isGroup: false,
     participants: ["Pharmacy"],
+    phoneNumber: "(555) 016-2217",
     lastMessage: "Your prescription is ready for pickup.",
     lastMessageAt: now - 40 * day,
     unread: 0,
@@ -117,6 +169,19 @@ export const MOCK_MESSAGES: Record<string, Message[]> = {
   dentist: [
     message("m10", "dentist", "Reminder: your appointment is Thursday at 10:00 AM. Reply C to confirm.", false, now - 3 * day),
     message("m11", "dentist", "C", true, now - 3 * day + 5 * minute, "delivered"),
+  ],
+  delivery: [
+    message("m19", "delivery", "Your order has shipped! Your tracking number is 1Z8842W903.", false, now - 1 * day),
+    message("m20", "delivery", "Your package is out for delivery and will arrive today by 8 PM.", false, now - 5 * hour),
+  ],
+  deals: [
+    message("m21", "deals", "FLASH SALE: 50% off everything, today only! Shop now. Reply STOP to opt out.", false, now - 1 * day - 1 * hour),
+  ],
+  roofing: [
+    message("m22", "roofing", "Hi, it's Maria with Roofing Pros. We're doing no-cost roof inspections in your area this week. Interested in a free estimate?", false, now - 2 * day),
+  ],
+  unknown: [
+    message("m23", "unknown", "Hello? Is anyone there?", false, now - 6 * day),
   ],
   bank: [
     message("m12", "bank", "Your verification code is 482913. Never share this code.", false, now - 4 * day),

@@ -1,8 +1,10 @@
 import { useState } from "react";
+import type { ThemePreference } from "../lib/types";
+import { ArrowBackIcon } from "./icons";
 
 interface SettingsViewProps {
-  dark: boolean;
-  onToggleTheme: () => void;
+  theme: ThemePreference;
+  onThemeChange: (theme: ThemePreference) => void;
   onBack: () => void;
 }
 
@@ -12,14 +14,14 @@ interface SettingsViewProps {
  * (local only); linked devices, pairing, and the license screen arrive in
  * later phases.
  */
-export function SettingsView({ dark, onToggleTheme, onBack }: SettingsViewProps) {
+export function SettingsView({ theme, onThemeChange, onBack }: SettingsViewProps) {
   const [notifications, setNotifications] = useState(true);
 
   return (
     <div className="settings-view">
       <header className="settings-header">
         <button type="button" className="icon-button" onClick={onBack} aria-label="Back to chats">
-          ←
+          <ArrowBackIcon size={22} />
         </button>
         <h2>Settings</h2>
       </header>
@@ -28,21 +30,23 @@ export function SettingsView({ dark, onToggleTheme, onBack }: SettingsViewProps)
         <section className="settings-group">
           <h3>Appearance</h3>
           <div className="settings-card">
-            <SettingRow
-              title="Dark theme"
-              subtitle={dark ? "Dark surfaces" : "Light surfaces"}
-              control={
-                <button
-                  type="button"
-                  className={`switch${dark ? " on" : ""}`}
-                  role="switch"
-                  aria-checked={dark}
-                  aria-label="Dark theme"
-                  onClick={onToggleTheme}
-                >
-                  <span className="switch-knob" />
-                </button>
-              }
+            <ThemeOption
+              label="Light"
+              subtitle="Light surfaces"
+              selected={theme === "light"}
+              onSelect={() => onThemeChange("light")}
+            />
+            <ThemeOption
+              label="Dark"
+              subtitle="Dark surfaces"
+              selected={theme === "dark"}
+              onSelect={() => onThemeChange("dark")}
+            />
+            <ThemeOption
+              label="System"
+              subtitle="Follows your computer"
+              selected={theme === "system"}
+              onSelect={() => onThemeChange("system")}
             />
           </div>
         </section>
@@ -88,6 +92,34 @@ export function SettingsView({ dark, onToggleTheme, onBack }: SettingsViewProps)
         </section>
       </div>
     </div>
+  );
+}
+
+function ThemeOption({
+  label,
+  subtitle,
+  selected,
+  onSelect,
+}: {
+  label: string;
+  subtitle: string;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={selected}
+      className="settings-row theme-option"
+      onClick={onSelect}
+    >
+      <span className="settings-row-text">
+        <span className="settings-row-title">{label}</span>
+        <span className="settings-row-subtitle">{subtitle}</span>
+      </span>
+      <span className={`radio-circle${selected ? " selected" : ""}`} aria-hidden="true" />
+    </button>
   );
 }
 

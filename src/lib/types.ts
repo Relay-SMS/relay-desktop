@@ -4,11 +4,24 @@ export interface Conversation {
   isGroup: boolean;
   /** Display names of the participants (other than the user). */
   participants: string[];
+  /**
+   * Sender address for 1:1 conversations: a phone number, a short code,
+   * or an alphanumeric label. Omitted for groups and unknown senders.
+   */
+  phoneNumber?: string;
+  /**
+   * False for services and strangers; defaults to true — a named
+   * conversation is someone the user knows.
+   */
+  isContact?: boolean;
   lastMessage: string;
   /** Unix milliseconds of the latest message. */
   lastMessageAt: number;
   unread: number;
 }
+
+/** Theme choice in Settings: an explicit mode, or follow the OS. */
+export type ThemePreference = "light" | "dark" | "system";
 
 export type MessageStatus = "sending" | "sent" | "delivered" | "read" | "failed";
 

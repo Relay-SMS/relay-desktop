@@ -1,14 +1,26 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ConversationList } from "./components/ConversationList";
 import { ThreadView } from "./components/ThreadView";
 import { DetailPane } from "./components/DetailPane";
 import { SettingsView } from "./components/SettingsView";
 import { MOCK_CONVERSATIONS, MOCK_MESSAGES } from "./lib/mockData";
-import type { Conversation, Message } from "./lib/types";
+import type { Conversation, Message, ThemePreference } from "./lib/types";
 
 type View = "chat" | "settings";
 
-function prefersDark(): boolean {
+const THEME_STORAGE_KEY = "relay.theme";
+
+function loadTheme(): ThemePreference {
+  try {
+    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (stored === "light" || stored === "dark" || stored === "system") return stored;
+  } catch {
+    // Storage unavailable (private mode, etc.) — fall through to System.
+  }
+  return "system";
+}
+
+function systemPrefersDark(): boolean {
   return (
     typeof window !== "undefined" &&
     window.matchMedia?.("(prefers-color-scheme: dark)").matches === true
@@ -16,12 +28,33 @@ function prefersDark(): boolean {
 }
 
 function App() {
-  const [dark, setDark] = useState(prefersDark);
+  const [theme, setTheme] = useState<ThemePreference>(loadTheme);
+  const [systemDark, setSystemDark] = useState(systemPrefersDark);
   const [view, setView] = useState<View>("chat");
   const [conversations, setConversations] = useState<Conversation[]>(MOCK_CONVERSATIONS);
   const [messagesById, setMessagesById] = useState<Record<string, Message[]>>(MOCK_MESSAGES);
-  const [selectedId, setSelectedId] = useState<string | null>(MOCK_CONVERSATIONS[0]?.id ?? null);
+  // Nothing selected on load — the middle column shows the branded empty
+  // state until the user picks a conversation.
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+
+  // Follow the OS theme live while the System choice is active.
+  useEffect(() => {
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Storage unavailable — the choice just doesn't persist.
+    }
+  }, [theme]);
+
+  const dark = theme === "dark" || (theme === "system" && systemDark);
 
   const sortedConversations = useMemo(
     () => [...conversations].sort((a, b) => b.lastMessageAt - a.lastMessageAt),
@@ -36,6 +69,10 @@ function App() {
     setConversations((prev) =>
       prev.map((c) => (c.id === id ? { ...c, unread: 0 } : c)),
     );
+  };
+
+  const markAllRead = () => {
+    setConversations((prev) => prev.map((c) => ({ ...c, unread: 0 })));
   };
 
   // Mock send: appends locally and bumps the conversation to the top.
@@ -66,51 +103,21 @@ function App() {
   return (
     <div className="app" data-theme={dark ? "dark" : "light"}>
       <div className="left-pane">
-        <header className="app-header">
-          <span className="app-logo" aria-hidden="true">
-            <svg viewBox="0 0 64 64" width="28" height="28">
-              <rect width="64" height="64" rx="14" fill="#1E4FD8" />
-              <path
-                d="M16 20h32a6 6 0 0 1 6 6v12a6 6 0 0 1-6 6H38l-9 8v-8h-13a6 6 0 0 1-6-6V26a6 6 0 0 1 6-6z"
-                fill="#fff"
-              />
-            </svg>
-          </span>
-          <span className="app-title">Relay</span>
-          <span className="header-spacer" />
-          <button
-            type="button"
-            className="icon-button"
-            onClick={() => setDark((v) => !v)}
-            aria-label={dark ? "Switch to light theme" : "Switch to dark theme"}
-            title={dark ? "Light theme" : "Dark theme"}
-          >
-            {dark ? "☀" : "☾"}
-          </button>
-          <button
-            type="button"
-            className="icon-button"
-            onClick={() => setView(view === "settings" ? "chat" : "settings")}
-            aria-label="Settings"
-            title="Settings"
-          >
-            ⚙
-          </button>
-        </header>
-
         <ConversationList
           conversations={sortedConversations}
           selectedId={selectedId}
           query={query}
           onQueryChange={setQuery}
           onSelect={selectConversation}
+          onOpenSettings={() => setView("settings")}
+          onMarkAllRead={markAllRead}
         />
       </div>
 
       {view === "settings" ? (
         <SettingsView
-          dark={dark}
-          onToggleTheme={() => setDark((v) => !v)}
+          theme={theme}
+          onThemeChange={setTheme}
           onBack={() => setView("chat")}
         />
       ) : (

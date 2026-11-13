@@ -23,7 +23,7 @@ export function DetailPane({ conversation }: DetailPaneProps) {
         <div className="detail-sub">
           {conversation.isGroup
             ? `${conversation.participants.length} members`
-            : "Phone number syncs with the hub phone"}
+            : (conversation.phoneNumber ?? "Phone number syncs with the hub phone")}
         </div>
       </div>
 

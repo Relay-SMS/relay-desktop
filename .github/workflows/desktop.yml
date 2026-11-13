@@ -64,6 +64,8 @@ jobs:
 
       - name: Typecheck and build frontend
         run: npm run build
+        env:
+          VITE_KLIPY_API_KEY: ${{ secrets.KLIPY_API_KEY }}
 
       - name: Build desktop app
         uses: tauri-apps/tauri-action@v0

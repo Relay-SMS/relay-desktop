@@ -55,15 +55,18 @@ plugs into that one function.
 
 ## Layout
 
-Three panes: conversation list (search + date-grouped list, like the mobile
-app), message thread with composer, and a contact/detail pane. The UI
-follows the mobile app's Material-based design language — same brand blue
-(`#1E4FD8`), rounded bubbles and pills, grouped settings.
+Four columns: a collapsible left sidebar (categories as list rows,
+actions, sort, settings), the conversation list (search + date-grouped
+list with a Pinned section, like the mobile app), the message thread
+with composer, and a contact/detail pane (collapsible via the
+thread-header overflow button). Panels slide open and closed (300ms),
+never snap. The UI follows the mobile app's Material-based design
+language — same brand blue (`#1E4FD8`), rounded bubbles and pills,
+grouped settings.
 
 ## What is not here yet
 
 - Pairing, discovery, and real sync (LAN first)
 - Calling (dial via the hub; audio bridge later)
-- GIF search on desktop
 - License enforcement (stub only, see above)
 - Mobile onboarding screens (separate mobile work)

@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { fetchTrending, hasKlipyKey, searchGifs, type KlipyGif } from "../lib/klipy";
 import { CloseDrawerIcon, EmojiIcon, GifIcon, StickerIcon } from "./icons";
 
 /**
@@ -6,11 +7,13 @@ import { CloseDrawerIcon, EmojiIcon, GifIcon, StickerIcon } from "./icons";
  * like the mobile picker's drawer. The emoji tab is a working grid
  * (native emoji rendering; tapping one inserts it into the draft).
  *
- * GIF and sticker tabs are stubs for now: GIF search needs the desktop
- * GIF key (no key exists for the desktop repo yet — the mobile key is
- * baked into the Android CI builds only), and stickers arrive with phone
- * sync. Both tabs are present in the UI so the layout is final, with an
- * honest note instead of results.
+ * GIF search is Klipy (the only GIF provider), direct client-side calls
+ * only — no caching, no proxying, per Klipy's rules. The "Search KLIPY"
+ * placeholder is REQUIRED by Klipy's attribution rule. Without a key
+ * baked in (local builds), the tab keeps its honest stub note instead of
+ * calling the network.
+ *
+ * Stickers are still a stub: they arrive with phone sync.
  */
 type PickerTab = "emoji" | "gif" | "sticker";
 
@@ -27,10 +30,11 @@ const EMOJIS = [
 
 interface PickerDrawerProps {
   onInsertEmoji: (emoji: string) => void;
+  onSelectGif: (gif: KlipyGif) => void;
   onClose: () => void;
 }
 
-export function PickerDrawer({ onInsertEmoji, onClose }: PickerDrawerProps) {
+export function PickerDrawer({ onInsertEmoji, onSelectGif, onClose }: PickerDrawerProps) {
   const [tab, setTab] = useState<PickerTab>("emoji");
   const [query, setQuery] = useState("");
 
@@ -105,16 +109,7 @@ export function PickerDrawer({ onInsertEmoji, onClose }: PickerDrawerProps) {
         </>
       )}
 
-      {tab === "gif" && (
-        <div className="picker-stub">
-          <GifIcon size={40} className="picker-stub-icon" />
-          <p className="picker-stub-title">GIF search is coming</p>
-          <p className="picker-stub-text">
-            GIF search needs the desktop GIF key, which is not set up yet. Once
-            it is, search and trending GIFs will live here.
-          </p>
-        </div>
-      )}
+      {tab === "gif" && <GifTab onSelectGif={onSelectGif} />}
 
       {tab === "sticker" && (
         <div className="picker-stub">
@@ -127,6 +122,141 @@ export function PickerDrawer({ onInsertEmoji, onClose }: PickerDrawerProps) {
         </div>
       )}
     </div>
+  );
+}
+
+type GifState =
+  | { status: "loading" }
+  | { status: "ready"; gifs: KlipyGif[] }
+  | { status: "error" };
+
+/** Live search (500ms after typing stops, 2+ chars), else trending. */
+const SEARCH_DEBOUNCE_MS = 500;
+const MIN_SEARCH_CHARS = 2;
+
+function GifTab({ onSelectGif }: { onSelectGif: (gif: KlipyGif) => void }) {
+  const [query, setQuery] = useState("");
+  const [retry, setRetry] = useState(0);
+  const [state, setState] = useState<GifState>({ status: "loading" });
+  const requestId = useRef(0);
+  const firstRun = useRef(true);
+
+  // No key (local builds) → the honest stub, no network attempt.
+  const keyed = hasKlipyKey();
+
+  useEffect(() => {
+    if (!keyed) return;
+    const q = query.trim();
+    // Trending loads immediately on first open; searches debounce so
+    // typing costs one call per pause, not one per keystroke.
+    const delay = firstRun.current ? 0 : SEARCH_DEBOUNCE_MS;
+    firstRun.current = false;
+    const timer = window.setTimeout(() => {
+      const id = ++requestId.current;
+      setState({ status: "loading" });
+      const run =
+        q.length >= MIN_SEARCH_CHARS ? searchGifs(q) : fetchTrending();
+      run.then(
+        (gifs) => {
+          if (requestId.current === id) setState({ status: "ready", gifs });
+        },
+        () => {
+          if (requestId.current === id) setState({ status: "error" });
+        },
+      );
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [query, keyed, retry]);
+
+  if (!keyed) {
+    return (
+      <div className="picker-stub">
+        <GifIcon size={40} className="picker-stub-icon" />
+        <p className="picker-stub-title">GIF search is coming</p>
+        <p className="picker-stub-text">
+          GIF search needs the desktop GIF key, which is not set up yet. Once
+          it is, search and trending GIFs will live here.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <div className="picker-search-wrap">
+        <input
+          className="picker-search"
+          type="search"
+          placeholder="Search KLIPY"
+          value={query}
+          onChange={(e) => setQuery(e.currentTarget.value)}
+          aria-label="Search KLIPY"
+        />
+      </div>
+
+      {state.status === "loading" && (
+        <div className="picker-stub">
+          <p className="picker-stub-text">Loading GIFs…</p>
+        </div>
+      )}
+
+      {state.status === "error" && (
+        <div className="picker-stub">
+          <GifIcon size={40} className="picker-stub-icon" />
+          <p className="picker-stub-title">GIFs are unavailable</p>
+          <p className="picker-stub-text">
+            Klipy could not be reached. Check your connection and try again.
+          </p>
+          <button
+            type="button"
+            className="picker-retry"
+            onClick={() => setRetry((r) => r + 1)}
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {state.status === "ready" && (
+        <>
+          {state.gifs.length === 0 ? (
+            <div className="picker-stub">
+              <p className="picker-stub-text">
+                {query.trim().length >= MIN_SEARCH_CHARS
+                  ? "No GIFs match that search."
+                  : "No trending GIFs right now."}
+              </p>
+            </div>
+          ) : (
+            <div className="gif-masonry">
+              {state.gifs.map((gif) => (
+                <button
+                  key={gif.id}
+                  type="button"
+                  className="gif-item"
+                  onClick={() => onSelectGif(gif)}
+                  aria-label={gif.title || "GIF"}
+                  title={gif.title || "GIF"}
+                >
+                  <img
+                    src={gif.thumbnailUrl}
+                    alt={gif.title || "GIF"}
+                    loading="lazy"
+                    style={{
+                      aspectRatio:
+                        gif.width > 0 && gif.height > 0
+                          ? `${gif.width} / ${gif.height}`
+                          : "1 / 1",
+                    }}
+                  />
+                </button>
+              ))}
+            </div>
+          )}
+          <p className="gif-attribution">Powered by KLIPY</p>
+        </>
+      )}
+    </>
   );
 }
 

@@ -36,7 +36,9 @@ export const CATEGORY_ORDER: MessageCategory[] = [
 export const CATEGORY_LABELS: Record<MessageCategory, string> = {
   personal: "Personal",
   otp: "OTP",
-  promotional: "Promotional",
+  // The desktop mockups say "Promotions"; the mobile app says
+  // "Promotional". Desktop follows its own mockup here.
+  promotional: "Promotions",
   transactions: "Transactions",
   other: "Other",
 };

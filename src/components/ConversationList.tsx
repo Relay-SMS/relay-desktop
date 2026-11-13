@@ -1,90 +1,83 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { Conversation } from "../lib/types";
+import { useMemo, useState } from "react";
+import type { Conversation, ListView } from "../lib/types";
 import { GROUP_ORDER, formatListTime, groupFor, type DateGroup } from "../lib/dateGroups";
-import {
-  CATEGORY_ORDER,
-  classifyConversation,
-  type MessageCategory,
-} from "../lib/categories";
+import type { MessageCategory } from "../lib/categories";
 import { Avatar } from "./Avatar";
-import { CategoryTabs, type CategoryTabData } from "./CategoryTabs";
-import { MoreVertIcon, SearchIcon } from "./icons";
+import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
+import { ScheduleIcon, SearchIcon, TrashIcon, VolumeMuteIcon } from "./icons";
+
+export interface ConversationListActions {
+  onTogglePin: (id: string) => void;
+  onToggleArchive: (id: string) => void;
+  onToggleMute: (id: string) => void;
+  onToggleUnread: (id: string) => void;
+  onToggleBlock: (id: string) => void;
+  /** Immediate delete (bulk bar). */
+  onDelete: (id: string) => void;
+  /** Delete via the confirm dialog (context menu). */
+  onRequestDelete: (id: string) => void;
+}
 
 interface ConversationListProps {
+  /** Conversations for the current list view, already sorted by App. */
   conversations: Conversation[];
+  listView: ListView;
   selectedId: string | null;
   query: string;
   onQueryChange: (query: string) => void;
+  category: MessageCategory | null;
+  categoryById: Map<string, MessageCategory>;
+  pinnedIds: string[];
+  mutedIds: string[];
+  blockedIds: string[];
   onSelect: (id: string) => void;
-  onOpenSettings: () => void;
-  onMarkAllRead: () => void;
+  actions: ConversationListActions;
 }
 
+/**
+ * Middle column: the search pill (clean — no menu, per the round-3
+ * mockups), then the conversation list grouped by date with a Pinned
+ * section above Today. Right-clicking a row opens the context menu
+ * (Pin, Archive, Mute, Mark unread, Select Multiple, Block, Delete —
+ * no "Move to vault"). Select Multiple enters multi-select mode with
+ * checkboxes and a bulk action bar.
+ *
+ * Blocked conversations mirror mobile exactly (v1.25.3): they are
+ * neither deleted nor hidden — they render at the bottom of the list
+ * under an uppercase BLOCKED section header, with the orange row
+ * treatment and a "Blocked" label on the preview. They never appear in
+ * the Pinned section and do not participate in multi-select; their
+ * right-click menu offers only Unblock and Delete.
+ *
+ * Scheduled and Archived are separate list views: Scheduled has no mock
+ * data yet, so it shows an empty state; Archived lists the archived
+ * conversations, with Unarchive in their context menu.
+ */
 export function ConversationList({
   conversations,
+  listView,
   selectedId,
   query,
   onQueryChange,
+  category,
+  categoryById,
+  pinnedIds,
+  mutedIds,
+  blockedIds,
   onSelect,
-  onOpenSettings,
-  onMarkAllRead,
+  actions,
 }: ConversationListProps) {
-  const [category, setCategory] = useState<MessageCategory | null>(null);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const menuRef = useRef<HTMLDivElement>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; id: string } | null>(null);
+  const [multiSelected, setMultiSelected] = useState<Set<string> | null>(null);
 
-  // Close the overflow menu on an outside click or Escape.
-  useEffect(() => {
-    if (!menuOpen) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setMenuOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setMenuOpen(false);
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [menuOpen]);
-
-  // Category per conversation, from its latest message (like the mobile app).
-  const categoryById = useMemo(() => {
-    const map = new Map<string, MessageCategory>();
-    for (const conversation of conversations) {
-      map.set(conversation.id, classifyConversation(conversation));
-    }
-    return map;
-  }, [conversations]);
-
-  // Tabs: All plus every category with at least one conversation.
-  const tabs = useMemo<CategoryTabData[]>(() => {
-    const unreadByCategory = new Map<MessageCategory, number>();
-    let allUnread = 0;
-    for (const conversation of conversations) {
-      allUnread += conversation.unread;
-      const cat = categoryById.get(conversation.id);
-      if (cat) {
-        unreadByCategory.set(cat, (unreadByCategory.get(cat) ?? 0) + conversation.unread);
-      }
-    }
-    const list: CategoryTabData[] = [{ category: null, unread: allUnread }];
-    for (const cat of CATEGORY_ORDER) {
-      if (unreadByCategory.has(cat)) {
-        list.push({ category: cat, unread: unreadByCategory.get(cat) ?? 0 });
-      }
-    }
-    return list;
-  }, [conversations, categoryById]);
+  const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
+  const mutedSet = useMemo(() => new Set(mutedIds), [mutedIds]);
+  const blockedSet = useMemo(() => new Set(blockedIds), [blockedIds]);
 
   const trimmed = query.trim().toLowerCase();
   const filtered = useMemo(() => {
     let list = conversations;
-    if (category !== null) {
+    if (listView === "conversations" && category !== null) {
       list = list.filter((c) => categoryById.get(c.id) === category);
     }
     if (trimmed) {
@@ -95,13 +88,43 @@ export function ConversationList({
       );
     }
     return list;
-  }, [conversations, category, categoryById, trimmed]);
+  }, [conversations, listView, category, categoryById, trimmed]);
 
-  // Searching flattens the list (like the mobile app); otherwise group by date.
+  // Mirror mobile: blocked conversations are partitioned out and render
+  // at the bottom under a BLOCKED header. `filter` is stable, so the sort
+  // order is preserved within each group — nothing moves for anyone who
+  // has blocked nothing.
+  const active = useMemo(
+    () => filtered.filter((c) => !blockedSet.has(c.id)),
+    [filtered, blockedSet],
+  );
+  const blocked = useMemo(
+    () => filtered.filter((c) => blockedSet.has(c.id)),
+    [filtered, blockedSet],
+  );
+
+  // Pinned first (above Today, like mobile), then the rest by date group.
+  // Searching flattens the list (like the mobile app). Pinned is split
+  // from ACTIVE conversations only — a blocked conversation never appears
+  // in the Pinned section.
+  const pinned = useMemo(
+    () =>
+      listView === "conversations" && !trimmed
+        ? active.filter((c) => pinnedSet.has(c.id))
+        : [],
+    [active, listView, pinnedSet, trimmed],
+  );
   const groups = useMemo(() => {
     if (trimmed) return null;
+    // In the conversations view the pinned rows live in their own section
+    // above; in the archived view there is no pinned section, so pinned
+    // conversations stay in their date group.
+    const rest =
+      listView === "conversations"
+        ? active.filter((c) => !pinnedSet.has(c.id))
+        : active;
     const byGroup = new Map<DateGroup, Conversation[]>();
-    for (const conversation of filtered) {
+    for (const conversation of rest) {
       const group = groupFor(conversation.lastMessageAt);
       const list = byGroup.get(group) ?? [];
       list.push(conversation);
@@ -110,7 +133,109 @@ export function ConversationList({
     return GROUP_ORDER.filter((g) => (byGroup.get(g) ?? []).length > 0).map(
       (g) => [g, byGroup.get(g) as Conversation[]] as const,
     );
-  }, [filtered, trimmed]);
+  }, [active, pinnedSet, trimmed, listView]);
+
+  const menuItems = (conversation: Conversation): ContextMenuItem[] => {
+    const isPinned = pinnedSet.has(conversation.id);
+    const isMuted = mutedSet.has(conversation.id);
+    const isBlocked = blockedSet.has(conversation.id);
+    // Mirror mobile: a blocked row's only two actions are explicit —
+    // Unblock and Delete. No pin/archive/mute/select on a blocked row.
+    if (isBlocked) {
+      return [
+        {
+          label: "Unblock",
+          onSelect: () => actions.onToggleBlock(conversation.id),
+        },
+        {
+          label: "Delete",
+          destructive: true,
+          onSelect: () => actions.onRequestDelete(conversation.id),
+        },
+      ];
+    }
+    const archived = listView === "archived";
+    const items: ContextMenuItem[] = [];
+    if (!archived) {
+      items.push({
+        label: isPinned ? "Unpin" : "Pin",
+        onSelect: () => actions.onTogglePin(conversation.id),
+      });
+    }
+    items.push({
+      label: archived ? "Unarchive" : "Archive",
+      onSelect: () => actions.onToggleArchive(conversation.id),
+    });
+    items.push({
+      label: isMuted ? "Unmute" : "Mute",
+      onSelect: () => actions.onToggleMute(conversation.id),
+    });
+    items.push({
+      label: conversation.unread > 0 ? "Mark read" : "Mark unread",
+      onSelect: () => actions.onToggleUnread(conversation.id),
+    });
+    if (!archived) {
+      items.push({
+        label: "Select Multiple",
+        onSelect: () => setMultiSelected(new Set([conversation.id])),
+      });
+    }
+    items.push({
+      label: "Block",
+      destructive: true,
+      onSelect: () => actions.onToggleBlock(conversation.id),
+    });
+    items.push({
+      label: "Delete",
+      destructive: true,
+      onSelect: () => actions.onRequestDelete(conversation.id),
+    });
+    return items;
+  };
+
+  const toggleMultiSelect = (id: string) => {
+    setMultiSelected((prev) => {
+      if (prev === null) return prev;
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const bulkAction = (fn: (id: string) => void) => {
+    if (!multiSelected) return;
+    // Blocked rows never participate in multi-select: they cannot be
+    // checked, and this guard covers the edge where one was blocked from
+    // the detail pane while already selected.
+    for (const id of multiSelected) {
+      if (!blockedSet.has(id)) fn(id);
+    }
+    setMultiSelected(null);
+  };
+
+  const rowProps = (conversation: Conversation) => {
+    // Mirror mobile: blocked rows use the plain row — no checkbox, no
+    // selection visuals — and a tap still opens the thread.
+    const isBlocked = blockedSet.has(conversation.id);
+    return {
+      conversation,
+      selected: conversation.id === selectedId,
+      blocked: isBlocked,
+      muted: mutedSet.has(conversation.id),
+      multiSelect: multiSelected !== null && !isBlocked,
+      multiChecked: multiSelected?.has(conversation.id) ?? false,
+      onClick: () => {
+        if (multiSelected !== null && !isBlocked) toggleMultiSelect(conversation.id);
+        else onSelect(conversation.id);
+      },
+      onContextMenu: (e: React.MouseEvent) => {
+        e.preventDefault();
+        if (multiSelected !== null) return;
+        setMenu({ x: e.clientX, y: e.clientY, id: conversation.id });
+      },
+    };
+  };
 
   return (
     <div className="list-pane">
@@ -121,85 +246,149 @@ export function ConversationList({
         <input
           className="search-pill"
           type="search"
-          placeholder="Search conversations"
+          placeholder={
+            listView === "scheduled"
+              ? "Search scheduled"
+              : listView === "archived"
+                ? "Search archived"
+                : "Search conversations"
+          }
           value={query}
           onChange={(e) => onQueryChange(e.currentTarget.value)}
           aria-label="Search conversations"
         />
-        <div className="search-menu-anchor" ref={menuRef}>
-          <button
-            type="button"
-            className="search-menu-button"
-            onClick={() => setMenuOpen((v) => !v)}
-            aria-label="More options"
-            aria-haspopup="menu"
-            aria-expanded={menuOpen}
-            title="More options"
-          >
-            <MoreVertIcon size={22} />
-          </button>
-          {menuOpen && (
-            <div className="search-menu" role="menu">
-              <button
-                type="button"
-                role="menuitem"
-                className="search-menu-item"
-                onClick={() => {
-                  setMenuOpen(false);
-                  onOpenSettings();
-                }}
-              >
-                Settings
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="search-menu-item"
-                onClick={() => {
-                  setMenuOpen(false);
-                  onMarkAllRead();
-                }}
-              >
-                Mark all as read
-              </button>
-            </div>
-          )}
-        </div>
       </div>
 
-      <CategoryTabs tabs={tabs} selected={category} onSelect={setCategory} />
+      {multiSelected !== null && (
+        <div className="bulk-bar" role="toolbar" aria-label="Bulk actions">
+          <span className="bulk-count">
+            {multiSelected.size} selected
+          </span>
+          <button
+            type="button"
+            className="bulk-button"
+            disabled={multiSelected.size === 0}
+            onClick={() => bulkAction(actions.onToggleArchive)}
+          >
+            Archive
+          </button>
+          <button
+            type="button"
+            className="bulk-button"
+            disabled={multiSelected.size === 0}
+            onClick={() => bulkAction(actions.onToggleMute)}
+          >
+            Mute
+          </button>
+          <button
+            type="button"
+            className="bulk-button"
+            disabled={multiSelected.size === 0}
+            onClick={() =>
+              bulkAction((id) => {
+                const c = conversations.find((conv) => conv.id === id);
+                if (c && c.unread > 0) actions.onToggleUnread(id);
+              })
+            }
+          >
+            Mark read
+          </button>
+          <button
+            type="button"
+            className="bulk-button destructive"
+            disabled={multiSelected.size === 0}
+            onClick={() => bulkAction(actions.onDelete)}
+          >
+            Delete
+          </button>
+          <button
+            type="button"
+            className="bulk-button"
+            onClick={() => setMultiSelected(null)}
+          >
+            Done
+          </button>
+        </div>
+      )}
 
       <div className="conversation-list" role="list">
-        {filtered.length === 0 && (
+        {listView === "scheduled" && (
+          <div className="empty-state">
+            <span className="empty-state-icon">
+              <ScheduleIcon size={48} />
+            </span>
+            <p className="empty-title">No scheduled messages</p>
+            <p className="empty-body">
+              Messages you schedule will wait here until it is time to send them.
+            </p>
+          </div>
+        )}
+
+        {listView === "archived" && filtered.length === 0 && (
+          <div className="empty-state">
+            <span className="empty-state-icon">
+              <TrashIcon size={48} />
+            </span>
+            <p className="empty-title">Nothing archived</p>
+            <p className="empty-body">
+              Conversations you archive will show up here.
+            </p>
+          </div>
+        )}
+
+        {listView === "conversations" && filtered.length === 0 && (
           <div className="empty-state">
             <p className="empty-title">No conversations found</p>
             <p className="empty-body">Try a different search or category.</p>
           </div>
         )}
 
-        {groups === null
-          ? filtered.map((conversation) => (
-              <ConversationRow
-                key={conversation.id}
-                conversation={conversation}
-                selected={conversation.id === selectedId}
-                onSelect={onSelect}
-              />
-            ))
-          : groups.map(([group, list]) => (
-              <div key={group}>
-                <div className="group-header">{group}</div>
-                {list.map((conversation) => (
-                  <ConversationRow
-                    key={conversation.id}
-                    conversation={conversation}
-                    selected={conversation.id === selectedId}
-                    onSelect={onSelect}
-                  />
-                ))}
-              </div>
+        {listView !== "scheduled" && pinned.length > 0 && (
+          <div>
+            <div className="group-header">Pinned</div>
+            {pinned.map((conversation) => (
+              <ConversationRow key={conversation.id} {...rowProps(conversation)} />
             ))}
+          </div>
+        )}
+
+        {listView !== "scheduled" &&
+          (groups === null
+            ? active.map((conversation) => (
+                <ConversationRow key={conversation.id} {...rowProps(conversation)} />
+              ))
+            : groups.map(([group, list]) => (
+                <div key={group}>
+                  <div className="group-header">{group}</div>
+                  {list.map((conversation) => (
+                    <ConversationRow key={conversation.id} {...rowProps(conversation)} />
+                  ))}
+                </div>
+              )))}
+
+        {listView !== "scheduled" && blocked.length > 0 && (
+          <div>
+            <div className="group-header">BLOCKED</div>
+            {blocked.map((conversation) => (
+              <ConversationRow key={conversation.id} {...rowProps(conversation)} />
+            ))}
+          </div>
+        )}
       </div>
+
+      {menu &&
+        (() => {
+          const conversation = conversations.find((c) => c.id === menu.id);
+          if (!conversation) return null;
+          return (
+            <ContextMenu
+              x={menu.x}
+              y={menu.y}
+              items={menuItems(conversation)}
+              onClose={() => setMenu(null)}
+            />
+          );
+        })()}
     </div>
   );
 }
@@ -207,27 +396,60 @@ export function ConversationList({
 function ConversationRow({
   conversation,
   selected,
-  onSelect,
+  blocked,
+  muted,
+  multiSelect,
+  multiChecked,
+  onClick,
+  onContextMenu,
 }: {
   conversation: Conversation;
   selected: boolean;
-  onSelect: (id: string) => void;
+  blocked: boolean;
+  muted: boolean;
+  multiSelect: boolean;
+  multiChecked: boolean;
+  onClick: () => void;
+  onContextMenu: (e: React.MouseEvent) => void;
 }) {
   return (
     <button
       type="button"
       role="listitem"
-      className={`conversation-row${selected ? " selected" : ""}`}
-      onClick={() => onSelect(conversation.id)}
+      className={`conversation-row${selected ? " selected" : ""}${blocked ? " blocked" : ""}`}
+      onClick={onClick}
+      onContextMenu={onContextMenu}
     >
-      <Avatar title={conversation.title} />
+      {multiSelect ? (
+        <span
+          className={`row-checkbox${multiChecked ? " checked" : ""}`}
+          aria-hidden="true"
+        >
+          {multiChecked ? "✓" : ""}
+        </span>
+      ) : (
+        <Avatar title={conversation.title} />
+      )}
       <span className="row-text">
         <span className="row-top">
           <span className="row-title">{conversation.title}</span>
+          {muted && (
+            <span className="row-muted" aria-label="Muted">
+              <VolumeMuteIcon size={14} />
+            </span>
+          )}
           <span className="row-time">{formatListTime(conversation.lastMessageAt)}</span>
         </span>
         <span className="row-bottom">
-          <span className="row-preview">{conversation.lastMessage}</span>
+          <span className="row-preview">
+            {blocked && (
+              <>
+                <span className="row-blocked-label">Blocked</span>
+                <span> · </span>
+              </>
+            )}
+            {conversation.lastMessage}
+          </span>
           {conversation.unread > 0 && (
             <span className="unread-badge">{conversation.unread}</span>
           )}

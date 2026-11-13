@@ -23,6 +23,12 @@ export interface Conversation {
 /** Theme choice in Settings: an explicit mode, or follow the OS. */
 export type ThemePreference = "light" | "dark" | "system";
 
+/** Conversation-list sort order, picked in the sidebar's Sort section. */
+export type SortOrder = "recent" | "unread";
+
+/** What the middle column shows: the conversation list, or a side view. */
+export type ListView = "conversations" | "scheduled" | "archived";
+
 export type MessageStatus = "sending" | "sent" | "delivered" | "read" | "failed";
 
 export interface Message {
@@ -35,4 +41,6 @@ export interface Message {
   status: MessageStatus;
   /** Sender name on incoming group messages; omitted otherwise. */
   senderName?: string;
+  /** The user's own quick reaction on this message, if any. */
+  reaction?: string;
 }

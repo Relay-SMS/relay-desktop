@@ -1,11 +1,23 @@
 /**
  * Date grouping for the conversation list, mirroring the mobile app:
- * Today / Yesterday / This week / Older. "This week" is the last 7 days
- * excluding today and yesterday.
+ * Today / Yesterday / This week / This month / Older. "This week" is the
+ * last 7 days excluding today and yesterday; "This month" is the last 30
+ * days excluding this week.
  */
-export type DateGroup = "Today" | "Yesterday" | "This week" | "Older";
+export type DateGroup =
+  | "Today"
+  | "Yesterday"
+  | "This week"
+  | "This month"
+  | "Older";
 
-export const GROUP_ORDER: DateGroup[] = ["Today", "Yesterday", "This week", "Older"];
+export const GROUP_ORDER: DateGroup[] = [
+  "Today",
+  "Yesterday",
+  "This week",
+  "This month",
+  "Older",
+];
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -14,6 +26,7 @@ export function groupFor(timestamp: number, now: Date = new Date()): DateGroup {
   if (timestamp >= startOfToday) return "Today";
   if (timestamp >= startOfToday - DAY_MS) return "Yesterday";
   if (timestamp >= startOfToday - 7 * DAY_MS) return "This week";
+  if (timestamp >= startOfToday - 30 * DAY_MS) return "This month";
   return "Older";
 }
 

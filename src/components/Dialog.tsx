@@ -1,0 +1,72 @@
+import { useEffect } from "react";
+
+interface DialogProps {
+  title: string;
+  body: string;
+  /** Label for the primary button. Omit for an info-only dialog. */
+  confirmLabel?: string;
+  /** Label for the secondary button. Defaults to "Cancel" with a confirm button, "OK" without. */
+  cancelLabel?: string;
+  /** The primary button is destructive (Delete). */
+  destructive?: boolean;
+  onConfirm?: () => void;
+  onClose: () => void;
+}
+
+/**
+ * A small centered dialog over a dimmed backdrop: confirmations (delete a
+ * conversation) and honest notes (things that need the phone link).
+ * Closes on the backdrop click or Escape.
+ */
+export function Dialog({
+  title,
+  body,
+  confirmLabel,
+  cancelLabel,
+  destructive,
+  onConfirm,
+  onClose,
+}: DialogProps) {
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  return (
+    <div
+      className="dialog-backdrop"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="dialog-card" role="dialog" aria-modal="true" aria-label={title}>
+        <h2 className="dialog-title">{title}</h2>
+        <p className="dialog-body">{body}</p>
+        <div className="dialog-actions">
+          <button
+            type="button"
+            className="dialog-button secondary"
+            onClick={onClose}
+          >
+            {cancelLabel ?? (confirmLabel ? "Cancel" : "OK")}
+          </button>
+          {confirmLabel && (
+            <button
+              type="button"
+              className={`dialog-button primary${destructive ? " destructive" : ""}`}
+              onClick={() => {
+                onConfirm?.();
+                onClose();
+              }}
+            >
+              {confirmLabel}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

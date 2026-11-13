@@ -1,0 +1,80 @@
+# Relay Desktop CI — builds the app for Windows, macOS, and Linux.
+#
+# NOTE: this file cannot be pushed via the GitHub API (the GitHub App
+# cannot write workflow files). Add it through the GitHub web UI instead:
+# repo → Actions → New workflow → set up a workflow yourself → paste this
+# file as .github/workflows/desktop.yml → commit to main.
+
+name: Desktop CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundle: src-tauri/target/x86_64-unknown-linux-gnu/release/bundle
+            artifact: relay-desktop-linux
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bundle: src-tauri/target/aarch64-apple-darwin/release/bundle
+            artifact: relay-desktop-macos
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundle: src-tauri/target/x86_64-pc-windows-msvc/release/bundle
+            artifact: relay-desktop-windows
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Typecheck and build frontend
+        run: npm run build
+
+      - name: Build desktop app
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: --target ${{ matrix.target }}
+
+      - name: Upload installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.bundle }}
+          if-no-files-found: error

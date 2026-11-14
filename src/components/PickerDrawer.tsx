@@ -32,17 +32,19 @@ import {
  * Stickers are mobile's expressive subset (STICKER_EMOJIS, 38 Twemoji
  * graphics from `public/twemoji/`); tapping one stages it like a GIF.
  */
-type PickerTab = "emoji" | "gif" | "sticker";
+export type PickerTab = "emoji" | "gif" | "sticker";
 
 interface PickerDrawerProps {
+  /** The active tab, owned by the parent — it also drives the composer button's icon. */
+  tab: PickerTab;
+  onTabChange: (tab: PickerTab) => void;
   onInsertEmoji: (emoji: string) => void;
   onSelectGif: (gif: KlipyGif) => void;
   onSelectSticker: (emoji: string) => void;
   onClose: () => void;
 }
 
-export function PickerDrawer({ onInsertEmoji, onSelectGif, onSelectSticker, onClose }: PickerDrawerProps) {
-  const [tab, setTab] = useState<PickerTab>("emoji");
+export function PickerDrawer({ tab, onTabChange, onInsertEmoji, onSelectGif, onSelectSticker, onClose }: PickerDrawerProps) {
   const [query, setQuery] = useState("");
   // Expanded = half the window instead of 300px, for a bigger view of
   // the grid. Persisted: once expanded it stays expanded.
@@ -94,19 +96,19 @@ export function PickerDrawer({ onInsertEmoji, onSelectGif, onSelectSticker, onCl
       <div className="picker-tabs" role="tablist" aria-label="Picker tabs">
         <PickerTabButton
           active={tab === "emoji"}
-          onClick={() => setTab("emoji")}
+          onClick={() => onTabChange("emoji")}
           label="Emoji"
           icon={<EmojiIcon size={24} />}
         />
         <PickerTabButton
           active={tab === "gif"}
-          onClick={() => setTab("gif")}
+          onClick={() => onTabChange("gif")}
           label="GIFs"
           icon={<GifIcon size={24} />}
         />
         <PickerTabButton
           active={tab === "sticker"}
-          onClick={() => setTab("sticker")}
+          onClick={() => onTabChange("sticker")}
           label="Stickers"
           icon={<StickerIcon size={24} />}
         />

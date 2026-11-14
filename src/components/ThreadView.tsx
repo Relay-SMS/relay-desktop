@@ -350,31 +350,27 @@ export function ThreadView({
     return EMOJI_GRID_EMOJIS.filter((e) => emojiMatchesQuery(e, q));
   }, [pickerQuery]);
 
-  if (!conversation) {
-    return (
-      <div className="thread-pane thread-empty">
-        <div className="thread-empty-brand">
-          <span className="thread-empty-logo">
-            <RelayLogo size={96} />
-          </span>
-          <p className="thread-empty-name">Relay Desktop</p>
-          <p className="thread-empty-line">Select a conversation to start messaging.</p>
-          <p className="thread-empty-hint">
-            Link your phone to see your messages here.
-          </p>
-          <button
-            type="button"
-            className="link-device-button"
-            onClick={onOpenSettings}
-          >
-            Link device
-          </button>
-        </div>
-      </div>
-    );
-  }
+  // Detected login codes per message — incoming only, like mobile (a code
+  // the user sent needs no copying). Memoized so the scan runs once per
+  // message list, not on every keystroke (mobile caches the same way).
+  // Up here with the other hooks: it used to sit below the empty-state
+  // early return, which is half of the React #310 white screen.
+  const otpById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of messages) {
+      if (m.isOutgoing) continue;
+      const code = detectOtpCode(m.body);
+      if (code !== null) map.set(m.id, code);
+    }
+    return map;
+  }, [messages]);
 
-  const pinnedEntry = pinnedByConversation[conversation.id];
+  // Null-safe: this runs before the empty-state return below, when no
+  // conversation is selected yet — with no conversation there is no
+  // pinned message and the banner stays hidden.
+  const pinnedEntry = conversation
+    ? pinnedByConversation[conversation.id]
+    : undefined;
   const pinnedMessageId = pinnedEntry?.messageId;
   const pinnedMessage = pinnedMessageId
     ? messages.find((m) => m.id === pinnedMessageId)
@@ -412,6 +408,35 @@ export function ThreadView({
       }
     };
   }, [bannerVisible, pinnedMessage, pinnedAt]);
+
+  // Empty state — AFTER all hooks. It used to sit above the banner
+  // effect and the OTP memo, so the first render (no conversation) ran
+  // fewer hooks than the render after a tap: React error #310, the
+  // white screen on first tap (2026-11-13). Everything below sees a
+  // non-null conversation; everything above is null-safe.
+  if (!conversation) {
+    return (
+      <div className="thread-pane thread-empty">
+        <div className="thread-empty-brand">
+          <span className="thread-empty-logo">
+            <RelayLogo size={96} />
+          </span>
+          <p className="thread-empty-name">Relay Desktop</p>
+          <p className="thread-empty-line">Select a conversation to start messaging.</p>
+          <p className="thread-empty-hint">
+            Link your phone to see your messages here.
+          </p>
+          <button
+            type="button"
+            className="link-device-button"
+            onClick={onOpenSettings}
+          >
+            Link device
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   const send = () => {
     const body = draft.trim();
@@ -500,19 +525,6 @@ export function ThreadView({
     }
     setPopup(null);
   };
-
-  // Detected login codes per message — incoming only, like mobile (a code
-  // the user sent needs no copying). Memoized so the scan runs once per
-  // message list, not on every keystroke (mobile caches the same way).
-  const otpById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const m of messages) {
-      if (m.isOutgoing) continue;
-      const code = detectOtpCode(m.body);
-      if (code !== null) map.set(m.id, code);
-    }
-    return map;
-  }, [messages]);
 
   // Copies the code and flips the pill to "Copied" for a beat (desktop has
   // no toast; the pill itself is the confirmation, like mobile's toast).
@@ -633,6 +645,7 @@ export function ThreadView({
     ? messages.find((m) => m.id === popup.messageId)
     : undefined;
   const popupPinned =
+    conversation !== null &&
     popupMessage !== undefined &&
     pinnedByConversation[conversation.id]?.messageId === popupMessage.id;
 
@@ -903,21 +916,26 @@ export function ThreadView({
                   <span className="bubble-status"> · {statusLabel(message.status)}</span>
                 )}
               </div>
-              {message.reaction && (
-                <button
-                  type="button"
-                  className="reaction-chip"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    pickReaction(message.id, message.reaction as string);
-                  }}
-                  aria-label={`Remove ${message.reaction} reaction`}
-                  title="Remove reaction"
-                >
-                  {message.reaction}
-                </button>
-              )}
             </div>
+            {/* The reaction chip lives OUTSIDE the bubble: media bubbles
+                (GIF / sticker / image) hide overflow to round the image
+                corners, which clipped the chip hanging 12px below the
+                bubble's edge. As a child of the row it keeps the same
+                spot (the row wraps the bubble) and is never clipped. */}
+            {message.reaction && (
+              <button
+                type="button"
+                className="reaction-chip"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  pickReaction(message.id, message.reaction as string);
+                }}
+                aria-label={`Remove ${message.reaction} reaction`}
+                title="Remove reaction"
+              >
+                {message.reaction}
+              </button>
+            )}
           </div>
           );
         })}

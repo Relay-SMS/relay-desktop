@@ -767,6 +767,9 @@ input {
 
 .message-row {
   display: flex;
+  /* Positioned: the reaction chip is a child of the row (not the
+     bubble — media bubbles clip it) and anchors to the row's edges. */
+  position: relative;
 }
 
 .message-row.outgoing {
@@ -926,6 +929,14 @@ input {
 .bubble.bubble-sticker {
   background: transparent;
   padding: 0;
+}
+
+/* The outgoing/incoming bubble backgrounds are 3-class selectors, so
+   the 2-class rule above loses to them and stickers kept their blue
+   (or grey) bubble. These match the big-emoji rules' specificity. */
+.message-row.outgoing .bubble.bubble-sticker,
+.message-row.incoming .bubble.bubble-sticker {
+  background: transparent;
 }
 
 .message-row.outgoing .bubble.bubble-sticker {

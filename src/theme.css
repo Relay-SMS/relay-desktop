@@ -2251,7 +2251,6 @@ input {
   align-items: center;
   gap: 8px;
   padding: 12px 20px;
-  border-bottom: 1px solid var(--outline);
 }
 
 .settings-header h2 {
@@ -2285,10 +2284,15 @@ input {
   color: var(--on-surface-variant);
 }
 
+/* Grouped list, matching the Android settings groups: the card itself is
+   transparent and each row is its own segment — filled surface, a 2px
+   gap between segments, fully rounded outer corners (24px) and small
+   inner corners (6px). No divider lines between rows. */
 .settings-card {
-  background: var(--surface);
-  border-radius: 16px;
-  overflow: hidden;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .settings-row {
@@ -2296,10 +2300,22 @@ input {
   align-items: center;
   gap: 16px;
   padding: 14px 16px;
+  background: var(--surface);
+  border-radius: 6px;
 }
 
-.settings-row + .settings-row {
-  border-top: 1px solid var(--outline);
+/* Outer corners: the first segment rounds on top, the last on the
+   bottom; a lone segment rounds all four corners. */
+.settings-row:first-child {
+  border-radius: 24px 24px 6px 6px;
+}
+
+.settings-row:last-child {
+  border-radius: 6px 6px 24px 24px;
+}
+
+.settings-row:first-child:last-child {
+  border-radius: 24px;
 }
 
 .settings-row-text {
@@ -2321,7 +2337,9 @@ input {
 
 /* Small label heading a group of rows inside a card
    ("Message text size", "List density", "Preview lines",
-   "Message preview", "Muted categories"). */
+   "Message preview", "Muted categories"). It sits on the canvas
+   between segments, like Android's section labels — no fill, no
+   divider. */
 .settings-card-label {
   padding: 14px 16px 2px;
   font-size: 12px;
@@ -2329,10 +2347,6 @@ input {
   text-transform: uppercase;
   letter-spacing: 0.04em;
   color: var(--on-surface-variant);
-}
-
-.settings-row + .settings-card-label {
-  border-top: 1px solid var(--outline);
 }
 
 /* Honest note under a group heading (Notifications: the rows take
@@ -2487,6 +2501,106 @@ input {
   color: var(--on-surface-variant);
 }
 
+/* Sync error variant: Retry + Dismiss under the message. */
+.sync-actions {
+  display: flex;
+  gap: 12px;
+  margin-top: 20px;
+}
+
+.sync-retry-button {
+  flex: 1;
+  height: 44px;
+  border-radius: 22px;
+  background: var(--brand);
+  color: #ffffff;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.sync-dismiss-button {
+  flex: 1;
+  height: 44px;
+  border-radius: 22px;
+  background: var(--surface-high);
+  color: var(--on-surface);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+/* First-connect mode prompt: two full-width choice cards. */
+.sync-mode-card {
+  width: 360px;
+  align-items: stretch;
+  text-align: left;
+}
+
+.sync-mode-card .sync-title {
+  margin-top: 0;
+  text-align: center;
+}
+
+.sync-mode-subtitle {
+  margin: 0 0 16px;
+  font-size: 14px;
+  color: var(--on-surface-variant);
+  text-align: center;
+}
+
+.sync-mode-option {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: var(--surface-high);
+  text-align: left;
+}
+
+.sync-mode-option + .sync-mode-option {
+  margin-top: 10px;
+}
+
+.sync-mode-option-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.sync-mode-option-body {
+  font-size: 13px;
+  color: var(--on-surface-variant);
+}
+
+.sync-mode-note {
+  margin: 16px 0 0;
+  font-size: 12px;
+  color: var(--on-surface-variant);
+  text-align: center;
+}
+
+/* Synced MMS attachment placeholder (Slice 2: metadata only, no bytes
+   yet) — a bordered chip inside the bubble naming the file. */
+.sync-attachment {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--outline);
+  border-radius: 12px;
+  margin-bottom: 6px;
+}
+
+.sync-attachment-label {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.sync-attachment-note {
+  font-size: 12px;
+  color: var(--on-surface-variant);
+}
+
 /* OTP copy pill — mirrors mobile's OtpCodePill: a border-only, fully
    rounded pill under the text, incoming messages only. */
 .otp-pill {
@@ -2549,6 +2663,18 @@ input {
 
 .link-text-button:hover {
   color: var(--brand-pressed);
+}
+
+/* Destructive text button (the armed Re-sync confirm). */
+.link-text-button.link-destructive {
+  color: var(--danger);
+}
+
+/* The armed Re-sync confirm: two text buttons side by side. */
+.link-resync-confirm {
+  display: flex;
+  gap: 12px;
+  flex-shrink: 0;
 }
 
 /* "Show pairing QR" toggle: a left-aligned brand-coloured text button. */

@@ -1,9 +1,28 @@
 /**
- * SQLite seam. The local cache lives in `relay.db` (schema in
- * `src-tauri/src/db.rs`). The UI currently runs on mock data; the sync
- * phase calls this module to read and write the cache instead.
+ * SQLite cache API. The local cache lives in `relay.db` (schema in
+ * `src-tauri/src/db.rs`, v2). The hub phone is the source of truth; this
+ * database only ever holds copies synced down from it.
+ *
+ * All SQL goes through this module — no component queries the database
+ * directly. Upserts are idempotent (INSERT ... ON CONFLICT DO UPDATE),
+ * so re-requesting a page is always safe, and batches go in as
+ * multi-row statements (100 rows per statement) to keep IPC round trips
+ * low on a big first sync.
+ *
+ * No transaction API exists on the plugin-sql JS side, so a batch is a
+ * sequence of statements, not one atomic transaction. That is safe here:
+ * every statement is an idempotent upsert, and the sync engine only
+ * advances its cursor after the whole batch is stored — a half-stored
+ * batch is simply re-requested.
  */
 import Database from "@tauri-apps/plugin-sql";
+import type {
+  Conversation,
+  Message,
+  MessageStatus,
+  SyncAttachment,
+  SyncState,
+} from "./types";
 
 let dbPromise: Promise<Database> | null = null;
 
@@ -13,4 +32,629 @@ export function getDb(): Promise<Database> {
     dbPromise = Database.load("sqlite:relay.db");
   }
   return dbPromise;
+}
+
+/** Rows of the `conversations` table, exactly as SQLite returns them. */
+interface ConversationRow {
+  id: string;
+  title: string;
+  is_group: number;
+  last_message: string | null;
+  last_message_at: number | null;
+  unread: number;
+  thread_id: number | null;
+  addresses: string;
+  display_name: string | null;
+  custom_name: string | null;
+  pinned: number;
+  archived: number;
+  muted: number;
+  blocked: number;
+  message_count: number;
+  pinned_message_id: string | null;
+  pinned_message_at: number | null;
+  history_complete: number;
+  min_synced_id: string | null;
+}
+
+/** Rows of the `messages` table, exactly as SQLite returns them. */
+interface MessageRow {
+  id: string;
+  conversation_id: string;
+  body: string;
+  is_outgoing: number;
+  timestamp: number;
+  status: string;
+  address: string;
+  type: string;
+  date_sent: number | null;
+  read: number;
+  starred: number;
+  error_code: number | null;
+  reply_to_message_id: string | null;
+  reaction: string | null;
+  attachments_count: number;
+}
+
+/** Rows of the `attachments` table, exactly as SQLite returns them. */
+interface AttachmentRow {
+  id: string;
+  message_id: string;
+  mime_type: string;
+  file_name: string | null;
+  size_bytes: number;
+  width: number | null;
+  height: number | null;
+  duration_ms: number | null;
+  local_path: string | null;
+}
+
+/** Rows of the `sync_state` table, exactly as SQLite returns them. */
+interface SyncStateRow {
+  hub_id: string;
+  mode: string;
+  global_last_message_id: string;
+  initial_sync_done: number;
+  last_sync_at: number | null;
+}
+
+function parseAddresses(json: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    return Array.isArray(parsed)
+      ? parsed.filter((v): v is string => typeof v === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function rowToConversation(row: ConversationRow): Conversation {
+  const addresses = parseAddresses(row.addresses);
+  const isGroup = row.is_group === 1;
+  return {
+    id: row.id,
+    title: row.title,
+    isGroup,
+    // Until contact sync lands, the raw addresses stand in for
+    // participant names (the detail pane lists them as-is).
+    participants: addresses,
+    ...(isGroup || addresses.length !== 1
+      ? {}
+      : { phoneNumber: addresses[0] }),
+    lastMessage: row.last_message ?? "",
+    lastMessageAt: row.last_message_at ?? 0,
+    unread: row.unread,
+    threadId: row.thread_id,
+    addresses,
+    displayName: row.display_name,
+    customName: row.custom_name,
+    pinned: row.pinned === 1,
+    archived: row.archived === 1,
+    muted: row.muted === 1,
+    blocked: row.blocked === 1,
+    messageCount: row.message_count,
+    pinnedMessageId: row.pinned_message_id,
+    pinnedMessageAt: row.pinned_message_at,
+    historyComplete: row.history_complete === 1,
+    minSyncedId: row.min_synced_id,
+  };
+}
+
+function rowToAttachment(row: AttachmentRow): SyncAttachment {
+  return {
+    id: row.id,
+    messageId: row.message_id,
+    mimeType: row.mime_type,
+    fileName: row.file_name,
+    sizeBytes: row.size_bytes,
+    width: row.width,
+    height: row.height,
+    durationMs: row.duration_ms,
+    localPath: row.local_path,
+  };
+}
+
+function rowToMessage(
+  row: MessageRow,
+  attachments: SyncAttachment[],
+): Message {
+  return {
+    id: row.id,
+    conversationId: row.conversation_id,
+    body: row.body,
+    isOutgoing: row.is_outgoing === 1,
+    timestamp: row.timestamp,
+    status: row.status as MessageStatus,
+    address: row.address,
+    type: row.type === "mms" ? "mms" : "sms",
+    ...(row.date_sent !== null ? { dateSent: row.date_sent } : {}),
+    read: row.read === 1,
+    starred: row.starred === 1,
+    errorCode: row.error_code,
+    replyToMessageId: row.reply_to_message_id,
+    ...(row.reaction !== null ? { reaction: row.reaction } : {}),
+    ...(attachments.length > 0 ? { syncAttachments: attachments } : {}),
+  };
+}
+
+/** Group attachments by their message id. */
+function groupAttachments(rows: AttachmentRow[]): Map<string, SyncAttachment[]> {
+  const byMessage = new Map<string, SyncAttachment[]>();
+  for (const row of rows) {
+    const list = byMessage.get(row.message_id) ?? [];
+    list.push(rowToAttachment(row));
+    byMessage.set(row.message_id, list);
+  }
+  return byMessage;
+}
+
+/** `($1, $2), ($3, $4), ...` placeholders for a multi-row INSERT. */
+function placeholders(rowCount: number, colCount: number): string {
+  const parts: string[] = [];
+  for (let r = 0; r < rowCount; r++) {
+    const start = r * colCount + 1;
+    parts.push(
+      `(${Array.from({ length: colCount }, (_, c) => `$${start + c}`).join(", ")})`,
+    );
+  }
+  return parts.join(", ");
+}
+
+/** All conversations, most recent first. */
+export async function listConversations(): Promise<Conversation[]> {
+  const db = await getDb();
+  const rows = await db.select<ConversationRow[]>(
+    "SELECT * FROM conversations ORDER BY last_message_at DESC",
+  );
+  return rows.map(rowToConversation);
+}
+
+/** One thread, oldest first, with each message's attachments. */
+export async function listMessages(
+  conversationId: string,
+): Promise<Message[]> {
+  const db = await getDb();
+  const rows = await db.select<MessageRow[]>(
+    "SELECT * FROM messages WHERE conversation_id = $1 " +
+      "ORDER BY timestamp ASC, CAST(id AS INTEGER) ASC",
+    [conversationId],
+  );
+  const attachments = await db.select<AttachmentRow[]>(
+    "SELECT a.* FROM attachments a JOIN messages m ON m.id = a.message_id " +
+      "WHERE m.conversation_id = $1",
+    [conversationId],
+  );
+  const byMessage = groupAttachments(attachments);
+  return rows.map((row) => rowToMessage(row, byMessage.get(row.id) ?? []));
+}
+
+/**
+ * Every cached message, grouped by conversation — the launch load, in
+ * two queries instead of one per conversation. Threads come back oldest
+ * first.
+ */
+export async function listAllMessages(): Promise<Record<string, Message[]>> {
+  const db = await getDb();
+  const rows = await db.select<MessageRow[]>(
+    "SELECT * FROM messages ORDER BY timestamp ASC, CAST(id AS INTEGER) ASC",
+  );
+  const attachments = await db.select<AttachmentRow[]>(
+    "SELECT * FROM attachments",
+  );
+  const byMessage = groupAttachments(attachments);
+  const byConversation: Record<string, Message[]> = {};
+  for (const row of rows) {
+    const list = byConversation[row.conversation_id] ?? [];
+    list.push(rowToMessage(row, byMessage.get(row.id) ?? []));
+    byConversation[row.conversation_id] = list;
+  }
+  return byConversation;
+}
+
+/** One message by id, for resolving reply quotes. */
+export async function getMessageById(id: string): Promise<Message | null> {
+  const db = await getDb();
+  const rows = await db.select<MessageRow[]>(
+    "SELECT * FROM messages WHERE id = $1 LIMIT 1",
+    [id],
+  );
+  if (rows.length === 0) return null;
+  const attachments = await db.select<AttachmentRow[]>(
+    "SELECT * FROM attachments WHERE message_id = $1",
+    [id],
+  );
+  return rowToMessage(rows[0], attachments.map(rowToAttachment));
+}
+
+const CONVERSATION_COLUMNS = [
+  "id",
+  "title",
+  "is_group",
+  "last_message",
+  "last_message_at",
+  "unread",
+  "thread_id",
+  "addresses",
+  "display_name",
+  "custom_name",
+  "pinned",
+  "archived",
+  "muted",
+  "blocked",
+  "message_count",
+  "pinned_message_id",
+  "pinned_message_at",
+];
+
+/**
+ * Upsert conversations. Deliberately does NOT touch
+ * `history_complete` / `min_synced_id` — those are the walk frontier,
+ * owned by `setConversationFrontier`, and a conversation row arriving
+ * from the phone must never reset them.
+ */
+export async function upsertConversations(
+  conversations: Conversation[],
+): Promise<void> {
+  if (conversations.length === 0) return;
+  const db = await getDb();
+  const update = CONVERSATION_COLUMNS.slice(1)
+    .map((c) => `${c} = excluded.${c}`)
+    .join(", ");
+  for (let i = 0; i < conversations.length; i += 100) {
+    const chunk = conversations.slice(i, i + 100);
+    const values: unknown[] = [];
+    for (const c of chunk) {
+      values.push(
+        c.id,
+        c.title,
+        c.isGroup ? 1 : 0,
+        c.lastMessage,
+        c.lastMessageAt,
+        c.unread,
+        c.threadId ?? null,
+        JSON.stringify(c.addresses ?? []),
+        c.displayName ?? null,
+        c.customName ?? null,
+        c.pinned ? 1 : 0,
+        c.archived ? 1 : 0,
+        c.muted ? 1 : 0,
+        c.blocked ? 1 : 0,
+        c.messageCount ?? 0,
+        c.pinnedMessageId ?? null,
+        c.pinnedMessageAt ?? null,
+      );
+    }
+    await db.execute(
+      `INSERT INTO conversations (${CONVERSATION_COLUMNS.join(", ")}) ` +
+        `VALUES ${placeholders(chunk.length, CONVERSATION_COLUMNS.length)} ` +
+        `ON CONFLICT(id) DO UPDATE SET ${update}`,
+      values,
+    );
+  }
+}
+
+const MESSAGE_COLUMNS = [
+  "id",
+  "conversation_id",
+  "body",
+  "is_outgoing",
+  "timestamp",
+  "status",
+  "address",
+  "type",
+  "date_sent",
+  "read",
+  "starred",
+  "error_code",
+  "reply_to_message_id",
+  "reaction",
+  "attachments_count",
+];
+
+/**
+ * Upsert messages. Attachments ride along on each message
+ * (`syncAttachments`) and are upserted with it, so a batch lands as
+ * messages + attachments in one call.
+ */
+export async function upsertMessages(messages: Message[]): Promise<void> {
+  if (messages.length === 0) return;
+  const db = await getDb();
+  const update = MESSAGE_COLUMNS.slice(1)
+    .map((c) => `${c} = excluded.${c}`)
+    .join(", ");
+  for (let i = 0; i < messages.length; i += 100) {
+    const chunk = messages.slice(i, i + 100);
+    const values: unknown[] = [];
+    const attachments: SyncAttachment[] = [];
+    for (const m of chunk) {
+      values.push(
+        m.id,
+        m.conversationId,
+        m.body,
+        m.isOutgoing ? 1 : 0,
+        m.timestamp,
+        m.status,
+        m.address ?? "",
+        m.type ?? "sms",
+        m.dateSent ?? null,
+        m.read ? 1 : 0,
+        m.starred ? 1 : 0,
+        m.errorCode ?? null,
+        m.replyToMessageId ?? null,
+        m.reaction ?? null,
+        m.syncAttachments?.length ?? 0,
+      );
+      if (m.syncAttachments) attachments.push(...m.syncAttachments);
+    }
+    await db.execute(
+      `INSERT INTO messages (${MESSAGE_COLUMNS.join(", ")}) ` +
+        `VALUES ${placeholders(chunk.length, MESSAGE_COLUMNS.length)} ` +
+        `ON CONFLICT(id) DO UPDATE SET ${update}`,
+      values,
+    );
+    if (attachments.length > 0) await upsertAttachments(attachments);
+  }
+}
+
+const ATTACHMENT_COLUMNS = [
+  "id",
+  "message_id",
+  "mime_type",
+  "file_name",
+  "size_bytes",
+  "width",
+  "height",
+  "duration_ms",
+  "local_path",
+];
+
+/**
+ * Upsert attachment metadata. `local_path` is never clobbered by a
+ * metadata-only upsert: once the follow-up slice stores bytes, later
+ * metadata refreshes keep the stored path.
+ */
+export async function upsertAttachments(
+  attachments: SyncAttachment[],
+): Promise<void> {
+  if (attachments.length === 0) return;
+  const db = await getDb();
+  const update = ATTACHMENT_COLUMNS.slice(1)
+    .map((c) =>
+      c === "local_path"
+        ? "local_path = COALESCE(excluded.local_path, attachments.local_path)"
+        : `${c} = excluded.${c}`,
+    )
+    .join(", ");
+  for (let i = 0; i < attachments.length; i += 100) {
+    const chunk = attachments.slice(i, i + 100);
+    const values: unknown[] = [];
+    for (const a of chunk) {
+      values.push(
+        a.id,
+        a.messageId,
+        a.mimeType,
+        a.fileName,
+        a.sizeBytes,
+        a.width,
+        a.height,
+        a.durationMs,
+        a.localPath,
+      );
+    }
+    await db.execute(
+      `INSERT INTO attachments (${ATTACHMENT_COLUMNS.join(", ")}) ` +
+        `VALUES ${placeholders(chunk.length, ATTACHMENT_COLUMNS.length)} ` +
+        `ON CONFLICT(id) DO UPDATE SET ${update}`,
+      values,
+    );
+  }
+}
+
+/** Delete a conversation and all its messages and attachments. */
+export async function deleteConversation(id: string): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    "DELETE FROM attachments WHERE message_id IN " +
+      "(SELECT id FROM messages WHERE conversation_id = $1)",
+    [id],
+  );
+  await db.execute("DELETE FROM messages WHERE conversation_id = $1", [id]);
+  await db.execute("DELETE FROM conversations WHERE id = $1", [id]);
+}
+
+/**
+ * Delete every local conversation NOT in `keepIds` (with its messages
+ * and attachments) — the prune step once a full conversation snapshot
+ * has landed. An empty keep list wipes all conversations.
+ */
+export async function pruneConversations(keepIds: string[]): Promise<void> {
+  const db = await getDb();
+  if (keepIds.length === 0) {
+    await db.execute("DELETE FROM attachments");
+    await db.execute("DELETE FROM messages");
+    await db.execute("DELETE FROM conversations");
+    return;
+  }
+  const params = keepIds.map((_, i) => `$${i + 1}`).join(", ");
+  await db.execute(
+    "DELETE FROM attachments WHERE message_id IN " +
+      `(SELECT id FROM messages WHERE conversation_id NOT IN (${params}))`,
+    keepIds,
+  );
+  await db.execute(
+    `DELETE FROM messages WHERE conversation_id NOT IN (${params})`,
+    keepIds,
+  );
+  await db.execute(
+    `DELETE FROM conversations WHERE id NOT IN (${params})`,
+    keepIds,
+  );
+}
+
+/** Mark a conversation read: unread count to 0, all its messages read. */
+export async function markConversationRead(id: string): Promise<void> {
+  const db = await getDb();
+  await db.execute("UPDATE conversations SET unread = 0 WHERE id = $1", [id]);
+  await db.execute(
+    "UPDATE messages SET read = 1 WHERE conversation_id = $1",
+    [id],
+  );
+}
+
+/** Flags the desktop toggles locally (optimistic, local-only — the phone overwrites them on the next sync). */
+export interface ConversationFlags {
+  pinned?: boolean;
+  archived?: boolean;
+  muted?: boolean;
+  blocked?: boolean;
+}
+
+export async function updateConversationFlags(
+  id: string,
+  flags: ConversationFlags,
+): Promise<void> {
+  const sets: string[] = [];
+  const values: unknown[] = [];
+  let n = 1;
+  for (const [column, value] of [
+    ["pinned", flags.pinned],
+    ["archived", flags.archived],
+    ["muted", flags.muted],
+    ["blocked", flags.blocked],
+  ] as const) {
+    if (value !== undefined) {
+      sets.push(`${column} = $${n++}`);
+      values.push(value ? 1 : 0);
+    }
+  }
+  if (sets.length === 0) return;
+  values.push(id);
+  const db = await getDb();
+  await db.execute(
+    `UPDATE conversations SET ${sets.join(", ")} WHERE id = $${n}`,
+    values,
+  );
+}
+
+/** Advance one conversation's walk frontier (see `upsertConversations`). */
+export async function setConversationFrontier(
+  id: string,
+  minSyncedId: string | null,
+  historyComplete: boolean,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    "UPDATE conversations SET min_synced_id = $1, history_complete = $2 WHERE id = $3",
+    [minSyncedId, historyComplete ? 1 : 0, id],
+  );
+}
+
+/**
+ * Mark conversations' history complete without touching the frontier.
+ * Used when a sync mode fetches no history by choice (`new_only`): the
+ * snapshot conversations have no walk to finish, so gap-fill must
+ * never pick them up.
+ */
+export async function markConversationsComplete(ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  const db = await getDb();
+  for (let i = 0; i < ids.length; i += 100) {
+    const chunk = ids.slice(i, i + 100);
+    const params = chunk.map((_, j) => `$${j + 1}`).join(", ");
+    await db.execute(
+      `UPDATE conversations SET history_complete = 1 WHERE id IN (${params})`,
+      chunk,
+    );
+  }
+}
+
+/** Fields a `message_updated` frame can change (partial — only present fields). */
+export interface MessageFieldPatch {
+  status?: MessageStatus;
+  reaction?: string | null;
+  read?: boolean;
+  starred?: boolean;
+}
+
+export async function updateMessageFields(
+  id: string,
+  patch: MessageFieldPatch,
+): Promise<void> {
+  const sets: string[] = [];
+  const values: unknown[] = [];
+  let n = 1;
+  if (patch.status !== undefined) {
+    sets.push(`status = $${n++}`);
+    values.push(patch.status);
+  }
+  if (patch.reaction !== undefined) {
+    sets.push(`reaction = $${n++}`);
+    values.push(patch.reaction);
+  }
+  if (patch.read !== undefined) {
+    sets.push(`read = $${n++}`);
+    values.push(patch.read ? 1 : 0);
+  }
+  if (patch.starred !== undefined) {
+    sets.push(`starred = $${n++}`);
+    values.push(patch.starred ? 1 : 0);
+  }
+  if (sets.length === 0) return;
+  values.push(id);
+  const db = await getDb();
+  await db.execute(
+    `UPDATE messages SET ${sets.join(", ")} WHERE id = $${n}`,
+    values,
+  );
+}
+
+/** The stored sync state for one hub, or null when never synced. */
+export async function getSyncState(hubId: string): Promise<SyncState | null> {
+  const db = await getDb();
+  const rows = await db.select<SyncStateRow[]>(
+    "SELECT * FROM sync_state WHERE hub_id = $1 LIMIT 1",
+    [hubId],
+  );
+  if (rows.length === 0) return null;
+  const row = rows[0];
+  return {
+    hubId: row.hub_id,
+    mode: row.mode === "new_only" ? "new_only" : "full",
+    globalLastMessageId: row.global_last_message_id,
+    initialSyncDone: row.initial_sync_done === 1,
+    lastSyncAt: row.last_sync_at,
+  };
+}
+
+export async function saveSyncState(state: SyncState): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    "INSERT INTO sync_state (hub_id, mode, global_last_message_id, initial_sync_done, last_sync_at) " +
+      "VALUES ($1, $2, $3, $4, $5) " +
+      "ON CONFLICT(hub_id) DO UPDATE SET mode = excluded.mode, " +
+      "global_last_message_id = excluded.global_last_message_id, " +
+      "initial_sync_done = excluded.initial_sync_done, " +
+      "last_sync_at = excluded.last_sync_at",
+    [
+      state.hubId,
+      state.mode as string,
+      state.globalLastMessageId,
+      state.initialSyncDone ? 1 : 0,
+      state.lastSyncAt,
+    ],
+  );
+}
+
+/**
+ * Wipe the whole local cache (conversations, messages, attachments) plus
+ * this hub's sync state — the "Re-sync messages" action. The next
+ * connect re-prompts for the sync mode.
+ */
+export async function wipeCache(hubId: string): Promise<void> {
+  const db = await getDb();
+  await db.execute("DELETE FROM attachments");
+  await db.execute("DELETE FROM messages");
+  await db.execute("DELETE FROM conversations");
+  await db.execute("DELETE FROM sync_state WHERE hub_id = $1", [hubId]);
 }

@@ -1,5 +1,10 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import type { Conversation, Message, MessageAttachment } from "../lib/types";
+import type {
+  Conversation,
+  Message,
+  MessageAttachment,
+  SyncAttachment,
+} from "../lib/types";
 import { formatTime } from "../lib/dateGroups";
 import { detectOtpCode } from "../lib/categories";
 import { isEmojiOnlyMessage, stickerSvgUrl } from "../lib/twemoji";
@@ -14,19 +19,21 @@ import { Avatar } from "./Avatar";
 import { Dialog } from "./Dialog";
 import { LinkPreviewCard } from "./LinkPreviewCard";
 import { ScheduleDialog } from "./ScheduleDialog";
-import { PickerDrawer } from "./PickerDrawer";
+import { PickerDrawer, type PickerTab } from "./PickerDrawer";
 import {
   AddCircleIcon,
   ArrowBackIcon,
   CloseCircleIcon,
   CopyIcon,
   EmojiIcon,
+  GifIcon,
   MicIcon,
   MoreVertIcon,
   PhoneIcon,
   RelayLogo,
   ScheduleIcon,
   SearchIcon,
+  StickerIcon,
 } from "./icons";
 
 interface ThreadViewProps {
@@ -111,6 +118,43 @@ function stagedAttachment(item: StagedItem): MessageAttachment | undefined {
 /** List/quote label for an attachment-only message ("GIF" / "Sticker"). */
 function attachmentLabel(attachment: MessageAttachment): string {
   return attachment.kind === "sticker" ? "Sticker" : "GIF";
+}
+
+/** Human size for a synced attachment placeholder ("412 KB", "3.2 MB"). */
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/**
+ * Honest label for a synced MMS attachment (Slice 2 carries metadata
+ * only — no bytes yet, so the thread shows what the file IS, not the
+ * file itself): "Photo · 412 KB", "Voice message · 0:12", "report.pdf
+ * · 84 KB". The bytes arrive in a follow-up slice.
+ */
+function syncAttachmentLabel(attachment: SyncAttachment): string {
+  const size = formatBytes(attachment.sizeBytes);
+  const kind = attachment.mimeType.split("/")[0];
+  if (kind === "image") return `Photo · ${size}`;
+  if (kind === "video") return `Video · ${size}`;
+  if (kind === "audio") {
+    const seconds = attachment.durationMs
+      ? Math.round(attachment.durationMs / 1000)
+      : 0;
+    return seconds > 0
+      ? `Voice message · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`
+      : `Audio · ${size}`;
+  }
+  return `${attachment.fileName ?? "File"} · ${size}`;
+}
+
+/** Text fallback for a message with no body (quote / pinned preview). */
+function messageTextFallback(message: Message): string {
+  if (message.body) return message.body;
+  if (message.attachment) return attachmentLabel(message.attachment);
+  const first = message.syncAttachments?.[0];
+  return first ? syncAttachmentLabel(first) : "";
 }
 
 /** Display name for a staged chip. */
@@ -199,6 +243,15 @@ export function ThreadView({
 }: ThreadViewProps) {
   const [draft, setDraft] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
+  // Last-used picker tab, like mobile: the composer button shows this
+  // tab's icon (smiley / GIF / sticker). Persisted so it survives reloads.
+  const [pickerTab, setPickerTab] = useState<PickerTab>(() => {
+    const saved = loadJson<unknown>("relay.pickerTab", "emoji");
+    return saved === "gif" || saved === "sticker" ? saved : "emoji";
+  });
+  useEffect(() => {
+    saveJson("relay.pickerTab", pickerTab);
+  }, [pickerTab]);
   const [attachOpen, setAttachOpen] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [scheduleOpen, setScheduleOpen] = useState(false);
@@ -554,9 +607,7 @@ export function ThreadView({
         : (message.senderName ?? conversation.title),
       // An attachment-only message has no text to quote — the kind label
       // stands in, like mobile's attachment labels.
-      body:
-        message.body ||
-        (message.attachment ? attachmentLabel(message.attachment) : ""),
+      body: messageTextFallback(message),
     });
     setPopup(null);
     window.setTimeout(() => inputRef.current?.focus(), 0);
@@ -779,10 +830,7 @@ export function ThreadView({
               </div>
               <div className="pinned-banner-preview-row">
                 <span className="pinned-banner-text">
-                  {shownPinned.message.body ||
-                    (shownPinned.message.attachment
-                      ? attachmentLabel(shownPinned.message.attachment)
-                      : "")}
+                  {messageTextFallback(shownPinned.message)}
                 </span>
                 <span className="pinned-banner-date">
                   Pinned ·{" "}
@@ -864,6 +912,24 @@ export function ThreadView({
                   }
                 />
               )}
+              {/* Synced MMS attachments (metadata only in Slice 2): an
+                  honest placeholder per file — what it is and how big —
+                  instead of nothing. The bytes arrive in a follow-up
+                  slice; tapping does nothing yet. */}
+              {message.syncAttachments?.map((syncAttachment) => (
+                <div
+                  key={syncAttachment.id}
+                  className="sync-attachment"
+                  title="Attachment downloads arrive in a later update"
+                >
+                  <span className="sync-attachment-label">
+                    {syncAttachmentLabel(syncAttachment)}
+                  </span>
+                  <span className="sync-attachment-note">
+                    Downloads arrive in a later update
+                  </span>
+                </div>
+              ))}
               {/* Link preview (mobile round 17): the first URL in the
                   body gets its Open Graph card above the text. Text
                   bubbles only — media bubbles show no card on mobile
@@ -1094,6 +1160,8 @@ export function ThreadView({
 
       {pickerOpen && (
         <PickerDrawer
+          tab={pickerTab}
+          onTabChange={setPickerTab}
           onInsertEmoji={(emoji) => {
             setDraft((d) => d + emoji);
             inputRef.current?.focus();
@@ -1254,7 +1322,13 @@ export function ThreadView({
               aria-expanded={pickerOpen}
               title="Emoji, GIFs and stickers"
             >
-              <EmojiIcon size={26} />
+              {pickerTab === "gif" ? (
+                <GifIcon size={26} />
+              ) : pickerTab === "sticker" ? (
+                <StickerIcon size={26} />
+              ) : (
+                <EmojiIcon size={26} />
+              )}
             </button>
             <input
               ref={inputRef}

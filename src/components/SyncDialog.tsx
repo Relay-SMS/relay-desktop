@@ -1,16 +1,63 @@
 /**
  * Sync progress dialog — Kristin's mockup: a simple centered card with a
- * ring spinner, "Syncing messages…" and an "X of Y" counter. No buttons;
- * it dismisses itself when the sync finishes. Shown on launch and whenever
- * the connection drops and comes back.
+ * ring spinner, "Syncing messages…" and an "X of Y" counter. No buttons
+ * while syncing; it dismisses itself when the sync finishes. Shown on
+ * launch and whenever the connection drops and comes back.
+ *
+ * Error variant: when the phone can't sync right now (or the channel
+ * drops mid-sync), the card shows the reason and a Retry button instead
+ * of the spinner — retry re-issues the sync request.
  */
+import type { SyncErrorInfo } from "../lib/sync";
+
 export function SyncDialog({
   imported,
   total,
+  error,
+  onRetry,
+  onDismiss,
 }: {
   imported: number;
   total: number;
+  error?: SyncErrorInfo | null;
+  onRetry?: () => void;
+  onDismiss?: () => void;
 }) {
+  if (error) {
+    return (
+      <div
+        className="sync-backdrop"
+        role="alertdialog"
+        aria-modal="true"
+        aria-label="Sync failed"
+      >
+        <div className="sync-card">
+          <p className="sync-title">Couldn't sync messages</p>
+          <p className="sync-count">{error.message}</p>
+          <div className="sync-actions">
+            {onRetry && (
+              <button
+                type="button"
+                className="sync-retry-button"
+                onClick={onRetry}
+              >
+                Retry
+              </button>
+            )}
+            {onDismiss && (
+              <button
+                type="button"
+                className="sync-dismiss-button"
+                onClick={onDismiss}
+              >
+                Dismiss
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
   return (
     <div
       className="sync-backdrop"

@@ -18,6 +18,34 @@ export interface Conversation {
   /** Unix milliseconds of the latest message. */
   lastMessageAt: number;
   unread: number;
+  // ---- Synced fields (Slice 2, from the hub phone) ----
+  /** The phone's system thread id, when the phone knows one. */
+  threadId?: number | null;
+  /** All participant addresses, raw as the phone reports them. */
+  addresses?: string[];
+  /** The phone's display name for this conversation (contact name). */
+  displayName?: string | null;
+  /** The user's custom name for this conversation, if they set one. */
+  customName?: string | null;
+  /**
+   * Phone-side flags. After the first sync completes the phone is the
+   * source of truth for these; desktop toggles are local-only until
+   * write-back lands (Slice 3).
+   */
+  pinned?: boolean;
+  archived?: boolean;
+  muted?: boolean;
+  blocked?: boolean;
+  /** Total message count on the phone (drives the detail pane). */
+  messageCount?: number;
+  /** Id of the pinned message, when one is pinned on the phone. */
+  pinnedMessageId?: string | null;
+  /** Unix milliseconds when the message was pinned. */
+  pinnedMessageAt?: number | null;
+  /** True once this conversation's full history has synced down. */
+  historyComplete?: boolean;
+  /** Walk frontier: the lowest message id stored so far (newest-first walk). */
+  minSyncedId?: string | null;
 }
 
 /** Theme choice in Settings: an explicit mode, or follow the OS. */
@@ -104,4 +132,57 @@ export interface Message {
    * message is deleted later.
    */
   replyTo?: { sender: string; body: string };
+  // ---- Synced fields (Slice 2, from the hub phone) ----
+  /** Sender's address (for group messages, the sender, not the group). */
+  address?: string;
+  /** SMS or MMS, as the phone reports it. */
+  type?: "sms" | "mms";
+  /** Unix milliseconds the carrier accepted the message (may differ from `timestamp`). */
+  dateSent?: number;
+  /** Read state on the phone. */
+  read?: boolean;
+  /** Starred on the phone. */
+  starred?: boolean;
+  /** Carrier error code on failed sends, if the phone reports one. */
+  errorCode?: number | null;
+  /** Phone id of the message this replies to, when it is a reply. */
+  replyToMessageId?: string | null;
+  /**
+   * Synced MMS attachments (metadata only in Slice 2 — no bytes yet, so
+   * the thread shows honest placeholders until the follow-up slice
+   * downloads them). A new kind alongside the GIF/sticker `attachment`.
+   */
+  syncAttachments?: SyncAttachment[];
+}
+
+/**
+ * An MMS attachment synced from the hub phone — metadata only in Slice 2
+ * (see the sync design §6). `localPath` stays null until the follow-up
+ * slice downloads the bytes; until then the thread shows a placeholder
+ * built from the MIME type, file name, size, and dimensions.
+ */
+export interface SyncAttachment {
+  id: string;
+  messageId: string;
+  mimeType: string;
+  fileName: string | null;
+  sizeBytes: number;
+  width: number | null;
+  height: number | null;
+  durationMs: number | null;
+  localPath: string | null;
+}
+
+/** How much of the phone's history this desktop syncs (chosen once per hub). */
+export type SyncMode = "full" | "new_only";
+
+/** One row of the `sync_state` table: the sync state for one hub. */
+export interface SyncState {
+  hubId: string;
+  mode: SyncMode;
+  /** Max message id durably stored — the incremental cursor (§7). */
+  globalLastMessageId: string;
+  initialSyncDone: boolean;
+  /** Unix milliseconds of the last completed sync, if any. */
+  lastSyncAt: number | null;
 }

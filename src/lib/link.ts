@@ -94,6 +94,54 @@ export async function getConnectionStatus(): Promise<ConnectionStatus> {
 }
 
 /**
+ * Ask the hub to start (or restart) a sync. `mode` is `"full"` or
+ * `"new_only"`; `sinceMessageId` is the stored global cursor (`"0"` on
+ * a first sync). Rejects with "not connected" when no session is live.
+ * The Rust side declares `since_message_id`, but the bridge wants the
+ * camelCase key `sinceMessageId` (same rule as `scanForPhones`).
+ */
+export async function startSync(
+  mode: "full" | "new_only",
+  sinceMessageId = "0",
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("start_sync", { mode, sinceMessageId });
+}
+
+/**
+ * Ask the hub for one page of one conversation: messages with id
+ * strictly below `beforeId` (`"0"` = newest), newest first, at most
+ * `limit` rows. The hub answers with one `messages_batch` on the
+ * `sync-message` event. Rejects with "not connected" when no session is
+ * live. CamelCase keys again: `conversationId` / `beforeId`.
+ */
+export async function requestMessages(
+  conversationId: string,
+  beforeId: string,
+  limit = 200,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("request_messages", {
+    conversationId,
+    beforeId,
+    limit,
+  });
+}
+
+/**
+ * Subscribe to the "sync-message" event the backend emits for every
+ * inbound sync frame (`sync_started`, `conversations`, `messages_batch`,
+ * `message_new`, ...). The payload is the raw wire JSON, verbatim —
+ * the sync engine in `sync.ts` parses it. Returns the unlisten function.
+ */
+export async function onSyncMessage(
+  handler: (payload: unknown) => void,
+): Promise<UnlistenFn> {
+  requireTauri();
+  return listen<unknown>("sync-message", (event) => handler(event.payload));
+}
+
+/**
  * Subscribe to the "connection-state" event the backend emits on every
  * state change. Returns the unlisten function.
  */

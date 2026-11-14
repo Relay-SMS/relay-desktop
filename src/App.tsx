@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ConversationList, type ConversationListActions } from "./components/ConversationList";
 import { ThreadView } from "./components/ThreadView";
 import { DetailPane } from "./components/DetailPane";
@@ -7,13 +7,22 @@ import { Sidebar, type CategoryTabData } from "./components/Sidebar";
 import { Dialog } from "./components/Dialog";
 import { ScheduleDialog } from "./components/ScheduleDialog";
 import { SyncDialog } from "./components/SyncDialog";
+import { SyncModePrompt } from "./components/SyncModePrompt";
 import { MOCK_CONVERSATIONS, MOCK_MESSAGES } from "./lib/mockData";
 import { CATEGORY_ORDER, classifyConversation, type MessageCategory } from "./lib/categories";
 import {
+  deleteConversation as deleteConversationFromDb,
+  markConversationRead,
+  updateConversationFlags,
+  type ConversationFlags,
+} from "./lib/db";
+import {
   getConnectionStatus,
+  isTauri,
   onConnectionState,
   type ConnectionStatus,
 } from "./lib/link";
+import { SyncEngine, type SyncUiState } from "./lib/sync";
 import { loadJson, loadStringArray, saveJson } from "./lib/prefs";
 import type {
   Conversation,
@@ -132,8 +141,12 @@ function App() {
   const [systemDark, setSystemDark] = useState(systemPrefersDark);
   const [view, setView] = useState<View>("chat");
   const [listView, setListView] = useState<ListView>("conversations");
-  const [conversations, setConversations] = useState<Conversation[]>(MOCK_CONVERSATIONS);
-  const [messagesById, setMessagesById] = useState<Record<string, Message[]>>(MOCK_MESSAGES);
+  // Real data comes from the synced cache (`relay.db`, loaded by the
+  // sync engine on mount). Mock data is only the fallback when there is
+  // no Tauri bridge (plain-browser preview). Until the first sync
+  // completes, the list is empty and the branded empty state shows.
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [messagesById, setMessagesById] = useState<Record<string, Message[]>>({});
   // Nothing selected on load — the middle column shows the branded empty
   // state until the user picks a conversation.
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -208,6 +221,124 @@ function App() {
   const [connection, setConnection] = useState<ConnectionStatus>({
     state: "disconnected",
   });
+  // Mirror for the engine mount effect (which runs once and needs the
+  // latest connection without re-subscribing).
+  const connectionRef = useRef(connection);
+  connectionRef.current = connection;
+
+  // Sync state, owned by the engine (`src/lib/sync.ts`): the dialog,
+  // the mode prompt, and the error variant all read from here.
+  const [syncUi, setSyncUi] = useState<SyncUiState>({
+    phase: "idle",
+    progress: null,
+    error: null,
+    hubId: null,
+  });
+  const [syncErrorDismissed, setSyncErrorDismissed] = useState(false);
+  const engineRef = useRef<SyncEngine | null>(null);
+
+  // Mount the sync engine once. It subscribes to the backend's
+  // `sync-message` event and loads the cache; the connection effect
+  // below feeds it connection changes.
+  useEffect(() => {
+    const engine = new SyncEngine({
+      onSyncUi: (state) => setSyncUi(state),
+      onConversations: (list) => {
+        setConversations(list);
+        // Phone wins: the flag lists come from the synced rows. The
+        // localStorage lists are only the pre-sync store; after the
+        // first sync the phone's values are the truth (and local
+        // toggles write through to the cache, so the rows already
+        // reflect them).
+        setPinnedIds(list.filter((c) => c.pinned).map((c) => c.id));
+        setMutedIds(list.filter((c) => c.muted).map((c) => c.id));
+        setArchivedIds(list.filter((c) => c.archived).map((c) => c.id));
+        setBlockedIds(list.filter((c) => c.blocked).map((c) => c.id));
+      },
+      onMessages: (byId) => setMessagesById(byId),
+      onConversationUpsert: (conv) =>
+        setConversations((prev) => {
+          const exists = prev.some((c) => c.id === conv.id);
+          if (!exists) return [conv, ...prev];
+          return prev.map((c) =>
+            c.id === conv.id ? { ...c, ...conv } : c,
+          );
+        }),
+      onConversationDeleted: (id) => {
+        setConversations((prev) => prev.filter((c) => c.id !== id));
+        setMessagesById((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        setPinnedIds((prev) => prev.filter((v) => v !== id));
+        setMutedIds((prev) => prev.filter((v) => v !== id));
+        setArchivedIds((prev) => prev.filter((v) => v !== id));
+        setBlockedIds((prev) => prev.filter((v) => v !== id));
+        setSelectedId((prev) => (prev === id ? null : prev));
+      },
+      onMessageNew: (message) =>
+        setMessagesById((prev) => {
+          const thread = prev[message.conversationId] ?? [];
+          // A live message can duplicate one that arrived in a batch
+          // during the initial stream — upserts dedupe in the cache,
+          // so dedupe here too.
+          if (thread.some((m) => m.id === message.id)) return prev;
+          return {
+            ...prev,
+            [message.conversationId]: [...thread, message],
+          };
+        }),
+      onMessageUpdated: (conversationId, messageId, patch) =>
+        setMessagesById((prev) => ({
+          ...prev,
+          [conversationId]: (prev[conversationId] ?? []).map((m) =>
+            m.id === messageId ? { ...m, ...patch } : m,
+          ),
+        })),
+      onConversationRead: (conversationId) => {
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === conversationId ? { ...c, unread: 0 } : c,
+          ),
+        );
+        setMessagesById((prev) => ({
+          ...prev,
+          [conversationId]: (prev[conversationId] ?? []).map((m) => ({
+            ...m,
+            read: true,
+          })),
+        }));
+      },
+    });
+    engineRef.current = engine;
+    let cancelled = false;
+    void engine.init().then((available) => {
+      if (cancelled) return;
+      if (!available) {
+        // No Tauri bridge (plain browser / preview): mock data only.
+        setConversations(MOCK_CONVERSATIONS);
+        setMessagesById(MOCK_MESSAGES);
+        return;
+      }
+      // Cached conversations + threads first (instant list), then the
+      // current connection state — a connect that already resolved
+      // before the engine mounted still starts its sync.
+      void engine
+        .loadCache()
+        .catch(() => {
+          // Empty or unreadable cache: stays empty until the first sync.
+        })
+        .finally(() => {
+          if (!cancelled) void engine.handleConnection(connectionRef.current);
+        });
+    });
+    return () => {
+      cancelled = true;
+      engine.dispose();
+      engineRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -234,59 +365,26 @@ function App() {
     };
   }, []);
 
-  // Sync progress: null when idle. The real sync engine (phone transport)
-  // replaces the simulated import below; the dialog and its triggers stay.
-  const [sync, setSync] = useState<{ imported: number; total: number } | null>(null);
-  const syncRunningRef = useRef(false);
-
-  const startSync = useCallback(() => {
-    if (syncRunningRef.current) return;
-    const total = Object.values(messagesById).reduce((n, list) => n + list.length, 0);
-    if (total === 0) return;
-    syncRunningRef.current = true;
-    // Simulated import: advances in chunks so the dialog reads like a real
-    // sync. The real transport will report actual imported/total instead.
-    const step = Math.max(1, Math.ceil(total / 40));
-    let imported = 0;
-    setSync({ imported: 0, total });
-    const timer = window.setInterval(() => {
-      imported = Math.min(total, imported + step);
-      setSync({ imported, total });
-      if (imported >= total) {
-        window.clearInterval(timer);
-        // Let the finished count sit for a beat, then dismiss.
-        window.setTimeout(() => {
-          setSync(null);
-          syncRunningRef.current = false;
-        }, 400);
-      }
-    }, 60);
-  }, [messagesById]);
-
-  // Sync on launch, and again whenever the connection drops and comes back.
+  // Every connection change goes to the engine: connect starts (or
+  // resumes) the sync, disconnect pauses it.
   useEffect(() => {
-    const timer = window.setTimeout(() => startSync(), 300);
-    return () => window.clearTimeout(timer);
-  }, [startSync]);
+    void engineRef.current?.handleConnection(connection);
+  }, [connection]);
 
+  // A fresh sync error shows again even after an earlier one was dismissed.
   useEffect(() => {
-    let wasOnline = navigator.onLine;
-    const onOffline = () => {
-      wasOnline = false;
-    };
-    const onOnline = () => {
-      if (!wasOnline) {
-        wasOnline = true;
-        startSync();
-      }
-    };
-    window.addEventListener("offline", onOffline);
-    window.addEventListener("online", onOnline);
-    return () => {
-      window.removeEventListener("offline", onOffline);
-      window.removeEventListener("online", onOnline);
-    };
-  }, [startSync]);
+    if (syncUi.error) setSyncErrorDismissed(false);
+  }, [syncUi.error]);
+
+  const handleSyncRetry = () => {
+    setSyncErrorDismissed(false);
+    void engineRef.current?.retry();
+  };
+
+  const handleResync = () => {
+    setSelectedId(null);
+    void engineRef.current?.resync();
+  };
 
   // Follow the OS theme live while the System choice is active.
   useEffect(() => {
@@ -429,6 +527,13 @@ function App() {
     setConversations((prev) =>
       prev.map((c) => (c.id === id ? { ...c, unread: 0 } : c)),
     );
+    setMessagesById((prev) => ({
+      ...prev,
+      [id]: (prev[id] ?? []).map((m) => ({ ...m, read: true })),
+    }));
+    // Local-only until write-back lands (Slice 3): the phone is not
+    // told. The cache update keeps the next launch consistent.
+    if (isTauri()) void markConversationRead(id).catch(() => {});
   };
 
   const selectCategory = (next: MessageCategory | null) => {
@@ -439,6 +544,18 @@ function App() {
 
   const markAllRead = () => {
     setConversations((prev) => prev.map((c) => ({ ...c, unread: 0 })));
+    setMessagesById((prev) => {
+      const next: Record<string, Message[]> = {};
+      for (const [id, list] of Object.entries(prev)) {
+        next[id] = list.map((m) => ({ ...m, read: true }));
+      }
+      return next;
+    });
+    if (isTauri()) {
+      for (const c of conversations) {
+        void markConversationRead(c.id).catch(() => {});
+      }
+    }
   };
 
   // Mock send: appends locally and bumps the conversation to the top.
@@ -526,23 +643,47 @@ function App() {
     setArchivedIds((prev) => prev.filter((v) => v !== id));
     setBlockedIds((prev) => prev.filter((v) => v !== id));
     setSelectedId((prev) => (prev === id ? null : prev));
+    // Local-only: the phone still has the conversation, so the next
+    // sync brings it back. Write-back is Slice 3.
+    if (isTauri()) void deleteConversationFromDb(id).catch(() => {});
+  };
+
+  /**
+   * Toggle a phone-synced flag (pin / archive / mute / block).
+   * Optimistic and local-only: the cache updates immediately, and the
+   * phone's values overwrite it on the next sync (write-back is
+   * Slice 3).
+   */
+  const toggleConversationFlag = (
+    ids: string[],
+    setIds: React.Dispatch<React.SetStateAction<string[]>>,
+    id: string,
+    flag: keyof ConversationFlags,
+  ) => {
+    const next = !ids.includes(id);
+    setIds((prev) => toggleInList(prev, id));
+    if (isTauri()) {
+      const flags: ConversationFlags = {};
+      flags[flag] = next;
+      void updateConversationFlags(id, flags).catch(() => {});
+    }
   };
 
   const listActions: ConversationListActions = {
-    onTogglePin: (id) => setPinnedIds((prev) => toggleInList(prev, id)),
+    onTogglePin: (id) => toggleConversationFlag(pinnedIds, setPinnedIds, id, "pinned"),
     onToggleArchive: (id) => {
       // Archiving the open conversation closes its thread.
       if (id === selectedId && !archivedIds.includes(id)) setSelectedId(null);
-      setArchivedIds((prev) => toggleInList(prev, id));
+      toggleConversationFlag(archivedIds, setArchivedIds, id, "archived");
     },
-    onToggleMute: (id) => setMutedIds((prev) => toggleInList(prev, id)),
+    onToggleMute: (id) => toggleConversationFlag(mutedIds, setMutedIds, id, "muted"),
     onToggleUnread: (id) =>
       setConversations((prev) =>
         prev.map((c) =>
           c.id === id ? { ...c, unread: c.unread > 0 ? 0 : 1 } : c,
         ),
       ),
-    onToggleBlock: (id) => setBlockedIds((prev) => toggleInList(prev, id)),
+    onToggleBlock: (id) => toggleConversationFlag(blockedIds, setBlockedIds, id, "blocked"),
     onDelete: deleteConversation,
     onRequestDelete: (id) => setDialog({ kind: "delete-conversation", id }),
   };
@@ -655,6 +796,7 @@ function App() {
           onToggleMutedCategory={toggleMutedCategory}
           connection={connection}
           onConnectionChange={setConnection}
+          onResync={handleResync}
           onBack={() => setView("chat")}
         />
       ) : (
@@ -685,7 +827,8 @@ function App() {
               }
               onExportPdf={() => setDialog({ kind: "export-pdf" })}
               onToggleBlock={() =>
-                selected && setBlockedIds((prev) => toggleInList(prev, selected.id))
+                selected &&
+                toggleConversationFlag(blockedIds, setBlockedIds, selected.id, "blocked")
               }
               onDelete={() =>
                 selected && setDialog({ kind: "delete-conversation", id: selected.id })
@@ -712,7 +855,7 @@ function App() {
       {dialog?.kind === "export-pdf" && (
         <Dialog
           title="Export to PDF"
-          body="PDF export needs your messages synced from the phone — it arrives with phone sync."
+          body="PDF export arrives in a later phase — your synced messages will be ready for it."
           onClose={() => setDialog(null)}
         />
       )}
@@ -735,7 +878,27 @@ function App() {
           onClose={() => setDialog(null)}
         />
       )}
-      {sync && <SyncDialog imported={sync.imported} total={sync.total} />}
+      {syncUi.phase === "syncing" && syncUi.progress && (
+        <SyncDialog
+          imported={syncUi.progress.imported}
+          total={syncUi.progress.total}
+        />
+      )}
+      {syncUi.phase === "error" && syncUi.error && !syncErrorDismissed && (
+        <SyncDialog
+          imported={0}
+          total={0}
+          error={syncUi.error}
+          onRetry={handleSyncRetry}
+          onDismiss={() => setSyncErrorDismissed(true)}
+        />
+      )}
+      {syncUi.phase === "prompting" && (
+        <SyncModePrompt
+          hubName={connection.hub_name}
+          onChoose={(mode) => void engineRef.current?.chooseMode(mode)}
+        />
+      )}
     </div>
   );
 }

@@ -112,26 +112,166 @@ from it get `unknown_device`.
   state is `disconnected` | `connecting` | `connected` | `failed`.
 - Event `connection-state`, emitted on every state change (payload = the
   status object), so the frontend stays live without polling.
+- `start_sync(mode, since_message_id) -> ()` — enqueue a `sync_request`
+  on the live session (`mode` is `"full"` | `"new_only"`,
+  `since_message_id` the stored global cursor, `"0"` on a first sync).
+  Errors with `"not connected"` when no session is live. The JS side
+  sends the camelCase key `sinceMessageId`.
+- `request_messages(conversation_id, before_id, limit) -> ()` — enqueue
+  a `messages_request` (one page of one conversation, newest first).
+  Errors with `"not connected"` when no session is live. The JS side
+  sends camelCase `conversationId` / `beforeId`.
+- Event `sync-message`, emitted for every inbound sync frame (payload =
+  the raw wire JSON, verbatim). Rust does no sync parsing — the
+  TypeScript engine in `src/lib/sync.ts` owns the state machine.
 - `list_linked_devices()` stays a stub until a later slice syncs the
   hub's list.
 
 ### Slice 1 scope boundary
 
-No message content, contacts, or notifications cross the channel yet.
-Later slices add sync message types in the same envelope (new `type`
-values); the protocol version stays 1 until a breaking change needs it.
+Slice 1 carried no message content, contacts, or notifications. Slice 2
+(see below) added message sync in the same envelope; the protocol
+version stays 1 until a breaking change needs it.
 
 Later, a cloud relay lets linked devices work away from home. The relay
 carries the same paired-key traffic and cannot read message content; the
 LAN path stays the default offline path. No cloud dependency exists in this
 scaffold — nothing here talks to any server.
 
-## Local cache
+## Sync (Slice 2 — real conversations + messages)
+
+The desktop syncs the phone's conversations and message history over the
+Slice 1 channel, into the local SQLite cache, and renders the app from
+that cache. The phone is the source of truth; the desktop never writes
+back in Slice 2 (sending, marking read on the phone, and pin/archive/mute
+from the desktop are Slice 3).
+
+### Wire protocol additions (protocol stays v1)
+
+All ids on the wire are decimal strings of the phone's ids (this dodges
+any JS number-precision concern; the engine compares them with BigInt).
+
+| Direction | Message | Shape |
+|---|---|---|
+| Client → server | `sync_request` | `{"type":"sync_request","mode":"full"\|"new_only","since_message_id":"12345"}` |
+| Client → server | `messages_request` | `{"type":"messages_request","conversation_id":"123","before_id":"789","limit":200}` |
+| Server → client | `sync_started` | `{"type":"sync_started","mode":"full","total_conversations":87,"total_messages":12340,"cursor_message_id":"98765"}` |
+| Server → client | `conversations` | `{"type":"conversations","conversations":[CONVERSATION],"has_more":false}` (batches of 100, most recent first) |
+| Server → client | `messages_batch` | `{"type":"messages_batch","conversation_id":"123","messages":[MESSAGE],"has_more":true,"next_before_id":"456"}` (newest first) |
+| Server → client | `sync_complete` | `{"type":"sync_complete","cursor_message_id":"98765"}` |
+| Server → client | `message_new` | `{"type":"message_new","message":MESSAGE}` |
+| Server → client | `message_updated` | `{"type":"message_updated","message_id":"789","conversation_id":"123","status":"delivered","reaction":"❤️"}` (partial: only changed fields) |
+| Server → client | `conversation_updated` | `{"type":"conversation_updated","conversation":CONVERSATION}` (full row; `unread: 0` is the read-state signal — the phone only ever marks whole conversations read) |
+| Server → client | `conversation_deleted` | `{"type":"conversation_deleted","conversation_id":"123"}` |
+| Server → client | `sync_error` | `{"type":"sync_error","code":"hub_no_sms_access","message":"..."}` (codes: `hub_no_sms_access`, `hub_mirror_empty`, `internal`) |
+
+Flow: one `sync_request` starts a server-driven stream (snapshot, then
+every conversation's messages newest-first for `full`; conversations
+only for `new_only`), ending in `sync_complete`. Live push
+(`message_new` / `message_updated` / `conversation_updated` /
+`conversation_deleted`) runs from auth onwards, concurrently with the
+stream — upserts by id make duplicates harmless. Resume and repair are
+client-driven via `messages_request` with a `before_id` cursor.
+
+**CONVERSATION**: `id`, `thread_id` (nullable), `addresses[]`,
+`display_name`, `custom_name`, `title` (the phone's computed title —
+authoritative for display), `last_message_at`, `last_message_preview`,
+`unread`, `pinned`, `archived`, `muted`, `blocked`, `message_count`,
+`pinned_message_id`, `pinned_message_at`. Not synced: drafts, bubble
+color, avatar, vault conversations (never leave the phone).
+
+**MESSAGE**: `id`, `conversation_id`, `address` (the sender),
+`body`, `type` (`sms` | `mms`), `direction` (`incoming` | `outgoing`),
+`date`, `date_sent`, `read`, `starred`, `status` (`pending` | `sent` |
+`delivered` | `failed` | `received` | `scheduled` — mapped to the
+desktop's `sending` / `sent` / `delivered` / `failed`, with `received`
+and `scheduled` showing as `sent`), `error_code`, `reply_to_message_id`,
+`reaction`, `attachments[]`.
+
+**ATTACHMENT** (metadata only in Slice 2 — no bytes): `id`,
+`mime_type`, `file_name`, `size_bytes`, `width`, `height`,
+`duration_ms`. The thread shows an honest placeholder ("Photo · 412 KB",
+"Voice message · 0:12") until a follow-up slice downloads the bytes
+(`local_path` stays NULL until then).
+
+### Sync modes
+
+On first connect the desktop asks how much syncs (`SyncModePrompt`):
+**Full sync** pulls the entire history; **Just sync** pulls the
+conversation list but no historical messages — threads start empty and
+fill as new messages arrive (the cursor is set to "now" at sync start).
+The choice is stored per hub in `sync_state.mode` and asked once per
+hub; Settings → Linked devices → "Re-sync messages" wipes the cache and
+re-prompts.
+
+### The engine (`src/lib/sync.ts`)
+
+The sync state machine lives in TypeScript; Rust stays a pipe (it
+forwards raw frames as the `sync-message` event and enqueues outbound
+requests through an mpsc channel in `channel.rs`).
+
+States: `idle` → `prompting` (first connect, no sync state) →
+`syncing` → `live` (+ `error` with the `sync_error` payload). On
+connect with stored state, the engine auto-starts a delta sync
+(`sync_request` with the stored cursor); on reconnect it resumes from
+the stored per-conversation frontiers.
+
+- `sync_started` sets the SyncDialog total (message count in full mode;
+  conversation count in `new_only`, which streams no messages).
+- `conversations` upserts each batch; on `has_more: false` the engine
+  prunes local conversations absent from the snapshot.
+- `messages_batch` upserts messages + attachments, advances the
+  imported count and the per-conversation frontier (`min_synced_id`,
+  `history_complete` when `has_more` is false).
+- `sync_complete` persists the cursor, marks the initial sync done,
+  dismisses the dialog, refreshes the UI from the cache, then gap-fills
+  any incomplete conversation via `messages_request`.
+- Live frames apply to the cache first, then update React state from
+  the same payload (no re-read round trip).
+
+**Cursor rule:** the global cursor (`sync_state.global_last_message_id`,
+max message id durably stored) advances only after a batch is written,
+and it is always the max id actually stored — never the server's cursor
+from `sync_complete` (a live message could still be in flight past it).
+The exception is `new_only`, where the `sync_started` cursor is the
+"now" baseline because there are no batches.
+
+**Phone state wins.** The phone's `pinned` / `archived` / `muted` /
+`blocked` arrive in the conversation payload and are stored in
+`relay.db`; the UI reads them from there. The desktop's localStorage
+lists are used only until the first sync completes. Desktop toggles
+update the local cache immediately (optimistic, local-only) and are
+overwritten by the phone's values on the next sync.
+
+**Known gaps (Slice 2):** message deletions are not synced (the phone
+has no deletion feed); the repair path is wipe + re-walk via
+`messages_request`, or "Re-sync messages" for all conversations.
+Reactions on old messages (outside the phone's recent window) are not
+live-pushed; they arrive via the same repair path. Group sender names
+show raw addresses until contact sync lands.
+
+### Local cache (schema v2)
 
 `relay.db` (SQLite, via the Tauri SQL plugin) holds the synced copy:
 conversations, messages, and linked devices. Schema lives in
 `src-tauri/src/db.rs` as versioned migrations. The frontend reaches it
-through `src/lib/db.ts`. The cache is a copy, never the source of truth.
+through `src/lib/db.ts` — all SQL goes through that module's functions
+(`listConversations`, `listMessages`, `upsertConversations`,
+`upsertMessages`, `upsertAttachments`, `deleteConversation`,
+`getSyncState` / `saveSyncState`, `pruneConversations`,
+`markConversationRead`, plus frontier, flag, and wipe helpers). The
+cache is a copy, never the source of truth.
+
+Schema v2 (Slice 2) adds to the v1 scaffold: conversation columns
+`thread_id`, `addresses` (JSON array), `display_name`, `custom_name`,
+`pinned`, `archived`, `muted`, `blocked`, `message_count`,
+`pinned_message_id`, `pinned_message_at`, `history_complete`,
+`min_synced_id` (the per-conversation walk frontier); message columns
+`address`, `type`, `date_sent`, `read`, `starred`, `error_code`,
+`reply_to_message_id`, `reaction`, `attachments_count`; a new
+`attachments` table (metadata only, `local_path` NULL until bytes
+arrive); and a `sync_state` table (one row per hub: `mode`,
+`global_last_message_id`, `initial_sync_done`, `last_sync_at`).
 
 ## Licensing (stub — not enforced yet)
 
@@ -155,7 +295,9 @@ grouped settings.
 
 ## What is not here yet
 
-- Pairing, discovery, and real sync (LAN first)
+- Sending from the desktop, and any desktop→phone write-back (Slice 3)
+- Attachment bytes (photos, voice messages, files — metadata only in Slice 2)
+- Contacts / contact-name resolution (group senders show raw addresses)
 - Calling (dial via the hub; audio bridge later)
 - License enforcement (stub only, see above)
 - Mobile onboarding screens (separate mobile work)

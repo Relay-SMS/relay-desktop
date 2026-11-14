@@ -11,10 +11,11 @@ use tauri_plugin_sql::{Migration, MigrationKind};
 
 /// Schema migrations for the local cache, oldest first.
 pub fn migrations() -> Vec<Migration> {
-    vec![Migration {
-        version: 1,
-        description: "create cache tables",
-        sql: "
+    vec![
+        Migration {
+            version: 1,
+            description: "create cache tables",
+            sql: "
             CREATE TABLE IF NOT EXISTS conversations (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -42,6 +43,64 @@ pub fn migrations() -> Vec<Migration> {
                 last_seen INTEGER
             );
         ",
-        kind: MigrationKind::Up,
-    }]
+            kind: MigrationKind::Up,
+        },
+        // Slice 2: the sync cache. Conversations gain the phone's
+        // sync-relevant fields (thread id, addresses, names, flags,
+        // message count, pin, and the per-conversation walk frontier);
+        // messages gain sender, type, read/starred, status details,
+        // reply link, reaction, and attachment count. Attachments hold
+        // METADATA only in Slice 2 — no bytes yet, so `local_path` stays
+        // NULL until the follow-up slice downloads them. `sync_state`
+        // holds one row per hub: the chosen mode, the global cursor, and
+        // whether the initial sync finished.
+        Migration {
+            version: 2,
+            description: "slice 2 sync cache: conversation/message columns, attachments, sync_state",
+            sql: "
+            ALTER TABLE conversations ADD COLUMN thread_id INTEGER;
+            ALTER TABLE conversations ADD COLUMN addresses TEXT NOT NULL DEFAULT '[]';
+            ALTER TABLE conversations ADD COLUMN display_name TEXT;
+            ALTER TABLE conversations ADD COLUMN custom_name TEXT;
+            ALTER TABLE conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE conversations ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE conversations ADD COLUMN muted INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE conversations ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE conversations ADD COLUMN message_count INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE conversations ADD COLUMN pinned_message_id TEXT;
+            ALTER TABLE conversations ADD COLUMN pinned_message_at INTEGER;
+            ALTER TABLE conversations ADD COLUMN history_complete INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE conversations ADD COLUMN min_synced_id TEXT;
+            ALTER TABLE messages ADD COLUMN address TEXT NOT NULL DEFAULT '';
+            ALTER TABLE messages ADD COLUMN type TEXT NOT NULL DEFAULT 'sms';
+            ALTER TABLE messages ADD COLUMN date_sent INTEGER;
+            ALTER TABLE messages ADD COLUMN read INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE messages ADD COLUMN starred INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE messages ADD COLUMN error_code INTEGER;
+            ALTER TABLE messages ADD COLUMN reply_to_message_id TEXT;
+            ALTER TABLE messages ADD COLUMN reaction TEXT;
+            ALTER TABLE messages ADD COLUMN attachments_count INTEGER NOT NULL DEFAULT 0;
+            CREATE TABLE IF NOT EXISTS attachments (
+                id TEXT PRIMARY KEY,
+                message_id TEXT NOT NULL REFERENCES messages(id),
+                mime_type TEXT NOT NULL,
+                file_name TEXT,
+                size_bytes INTEGER NOT NULL,
+                width INTEGER,
+                height INTEGER,
+                duration_ms INTEGER,
+                local_path TEXT
+            );
+            CREATE INDEX IF NOT EXISTS attachments_message_idx ON attachments(message_id);
+            CREATE TABLE IF NOT EXISTS sync_state (
+                hub_id TEXT PRIMARY KEY,
+                mode TEXT NOT NULL,
+                global_last_message_id TEXT NOT NULL DEFAULT '0',
+                initial_sync_done INTEGER NOT NULL DEFAULT 0,
+                last_sync_at INTEGER
+            );
+        ",
+            kind: MigrationKind::Up,
+        },
+    ]
 }

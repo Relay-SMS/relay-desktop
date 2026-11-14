@@ -47,6 +47,8 @@ interface SettingsViewProps {
   onToggleMutedCategory: (category: MessageCategory) => void;
   connection: ConnectionStatus;
   onConnectionChange: (status: ConnectionStatus) => void;
+  /** Wipe the local message cache and re-prompt for the sync mode. */
+  onResync: () => void;
   onBack: () => void;
 }
 
@@ -120,6 +122,7 @@ export function SettingsView({
   onToggleMutedCategory,
   connection,
   onConnectionChange,
+  onResync,
   onBack,
 }: SettingsViewProps) {
   return (
@@ -139,6 +142,7 @@ export function SettingsView({
         <LinkedDevicesSection
           connection={connection}
           onConnectionChange={onConnectionChange}
+          onResync={onResync}
         />
 
         <section className="settings-group">
@@ -478,9 +482,11 @@ function connectionStatusText(status: ConnectionStatus): string {
 function LinkedDevicesSection({
   connection,
   onConnectionChange,
+  onResync,
 }: {
   connection: ConnectionStatus;
   onConnectionChange: (status: ConnectionStatus) => void;
+  onResync: () => void;
 }) {
   const available = isTauri();
   const [identity, setIdentity] = useState<DeviceIdentity | null>(null);
@@ -495,6 +501,9 @@ function LinkedDevicesSection({
   const [scanError, setScanError] = useState<string | null>(null);
   const [connectingHost, setConnectingHost] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  // Re-sync asks once before wiping: the first tap arms the confirm,
+  // the second wipes the cache and re-prompts for the sync mode.
+  const [resyncArmed, setResyncArmed] = useState(false);
 
   // This device's identity, loaded once when the section opens.
   useEffect(() => {
@@ -574,6 +583,15 @@ function LinkedDevicesSection({
     }
   };
 
+  const handleResync = () => {
+    if (!resyncArmed) {
+      setResyncArmed(true);
+      return;
+    }
+    setResyncArmed(false);
+    onResync();
+  };
+
   const busy = scanning || connectingHost !== null || connection.state === "connecting";
 
   return (
@@ -619,6 +637,44 @@ function LinkedDevicesSection({
                   </span>
                 </div>
               </div>
+            )}
+            {connection.state === "connected" && (
+              <SettingRow
+                title="Re-sync messages"
+                subtitle={
+                  resyncArmed
+                    ? "This clears the messages stored on this computer and asks how much to sync again. Nothing is deleted from your phone."
+                    : "Clears the messages stored on this computer and syncs them again from your phone."
+                }
+                control={
+                  resyncArmed ? (
+                    <span className="link-resync-confirm">
+                      <button
+                        type="button"
+                        className="link-text-button link-destructive"
+                        onClick={handleResync}
+                      >
+                        Re-sync
+                      </button>
+                      <button
+                        type="button"
+                        className="link-text-button"
+                        onClick={() => setResyncArmed(false)}
+                      >
+                        Cancel
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="link-text-button"
+                      onClick={handleResync}
+                    >
+                      Re-sync
+                    </button>
+                  )
+                }
+              />
             )}
             <div className="settings-row settings-row-stack">
               <button

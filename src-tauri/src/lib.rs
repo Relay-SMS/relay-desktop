@@ -83,6 +83,53 @@ fn get_connection_status(manager: tauri::State<'_, Arc<ChannelManager>>) -> Conn
     manager.status()
 }
 
+/// Ask the hub to start (or restart) a sync: `mode` is `"full"` or
+/// `"new_only"`, `since_message_id` the desktop's stored global cursor
+/// (`"0"` on a first sync). Builds the `sync_request` wire JSON and
+/// enqueues it on the live session. Errors with "not connected" when no
+/// session is live. The JS side sends `sinceMessageId` (camelCase) —
+/// see the invoke-key rule on `scan_for_phones`.
+#[tauri::command]
+async fn start_sync(
+    mode: String,
+    since_message_id: Option<String>,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "sync_request",
+        "mode": mode,
+        "since_message_id": since_message_id.unwrap_or_else(|| "0".to_string()),
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode sync request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Ask the hub for one page of one conversation: messages with id
+/// strictly below `before_id` (`"0"` = newest), newest first, at most
+/// `limit` rows (the hub caps at 200). The hub answers with one
+/// `messages_batch`. Errors with "not connected" when no session is live.
+/// The JS side sends `conversationId` / `beforeId` (camelCase).
+#[tauri::command]
+async fn request_messages(
+    conversation_id: String,
+    before_id: String,
+    limit: u32,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "messages_request",
+        "conversation_id": conversation_id,
+        "before_id": before_id,
+        "limit": limit,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode messages request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
 /// List the devices linked to the hub phone (stub: empty until pairing
 /// lands — see `sync`).
 #[tauri::command]
@@ -123,6 +170,8 @@ pub fn run() {
             connect_to_phone,
             disconnect,
             get_connection_status,
+            start_sync,
+            request_messages,
             list_linked_devices
         ])
         .run(tauri::generate_context!())

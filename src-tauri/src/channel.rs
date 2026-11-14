@@ -24,7 +24,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{interval, timeout};
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config, tungstenite::Message,
@@ -49,6 +49,26 @@ const BACKOFF_SECS: &[u64] = &[1, 2, 5, 10, 30];
 const FIRST_ATTEMPT_WAIT: Duration = Duration::from_secs(20);
 /// How often the session loop checks for a missed pong.
 const PONG_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// Outbound queue depth for sync requests (sync_request /
+/// messages_request). The frontend issues them rarely and one at a time;
+/// 64 is far more than any burst needs.
+const OUTBOUND_CAPACITY: usize = 64;
+
+/// Message types the sync engine speaks (Slice 2). Rust does no sync
+/// parsing — these are forwarded verbatim to the frontend as one
+/// `sync-message` Tauri event, and the TypeScript engine in
+/// `src/lib/sync.ts` owns the state machine.
+const SYNC_MESSAGE_TYPES: &[&str] = &[
+    "sync_started",
+    "sync_complete",
+    "sync_error",
+    "conversations",
+    "messages_batch",
+    "message_new",
+    "message_updated",
+    "conversation_updated",
+    "conversation_deleted",
+];
 
 /// The live WebSocket to the hub (TLS stream over TCP).
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -479,7 +499,16 @@ enum SessionEnd {
 
 /// Run an authenticated session: heartbeat + inbound messages until the
 /// socket drops, the pong times out, or the hub revokes us.
-async fn run_session(ws: &mut WsStream) -> SessionEnd {
+///
+/// `outbound_rx` carries JSON the frontend asked to send (sync requests);
+/// whatever arrives is written to the socket. `app` emits the
+/// `sync-message` event for every inbound sync type — Rust forwards the
+/// raw JSON verbatim and never parses sync payloads.
+async fn run_session(
+    ws: &mut WsStream,
+    mut outbound_rx: mpsc::Receiver<String>,
+    app: AppHandle,
+) -> SessionEnd {
     let mut ping_timer = interval(PING_INTERVAL);
     // The first tick fires immediately; skip it so the first ping goes
     // out after a full interval.
@@ -504,6 +533,14 @@ async fn run_session(ws: &mut WsStream) -> SessionEnd {
                             "hub stopped answering pings".to_string(),
                         );
                     }
+                }
+            }
+            // Outbound sync traffic: whatever the frontend enqueued goes
+            // straight to the socket. If the send fails the channel is
+            // dead, same as any other write failure.
+            Some(json) = outbound_rx.recv() => {
+                if ws.send(Message::text(json)).await.is_err() {
+                    return SessionEnd::Dropped("connection to hub lost".to_string());
                 }
             }
             msg = ws.next() => {
@@ -533,6 +570,14 @@ async fn run_session(ws: &mut WsStream) -> SessionEnd {
                                             .and_then(serde_json::Value::as_str)
                                             .unwrap_or("unknown error")
                                     );
+                                }
+                                // Sync traffic (Slice 2): forward the raw
+                                // JSON to the frontend engine verbatim.
+                                // `sync_error` is a sync type, not the
+                                // generic `error` above — the engine
+                                // shows it in the sync dialog.
+                                Some(t) if SYNC_MESSAGE_TYPES.contains(&t) => {
+                                    let _ = app.emit("sync-message", &value);
                                 }
                                 // Unknown future message type: ignore.
                                 _ => {}
@@ -571,6 +616,9 @@ struct Inner {
     hub: Option<HubTarget>,
     /// The running connect/session task, if any.
     task: Option<tokio::task::JoinHandle<()>>,
+    /// Outbound queue for the live session, if any. Set when a session
+    /// starts, cleared when it ends — `None` means "not connected".
+    outbound: Option<mpsc::Sender<String>>,
 }
 
 /// Owns the channel to the hub phone: connection state, the background
@@ -597,6 +645,7 @@ impl ChannelManager {
                 status: initial,
                 hub: None,
                 task: None,
+                outbound: None,
             }),
             status_tx,
         }
@@ -680,6 +729,22 @@ impl ChannelManager {
         self.set_status(ConnectionStatus::disconnected());
     }
 
+    /// Enqueue one JSON message (a sync request) for the live session.
+    /// Errors with "not connected" when no session is live — the
+    /// frontend turns that into a retry once reconnected. The sender is
+    /// cloned out of the lock before awaiting, so no lock is held across
+    /// the send.
+    pub async fn send_sync_message(&self, json: String) -> Result<(), String> {
+        let sender = self.lock_inner().outbound.clone();
+        match sender {
+            Some(sender) => sender
+                .send(json)
+                .await
+                .map_err(|_| "not connected".to_string()),
+            None => Err("not connected".to_string()),
+        }
+    }
+
     fn app_data_dir(&self) -> Result<PathBuf, String> {
         self.app
             .path()
@@ -730,8 +795,17 @@ impl ChannelManager {
             match attempt_connect(&target.host, target.port, &identity, &data_dir).await {
                 Ok((mut ws, hub_id, hub_name)) => {
                     backoff_idx = 0;
+                    // Open the outbound queue BEFORE announcing
+                    // "connected": a sync request issued on the
+                    // connection event must find a live session.
+                    let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_CAPACITY);
+                    self.lock_inner().outbound = Some(outbound_tx);
                     self.set_status(ConnectionStatus::connected(hub_id, hub_name));
-                    match run_session(&mut ws).await {
+                    let end = run_session(&mut ws, outbound_rx, self.app.clone()).await;
+                    // Session over: no more outbound traffic until the
+                    // next connect.
+                    self.lock_inner().outbound = None;
+                    match end {
                         SessionEnd::Revoked => {
                             // Revoked: drop to disconnected and STOP
                             // reconnecting. The hub deleted our key; only
@@ -785,6 +859,29 @@ mod tests {
         assert_eq!(ws_url("192.168.1.5", 47831), "wss://192.168.1.5:47831/sync");
         assert_eq!(ws_url("phone.local", 47831), "wss://phone.local:47831/sync");
         assert_eq!(ws_url("::1", 47831), "wss://[::1]:47831/sync");
+    }
+
+    #[test]
+    fn sync_types_cover_the_slice2_wire_types() {
+        // Every server→client sync type in ARCHITECTURE.md must be
+        // forwarded to the frontend; a missing one would be silently
+        // ignored by the session loop.
+        for t in [
+            "sync_started",
+            "sync_complete",
+            "sync_error",
+            "conversations",
+            "messages_batch",
+            "message_new",
+            "message_updated",
+            "conversation_updated",
+            "conversation_deleted",
+        ] {
+            assert!(SYNC_MESSAGE_TYPES.contains(&t), "{t} is not forwarded");
+        }
+        // The generic `error` type is NOT a sync type — it keeps its own
+        // arm (logged, channel stays up).
+        assert!(!SYNC_MESSAGE_TYPES.contains(&"error"));
     }
 
     #[test]

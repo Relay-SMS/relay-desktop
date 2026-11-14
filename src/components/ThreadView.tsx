@@ -12,6 +12,7 @@ import {
 } from "../lib/emojiData";
 import { Avatar } from "./Avatar";
 import { Dialog } from "./Dialog";
+import { LinkPreviewCard } from "./LinkPreviewCard";
 import { ScheduleDialog } from "./ScheduleDialog";
 import { PickerDrawer } from "./PickerDrawer";
 import {
@@ -809,7 +810,7 @@ export function ThreadView({
             className={`message-row${message.isOutgoing ? " outgoing" : " incoming"}${highlightedId === message.id ? " flash" : ""}`}
           >
             <div
-              className={`bubble${bigEmoji ? " big-emoji" : ""}${message.attachment ? " bubble-media" : ""}`}
+              className={`bubble${bigEmoji ? " big-emoji" : ""}${message.attachment ? " bubble-media" : ""}${message.attachment?.kind === "sticker" ? " bubble-sticker" : ""}`}
               onClick={(e) => openPopup(message, e.currentTarget)}
             >
               {message.senderName && (
@@ -824,11 +825,17 @@ export function ThreadView({
               {/* GIFs animate natively in the webview <img> (mobile needs
                   a GIF decoder; the browser does not). Stickers are the
                   bundled Twemoji SVG, vector-crisp at the 240px thread
-                  size (mobile renders the same SVG at 512px, round 16). */}
+                  size (mobile renders the same SVG at 512px, round 16).
+                  `draggable={false}` (plus `-webkit-user-drag: none` in
+                  CSS): images are draggable by default, and the webview
+                  starts a drag on mousedown + a pixel of movement — which
+                  swallows the click, so tapping a GIF/sticker never
+                  opened the bubble popup and it could not be reacted to. */}
               {message.attachment && (
                 <img
                   className={`bubble-image${message.attachment.kind === "sticker" ? " sticker" : ""}`}
                   src={message.attachment.url}
+                  draggable={false}
                   alt={
                     message.attachment.title ||
                     attachmentLabel(message.attachment)
@@ -843,6 +850,14 @@ export function ThreadView({
                       : undefined
                   }
                 />
+              )}
+              {/* Link preview (mobile round 17): the first URL in the
+                  body gets its Open Graph card above the text. Text
+                  bubbles only — media bubbles show no card on mobile
+                  either — and skipped on FAILED messages, where the
+                  card tap would fight the tap-to-retry. */}
+              {!message.attachment && message.status !== "failed" && (
+                <LinkPreviewCard body={message.body} />
               )}
               {hasCaption && <div className="bubble-body">{message.body}</div>}
               {/* Mobile's OTP copy pill: the code + copy icon under the

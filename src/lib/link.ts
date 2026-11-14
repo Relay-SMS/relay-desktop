@@ -66,8 +66,12 @@ export async function scanForPhones(
   timeoutSecs = 5,
 ): Promise<DiscoveredPhone[]> {
   requireTauri();
+  // Tauri v2 expects invoke argument keys in camelCase: the Rust side
+  // declares `timeout_secs`, but the bridge looks for `timeoutSecs`.
+  // Sending the snake_case key fails instantly with "missing required
+  // key timeoutSecs" and no scan ever runs (seen on device 2026-11-13).
   return invoke<DiscoveredPhone[]>("scan_for_phones", {
-    timeout_secs: timeoutSecs,
+    timeoutSecs,
   });
 }
 

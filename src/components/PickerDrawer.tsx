@@ -231,6 +231,13 @@ function GifTab({ onSelectGif }: { onSelectGif: (gif: KlipyGif) => void }) {
   const [state, setState] = useState<GifState>({ status: "loading" });
   const requestId = useRef(0);
   const firstRun = useRef(true);
+  // Responsive masonry: the column count follows the drawer's width
+  // (~150px per column, 2–5 columns), so tiles stay a sensible size on
+  // a wide screen and the grid narrows as the window shrinks. A
+  // ResizeObserver tracks the masonry itself — the drawer width changes
+  // when the detail pane or sidebar opens, not just on window resize.
+  const masonryRef = useRef<HTMLDivElement | null>(null);
+  const [columnCount, setColumnCount] = useState(2);
 
   // No key (local builds) → the honest stub, no network attempt.
   const keyed = hasKlipyKey();
@@ -258,6 +265,21 @@ function GifTab({ onSelectGif }: { onSelectGif: (gif: KlipyGif) => void }) {
     }, delay);
     return () => window.clearTimeout(timer);
   }, [query, keyed, retry]);
+
+  // Re-measure when the grid (re)appears: the masonry only exists while
+  // the tab is in the ready state with GIFs to show.
+  useEffect(() => {
+    const el = masonryRef.current;
+    if (!el) return;
+    const update = (width: number) =>
+      setColumnCount(Math.max(2, Math.min(5, Math.round(width / 150))));
+    update(el.clientWidth);
+    const observer = new ResizeObserver((entries) => {
+      update(entries[0].contentRect.width);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [state.status]);
 
   if (!keyed) {
     return (
@@ -319,16 +341,17 @@ function GifTab({ onSelectGif }: { onSelectGif: (gif: KlipyGif) => void }) {
               </p>
             </div>
           ) : (
-            <div className="gif-masonry">
-              {/* Two explicit columns, not CSS multicol: a multicol container
+            <div className="gif-masonry" ref={masonryRef}>
+              {/* Explicit columns, not CSS multicol: a multicol container
                   inside the fixed-height drawer spills its columns sideways
                   (horizontal scrollbar) and squashes the tiles in WebKit.
-                  Items alternate down the two stacks; each tile keeps its
-                  GIF's own aspect ratio. */}
-              {[0, 1].map((col) => (
+                  Items deal round-robin down the stacks; each tile keeps
+                  its GIF's own aspect ratio. The stack count follows the
+                  drawer's width (see the ResizeObserver above). */}
+              {Array.from({ length: columnCount }, (_, col) => (
                 <div key={col} className="gif-column">
                   {state.gifs
-                    .filter((_, i) => i % 2 === col)
+                    .filter((_, i) => i % columnCount === col)
                     .map((gif) => (
                       <button
                         key={gif.id}

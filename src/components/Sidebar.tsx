@@ -130,8 +130,10 @@ export function Sidebar({
             label="Mark all read"
             onClick={onMarkAllRead}
           />
+          {/* The person+plus mark reads larger than the other actions at
+              the same size, so it renders 2px smaller in both states. */}
           <SidebarAction
-            icon={<AddContactIcon size={20} />}
+            icon={<AddContactIcon size={18} />}
             label="Create contact"
             onClick={onCreateContact}
           />
@@ -203,7 +205,7 @@ export function Sidebar({
           <RailButton
             label="Create contact"
             onClick={onCreateContact}
-            icon={<AddContactIcon size={22} />}
+            icon={<AddContactIcon size={20} />}
           />
           <RailButton
             label="New group"
@@ -224,10 +226,13 @@ export function Sidebar({
           />
         </div>
         <div className="sidebar-bottom">
+          {/* The gear is 22px in the 36px panel row; at 22px in the 32px
+              rail button it reads larger, so it renders at 20px here to
+              keep the same proportion. */}
           <RailButton
             label="Settings"
             onClick={onOpenSettings}
-            icon={<SettingsIcon size={22} />}
+            icon={<SettingsIcon size={20} />}
           />
         </div>
       </div>

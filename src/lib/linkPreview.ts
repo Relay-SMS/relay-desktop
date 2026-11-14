@@ -1,0 +1,468 @@
+/**
+ * Link previews for the first URL in a message body — a TypeScript port
+ * of mobile's LinkPreviewFetcher (round 17) + LinkPreviewCard wiring
+ * (round 18 platform rules), with the fetch done Tauri-side because the
+ * webview cannot fetch arbitrary URLs (CORS). The fetch goes through
+ * `@tauri-apps/plugin-http`, which runs the request in the Rust backend
+ * (reqwest) — a direct fetch of the linked page, no proxy, no
+ * third-party service, exactly like mobile's plain HTTP GET.
+ *
+ * Rules, ported exactly from mobile:
+ * - The FIRST URL in the body gets a card (image + title/description +
+ *   site, tap opens the browser); display-only, never attached; both
+ *   directions; the caller skips FAILED messages.
+ * - YouTube (watch, Shorts, youtu.be, …): the official oEmbed endpoint
+ *   first (title + channel + thumbnail), Open Graph fallback.
+ * - X post URLs (`/status/…`): the page's own Open Graph tags reshaped
+ *   to the post (text as title, author on the domain line, author's
+ *   avatar dropped).
+ * - TikTok: a card only when the page yields an image — the script shell
+ *   has no Open Graph tags, so in practice no card.
+ * - Instagram/Facebook post pages stay on the generic Open Graph path
+ *   (login-walled, no anonymous oEmbed).
+ *
+ * Caching matches mobile: results (including "no preview") are cached
+ * in memory, 256 entries, eldest evicted — a URL is fetched once per
+ * process no matter how many bubbles show it. Fail-soft everywhere: any
+ * failure is a `null` preview, never a throw.
+ */
+
+import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
+
+/** A link preview for a URL in a message body (mobile's `LinkPreview`). */
+export interface LinkPreview {
+  /** The page URL the preview was fetched for. */
+  url: string;
+  /** `og:title` (or the `<title>` element, or `twitter:title`). */
+  title?: string;
+  /** `og:description` (or `twitter:description`). */
+  description?: string;
+  /** `og:image`, resolved to an absolute http(s) URL. */
+  imageUrl?: string;
+  /** `og:site_name` — the card falls back to the URL host when absent. */
+  siteName?: string;
+}
+
+// Mobile's browser UA: sites serve their real page (with Open Graph
+// tags) to it. Verified live 2026-11-12 for YouTube and X.
+const USER_AGENT =
+  "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) " +
+  "Chrome/126.0.0.0 Mobile Safari/537.36";
+const CONNECT_TIMEOUT_MS = 10_000;
+const READ_TIMEOUT_MS = 15_000;
+const MAX_HTML_CHARS = 512 * 1024;
+const MAX_OEMBED_CHARS = 64 * 1024;
+const MAX_TEXT_CHARS = 500;
+const YOUTUBE_OEMBED_URL = "https://www.youtube.com/oembed";
+/** Mobile's linkify input cap: no URL detection past 2,000 chars. */
+const LINKIFY_INPUT_CAP = 2_000;
+/** In-memory preview cache, 256 entries, eldest evicted (like mobile). */
+const MAX_CACHE_ENTRIES = 256;
+const cache = new Map<string, LinkPreview | null>();
+
+/**
+ * The first fetchable URL in `text`, for the link preview card — a port
+ * of mobile's `firstPreviewUrl` (same trailing-punctuation trim, same
+ * scheme rules; the URL regex is a pragmatic equivalent of Android's
+ * `Patterns.WEB_URL`: scheme URLs, `www.` hosts, and bare domains).
+ * `null` when there is no URL, the body exceeds the input cap, or the
+ * first URL has an exotic scheme.
+ */
+export function firstPreviewUrl(text: string): string | null {
+  if (text.length === 0 || text.length > LINKIFY_INPUT_CAP) return null;
+  URL_PATTERN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = URL_PATTERN.exec(text)) !== null) {
+    const start = match.index;
+    // A domain inside an email address ("user@example.com") is not a
+    // link — skip it and keep looking.
+    if (start > 0 && text[start - 1] === "@") continue;
+    const raw = match[0].replace(/[.,;:!?)\]}»"']+$/, "");
+    if (raw.length === 0) continue;
+    return toSafeHttpsTargetOrNull(raw);
+  }
+  return null;
+}
+
+const URL_PATTERN =
+  /\b(?:https?:\/\/|www\.)[^\s<>"']+|\b(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?:\/[^\s<>"']*)?/gi;
+
+/** Mobile's `toSafeHttpsTargetOrNull`: keep http(s), refuse exotic schemes, else add https. */
+function toSafeHttpsTargetOrNull(raw: string): string | null {
+  const lower = raw.toLowerCase();
+  if (lower.startsWith("http://") || lower.startsWith("https://")) return raw;
+  // A suspect scheme: `xxx:yyy` before any `/`.
+  const colonIdx = raw.indexOf(":");
+  const slashIdx = raw.indexOf("/");
+  if (colonIdx > 0 && (slashIdx < 0 || colonIdx < slashIdx)) return null;
+  return `https://${raw}`;
+}
+
+/** The preview for `url`, or `null` when none can be built. Only http/https URLs are fetched. */
+export async function fetchLinkPreview(url: string): Promise<LinkPreview | null> {
+  const clean = url.trim();
+  const scheme = clean.slice(0, clean.indexOf("://")).toLowerCase();
+  if (scheme !== "http" && scheme !== "https") return null;
+  const cached = cache.get(clean);
+  if (cached !== undefined) return cached;
+  let preview: LinkPreview | null = null;
+  try {
+    preview = await resolvePreview(clean);
+  } catch {
+    preview = null;
+  }
+  if (cache.size >= MAX_CACHE_ENTRIES) {
+    // Elide the eldest entry (Map keeps insertion order).
+    const eldest = cache.keys().next().value;
+    if (eldest !== undefined) cache.delete(eldest);
+  }
+  cache.set(clean, preview);
+  return preview;
+}
+
+/**
+ * The preview for `url`, per platform (see the module doc): YouTube goes
+ * to oEmbed first, X post URLs get their Open Graph tags reshaped to the
+ * post, TikTok suppresses its generic shell, and everything else takes
+ * the plain Open Graph fetch.
+ */
+async function resolvePreview(url: string): Promise<LinkPreview | null> {
+  const host = hostOf(url);
+  if (isYouTubeHost(host)) {
+    return (await fetchOEmbed(url, YOUTUBE_OEMBED_URL)) ?? (await fetchOpenGraph(url));
+  }
+  if (isXHost(host) && url.includes("/status/")) {
+    const preview = await fetchOpenGraph(url);
+    return preview ? shapeXPost(preview) : null;
+  }
+  if (isTikTokHost(host)) {
+    const preview = await fetchOpenGraph(url);
+    return preview && preview.imageUrl ? preview : null;
+  }
+  return fetchOpenGraph(url);
+}
+
+/** The page's Open Graph preview, or `null` when the page yields none. */
+async function fetchOpenGraph(url: string): Promise<LinkPreview | null> {
+  const html = await fetchHtml(url);
+  return html === null ? null : parseOpenGraph(html, url);
+}
+
+/** The oEmbed preview for `pageUrl` (`title` + author + thumbnail), or `null`. */
+async function fetchOEmbed(pageUrl: string, endpoint: string): Promise<LinkPreview | null> {
+  const json = await fetchOEmbedJson(pageUrl, endpoint);
+  return json === null ? null : parseOEmbed(json, pageUrl);
+}
+
+/**
+ * The oEmbed endpoint's JSON body (capped at `MAX_OEMBED_CHARS` —
+ * oEmbed answers are small), or `null` on any failure. Non-200 (a
+ * channel or playlist URL, which has no video to embed) is a plain
+ * miss, not an error: the caller falls back to Open Graph.
+ */
+async function fetchOEmbedJson(pageUrl: string, endpoint: string): Promise<string | null> {
+  const target = `${endpoint}?url=${encodeURIComponent(pageUrl)}&format=json`;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), READ_TIMEOUT_MS);
+  try {
+    const response = await tauriFetch(target, {
+      method: "GET",
+      headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
+      redirect: "follow",
+      connectTimeout: CONNECT_TIMEOUT_MS,
+      signal: controller.signal,
+    });
+    if (response.status !== 200) return null;
+    return (await response.text()).slice(0, MAX_OEMBED_CHARS);
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+/**
+ * The page's `<head>` as text, or `null` when the URL is not a fetchable
+ * HTML page: a 200 HTML response whose final URL is still HTTP(S) (the
+ * scheme is re-checked after redirects). Reading stops at `</head>`
+ * (Open Graph tags live there) or at `MAX_HTML_CHARS` — a page body is
+ * never needed.
+ */
+async function fetchHtml(pageUrl: string): Promise<string | null> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), READ_TIMEOUT_MS);
+  try {
+    const response = await tauriFetch(pageUrl, {
+      method: "GET",
+      headers: {
+        "User-Agent": USER_AGENT,
+        Accept: "text/html,application/xhtml+xml",
+      },
+      redirect: "follow",
+      connectTimeout: CONNECT_TIMEOUT_MS,
+      signal: controller.signal,
+    });
+    if (response.status !== 200) return null;
+    const finalScheme = response.url.slice(0, response.url.indexOf("://")).toLowerCase();
+    if (finalScheme !== "http" && finalScheme !== "https") return null;
+    const contentType = response.headers.get("content-type") ?? "";
+    if (!contentType.toLowerCase().includes("text/html")) return null;
+    const buffer = await response.arrayBuffer();
+    const charset = charsetFrom(contentType) ?? "utf-8";
+    let text: string;
+    try {
+      text = new TextDecoder(charset).decode(buffer);
+    } catch {
+      text = new TextDecoder("utf-8").decode(buffer);
+    }
+    const headEnd = text.toLowerCase().indexOf("</head>");
+    const head = headEnd >= 0 ? text.slice(0, headEnd) : text;
+    return head.slice(0, MAX_HTML_CHARS);
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+/** `text/html; charset=UTF-8` → `UTF-8`; absent → `null` (caller falls back). */
+function charsetFrom(contentType: string): string | null {
+  const after = contentType.split("charset=")[1];
+  if (!after) return null;
+  const name = after.split(";")[0].trim();
+  return name.length > 0 ? name : null;
+}
+
+/** The URL's host, lowercased, or `null` when the URL does not parse. */
+function hostOf(url: string): string | null {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function isYouTubeHost(host: string | null): boolean {
+  return (
+    host === "youtube.com" ||
+    (host?.endsWith(".youtube.com") ?? false) ||
+    host === "youtu.be" ||
+    (host?.endsWith(".youtu.be") ?? false) ||
+    host === "youtube-nocookie.com" ||
+    (host?.endsWith(".youtube-nocookie.com") ?? false)
+  );
+}
+
+function isXHost(host: string | null): boolean {
+  return (
+    host === "x.com" ||
+    (host?.endsWith(".x.com") ?? false) ||
+    host === "twitter.com" ||
+    (host?.endsWith(".twitter.com") ?? false)
+  );
+}
+
+function isTikTokHost(host: string | null): boolean {
+  return host === "tiktok.com" || (host?.endsWith(".tiktok.com") ?? false);
+}
+
+/** The URL host for the card's domain line (`www.` stripped), or `null` when unparseable. */
+export function displayHost(url: string): string | null {
+  const host = hostOf(url)?.replace(/^www\./, "");
+  return host && host.length > 0 ? host : null;
+}
+
+/** `<meta …>` elements, in document order. */
+const META_TAG_REGEX = /<meta\b[^>]*>/gi;
+/** One `name="value"` (or `name='value'`, or bare `name=value`) attribute. */
+const META_ATTR_REGEX = /([\w-]+)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/g;
+/** `<title>` element content, across line breaks. */
+const TITLE_REGEX = /<title[^>]*>(.*?)<\/title>/is;
+/** Numeric character references: `&#123;` and `&#x1F;`. */
+const NUMERIC_ENTITY_REGEX = /&#(x[0-9a-fA-F]+|[0-9]+);/g;
+
+/**
+ * The `property`/`name` → `content` pairs of every `<meta>` element, first
+ * occurrence wins (a page that repeats `og:title` keeps its first one).
+ * Attribute order does not matter: `content` before `property` parses the
+ * same. Keys are lowercased; values keep their quotes stripped.
+ */
+function extractMetaProperties(html: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const tag of html.matchAll(META_TAG_REGEX)) {
+    const attrs = new Map<string, string>();
+    for (const attr of tag[0].matchAll(META_ATTR_REGEX)) {
+      const name = attr[1].toLowerCase();
+      const raw = attr[2];
+      const value =
+        raw.length >= 2 &&
+        ((raw.startsWith('"') && raw.endsWith('"')) ||
+          (raw.startsWith("'") && raw.endsWith("'")))
+          ? raw.slice(1, -1)
+          : raw;
+      if (!attrs.has(name)) attrs.set(name, value);
+    }
+    const key = (attrs.get("property") ?? attrs.get("name"))?.toLowerCase();
+    const content = attrs.get("content");
+    if (key !== undefined && content !== undefined && !out.has(key)) {
+      out.set(key, content);
+    }
+  }
+  return out;
+}
+
+/**
+ * Decodes the entities that appear in titles, descriptions and URLs:
+ * `&lt;` `&gt;` `&quot;` `&apos;` `&#39;` `&#x27;`, numeric references
+ * (`&#233;`, `&#xE9;` — full code points, emoji included), and `&amp;`
+ * LAST, so `&amp;lt;` decodes once to `&lt;` instead of twice to `<`.
+ * A string without `&` is returned untouched.
+ */
+function decodeHtmlEntities(text: string): string {
+  if (!text.includes("&")) return text;
+  // `replaceAll` is ES2021 and this project targets ES2020, so the
+  // global-regex form is used instead.
+  let out = text
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#39;/g, "'")
+    .replace(/&#x27;/g, "'");
+  out = out.replace(NUMERIC_ENTITY_REGEX, (whole: string, raw: string) => {
+    const code = raw.startsWith("x") ? parseInt(raw.slice(1), 16) : parseInt(raw, 10);
+    if (
+      Number.isNaN(code) ||
+      code < 0 ||
+      code > 0x10ffff ||
+      (code >= 0xd800 && code <= 0xdfff)
+    ) {
+      return whole;
+    }
+    return String.fromCodePoint(code);
+  });
+  return out.replace(/&amp;/g, "&");
+}
+
+/**
+ * Resolves `imageUrl` against `pageUrl` (relative and protocol-relative
+ * `//host/path` URLs included) and refuses anything that does not come
+ * back `http`/`https` — a `data:` image is never handed to the card.
+ */
+function resolveImageUrl(pageUrl: string, imageUrl: string): string | null {
+  let resolved: string;
+  try {
+    resolved = new URL(imageUrl, pageUrl).toString();
+  } catch {
+    return null;
+  }
+  const scheme = resolved.slice(0, resolved.indexOf("://")).toLowerCase();
+  return scheme === "http" || scheme === "https" ? resolved : null;
+}
+
+/** Trims, drops blanks, and caps at `MAX_TEXT_CHARS` — mobile's `take` on titles/descriptions. */
+function cleanText(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = decodeHtmlEntities(value).trim();
+  return trimmed.length > 0 ? trimmed.slice(0, MAX_TEXT_CHARS) : undefined;
+}
+
+/**
+ * The preview for `pageUrl` from its HTML, or `null` when the page carries
+ * nothing usable (no title, no description, no image). Title falls back
+ * `og:title` → `twitter:title` → `<title>`; image `og:image` →
+ * `og:image:url` → `twitter:image`; description `og:description` →
+ * `twitter:description`.
+ */
+function parseOpenGraph(html: string, pageUrl: string): LinkPreview | null {
+  const meta = extractMetaProperties(html);
+  const title = cleanText(
+    meta.get("og:title") ?? meta.get("twitter:title") ?? extractTitle(html),
+  );
+  const description = cleanText(
+    meta.get("og:description") ?? meta.get("twitter:description"),
+  );
+  const imageRaw = meta.get("og:image") ?? meta.get("og:image:url") ?? meta.get("twitter:image");
+  const imageTrimmed =
+    imageRaw !== undefined ? decodeHtmlEntities(imageRaw).trim() : "";
+  const imageUrl =
+    imageTrimmed.length > 0 ? resolveImageUrl(pageUrl, imageTrimmed) : null;
+  // The site name is decoded + trimmed like the rest, but not capped
+  // (mobile caps only titles and descriptions).
+  const siteRaw = meta.get("og:site_name");
+  const siteName =
+    siteRaw !== undefined && decodeHtmlEntities(siteRaw).trim().length > 0
+      ? decodeHtmlEntities(siteRaw).trim()
+      : undefined;
+  if (title === undefined && description === undefined && imageUrl === null) return null;
+  return { url: pageUrl, title, description, imageUrl: imageUrl ?? undefined, siteName };
+}
+
+/** The `<title>` element's text, or `undefined` when the page has none. */
+function extractTitle(html: string): string | undefined {
+  const found = TITLE_REGEX.exec(html)?.[1]?.trim();
+  return found && found.length > 0 ? found : undefined;
+}
+
+/**
+ * Reshapes an X post page's Open Graph preview to the post itself: the
+ * page puts the author's name in `og:title` ("Name (@handle) on X") and
+ * the post text in `og:description`, so the card would otherwise show
+ * the profile header for every post. The post text becomes the title,
+ * the author moves to the domain line, and the author's avatar
+ * (`/profile_images/`) is dropped — a text-only post shows its text
+ * with no image instead of the profile picture. A post with media keeps
+ * its first image (`og:image` is the attached media).
+ */
+function shapeXPost(preview: LinkPreview): LinkPreview {
+  const postText = preview.description;
+  const author =
+    preview.title !== undefined &&
+    preview.title.endsWith(" on X") &&
+    preview.title.slice(0, -" on X".length).length > 0
+      ? preview.title.slice(0, -" on X".length)
+      : undefined;
+  const image =
+    preview.imageUrl !== undefined && preview.imageUrl.includes("/profile_images/")
+      ? undefined
+      : preview.imageUrl;
+  return {
+    ...preview,
+    title: postText ?? preview.title,
+    description: undefined,
+    imageUrl: image,
+    siteName: author ?? preview.siteName,
+  };
+}
+
+/**
+ * The preview for `pageUrl` from an oEmbed JSON body (YouTube): `title`
+ * is the video title, `author_name` the channel (shown on the card's
+ * domain line), `thumbnail_url` the thumbnail. `null` when the body
+ * carries neither a title nor a thumbnail.
+ */
+function parseOEmbed(json: string, pageUrl: string): LinkPreview | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json) as unknown;
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null) return null;
+  const record = parsed as Record<string, unknown>;
+  const title = cleanText(typeof record.title === "string" ? record.title : undefined);
+  const author = cleanText(
+    typeof record.author_name === "string" ? record.author_name : undefined,
+  );
+  const thumbnailRaw =
+    typeof record.thumbnail_url === "string" ? record.thumbnail_url.trim() : "";
+  const thumbnail =
+    thumbnailRaw.length > 0 ? resolveImageUrl(pageUrl, thumbnailRaw) : null;
+  if (title === undefined && thumbnail === null) return null;
+  return {
+    url: pageUrl,
+    title,
+    imageUrl: thumbnail ?? undefined,
+    siteName: author,
+  };
+}

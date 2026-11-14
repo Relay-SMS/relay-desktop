@@ -104,6 +104,10 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        // Link previews: the frontend fetches the linked page's Open
+        // Graph tags through the HTTP plugin (Rust-side reqwest), so
+        // the webview never needs CORS. Direct fetches only — no proxy.
+        .plugin(tauri_plugin_http::init())
         .plugin(
             tauri_plugin_sql::Builder::new()
                 .add_migrations("sqlite:relay.db", db::migrations())

@@ -29,8 +29,8 @@ export const MOCK_CONVERSATIONS: Conversation[] = [
     isGroup: false,
     participants: ["Jordan Lee"],
     phoneNumber: "(555) 017-4309",
-    lastMessage: "Sent you the photos from the hike",
-    lastMessageAt: now - 2 * hour,
+    lastMessage: "Have you seen the very first YouTube video? https://www.youtube.com/watch?v=jNQXAC9IVRw",
+    lastMessageAt: now - 30 * minute,
     unread: 0,
   },
   {
@@ -122,8 +122,8 @@ export const MOCK_CONVERSATIONS: Conversation[] = [
     title: "Book Club",
     isGroup: true,
     participants: ["Priya", "Tom", "June"],
-    lastMessage: "June: I finished chapter 9 and I have thoughts",
-    lastMessageAt: now - 21 * day,
+    lastMessage: "June: I looked up the author — fascinating life https://en.wikipedia.org/wiki/Jane_Austen",
+    lastMessageAt: now - 21 * day + 45 * minute,
     unread: 0,
   },
   {
@@ -160,6 +160,15 @@ export const MOCK_MESSAGES: Record<string, Message[]> = {
     message("m4", "jordan", "The trail was unreal today", false, now - 3 * hour),
     message("m5", "jordan", "Sent you the photos from the hike", false, now - 2 * hour),
     message("m6", "jordan", "Those views! We have to go back in the fall.", true, now - 90 * minute),
+    // Link preview demo (YouTube oEmbed path): the first YouTube video,
+    // stable since 2005.
+    message(
+      "m24",
+      "jordan",
+      "Have you seen the very first YouTube video? https://www.youtube.com/watch?v=jNQXAC9IVRw",
+      false,
+      now - 30 * minute,
+    ),
   ],
   family: [
     message("m7", "family", "Sunday dinner is at 6, don't be late", false, now - 1 * day - 3 * hour, "read", "Mom"),
@@ -194,6 +203,17 @@ export const MOCK_MESSAGES: Record<string, Message[]> = {
   bookclub: [
     message("m16", "bookclub", "I finished chapter 9 and I have thoughts", false, now - 21 * day, "read", "June"),
     message("m17", "bookclub", "No spoilers until Thursday!", true, now - 21 * day + 30 * minute),
+    // Link preview demo (generic Open Graph path): a stable Wikipedia
+    // article with a title, description and image.
+    message(
+      "m25",
+      "bookclub",
+      "I looked up the author — fascinating life https://en.wikipedia.org/wiki/Jane_Austen",
+      false,
+      now - 21 * day + 45 * minute,
+      "read",
+      "June",
+    ),
   ],
   pharmacy: [
     message("m18", "pharmacy", "Your prescription is ready for pickup.", false, now - 40 * day),

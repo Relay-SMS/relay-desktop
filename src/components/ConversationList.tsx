@@ -118,6 +118,20 @@ export function ConversationList({
     );
   }, [scheduled, trimmed]);
 
+  // Scheduled day groups (Today / Tomorrow / weekday / date), like the
+  // conversation list's date groups. Searching flattens the list.
+  const scheduledGroups = useMemo(() => {
+    if (trimmed) return null;
+    const byGroup = new Map<string, ScheduledMessage[]>();
+    for (const item of filteredScheduled) {
+      const group = groupForSend(item.sendAt);
+      const list = byGroup.get(group) ?? [];
+      list.push(item);
+      byGroup.set(group, list);
+    }
+    return [...byGroup.entries()];
+  }, [filteredScheduled, trimmed]);
+
   // Mirror mobile: blocked conversations are partitioned out and render
   // at the bottom under a BLOCKED header. `filter` is stable, so the sort
   // order is preserved within each group — nothing moves for anyone who
@@ -368,26 +382,30 @@ export function ConversationList({
         )}
 
         {listView === "scheduled" &&
-          filteredScheduled.map((item) => (
-            <div key={item.id} className="scheduled-row">
-              <div className="scheduled-row-body">
-                <div className="scheduled-row-title">{item.title}</div>
-                <div className="scheduled-row-text">{item.body}</div>
-                <div className="scheduled-row-time">
-                  Sends {formatSendTime(item.sendAt)}
+          (scheduledGroups === null
+            ? filteredScheduled.map((item) => (
+                <ScheduledRowItem
+                  key={item.id}
+                  item={item}
+                  showAvatars={showAvatars}
+                  onOpen={onSelect}
+                  onCancel={onCancelScheduled}
+                />
+              ))
+            : scheduledGroups.map(([group, list]) => (
+                <div key={group}>
+                  <div className="group-header">{group}</div>
+                  {list.map((item) => (
+                    <ScheduledRowItem
+                      key={item.id}
+                      item={item}
+                      showAvatars={showAvatars}
+                      onOpen={onSelect}
+                      onCancel={onCancelScheduled}
+                    />
+                  ))}
                 </div>
-              </div>
-              <button
-                type="button"
-                className="scheduled-row-cancel"
-                onClick={() => onCancelScheduled(item.id)}
-                aria-label={`Cancel scheduled message to ${item.title}`}
-                title="Cancel"
-              >
-                ×
-              </button>
-            </div>
-          ))}
+              )))}
 
         {listView === "archived" && filtered.length === 0 && (
           <div className="empty-state">
@@ -523,6 +541,82 @@ function ConversationRow({
         </span>
       </span>
     </button>
+  );
+}
+
+/** Day label for a future send time: Today / Tomorrow / weekday / date. */
+function groupForSend(sendAt: number, now: Date = new Date()): string {
+  const date = new Date(sendAt);
+  const startOfToday = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+  ).getTime();
+  const startOfDay = new Date(
+    date.getFullYear(),
+    date.getMonth(),
+    date.getDate(),
+  ).getTime();
+  const daysAhead = Math.round((startOfDay - startOfToday) / (24 * 60 * 60 * 1000));
+  if (daysAhead <= 0) return "Today";
+  if (daysAhead === 1) return "Tomorrow";
+  if (daysAhead < 7) return date.toLocaleDateString(undefined, { weekday: "long" });
+  return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+/**
+ * A scheduled message, rendered like a conversation row (avatar, title,
+ * preview) with the send time as a blue third line and the cancel × in
+ * the timestamp spot. Tapping the row opens the conversation; the ×
+ * cancels without opening it.
+ */
+function ScheduledRowItem({
+  item,
+  showAvatars,
+  onOpen,
+  onCancel,
+}: {
+  item: ScheduledMessage;
+  showAvatars: boolean;
+  onOpen: (conversationId: string) => void;
+  onCancel: (id: string) => void;
+}) {
+  return (
+    <div
+      className="scheduled-row"
+      role="button"
+      tabIndex={0}
+      onClick={() => onOpen(item.conversationId)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onOpen(item.conversationId);
+        }
+      }}
+    >
+      {showAvatars && <Avatar title={item.title} />}
+      <span className="row-text">
+        <span className="row-top">
+          <span className="row-title">{item.title}</span>
+          <button
+            type="button"
+            className="scheduled-row-cancel"
+            onClick={(e) => {
+              e.stopPropagation();
+              onCancel(item.id);
+            }}
+            aria-label={`Cancel scheduled message to ${item.title}`}
+            title="Cancel"
+          >
+            ×
+          </button>
+        </span>
+        <span className="row-bottom">
+          <span className="row-preview">{item.body}</span>
+        </span>
+        <span className="row-sends">Sends {formatSendTime(item.sendAt)}</span>
+      </span>
+    </div>
   );
 }
 

@@ -132,6 +132,10 @@ export function SettingsView({
       </header>
 
       <div className="settings-body">
+        {/* The scroller is the full panel width so the wheel works over
+            the side margins too; this inner column keeps the 720px
+            centred layout. */}
+        <div className="settings-body-inner">
         <LinkedDevicesSection
           connection={connection}
           onConnectionChange={onConnectionChange}
@@ -308,6 +312,7 @@ export function SettingsView({
             />
           </div>
         </section>
+        </div>
       </div>
     </div>
   );

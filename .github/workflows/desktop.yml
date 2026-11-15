@@ -66,6 +66,9 @@ jobs:
         run: npm run build
         env:
           VITE_KLIPY_API_KEY: ${{ secrets.KLIPY_API_KEY }}
+          
+      - name: Generate app icons
+        run: npx tauri icon src-tauri/icons/icon.svg
 
       - name: Build desktop app
         uses: tauri-apps/tauri-action@v0

@@ -1,8 +1,9 @@
-import { useMemo, useState } from "react";
-import type { Conversation, ListView, ScheduledMessage } from "../lib/types";
+import { useEffect, useMemo, useState } from "react";
+import type { AvatarSource, Conversation, ListView, ScheduledMessage } from "../lib/types";
 import { GROUP_ORDER, formatListTime, formatTime, groupFor, type DateGroup } from "../lib/dateGroups";
 import type { MessageCategory } from "../lib/categories";
 import { Avatar } from "./Avatar";
+import { GroupAvatar } from "./GroupAvatar";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { ArchiveIcon, CloseDrawerIcon, ScheduleIcon, SearchIcon, VolumeMuteIcon } from "./icons";
 
@@ -49,6 +50,21 @@ interface ConversationListProps {
    * is the default again.
    */
   showDefaultSmsWarning: boolean;
+  /**
+   * Resolve a 1:1 address to its cached avatar (Slice 5) — null when
+   * there is no contact, no photo, or no downloaded file yet.
+   * Absent outside the desktop app (the preview has no directory).
+   */
+  avatarFor?: (address: string) => AvatarSource | null;
+  /** Request one contact photo (the row's request-on-render). */
+  onRequestAvatar?: (address: string) => void;
+  /**
+   * Resolve a member address to its contact name for the group-row
+   * minis (Slice 5 §9, question 3 — two overlapping minis like the
+   * phone). Null when the address has no contact name; the mini then
+   * falls back to the raw address, like the thread subtitle.
+   */
+  resolveContactName?: (address: string) => string | null;
 }
 
 /**
@@ -90,6 +106,9 @@ export function ConversationList({
   scheduled,
   onCancelScheduled,
   showDefaultSmsWarning,
+  avatarFor,
+  onRequestAvatar,
+  resolveContactName,
 }: ConversationListProps) {
   const [menu, setMenu] = useState<{ x: number; y: number; id: string } | null>(null);
   const [multiSelected, setMultiSelected] = useState<Set<string> | null>(null);
@@ -276,6 +295,9 @@ export function ConversationList({
       showAvatars,
       multiSelect: multiSelected !== null && !isBlocked,
       multiChecked: multiSelected?.has(conversation.id) ?? false,
+      avatarFor,
+      onRequestAvatar,
+      resolveContactName,
       onClick: () => {
         if (multiSelected !== null && !isBlocked) toggleMultiSelect(conversation.id);
         else onSelect(conversation.id);
@@ -499,6 +521,9 @@ function ConversationRow({
   showAvatars,
   multiSelect,
   multiChecked,
+  avatarFor,
+  onRequestAvatar,
+  resolveContactName,
   onClick,
   onContextMenu,
 }: {
@@ -509,9 +534,37 @@ function ConversationRow({
   showAvatars: boolean;
   multiSelect: boolean;
   multiChecked: boolean;
+  avatarFor?: (address: string) => AvatarSource | null;
+  onRequestAvatar?: (address: string) => void;
+  resolveContactName?: (address: string) => string | null;
   onClick: () => void;
   onContextMenu: (e: React.MouseEvent) => void;
 }) {
+  // 1:1 rows show the contact photo when one is cached. Group rows
+  // show the first two members as overlapping minis, like the phone
+  // (Slice 5 §9, question 3 — two overlapping minis, Kristin's call);
+  // a group with no member addresses falls back to title initials.
+  // The requests fire on render — the download manager dedupes and
+  // checks the cache before anything goes on the wire.
+  const address = !conversation.isGroup
+    ? (conversation.phoneNumber ?? conversation.addresses?.[0] ?? null)
+    : null;
+  const avatar = address !== null ? (avatarFor?.(address) ?? null) : null;
+  const memberAddresses = useMemo(
+    () =>
+      conversation.isGroup
+        ? (conversation.addresses ?? conversation.participants ?? []).slice(0, 2)
+        : [],
+    [conversation.isGroup, conversation.addresses, conversation.participants],
+  );
+  // A joined key, so the request effect re-runs exactly when the
+  // member list changes (the array identity is not stable).
+  const memberKey = memberAddresses.join("\0");
+  useEffect(() => {
+    if (address !== null) onRequestAvatar?.(address);
+    for (const member of memberAddresses) onRequestAvatar?.(member);
+  }, [address, memberKey, onRequestAvatar]);
+
   return (
     <button
       type="button"
@@ -528,7 +581,21 @@ function ConversationRow({
           {multiChecked ? "✓" : ""}
         </span>
       ) : showAvatars ? (
-        <Avatar title={conversation.title} />
+        conversation.isGroup && memberAddresses.length > 0 ? (
+          <GroupAvatar
+            members={memberAddresses.map((memberAddress) => ({
+              label: resolveContactName?.(memberAddress) ?? memberAddress,
+              photo: avatarFor?.(memberAddress) ?? null,
+            }))}
+          />
+        ) : (
+          <Avatar
+            title={conversation.title}
+            photoSrc={avatar?.src ?? null}
+            photoPath={avatar?.path ?? null}
+            photoVersion={avatar?.version ?? null}
+          />
+        )
       ) : null}
       <span className="row-text">
         <span className="row-top">

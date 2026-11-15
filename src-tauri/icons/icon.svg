@@ -1,0 +1,17 @@
+<!--
+  Relay app icon, converted from the Android launcher foreground
+  (relay-android: app/src/main/res/drawable/ic_launcher_foreground.xml)
+  — the same path data, verbatim: the old chat bubble mirrored
+  left-right so its tail sits at the bottom right, white on brand blue
+  #1E4FD8. Android VectorDrawable path syntax is SVG path syntax, so
+  this is a direct conversion, not a redraw.
+
+  CI generates the platform icons from this file (`npx tauri icon
+  src-tauri/icons/icon.svg`, see desktop.yml) — the PNG/ICO/ICNS
+  files can't be pushed through the snapshot push, so they are built
+  at build time instead of stored in the repo.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 108 108">
+  <rect width="108" height="108" fill="#1E4FD8"/>
+  <path fill="#FFFFFF" d="M54,32C67.255,32 78,40.954 78,52C78,57.523 75.313,62.522 70.96,66.115L74,76L63.6,71.84C60.658,73.222 57.417,74 54,74C40.745,74 30,65.046 30,54C30,42.954 40.745,32 54,32Z"/>
+</svg>

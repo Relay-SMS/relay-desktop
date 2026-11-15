@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { toDataURL } from "qrcode";
+import { deleteHubAttachments, deleteHubAvatars } from "../lib/attachments";
 import { CATEGORY_LABELS, CATEGORY_ORDER, type MessageCategory } from "../lib/categories";
 import {
   connectToPhone,
@@ -47,6 +48,14 @@ interface SettingsViewProps {
   onToggleMutedCategory: (category: MessageCategory) => void;
   connection: ConnectionStatus;
   onConnectionChange: (status: ConnectionStatus) => void;
+  /**
+   * False after a `contacts_error` — the Linked devices section shows
+   * the reason with a Retry. Message sync is unaffected.
+   */
+  contactsAvailable: boolean;
+  contactsError: { code: string; message: string } | null;
+  /** Re-fetch the full contact snapshot (the Retry for the note above). */
+  onRetryContacts: () => void;
   /** Wipe the local message cache and re-prompt for the sync mode. */
   onResync: () => void;
   onBack: () => void;
@@ -122,6 +131,9 @@ export function SettingsView({
   onToggleMutedCategory,
   connection,
   onConnectionChange,
+  contactsAvailable,
+  contactsError,
+  onRetryContacts,
   onResync,
   onBack,
 }: SettingsViewProps) {
@@ -142,6 +154,9 @@ export function SettingsView({
         <LinkedDevicesSection
           connection={connection}
           onConnectionChange={onConnectionChange}
+          contactsAvailable={contactsAvailable}
+          contactsError={contactsError}
+          onRetryContacts={onRetryContacts}
           onResync={onResync}
         />
 
@@ -482,10 +497,16 @@ function connectionStatusText(status: ConnectionStatus): string {
 function LinkedDevicesSection({
   connection,
   onConnectionChange,
+  contactsAvailable,
+  contactsError,
+  onRetryContacts,
   onResync,
 }: {
   connection: ConnectionStatus;
   onConnectionChange: (status: ConnectionStatus) => void;
+  contactsAvailable: boolean;
+  contactsError: { code: string; message: string } | null;
+  onRetryContacts: () => void;
   onResync: () => void;
 }) {
   const available = isTauri();
@@ -589,6 +610,14 @@ function LinkedDevicesSection({
       return;
     }
     setResyncArmed(false);
+    // A wiped cache must not leave orphaned files: the hub's
+    // attachments and avatars dirs go with its rows (fire-and-forget
+    // — a missing dir is already wiped, and the resync doesn't wait
+    // on disk IO).
+    if (connection.hub_id) {
+      void deleteHubAttachments(connection.hub_id).catch(() => {});
+      void deleteHubAvatars(connection.hub_id).catch(() => {});
+    }
     onResync();
   };
 
@@ -629,6 +658,24 @@ function LinkedDevicesSection({
                 ) : undefined
               }
             />
+            {connection.state === "connected" && !contactsAvailable && (
+              <SettingRow
+                title="Contacts"
+                subtitle={
+                  contactsError?.message ??
+                  "Your phone couldn't sync contacts right now — names and photos stay as raw numbers and initials."
+                }
+                control={
+                  <button
+                    type="button"
+                    className="link-text-button"
+                    onClick={onRetryContacts}
+                  >
+                    Retry
+                  </button>
+                }
+              />
+            )}
             {actionError && (
               <div className="settings-row">
                 <div className="settings-row-text">

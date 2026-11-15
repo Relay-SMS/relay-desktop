@@ -1,18 +1,23 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type {
+  AvatarSource,
   Conversation,
   Message,
   MessageAttachment,
   PinnedEntry,
   SendDisabledReason,
-  SyncAttachment,
+  StagedItem,
 } from "../lib/types";
 import { formatTime } from "../lib/dateGroups";
 import { detectOtpCode } from "../lib/categories";
 import { isEmojiOnlyMessage, stickerSvgUrl } from "../lib/twemoji";
 import { loadJson, saveJson } from "../lib/prefs";
 import type { KlipyGif } from "../lib/klipy";
+import {
+  MMS_CAP_MESSAGE,
+  MMS_PAYLOAD_CAP_BYTES,
+} from "../lib/mediaPrep";
 import {
   EMOJI_GRID_EMOJIS,
   EMOJI_SECTIONS,
@@ -22,6 +27,7 @@ import { Avatar } from "./Avatar";
 import { Dialog } from "./Dialog";
 import { LinkPreviewCard } from "./LinkPreviewCard";
 import { ScheduleDialog } from "./ScheduleDialog";
+import { SyncAttachmentView, syncAttachmentLabel } from "./SyncAttachmentView";
 import { PickerDrawer, type PickerTab } from "./PickerDrawer";
 import {
   AddCircleIcon,
@@ -32,6 +38,7 @@ import {
   GifIcon,
   MicIcon,
   MoreVertIcon,
+  NewGroupIcon,
   PhoneIcon,
   RelayLogo,
   ScheduleIcon,
@@ -47,18 +54,17 @@ interface ThreadViewProps {
   /** Settings → Conversations: hide avatars in the thread header and forward picker when off. */
   showAvatars: boolean;
   /**
-   * True once a phone has been linked (connected now, a hub seen this
-   * session, or messages already in the cache). The empty state hides
-   * its "Link your phone" hint and Link device button when true — the
-   * phone is already linked, so prompting to link again is wrong. The
-   * prompt stays for the genuinely unlinked case.
+   * True only while the phone is connected right now. The empty state
+   * hides its "Link your phone" hint and Link device button when true.
+   * A linked-but-disconnected phone still shows the prompt — the
+   * button is how the user gets back to Settings to reconnect.
    */
-  isLinked: boolean;
+  isConnected: boolean;
   /**
    * Send a text message. `replyToMessageId` is the quoted message's
    * phone id (for the wire); `replyTo` is the quote snapshot for the
    * optimistic row. `attachment` only rides along in the browser
-   * preview — the linked app has no media send path yet.
+   * preview — the linked app sends media via `onSendMedia`.
    */
   onSend: (
     conversationId: string,
@@ -67,6 +73,27 @@ interface ThreadViewProps {
     replyTo?: Message["replyTo"],
     attachment?: MessageAttachment,
   ) => void;
+  /**
+   * Send a message with media (Slice 4). Returns a refusal (the
+   * phone's exact words) when the staged items can't fit the MMS
+   * budget — the composer shows it and keeps the staged items. Any
+   * later failure (upload, send) fails the optimistic row instead.
+   */
+  onSendMedia: (
+    conversationId: string,
+    body: string,
+    staged: StagedItem[],
+    replyToMessageId?: string,
+    replyTo?: Message["replyTo"],
+  ) => Promise<{ ok: true } | { ok: false; message: string }>;
+  /** Download progress per attachment id (received / total bytes). */
+  attachmentProgress: Record<string, { received: number; total: number }>;
+  /** Attachment ids whose download failed for good (tap-to-retry). */
+  failedAttachments: Set<string>;
+  /** Request one attachment's bytes (the thread's request-on-render). */
+  onRequestAttachment: (attachmentId: string, messageId: string) => void;
+  /** Tap-to-retry a failed download. */
+  onRetryAttachment: (attachmentId: string, messageId: string) => void;
   onReact: (conversationId: string, messageId: string, emoji: string) => void;
   onDeleteMessage: (conversationId: string, messageId: string) => void;
   /** Forward is a send to another conversation (text only when linked). */
@@ -75,12 +102,16 @@ interface ThreadViewProps {
     body: string,
     attachment?: MessageAttachment,
   ) => void;
-  /** Schedule the composer's text (the alarm-clock button when typing). */
+  /**
+   * Schedule the composer's text (the alarm-clock button when typing).
+   * Resolves false when the schedule didn't go through — the draft is
+   * kept then, so the user can retry.
+   */
   onScheduleMessage: (
     conversationId: string,
     body: string,
     sendAt: number,
-  ) => void;
+  ) => Promise<boolean>;
   /** Open a conversation (used after forwarding). */
   onOpenConversation: (conversationId: string) => void;
   detailOpen: boolean;
@@ -96,11 +127,19 @@ interface ThreadViewProps {
   onPinMessage: (conversationId: string, messageId: string) => void;
   onUnpinMessage: (conversationId: string) => void;
   /**
-   * False in the linked app: media has no send path yet (Slice 3), so
-   * GIF / sticker / file inserts show a note instead of staging. True
-   * in the browser preview, where the mock send accepts them.
+   * Resolve a 1:1 address to its cached avatar (Slice 5) — null when
+   * there is no contact, no photo, or no downloaded file yet.
+   * Absent outside the desktop app (the preview has no directory).
    */
-  canSendMedia: boolean;
+  avatarFor?: (address: string) => AvatarSource | null;
+  /** Request one contact photo (the header's request-on-render). */
+  onRequestAvatar?: (address: string) => void;
+  /**
+   * Resolve a participant address to its contact name (Slice 5) —
+   * null when the address is not a known contact. The group subtitle
+   * resolves at render time, so a rename shows immediately.
+   */
+  resolveContactName?: (address: string) => string | null;
 }
 
 const RECENT_REACTIONS_KEY = "relay.recentReactions";
@@ -115,16 +154,8 @@ function quickReactionEmojis(recents: string[]): string[] {
   return [...new Set([...recents, ...DEFAULT_RECENTS])].slice(0, 6);
 }
 
-/** One staged attachment in the composer. Files are mock-only names (real
- * file sending arrives with sync); a GIF or sticker carries what the
- * message needs to render it. */
-type StagedItem =
-  | { kind: "file"; name: string }
-  | { kind: "gif"; gif: KlipyGif }
-  | { kind: "sticker"; emoji: string };
-
-/** The message attachment for a staged GIF or sticker (files have none). */
-function stagedAttachment(item: StagedItem): MessageAttachment | undefined {
+/** The message attachment for a staged item (the preview mock's send path — the linked app sends via the engine, which builds its own). */
+export function stagedAttachment(item: StagedItem): MessageAttachment | undefined {
   if (item.kind === "gif") {
     return {
       kind: "gif",
@@ -143,41 +174,48 @@ function stagedAttachment(item: StagedItem): MessageAttachment | undefined {
       title: item.emoji,
     };
   }
-  return undefined;
-}
-
-/** List/quote label for an attachment-only message ("GIF" / "Sticker"). */
-function attachmentLabel(attachment: MessageAttachment): string {
-  return attachment.kind === "sticker" ? "Sticker" : "GIF";
-}
-
-/** Human size for a synced attachment placeholder ("412 KB", "3.2 MB"). */
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-/**
- * Honest label for a synced MMS attachment (Slice 2 carries metadata
- * only — no bytes yet, so the thread shows what the file IS, not the
- * file itself): "Photo · 412 KB", "Voice message · 0:12", "report.pdf
- * · 84 KB". The bytes arrive in a follow-up slice.
- */
-function syncAttachmentLabel(attachment: SyncAttachment): string {
-  const size = formatBytes(attachment.sizeBytes);
-  const kind = attachment.mimeType.split("/")[0];
-  if (kind === "image") return `Photo · ${size}`;
-  if (kind === "video") return `Video · ${size}`;
-  if (kind === "audio") {
-    const seconds = attachment.durationMs
-      ? Math.round(attachment.durationMs / 1000)
-      : 0;
-    return seconds > 0
-      ? `Voice message · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`
-      : `Audio · ${size}`;
+  if (item.kind === "photo") {
+    return {
+      kind: "photo",
+      url: URL.createObjectURL(item.prepared?.blob ?? item.file),
+      width: item.prepared?.width ?? 0,
+      height: item.prepared?.height ?? 0,
+      title: item.file.name,
+    };
   }
-  return `${attachment.fileName ?? "File"} · ${size}`;
+  return {
+    kind: "file",
+    url: "",
+    width: 0,
+    height: 0,
+    title: item.file.name,
+  };
+}
+
+/** List/quote label for an attachment-only message ("GIF" / "Sticker" / "Photo" / "File"). */
+function attachmentLabel(attachment: MessageAttachment): string {
+  switch (attachment.kind) {
+    case "sticker":
+      return "Sticker";
+    case "photo":
+      return "Photo";
+    case "file":
+      return "File";
+    default:
+      return "GIF";
+  }
+}
+
+/** A staged photo chip's thumbnail: a Blob URL for the real file, revoked on unmount. */
+function PhotoChipThumb({ file }: { file: File }) {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    const objectUrl = URL.createObjectURL(file);
+    setUrl(objectUrl);
+    return () => URL.revokeObjectURL(objectUrl);
+  }, [file]);
+  if (url === null) return null;
+  return <img className="staged-chip-thumb" src={url} alt={file.name} />;
 }
 
 /** Text fallback for a message with no body (quote / pinned preview). */
@@ -190,7 +228,7 @@ function messageTextFallback(message: Message): string {
 
 /** Display name for a staged chip. */
 function stagedLabel(item: StagedItem): string {
-  if (item.kind === "file") return item.name;
+  if (item.kind === "file" || item.kind === "photo") return item.file.name;
   if (item.kind === "gif") return item.gif.title || "GIF";
   return `Sticker ${item.emoji}`;
 }
@@ -226,8 +264,13 @@ export function ThreadView({
   messages,
   conversations,
   showAvatars,
-  isLinked,
+  isConnected,
   onSend,
+  onSendMedia,
+  attachmentProgress,
+  failedAttachments,
+  onRequestAttachment,
+  onRetryAttachment,
   onReact,
   onDeleteMessage,
   onForward,
@@ -242,7 +285,9 @@ export function ThreadView({
   pinnedByConversation,
   onPinMessage,
   onUnpinMessage,
-  canSendMedia,
+  avatarFor,
+  onRequestAvatar,
+  resolveContactName,
 }: ThreadViewProps) {
   const [draft, setDraft] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -273,10 +318,11 @@ export function ThreadView({
   const [pendingUnpin, setPendingUnpin] = useState(false);
   const [copiedOtpId, setCopiedOtpId] = useState<string | null>(null);
   const otpCopyTimerRef = useRef<number | null>(null);
-  // "Photos and GIFs from the desktop come in a later update" — shown
-  // when a GIF / sticker / file insert is blocked (no media send path
-  // yet). Cleared on send, on conversation switch, or by its X.
-  const [mediaNote, setMediaNote] = useState(false);
+  // A send refusal (the phone's exact words — the staged items can't
+  // fit the MMS budget, or a file couldn't be prepared). Shown above
+  // the composer until dismissed, sent, or the conversation switches;
+  // the staged items stay put so the user can remove one and retry.
+  const [stageError, setStageError] = useState<string | null>(null);
   // The banner shows the pinned message — or, while it animates out,
   // the last pinned one (mobile's `lastPinned` pattern: unpinning clears
   // the pin immediately, so without this the exit animation would have
@@ -290,6 +336,10 @@ export function ThreadView({
   const pinWasVisible = useRef(false);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  // The list's content box: the scroll container's own box never grows
+  // (scrollHeight does), so the re-pin ResizeObserver below watches
+  // this wrapper instead.
+  const contentRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const photoInputRef = useRef<HTMLInputElement>(null);
@@ -303,6 +353,36 @@ export function ThreadView({
     const el = listRef.current;
     if (el && !searchQuery) el.scrollTop = el.scrollHeight;
   }, [messages, conversation?.id, searchQuery]);
+
+  // Re-pin on late content growth (link-preview scroll fix): preview
+  // cards pop in after the scroll-to-bottom above has run, each growing
+  // its message ~90-300px, and nothing re-pins — the absolute scrollTop
+  // leaves the view shifted up onto a preview. A scroll listener tracks
+  // whether the user is pinned to the bottom (within ~40px); a
+  // ResizeObserver on the content box re-pins on growth while pinned.
+  // A scroll gesture away from the bottom clears the pin immediately,
+  // so a user reading older messages is never yanked. No
+  // `overflow-anchor`: WebKitGTK does not implement scroll anchoring.
+  const pinnedToBottomRef = useRef(true);
+  useEffect(() => {
+    const el = listRef.current;
+    const content = contentRef.current;
+    if (!el || !content) return;
+    const updatePinned = () => {
+      pinnedToBottomRef.current =
+        el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
+    };
+    updatePinned();
+    el.addEventListener("scroll", updatePinned, { passive: true });
+    const observer = new ResizeObserver(() => {
+      if (pinnedToBottomRef.current) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(content);
+    return () => {
+      el.removeEventListener("scroll", updatePinned);
+      observer.disconnect();
+    };
+  }, [conversation?.id]);
 
   // Close the attach menu on an outside click or Escape.
   useEffect(() => {
@@ -385,7 +465,7 @@ export function ThreadView({
     setPendingDelete(null);
     setPendingUnpin(false);
     setHighlightedId(null);
-    setMediaNote(false);
+    setStageError(null);
   }, [conversation?.id]);
 
   useEffect(() => {
@@ -395,6 +475,16 @@ export function ThreadView({
       }
     };
   }, []);
+
+  // Request the 1:1 contact photo on render (groups keep title
+  // initials). Null-safe: this runs before the empty-state return
+  // below, when no conversation is selected yet.
+  const threadAddress = !conversation?.isGroup
+    ? (conversation?.phoneNumber ?? conversation?.addresses?.[0] ?? null)
+    : null;
+  useEffect(() => {
+    if (threadAddress !== null) onRequestAvatar?.(threadAddress);
+  }, [threadAddress, onRequestAvatar]);
 
   const visibleMessages = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -482,11 +572,11 @@ export function ThreadView({
           </span>
           <p className="thread-empty-name">Relay Desktop</p>
           <p className="thread-empty-line">Select a conversation to start messaging.</p>
-          {/* Only prompt to link when no phone is linked yet — once a
-              phone is linked (notably on the Scheduled view, which
-              always shows this empty state) the hint and button are
-              wrong: there is nothing left to link. */}
-          {!isLinked && (
+          {/* Only hide the link prompt while the phone is connected
+              right now. When disconnected — even if the phone was
+              linked before — the hint and button stay, so the user
+              can get back to Settings and reconnect. */}
+          {!isConnected && (
             <>
               <p className="thread-empty-hint">
                 Link your phone to see your messages here.
@@ -505,39 +595,70 @@ export function ThreadView({
     );
   }
 
-  const send = () => {
+  const send = async () => {
     if (sendDisabledReason !== null) return;
     const body = draft.trim();
-    // One image attachment per message (preview only — the linked app
-    // never stages one, so this is always undefined there): the first
-    // staged GIF or sticker rides along; file chips are mock-only and
-    // clear. A GIF/sticker-only message (no text) sends fine.
-    const attachment = staged
-      .map(stagedAttachment)
-      .find((a) => a !== undefined);
-    if (!body && !attachment) return;
-    onSend(
+    if (staged.length === 0) {
+      if (!body) return;
+      onSend(
+        conversation.id,
+        body,
+        replyTo?.messageId,
+        replyTo ? { sender: replyTo.sender, body: replyTo.body } : undefined,
+      );
+      setDraft("");
+      setReplyTo(null);
+      setStageError(null);
+      return;
+    }
+    // A media send (photo / GIF / sticker / file, with or without a
+    // caption): the engine prepares, uploads, and sends. A refusal
+    // (budget) keeps the staged items and shows the phone's words;
+    // anything later fails the optimistic row instead.
+    const result = await onSendMedia(
       conversation.id,
       body,
+      staged,
       replyTo?.messageId,
       replyTo ? { sender: replyTo.sender, body: replyTo.body } : undefined,
-      attachment,
     );
+    if (!result.ok) {
+      setStageError(result.message);
+      return;
+    }
     setDraft("");
     setReplyTo(null);
-    setMediaNote(false);
-    // Staged files are mock-only: sending clears them. Real attachment
-    // sending arrives with the sync protocol.
+    setStageError(null);
     setStaged([]);
   };
 
-  const stageFiles = (files: FileList | null) => {
+  /**
+   * Stage picked files with their real `File` objects (the send
+   * prepares + uploads the bytes). Photos go through the compression
+   * ladder at send time, so any photo stages; a non-compressible file
+   * (video, audio, generic file — or a GIF picked as a file) over the
+   * 280 KB cap on its own can never fit, so it is refused here with
+   * the phone's words instead of staging.
+   */
+  const stageFiles = (
+    files: FileList | null,
+    kind: "photo" | "file",
+  ) => {
     if (!files) return;
+    const picked = Array.from(files);
+    const refused = picked.filter(
+      (f) => kind === "file" && f.size > MMS_PAYLOAD_CAP_BYTES,
+    );
+    const stagedPicked = picked.filter((f) => !refused.includes(f));
+    if (refused.length > 0) {
+      setStageError(MMS_CAP_MESSAGE);
+    }
+    if (stagedPicked.length === 0) return;
     setStaged((prev) => [
       ...prev,
-      ...Array.from(
-        files,
-        (f): StagedItem => ({ kind: "file", name: f.name }),
+      ...stagedPicked.map(
+        (f): StagedItem =>
+          kind === "photo" ? { kind: "photo", file: f } : { kind: "file", file: f },
       ),
     ]);
   };
@@ -545,23 +666,13 @@ export function ThreadView({
   // Like mobile (ThreadScreen): a GIF or sticker tap stages the file
   // through the attachment path and closes the panel — the staged chip
   // sits in the composer bar above, and Send dispatches it with the
-  // message. In the linked app there is no media send path yet, so the
-  // tap shows the note instead and the picker stays open for browsing
-  // (silently dropping the attachment would be worse).
+  // message.
   const stageGif = (gif: KlipyGif) => {
-    if (!canSendMedia) {
-      setMediaNote(true);
-      return;
-    }
     setStaged((prev) => [...prev, { kind: "gif", gif }]);
     setPickerOpen(false);
   };
 
   const stageSticker = (emoji: string) => {
-    if (!canSendMedia) {
-      setMediaNote(true);
-      return;
-    }
     setStaged((prev) => [...prev, { kind: "sticker", emoji }]);
     setPickerOpen(false);
   };
@@ -730,6 +841,13 @@ export function ThreadView({
   };
 
   const lastOutgoing = [...messages].reverse().find((m) => m.isOutgoing);
+  // The header avatar: a 1:1 photo when one is cached; group threads
+  // show the group glyph, like the phone (a custom group photo would
+  // win on the phone, but group photos don't sync yet).
+  // `threadAddress` above is the same address, computed before the
+  // early return for the request effect; this one is for render.
+  const headerAvatar =
+    threadAddress !== null ? (avatarFor?.(threadAddress) ?? null) : null;
   const showMic = draft.trim().length === 0;
   // The composer hint doubles as the disabled-state explanation: while
   // the hub isn't the default app the list banner carries the full
@@ -751,33 +869,47 @@ export function ThreadView({
     popupMessage !== undefined &&
     pinnedByConversation[conversation.id]?.messageId === popupMessage.id;
 
-  // Forwarding a media message in the linked app: with no body text
-  // there is nothing sendable (the note replaces the target list);
-  // with text, only the text goes, and the dialog says so up front.
+  // Forwarding a media message forwards the text only: re-sending the
+  // media bytes is a separate feature, not Slice 4. A media message
+  // with no text has nothing sendable, so the dialog says so instead
+  // of showing the target list.
   const forwardHasMedia =
     forwardMessage !== null &&
     (forwardMessage.attachment !== undefined ||
       (forwardMessage.syncAttachments?.length ?? 0) > 0);
   const forwardBlocked =
     forwardMessage !== null &&
-    !canSendMedia &&
     forwardHasMedia &&
     forwardMessage.body.trim() === "";
   const forwardTextOnly =
     forwardMessage !== null &&
-    !canSendMedia &&
     forwardHasMedia &&
     forwardMessage.body.trim() !== "";
 
   return (
     <div className="thread-pane">
       <header className="thread-header">
-        {showAvatars && <Avatar title={conversation.title} size={40} />}
+        {showAvatars && (
+          <Avatar
+            title={conversation.title}
+            size={40}
+            glyph={
+              conversation.isGroup ? (
+                <NewGroupIcon size={22} />
+              ) : undefined
+            }
+            photoSrc={headerAvatar?.src ?? null}
+            photoPath={headerAvatar?.path ?? null}
+            photoVersion={headerAvatar?.version ?? null}
+          />
+        )}
         <div className="thread-header-text">
           <span className="thread-title">{conversation.title}</span>
           <span className="thread-subtitle">
             {conversation.isGroup
-              ? conversation.participants.join(", ")
+              ? conversation.participants
+                  .map((address) => resolveContactName?.(address) ?? address)
+                  .join(", ")
               : (conversation.phoneNumber ?? "Text messages")}
           </span>
         </div>
@@ -916,6 +1048,7 @@ export function ThreadView({
         )}
 
         <div className="message-list" ref={listRef}>
+        <div className="message-list-content" ref={contentRef}>
         {visibleMessages.length === 0 && searchQuery.trim() && (
           <div className="empty-state">
             <p className="empty-title">No matches</p>
@@ -956,12 +1089,14 @@ export function ThreadView({
                   a GIF decoder; the browser does not). Stickers are the
                   bundled Twemoji SVG, vector-crisp at the 240px thread
                   size (mobile renders the same SVG at 512px, round 16).
+                  Photos (the optimistic row of a media send, or the
+                  preview mock) render from a Blob URL the same way.
                   `draggable={false}` (plus `-webkit-user-drag: none` in
                   CSS): images are draggable by default, and the webview
                   starts a drag on mousedown + a pixel of movement — which
                   swallows the click, so tapping a GIF/sticker never
                   opened the bubble popup and it could not be reacted to. */}
-              {message.attachment && (
+              {message.attachment && message.attachment.kind !== "file" && (
                 <img
                   className={`bubble-image${message.attachment.kind === "sticker" ? " sticker" : ""}`}
                   src={message.attachment.url}
@@ -971,7 +1106,8 @@ export function ThreadView({
                     attachmentLabel(message.attachment)
                   }
                   style={
-                    message.attachment.kind === "gif" &&
+                    (message.attachment.kind === "gif" ||
+                      message.attachment.kind === "photo") &&
                     message.attachment.width > 0 &&
                     message.attachment.height > 0
                       ? {
@@ -981,23 +1117,30 @@ export function ThreadView({
                   }
                 />
               )}
-              {/* Synced MMS attachments (metadata only in Slice 2): an
-                  honest placeholder per file — what it is and how big —
-                  instead of nothing. The bytes arrive in a follow-up
-                  slice; tapping does nothing yet. */}
-              {message.syncAttachments?.map((syncAttachment) => (
-                <div
-                  key={syncAttachment.id}
-                  className="sync-attachment"
-                  title="Attachment downloads arrive in a later update"
-                >
+              {/* A staged file (the optimistic row of a media send, or
+                  the preview mock): a file row, not an image. */}
+              {message.attachment?.kind === "file" && (
+                <div className="sync-attachment sync-file-row">
                   <span className="sync-attachment-label">
-                    {syncAttachmentLabel(syncAttachment)}
-                  </span>
-                  <span className="sync-attachment-note">
-                    Downloads arrive in a later update
+                    {message.attachment.title ?? "File"}
                   </span>
                 </div>
+              )}
+              {/* Synced MMS attachments: placeholder → downloading →
+                  real media, per file (Slice 4). The request fires
+                  when the thread renders a placeholder whose bytes
+                  are missing; a failed download shows tap-to-retry. */}
+              {message.syncAttachments?.map((syncAttachment) => (
+                <SyncAttachmentView
+                  key={syncAttachment.id}
+                  attachment={syncAttachment}
+                  messageId={message.id}
+                  progress={attachmentProgress[syncAttachment.id]}
+                  failed={failedAttachments.has(syncAttachment.id)}
+                  isConnected={isConnected}
+                  onRequest={onRequestAttachment}
+                  onRetry={onRetryAttachment}
+                />
               ))}
               {/* Link preview (mobile round 17): the first URL in the
                   body gets its Open Graph card above the text. Text
@@ -1074,8 +1217,16 @@ export function ThreadView({
                 (GIF / sticker / image) hide overflow to round the image
                 corners, which clipped the chip hanging 12px below the
                 bubble's edge. As a child of the row it keeps the same
-                spot (the row wraps the bubble) and is never clipped. */}
-            {message.reaction && (
+                spot (the row wraps the bubble) and is never clipped.
+                Chips hide entirely while the bubble menu is open: the
+                chip hangs 12px below the bubble and the menu opens 6px
+                below it, so the chip sits directly under the menu's
+                reaction row — and layering fixes have failed on this
+                device three times (z-index, then the portal, which
+                broke the menu's background instead). Hiding is
+                deterministic and loses nothing: the menu's own
+                reaction row highlights the applied reaction. */}
+            {message.reaction && !popup && (
               <button
                 type="button"
                 className="reaction-chip"
@@ -1093,14 +1244,19 @@ export function ThreadView({
           );
         })}
         </div>
+        </div>
       </div>
 
-      {/* Portaled to body: the popup must paint above the scrolling
-          message list, and WebKitGTK composites the list's layer above
-          a z-30 fixed sibling inside the thread pane no matter the
-          z-index (proven on device) — the portal takes it out of the
-          thread pane's layer tree entirely. Fixed positioning + viewport
-          coordinates are unchanged, so placement is identical. */}
+      {/* Portaled to #overlay-root (a direct child of .app): the popup
+          must paint above the scrolling message list, and WebKitGTK
+          composites the list's layer above a z-30 fixed sibling inside
+          the thread pane no matter the z-index (proven on device) —
+          the portal takes it out of the thread pane's layer tree
+          entirely. It must NOT go to document.body: the theme colors
+          are custom properties scoped to .app[data-theme], so a
+          body-level portal loses its background completely. Fixed
+          positioning + viewport coordinates are unchanged, so
+          placement is identical. */}
       {popup && popupMessage &&
         createPortal(
           <div
@@ -1253,7 +1409,16 @@ export function ThreadView({
             </>
           )}
           </div>,
-          document.body,
+          // Portal target is #overlay-root (a direct child of .app),
+          // NOT document.body: every theme color is a custom property
+          // scoped to .app[data-theme], so a body-level portal loses
+          // its background, border and text colors entirely (the menu
+          // went transparent on device). Inside .app the theme holds,
+          // and the popup is still outside the thread pane's layer
+          // tree, so the message list can't paint over it. The body
+          // fallback only guards a render without App (never in the
+          // real app); createPortal would throw on a null container.
+          document.getElementById("overlay-root") ?? document.body,
         )}
 
       {pickerOpen && (
@@ -1274,6 +1439,7 @@ export function ThreadView({
         <div className="staged-row" aria-label="Staged attachments">
           {staged.map((item, i) => (
             <span key={`${item.kind}-${i}`} className="staged-chip">
+              {item.kind === "photo" && <PhotoChipThumb file={item.file} />}
               {item.kind === "gif" && (
                 <img
                   className="staged-chip-thumb"
@@ -1338,15 +1504,13 @@ export function ThreadView({
               </button>
             </div>
           )}
-          {mediaNote && (
+          {stageError && (
             <div className="media-note" role="status">
-              <span className="media-note-text">
-                Photos and GIFs from the desktop come in a later update.
-              </span>
+              <span className="media-note-text">{stageError}</span>
               <button
                 type="button"
                 className="media-note-close"
-                onClick={() => setMediaNote(false)}
+                onClick={() => setStageError(null)}
                 aria-label="Dismiss"
                 title="Dismiss"
               >
@@ -1358,24 +1522,17 @@ export function ThreadView({
             className="composer"
             onSubmit={(e) => {
               e.preventDefault();
-              send();
+              void send();
             }}
           >
             <div className="attach-anchor" ref={attachRef}>
               {/* The + stays a + while the drawer is open: on desktop there
                   is a physical keyboard, so the mobile backspace swap is
-                  not needed (round 3). In the linked app there is no media
-                  send path yet, so + shows the note instead of the menu. */}
+                  not needed (round 3). */}
               <button
                 type="button"
                 className="composer-icon-button"
-                onClick={() => {
-                  if (!canSendMedia) {
-                    setMediaNote(true);
-                    return;
-                  }
-                  setAttachOpen((v) => !v);
-                }}
+                onClick={() => setAttachOpen((v) => !v)}
                 disabled={composerDisabled}
                 aria-label="Attach photos or files"
                 aria-haspopup="menu"
@@ -1420,7 +1577,7 @@ export function ThreadView({
               aria-hidden="true"
               tabIndex={-1}
               onChange={(e) => {
-                stageFiles(e.currentTarget.files);
+                stageFiles(e.currentTarget.files, "photo");
                 e.currentTarget.value = "";
               }}
             />
@@ -1432,7 +1589,7 @@ export function ThreadView({
               aria-hidden="true"
               tabIndex={-1}
               onChange={(e) => {
-                stageFiles(e.currentTarget.files);
+                stageFiles(e.currentTarget.files, "file");
                 e.currentTarget.value = "";
               }}
             />
@@ -1499,9 +1656,13 @@ export function ThreadView({
         <ScheduleDialog
           conversationTitle={conversation.title}
           initialBody={draft}
-          onSchedule={(body, sendAt) => {
-            onScheduleMessage(conversation.id, body, sendAt);
-            setDraft("");
+          onSchedule={async (body, sendAt) => {
+            const ok = await onScheduleMessage(
+              conversation.id,
+              body,
+              sendAt,
+            );
+            if (ok) setDraft("");
           }}
           onClose={() => setScheduleOpen(false)}
         />
@@ -1515,14 +1676,14 @@ export function ThreadView({
         >
           {forwardBlocked ? (
             <p className="dialog-body">
-              Photos and GIFs from the desktop come in a later update.
+              Only text can be forwarded — this message has no text.
             </p>
           ) : (
             <>
               {forwardTextOnly && (
                 <p className="dialog-body">
-                  Only the message text will be forwarded — photos and
-                  GIFs from the desktop come in a later update.
+                  Only the message text will be forwarded — the photo or
+                  file stays in this conversation.
                 </p>
               )}
               <div className="forward-list">

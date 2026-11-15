@@ -1,3 +1,5 @@
+import type { KlipyGif } from "./klipy";
+
 export interface Conversation {
   id: string;
   title: string;
@@ -80,10 +82,11 @@ export type SortOrder = "recent" | "unread";
 /** What the middle column shows: the conversation list, or a side view. */
 export type ListView = "conversations" | "scheduled" | "archived";
 
-/** A message waiting to be sent at `sendAt` (mock phase: sending at the
- * time arrives with phone sync — for now the item waits in the Scheduled
- * view and can be cancelled). The conversation title is captured at
- * schedule time so the row renders without a conversation lookup. */
+/** A message scheduled to send at `sendAt` — the hub phone sends it at
+ * the chosen time, and the item waits in the Scheduled view until it
+ * fires (or fails) and can be cancelled. The conversation title is
+ * captured at schedule time so the row renders without a conversation
+ * lookup. */
 export interface ScheduledMessage {
   id: string;
   conversationId: string;
@@ -91,27 +94,71 @@ export interface ScheduledMessage {
   body: string;
   /** Unix milliseconds of the scheduled send time. */
   sendAt: number;
+  /**
+   * The desktop's UUID v4 dedup key for this schedule (the phone's
+   * `client_message_id`) — present on schedules sent to the phone,
+   * absent on legacy local-only entries from before phone scheduling.
+   * The engine matches the ack, a failure, and the fired message by it.
+   */
+  clientMessageId?: string;
+  /**
+   * The phone's scheduled-message row id, from the `message_scheduled`
+   * ack — kept for display/debug. Cancelling keys by
+   * `clientMessageId`, not this id.
+   */
+  messageId?: string;
 }
 
 export type MessageStatus = "sending" | "sent" | "delivered" | "read" | "failed";
 
 /**
- * An image attached to a message: a GIF from Klipy or a Twemoji sticker.
- * Mobile sends both as MMS image attachments; on desktop the image URL is
- * the Klipy download URL (GIFs animate natively in the webview <img>) or
- * the bundled Twemoji SVG path (stickers, vector-crisp). `width`/`height`
- * are the intrinsic size: the GIF's own aspect ratio, or 1:1 for a
- * sticker. Optional — mock messages carry none.
+ * An image attached to a message: a GIF from Klipy, a Twemoji sticker,
+ * a photo, or a generic file. Mobile sends all of these as MMS image
+ * attachments; on desktop the image URL is the Klipy download URL
+ * (GIFs animate natively in the webview <img>), the bundled Twemoji
+ * SVG path (stickers, vector-crisp), or a Blob object URL for a photo
+ * staged from the desktop (the optimistic row, until the send
+ * reconciles and the real synced attachment replaces it). `width` /
+ * `height` are the intrinsic size: the GIF's own aspect ratio, 1:1
+ * for a sticker, the prepared photo's size — or 0 when unknown. A file
+ * carries no image: `url` is empty and the thread renders a file row
+ * from the `title` (the file name). Optional — mock messages carry none.
  */
 export interface MessageAttachment {
-  kind: "gif" | "sticker";
-  /** Image URL: Klipy download URL, or `/twemoji/<codepoint>.svg`. */
+  kind: "gif" | "sticker" | "photo" | "file";
+  /** Image URL: Klipy download URL, `/twemoji/<codepoint>.svg`, or a Blob URL for a staged photo. Empty for files. */
   url: string;
   width: number;
   height: number;
-  /** Alt text / title (the GIF title, or the sticker emoji). */
+  /** Alt text / title (the GIF title, the sticker emoji, or the file name). */
   title?: string;
 }
+
+/**
+ * A photo prepared for sending: the bytes to upload (the original file
+ * when it already fits its budget share, else a recompressed JPEG) +
+ * the wire metadata. Built by `preparePhoto` in mediaPrep.ts.
+ */
+export interface PreparedPhoto {
+  blob: Blob;
+  mimeType: string;
+  /** Intrinsic size — 0 when unknown (an undecodable GIF sent as-is). */
+  width: number;
+  height: number;
+}
+
+/**
+ * One staged attachment in the composer. Photos and files carry the
+ * real `File` (the send prepares + uploads its bytes); a GIF carries
+ * the Klipy entry (its bytes download at send time); a sticker is
+ * just its emoji (the phone renders it — no bytes cross at all).
+ * `prepared` is the send-time prepared photo, when one was built.
+ */
+export type StagedItem =
+  | { kind: "photo"; file: File; prepared?: PreparedPhoto }
+  | { kind: "file"; file: File }
+  | { kind: "gif"; gif: KlipyGif }
+  | { kind: "sticker"; emoji: string };
 
 export interface Message {
   id: string;
@@ -163,18 +210,19 @@ export interface Message {
    */
   sendError?: string;
   /**
-   * Synced MMS attachments (metadata only in Slice 2 — no bytes yet, so
-   * the thread shows honest placeholders until the follow-up slice
-   * downloads them). A new kind alongside the GIF/sticker `attachment`.
+   * Synced MMS attachments (Slice 4 downloads their bytes lazily —
+   * `localPath` is set once the file is cached, and the thread shows
+   * the real media; until then it shows a placeholder). A new kind
+   * alongside the GIF/sticker `attachment`.
    */
   syncAttachments?: SyncAttachment[];
 }
 
 /**
- * An MMS attachment synced from the hub phone — metadata only in Slice 2
- * (see the sync design §6). `localPath` stays null until the follow-up
- * slice downloads the bytes; until then the thread shows a placeholder
- * built from the MIME type, file name, size, and dimensions.
+ * An MMS attachment synced from the hub phone. `localPath` stays null
+ * until Slice 4's lazy download caches the bytes; until then the
+ * thread shows a placeholder built from the MIME type, file name,
+ * size, and dimensions.
  */
 export interface SyncAttachment {
   id: string;
@@ -200,6 +248,43 @@ export interface SyncState {
   initialSyncDone: boolean;
   /** Unix milliseconds of the last completed sync, if any. */
   lastSyncAt: number | null;
+}
+
+// ---- Slice 5: contact sync (names + avatars) ----
+
+/**
+ * One synced contact, keyed by a normalized phone number (one row per
+ * number — a multi-number contact fans out, and every number resolves
+ * to the same name and photo). `photoUpdatedAt` is the phone's
+ * `CONTACT_LAST_UPDATED_TIMESTAMP` for the contact, present only when
+ * `hasPhoto` is true — it is the photo-staleness version: a cached
+ * file is current only while the stored version still matches it.
+ * `avatarLocalPath` is the cached photo's relative path under the app
+ * data dir (`avatars/<hub_id>/<hash>.<ext>`), null until downloaded.
+ */
+export interface ContactEntry {
+  displayName: string;
+  hasPhoto: boolean;
+  photoUpdatedAt: number | null;
+  avatarLocalPath: string | null;
+}
+
+/**
+ * A contact's avatar as the UI renders it: `src` is the display URL
+ * (an `asset://` URL from `convertFileSrc`, resolved once per path),
+ * `path` the relative cache path it came from (the Blob-URL fallback
+ * reads the bytes back through it when the asset URL doesn't serve).
+ * Both null when there is no cached photo to show.
+ */
+export interface AvatarSource {
+  src: string | null;
+  path: string | null;
+  /**
+   * Photo version (`photo_updated_at`): changes when the contact's photo
+   * changes. The file path — and the display URL — stay the same across a
+   * re-download, so the Avatar keys its reload on this, not on `src`.
+   */
+  version: number | null;
 }
 
 // ---- Slice 3: send from the desktop + write-back ----

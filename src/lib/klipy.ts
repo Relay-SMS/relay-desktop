@@ -39,6 +39,12 @@ export interface KlipyGif {
   width: number;
   height: number;
   extraSmallUrl: string;
+  /**
+   * Alias of `extraSmallUrl` — the EXTRA-SMALL rendition URL, the last
+   * tier of the GIF send walk (MEDIUM → SMALL → EXTRA-SMALL). Empty
+   * when the API response carries no `xs` tier for this GIF.
+   */
+  xsUrl: string;
 }
 
 const BASE_URL = "https://api.klipy.com/api/v1";
@@ -121,6 +127,7 @@ function toKlipyGif(dto: KlipyGifDto): KlipyGif | null {
   const thumb = thumbnailGif(file);
   const download = downloadGif(file);
   if (!thumb || !download) return null;
+  const xsUrl = asString(gifAt(file.xs)?.url);
   return {
     id,
     title: asString(dto.title),
@@ -128,7 +135,8 @@ function toKlipyGif(dto: KlipyGifDto): KlipyGif | null {
     downloadUrl: asString(download.url),
     width: asNumber(download.width),
     height: asNumber(download.height),
-    extraSmallUrl: asString(gifAt(file.xs)?.url),
+    extraSmallUrl: xsUrl,
+    xsUrl,
   };
 }
 

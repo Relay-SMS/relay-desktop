@@ -1,0 +1,888 @@
+/**
+ * Attachment transfers (Slice 4): the download manager (phone → desktop,
+ * lazy only), the upload manager (desktop → phone, one file per send
+ * step), and the on-disk cache helpers. Rust stays a pipe — the whole
+ * transfer engine lives here in TypeScript, where the sync state
+ * machine already lives.
+ *
+ * Cache layout (files on disk, SQLite holds only the path):
+ * `<appData>/attachments/<hub_id>/<attachment_id>.<ext>` — the id is
+ * the phone's Room id (decimal), the extension comes from the MIME type
+ * so the system viewer picks the right app. `local_path` stores the
+ * relative path (`attachments/<hub_id>/<id>.jpg`), resolved against
+ * `appDataDir()` at render time. Contact avatars (Slice 5) share the
+ * manager with namespaced ids (`avatar:<normalized-number>`) and a
+ * sibling dir, `avatars/<hub_id>/<sha256hex(number)>.<ext>` — the
+ * extension is sniffed from the bytes' magic, since the phone sends
+ * no MIME for a contact photo.
+ *
+ * Integrity: every download is verified (size + SHA-256) before the
+ * file enters the cache, and written to `<id>.part` + renamed — a
+ * crash mid-write leaves a `.part` file the render path ignores.
+ * Nothing unverified ever enters the cache.
+ */
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { appDataDir, BaseDirectory, join } from "@tauri-apps/api/path";
+import {
+  mkdir,
+  readFile,
+  remove,
+  rename,
+  stat,
+  writeFile,
+} from "@tauri-apps/plugin-fs";
+import { setAttachmentLocalPath } from "./db";
+import { sha256Hex } from "./mediaPrep";
+import type { SyncAttachment } from "./types";
+
+/** Raw bytes per chunk, both directions (matches the phone's copy buffer). */
+export const ATTACHMENT_CHUNK_BYTES = 64 * 1024;
+/** At most this many downloads run at once; the rest queue FIFO. */
+const MAX_CONCURRENT_DOWNLOADS = 3;
+/** No chunk for this long fails the download as interrupted. */
+const STALL_TIMEOUT_MS = 30_000;
+/** No `ready` / `done` within this long of the last frame fails the upload. */
+const UPLOAD_ACK_TIMEOUT_MS = 30_000;
+/** Progress callbacks are throttled to one per download per this long. */
+const PROGRESS_THROTTLE_MS = 150;
+/** First try + one automatic retry (integrity mismatch or stall). */
+const MAX_DOWNLOAD_ATTEMPTS = 2;
+
+// ---------------------------------------------------------------------------
+// Base64url (chunk payloads ride as base64url in JSON, no binary frames)
+// ---------------------------------------------------------------------------
+
+/** Decode a base64url string to bytes. Throws on malformed input. */
+export function base64urlDecode(text: string): Uint8Array {
+  const padded = text.replace(/-/g, "+").replace(/_/g, "/");
+  const padLength = (4 - (padded.length % 4)) % 4;
+  const binary = atob(padded + "=".repeat(padLength));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+/** Encode bytes as base64url (no padding). Chunked so a big file never blows the argument stack. */
+export function base64urlEncode(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+// ---------------------------------------------------------------------------
+// Cache helpers
+// ---------------------------------------------------------------------------
+
+const MIME_EXTENSIONS: Record<string, string> = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/gif": "gif",
+  "image/webp": "webp",
+  "image/bmp": "bmp",
+  "image/svg+xml": "svg",
+  "video/mp4": "mp4",
+  "video/3gpp": "3gp",
+  "video/webm": "webm",
+  "video/quicktime": "mov",
+  "audio/3gpp": "3gp",
+  "audio/amr": "amr",
+  "audio/mpeg": "mp3",
+  "audio/ogg": "ogg",
+  "audio/wav": "wav",
+  "audio/x-wav": "wav",
+  "audio/mp4": "m4a",
+  "audio/webm": "webm",
+  "application/pdf": "pdf",
+  "text/plain": "txt",
+  "text/html": "html",
+  "text/vcard": "vcf",
+  "application/zip": "zip",
+};
+
+/** File extension for a MIME type — known types from the table, else the sanitized subtype, else `bin`. */
+export function extensionForMime(mimeType: string): string {
+  const known = MIME_EXTENSIONS[mimeType.toLowerCase()];
+  if (known) return known;
+  const subtype = mimeType.split("/")[1] ?? "";
+  const clean = subtype.replace(/[^a-z0-9]/gi, "").toLowerCase().slice(0, 10);
+  return clean.length > 0 ? clean : "bin";
+}
+
+/** The relative cache path for an attachment: `attachments/<hub>/<id>.<ext>`. */
+export function cacheRelativePath(
+  hubId: string,
+  attachmentId: string,
+  mimeType: string,
+): string {
+  return `attachments/${hubId}/${attachmentId}.${extensionForMime(mimeType)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Slice 5: contact avatars on the shared download manager
+// ---------------------------------------------------------------------------
+
+/** Download ids for avatars are namespaced: `avatar:<normalized-number>`. */
+export const AVATAR_ID_PREFIX = "avatar:";
+
+/** True when a download id is an avatar transfer, not an attachment. */
+export function isAvatarId(id: string): boolean {
+  return id.startsWith(AVATAR_ID_PREFIX);
+}
+
+/** The normalized number an avatar download id carries. */
+export function avatarNumber(id: string): string {
+  return id.slice(AVATAR_ID_PREFIX.length);
+}
+
+/**
+ * File extension for avatar bytes, sniffed from the magic — the phone
+ * sends no MIME for a contact photo, and the desktop doesn't trust one
+ * it wasn't given. JPEG `FF D8`, PNG `89 50`; anything else defaults
+ * to `jpg` (the contacts provider serves JPEG thumbnails in practice,
+ * and the extension is cosmetic for avatars — they only ever render
+ * in an `<img>`, never in the system viewer).
+ */
+export function extensionForAvatarBytes(bytes: Uint8Array): string {
+  if (bytes.length >= 2 && bytes[0] === 0x89 && bytes[1] === 0x50) {
+    return "png";
+  }
+  return "jpg";
+}
+
+/** MIME type for avatar bytes, from the same sniff (the Blob-URL fallback). */
+export function mimeForAvatarBytes(bytes: Uint8Array): string {
+  return extensionForAvatarBytes(bytes) === "png"
+    ? "image/png"
+    : "image/jpeg";
+}
+
+/**
+ * The relative cache path for an avatar:
+ * `avatars/<hub>/<sha256hex(normalized-number)>.<ext>`. The file name
+ * is a hash, not the number: `+`, `*`, `#` in file names are legal but
+ * ugly, and the hash keeps the layout uniform. Without `crypto.subtle`
+ * the name falls back to the sanitized number (digits only) — the
+ * same number in +1 / no-+1 form then shares one file, which is the
+ * same person anyway.
+ */
+export async function avatarRelativePath(
+  hubId: string,
+  normalizedNumber: string,
+  extension: string,
+): Promise<string> {
+  const digest = await sha256Hex(
+    new TextEncoder().encode(normalizedNumber),
+  );
+  const name =
+    digest ?? (normalizedNumber.replace(/[^0-9]/g, "") || "unknown");
+  return `avatars/${hubId}/${name}.${extension}`;
+}
+
+/** True when the cached avatar file exists with a non-zero size. */
+export async function cachedAvatarOk(relativePath: string): Promise<boolean> {
+  try {
+    const info = await stat(relativePath, { baseDir: BaseDirectory.AppData });
+    return info.size > 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Delete one hub's whole avatars dir (the Re-sync wipe path). */
+export async function deleteHubAvatars(hubId: string): Promise<void> {
+  try {
+    await remove(`avatars/${hubId}`, {
+      baseDir: BaseDirectory.AppData,
+      recursive: true,
+    });
+  } catch {
+    // A missing dir is already wiped — nothing to do.
+  }
+}
+
+let appDataDirPromise: Promise<string> | null = null;
+
+/** The app data dir, resolved once (every cache path hangs off it). */
+function appDataDirCached(): Promise<string> {
+  if (!appDataDirPromise) appDataDirPromise = appDataDir();
+  return appDataDirPromise;
+}
+
+/** Absolute filesystem path for a relative cache path. */
+export async function absolutePathFor(relativePath: string): Promise<string> {
+  return join(await appDataDirCached(), relativePath);
+}
+
+/**
+ * Display URL for a cached file: the `asset://` URL the webview loads
+ * natively. Whether the asset protocol serves app-data files under the
+ * fs-plugin scope on all three platforms is a device check — every
+ * media element carries a Blob-URL fallback (`readCachedFile`) for
+ * when it doesn't.
+ */
+export async function displayUrlFor(relativePath: string): Promise<string> {
+  return convertFileSrc(await absolutePathFor(relativePath));
+}
+
+/** True when the cached file exists with exactly the expected size. */
+export async function cachedFileOk(
+  relativePath: string,
+  expectedSize: number,
+): Promise<boolean> {
+  try {
+    const info = await stat(relativePath, { baseDir: BaseDirectory.AppData });
+    return info.size === expectedSize;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Write verified bytes to the cache: `<name>.part` first, renamed to
+ * the final name only after the write lands — the same `.tmp` + rename
+ * shape the phone uses for incoming parts. A crash mid-write leaves a
+ * `.part` file the render path ignores.
+ */
+export async function writeVerifiedFile(
+  relativePath: string,
+  bytes: Uint8Array,
+): Promise<void> {
+  const dir = relativePath.slice(0, relativePath.lastIndexOf("/"));
+  await mkdir(dir, { baseDir: BaseDirectory.AppData, recursive: true });
+  const partPath = `${relativePath}.part`;
+  await writeFile(partPath, bytes, { baseDir: BaseDirectory.AppData });
+  await rename(partPath, relativePath, {
+    oldPathBaseDir: BaseDirectory.AppData,
+    newPathBaseDir: BaseDirectory.AppData,
+  });
+}
+
+/** Delete one hub's whole attachments dir (the Re-sync wipe path). */
+export async function deleteHubAttachments(hubId: string): Promise<void> {
+  try {
+    await remove(`attachments/${hubId}`, {
+      baseDir: BaseDirectory.AppData,
+      recursive: true,
+    });
+  } catch {
+    // A missing dir is already wiped — nothing to do.
+  }
+}
+
+/** Delete one cached file (a local message delete). Missing is fine. */
+export async function deleteAttachmentFile(relativePath: string): Promise<void> {
+  try {
+    await remove(relativePath, { baseDir: BaseDirectory.AppData });
+  } catch {
+    // Already gone — nothing to do.
+  }
+}
+
+/** Read a cached file back as bytes (the Blob-URL display fallback). */
+export async function readCachedFile(relativePath: string): Promise<Uint8Array> {
+  return readFile(relativePath, { baseDir: BaseDirectory.AppData });
+}
+
+// ---------------------------------------------------------------------------
+// Download manager
+// ---------------------------------------------------------------------------
+
+export interface DownloadCallbacks {
+  /** Bytes verified + cached (`localPath: null` clears a stale path). */
+  onReady(attachmentId: string, messageId: string, localPath: string | null): void;
+  /** Progress, throttled (received bytes vs the metadata total). */
+  onProgress(attachmentId: string, receivedBytes: number, totalBytes: number): void;
+  /** Failed for good — the placeholder shows tap-to-retry. */
+  onFailed(attachmentId: string, messageId: string): void;
+}
+
+interface KnownDownload {
+  hubId: string;
+  attachment: SyncAttachment;
+  attempts: number;
+}
+
+interface ActiveDownload {
+  chunks: Uint8Array[];
+  receivedBytes: number;
+  stallTimer: number | null;
+  lastProgressAt: number;
+}
+
+/**
+ * The download manager: FIFO queue, max 3 concurrent, in-flight /
+ * interrupted / failed sets, offset-checked chunk accumulation, size +
+ * SHA-256 verification, write-to-`.part` + rename. An interrupted
+ * download (socket dropped, or a 30 s stall) re-queues automatically
+ * on reconnect (or once, immediately, for a stall — no render pass is
+ * triggered by a stall, so waiting for one would strand the
+ * placeholder); a failed download (the phone refused, or two bad
+ * transfers in a row) waits for an explicit tap-to-retry.
+ */
+export class AttachmentDownloader {
+  private readonly callbacks: DownloadCallbacks;
+  private readonly sendRequest: (
+    attachmentId: string,
+    messageId: string,
+  ) => Promise<void>;
+  private readonly known = new Map<string, KnownDownload>();
+  private readonly active = new Map<string, ActiveDownload>();
+  private readonly queued: string[] = [];
+  private readonly failed = new Set<string>();
+  private readonly interrupted = new Set<string>();
+  /**
+   * Ids inside the async cache check of `request()`: the guard is set
+   * synchronously, before the first await, so two overlapping
+   * requests for the same id can't both enqueue (the second would
+   * start a second download whose chunks would corrupt the first
+   * one's offset-checked accumulator).
+   */
+  private readonly checking = new Set<string>();
+
+  constructor(
+    callbacks: DownloadCallbacks,
+    sendRequest: (attachmentId: string, messageId: string) => Promise<void>,
+  ) {
+    this.callbacks = callbacks;
+    this.sendRequest = sendRequest;
+  }
+
+  /**
+   * Request an attachment's bytes. Dedupes (in-flight / queued /
+   * failed are no-ops — failed ones only come back via `retry`), and
+   * checks the cache first: a set `local_path` with a file of the
+   * expected size means the bytes are already here. A stale path
+   * (file gone, or the wrong size) is cleared and the download starts.
+   * Avatars (Slice 5) share this path via `requestAvatar`: their
+   * cache check is existence + non-zero size (no metadata size is
+   * known in advance), and the stale-path clear goes through the
+   * `onReady(null)` callback — the engine owns the `contact_phones`
+   * write, not this manager.
+   */
+  async request(hubId: string, attachment: SyncAttachment): Promise<void> {
+    const id = attachment.id;
+    if (this.failed.has(id)) return;
+    if (
+      this.active.has(id) ||
+      this.queued.includes(id) ||
+      this.checking.has(id)
+    ) {
+      return;
+    }
+    this.checking.add(id);
+    try {
+      this.interrupted.delete(id);
+      const previous = this.known.get(id);
+      this.known.set(id, {
+        hubId,
+        attachment,
+        attempts: previous?.attempts ?? 0,
+      });
+      if (attachment.localPath) {
+        const cached = isAvatarId(id)
+          ? await cachedAvatarOk(attachment.localPath)
+          : await cachedFileOk(attachment.localPath, attachment.sizeBytes);
+        if (cached) return;
+        // Stale path: clear it (React re-renders the placeholder /
+        // initials) and fall through to the download. Avatars skip
+        // the attachments-table write — there is no row for them.
+        if (!isAvatarId(id)) {
+          await setAttachmentLocalPath(id, null).catch(() => {});
+        }
+        this.callbacks.onReady(id, attachment.messageId, null);
+      }
+      if (this.active.has(id) || this.queued.includes(id)) return;
+      this.queued.push(id);
+      this.pump();
+    } finally {
+      this.checking.delete(id);
+    }
+  }
+
+  /**
+   * Request one contact photo (Slice 5, lazy/on-render). The download
+   * is the shared manager with a namespaced id — same queue, same
+   * 3-concurrent cap, same verification — and the response frames are
+   * the Slice 4 `attachment_chunk` / `attachment_error` frames with
+   * that id. `currentLocalPath` is the directory's stored path for
+   * the number (null until downloaded): a current file short-circuits
+   * here, a stale one is cleared and re-downloaded.
+   */
+  async requestAvatar(
+    hubId: string,
+    normalizedNumber: string,
+    currentLocalPath: string | null,
+  ): Promise<void> {
+    await this.request(hubId, {
+      id: `${AVATAR_ID_PREFIX}${normalizedNumber}`,
+      // Avatars have no message — the membership guard doesn't apply.
+      messageId: "",
+      mimeType: "application/octet-stream",
+      fileName: null,
+      // No metadata size: the final chunk's count is authoritative.
+      sizeBytes: 0,
+      width: null,
+      height: null,
+      durationMs: null,
+      localPath: currentLocalPath,
+    });
+  }
+
+  /**
+   * Un-fail a download WITHOUT re-queueing it (the next render-time
+   * request starts it again). For avatars: a contact change (a new
+   * photo version, a re-granted permission) is a fresh start for a
+   * refused avatar — the render pass re-requests it, and a still-
+   * refused one fails silently again instead of storming.
+   */
+  clearFailed(attachmentId: string): void {
+    if (!this.failed.has(attachmentId)) return;
+    this.failed.delete(attachmentId);
+    const entry = this.known.get(attachmentId);
+    if (entry) entry.attempts = 0;
+  }
+
+  /** Tap-to-retry a failed download. Unknown ids are no-ops. */
+  retry(attachmentId: string): void {
+    if (!this.failed.has(attachmentId)) return;
+    const entry = this.known.get(attachmentId);
+    if (!entry) return;
+    this.failed.delete(attachmentId);
+    // A manual retry gets its own automatic retry, like a fresh request.
+    entry.attempts = 0;
+    this.queued.push(attachmentId);
+    this.pump();
+  }
+
+  /** One `attachment_chunk` frame. Unknown ids are late chunks — ignored. */
+  async handleChunk(
+    attachmentId: string,
+    offset: number,
+    dataBase64url: string,
+    final: boolean,
+    sha256?: string,
+    sizeBytes?: number,
+  ): Promise<void> {
+    const state = this.active.get(attachmentId);
+    const entry = this.known.get(attachmentId);
+    if (!state || !entry) return;
+    // Chunks are sequential per attachment — a gap is a protocol error.
+    if (offset !== state.receivedBytes) {
+      this.failDownload(attachmentId, false);
+      return;
+    }
+    let bytes: Uint8Array;
+    try {
+      bytes = base64urlDecode(dataBase64url);
+    } catch {
+      this.failDownload(attachmentId, false);
+      return;
+    }
+    state.chunks.push(bytes);
+    state.receivedBytes += bytes.length;
+    this.resetStallTimer(attachmentId, state);
+    const now = Date.now();
+    if (final || now - state.lastProgressAt >= PROGRESS_THROTTLE_MS) {
+      state.lastProgressAt = now;
+      this.callbacks.onProgress(
+        attachmentId,
+        state.receivedBytes,
+        entry.attachment.sizeBytes,
+      );
+    }
+    if (final) {
+      await this.finish(attachmentId, sha256, sizeBytes);
+    }
+  }
+
+  /** One `attachment_error` frame: the phone refused — no auto-retry. */
+  handleError(attachmentId: string): void {
+    const index = this.queued.indexOf(attachmentId);
+    if (index !== -1) this.queued.splice(index, 1);
+    if (!this.active.has(attachmentId) && index === -1) return;
+    this.failDownload(attachmentId, false);
+  }
+
+  /** The socket dropped: in-flight + queued downloads become interrupted. */
+  handleDisconnect(): void {
+    for (const [id, state] of this.active) {
+      this.clearStallTimer(state);
+      this.interrupted.add(id);
+    }
+    for (const id of this.queued) this.interrupted.add(id);
+    this.active.clear();
+    this.queued.length = 0;
+  }
+
+  /** Reconnected: re-queue everything the drop interrupted. */
+  handleReconnect(): void {
+    if (this.interrupted.size === 0) return;
+    for (const id of this.interrupted) {
+      if (this.known.has(id)) this.queued.push(id);
+    }
+    this.interrupted.clear();
+    this.pump();
+  }
+
+  /** Drop all transfer state (the Re-sync wipe — the rows are gone too). */
+  reset(): void {
+    for (const state of this.active.values()) this.clearStallTimer(state);
+    this.active.clear();
+    this.queued.length = 0;
+    this.failed.clear();
+    this.interrupted.clear();
+    this.known.clear();
+  }
+
+  private pump(): void {
+    while (this.active.size < MAX_CONCURRENT_DOWNLOADS && this.queued.length > 0) {
+      const id = this.queued.shift() as string;
+      const entry = this.known.get(id);
+      if (!entry) continue;
+      const state: ActiveDownload = {
+        chunks: [],
+        receivedBytes: 0,
+        stallTimer: null,
+        lastProgressAt: 0,
+      };
+      this.active.set(id, state);
+      this.resetStallTimer(id, state);
+      // A failed invoke means the session dropped between the render
+      // and the send — the download becomes interrupted, and the
+      // reconnect re-queues it.
+      this.sendRequest(id, entry.attachment.messageId).catch(() => {
+        if (!this.active.has(id)) return;
+        this.clearStallTimer(state);
+        this.active.delete(id);
+        this.interrupted.add(id);
+        this.pump();
+      });
+    }
+  }
+
+  private async finish(
+    attachmentId: string,
+    sha256: string | undefined,
+    sizeBytes: number | undefined,
+  ): Promise<void> {
+    const state = this.active.get(attachmentId);
+    const entry = this.known.get(attachmentId);
+    if (!state || !entry) return;
+    this.clearStallTimer(state);
+    this.active.delete(attachmentId);
+    const total = state.receivedBytes;
+    const bytes = new Uint8Array(total);
+    let at = 0;
+    for (const chunk of state.chunks) {
+      bytes.set(chunk, at);
+      at += chunk.length;
+    }
+    // Verify size first (the final chunk's count is authoritative),
+    // then SHA-256 when the phone sent a digest and this webview can
+    // hash — without `crypto.subtle` the size check is the whole
+    // verification (a device check).
+    let verified = sizeBytes === undefined || bytes.length === sizeBytes;
+    if (verified && sha256 !== undefined) {
+      const digest = await sha256Hex(bytes);
+      if (digest !== null && digest !== sha256) verified = false;
+    }
+    if (!verified) {
+      this.retryOrFail(attachmentId);
+      return;
+    }
+    // Avatars: the path is the hashed name under `avatars/<hub>/`,
+    // with the extension sniffed from the bytes — and the
+    // `contact_phones` write belongs to the engine (via `onReady`),
+    // not to this manager. Attachments keep the MIME-based path and
+    // the `local_path` write here.
+    const relativePath = isAvatarId(attachmentId)
+      ? await avatarRelativePath(
+          entry.hubId,
+          avatarNumber(attachmentId),
+          extensionForAvatarBytes(bytes),
+        )
+      : cacheRelativePath(
+          entry.hubId,
+          attachmentId,
+          entry.attachment.mimeType,
+        );
+    try {
+      await writeVerifiedFile(relativePath, bytes);
+      if (!isAvatarId(attachmentId)) {
+        await setAttachmentLocalPath(attachmentId, relativePath);
+      }
+    } catch {
+      // A disk error won't heal on retry — fail, tap-to-retry
+      // (attachments) or silent initials (avatars — the engine
+      // ignores avatar failures).
+      this.failed.add(attachmentId);
+      this.callbacks.onFailed(attachmentId, entry.attachment.messageId);
+      this.pump();
+      return;
+    }
+    this.callbacks.onReady(
+      attachmentId,
+      entry.attachment.messageId,
+      relativePath,
+    );
+    this.pump();
+  }
+
+  /** A bad transfer: one automatic retry, then failed (tap-to-retry). */
+  private retryOrFail(attachmentId: string): void {
+    const entry = this.known.get(attachmentId);
+    if (!entry) return;
+    entry.attempts += 1;
+    if (entry.attempts < MAX_DOWNLOAD_ATTEMPTS) {
+      this.queued.push(attachmentId);
+      this.pump();
+      return;
+    }
+    this.failed.add(attachmentId);
+    this.callbacks.onFailed(attachmentId, entry.attachment.messageId);
+    this.pump();
+  }
+
+  /** Fail a download: interrupted (silent, auto re-queue) or failed (tap-to-retry). */
+  private failDownload(attachmentId: string, interrupted: boolean): void {
+    const state = this.active.get(attachmentId);
+    const entry = this.known.get(attachmentId);
+    if (state) this.clearStallTimer(state);
+    this.active.delete(attachmentId);
+    const index = this.queued.indexOf(attachmentId);
+    if (index !== -1) this.queued.splice(index, 1);
+    if (!entry) return;
+    if (interrupted) {
+      this.interrupted.add(attachmentId);
+    } else {
+      this.failed.add(attachmentId);
+      this.callbacks.onFailed(attachmentId, entry.attachment.messageId);
+    }
+    this.pump();
+  }
+
+  private resetStallTimer(id: string, state: ActiveDownload): void {
+    this.clearStallTimer(state);
+    state.stallTimer = window.setTimeout(() => {
+      // A stall is an interruption, not a refusal — one automatic
+      // retry now (no render pass is triggered by a stall, so waiting
+      // for one would strand the placeholder), then failed.
+      if (!this.active.has(id)) return;
+      this.clearStallTimer(state);
+      this.active.delete(id);
+      this.retryOrFail(id);
+    }, STALL_TIMEOUT_MS);
+  }
+
+  private clearStallTimer(state: ActiveDownload): void {
+    if (state.stallTimer !== null) {
+      window.clearTimeout(state.stallTimer);
+      state.stallTimer = null;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Upload manager
+// ---------------------------------------------------------------------------
+
+/** An upload failure, carrying the wire code so the send can report it. */
+export class UploadError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "UploadError";
+    this.code = code;
+  }
+}
+
+export interface UploadInvoke {
+  start(
+    clientMessageId: string,
+    index: number,
+    mimeType: string,
+    fileName: string | null,
+    sizeBytes: number,
+    sha256: string,
+  ): Promise<void>;
+  chunk(
+    clientMessageId: string,
+    index: number,
+    offset: number,
+    dataBase64url: string,
+    final: boolean,
+  ): Promise<void>;
+}
+
+interface PendingUpload {
+  phase: "ready" | "done";
+  resolve: () => void;
+  reject: (err: UploadError) => void;
+  timer: number | null;
+}
+
+/**
+ * The upload manager: start → chunks → done orchestration per
+ * attachment, sequential. The caller awaits `upload()`; the acks
+ * (`attachment_upload_ready` / `attachment_upload_done` /
+ * `attachment_upload_error`) arrive via the sync dispatch and resolve
+ * the pending wait. A disconnect fails every pending upload at once
+ * (the send fails with it — Slice 3 rule, no offline outbox).
+ */
+export class AttachmentUploader {
+  private readonly invoke: UploadInvoke;
+  private readonly pending = new Map<string, PendingUpload>();
+
+  constructor(invoke: UploadInvoke) {
+    this.invoke = invoke;
+  }
+
+  /**
+   * Upload one prepared file: start (awaits `ready`), stream the 64 KiB
+   * chunks (no per-chunk ack — TCP is the flow control), await `done`.
+   * Throws `UploadError` on a phone refusal, a timeout, or a dropped
+   * session.
+   */
+  async upload(
+    clientMessageId: string,
+    index: number,
+    bytes: Uint8Array,
+    mimeType: string,
+    fileName: string | null,
+  ): Promise<void> {
+    const digest = await sha256Hex(bytes);
+    if (digest === null) {
+      throw new UploadError(
+        "internal",
+        "This device can't verify uploads — sending media needs SHA-256 support.",
+      );
+    }
+    const key = `${clientMessageId}:${index}`;
+    const entry: PendingUpload = {
+      phase: "ready",
+      resolve: () => {},
+      reject: () => {},
+      timer: null,
+    };
+    this.pending.set(key, entry);
+    try {
+      const readyWait = this.waitFor(entry);
+      try {
+        await this.invoke.start(
+          clientMessageId,
+          index,
+          mimeType,
+          fileName,
+          bytes.length,
+          digest,
+        );
+      } catch (err) {
+        throw new UploadError(
+          "not_connected",
+          err instanceof Error ? err.message : "Couldn't reach your phone.",
+        );
+      }
+      await readyWait;
+      entry.phase = "done";
+      const doneWait = this.waitFor(entry);
+      // An empty file still sends one final (empty) chunk — the phone
+      // waits for `final` before it verifies.
+      const chunkCount = Math.max(
+        1,
+        Math.ceil(bytes.length / ATTACHMENT_CHUNK_BYTES),
+      );
+      try {
+        for (let i = 0; i < chunkCount; i++) {
+          const offset = i * ATTACHMENT_CHUNK_BYTES;
+          const slice = bytes.subarray(
+            offset,
+            Math.min(offset + ATTACHMENT_CHUNK_BYTES, bytes.length),
+          );
+          await this.invoke.chunk(
+            clientMessageId,
+            index,
+            offset,
+            base64urlEncode(slice),
+            i === chunkCount - 1,
+          );
+        }
+      } catch (err) {
+        throw new UploadError(
+          "not_connected",
+          err instanceof Error ? err.message : "Couldn't reach your phone.",
+        );
+      }
+      await doneWait;
+    } finally {
+      this.clearTimer(entry);
+      this.pending.delete(key);
+    }
+  }
+
+  /** One `attachment_upload_ready` frame. */
+  handleReady(clientMessageId: string, index: number): void {
+    const entry = this.pending.get(`${clientMessageId}:${index}`);
+    if (entry && entry.phase === "ready") entry.resolve();
+  }
+
+  /** One `attachment_upload_done` frame. */
+  handleDone(clientMessageId: string, index: number): void {
+    const entry = this.pending.get(`${clientMessageId}:${index}`);
+    if (entry && entry.phase === "done") entry.resolve();
+  }
+
+  /** One `attachment_upload_error` frame: the phone refused this upload. */
+  handleError(
+    clientMessageId: string,
+    index: number,
+    code: string,
+    message: string,
+  ): void {
+    const entry = this.pending.get(`${clientMessageId}:${index}`);
+    if (entry) entry.reject(new UploadError(code, message));
+  }
+
+  /** The socket dropped: every pending upload fails at once. */
+  failAllPending(): void {
+    for (const entry of this.pending.values()) {
+      entry.reject(
+        new UploadError("not_connected", "Couldn't reach your phone."),
+      );
+    }
+    this.pending.clear();
+  }
+
+  private waitFor(entry: PendingUpload): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      entry.resolve = () => {
+        this.clearTimer(entry);
+        resolve();
+      };
+      entry.reject = (err) => {
+        this.clearTimer(entry);
+        reject(err);
+      };
+      entry.timer = window.setTimeout(() => {
+        entry.timer = null;
+        reject(
+          new UploadError(
+            "timeout",
+            "Your phone didn't answer the upload in time.",
+          ),
+        );
+      }, UPLOAD_ACK_TIMEOUT_MS);
+    });
+  }
+
+  private clearTimer(entry: PendingUpload): void {
+    if (entry.timer !== null) {
+      window.clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+  }
+}

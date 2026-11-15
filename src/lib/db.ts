@@ -1,6 +1,6 @@
 /**
  * SQLite cache API. The local cache lives in `relay.db` (schema in
- * `src-tauri/src/db.rs`, v2). The hub phone is the source of truth; this
+ * `src-tauri/src/db.rs`, v3). The hub phone is the source of truth; this
  * database only ever holds copies synced down from it.
  *
  * All SQL goes through this module — no component queries the database
@@ -17,6 +17,7 @@
  */
 import Database from "@tauri-apps/plugin-sql";
 import type {
+  ContactEntry,
   Conversation,
   Message,
   MessageStatus,
@@ -98,6 +99,15 @@ interface SyncStateRow {
   last_sync_at: number | null;
 }
 
+/** Rows of the `contact_phones` table, exactly as SQLite returns them. */
+interface ContactPhoneRow {
+  number: string;
+  display_name: string;
+  has_photo: number;
+  photo_updated_at: number | null;
+  avatar_local_path: string | null;
+}
+
 function parseAddresses(json: string): string[] {
   try {
     const parsed: unknown = JSON.parse(json);
@@ -116,8 +126,10 @@ function rowToConversation(row: ConversationRow): Conversation {
     id: row.id,
     title: row.title,
     isGroup,
-    // Until contact sync lands, the raw addresses stand in for
-    // participant names (the detail pane lists them as-is).
+    // The stored participants are the raw addresses; the detail pane
+    // and the thread subtitle resolve them to contact names at render
+    // time (Slice 5), so a rename shows immediately with no stored
+    // state to go stale.
     participants: addresses,
     ...(isGroup || addresses.length !== 1
       ? {}
@@ -451,6 +463,18 @@ export async function upsertAttachments(
   }
 }
 
+/** Set (or clear, with `null`) one attachment's cached file path. */
+export async function setAttachmentLocalPath(
+  id: string,
+  localPath: string | null,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute("UPDATE attachments SET local_path = $1 WHERE id = $2", [
+    localPath,
+    id,
+  ]);
+}
+
 /** Delete a conversation and all its messages and attachments. */
 export async function deleteConversation(id: string): Promise<void> {
   const db = await getDb();
@@ -647,14 +671,132 @@ export async function saveSyncState(state: SyncState): Promise<void> {
 }
 
 /**
- * Wipe the whole local cache (conversations, messages, attachments) plus
- * this hub's sync state — the "Re-sync messages" action. The next
- * connect re-prompts for the sync mode.
+ * Wipe the whole local cache (conversations, messages, attachments,
+ * contacts) plus this hub's sync state — the "Re-sync messages"
+ * action. The next connect re-prompts for the sync mode.
  */
 export async function wipeCache(hubId: string): Promise<void> {
   const db = await getDb();
   await db.execute("DELETE FROM attachments");
   await db.execute("DELETE FROM messages");
   await db.execute("DELETE FROM conversations");
+  await db.execute("DELETE FROM contact_phones");
   await db.execute("DELETE FROM sync_state WHERE hub_id = $1", [hubId]);
+}
+
+// ---------------------------------------------------------------------------
+// Slice 5: contacts (one row per phone number — see `src/lib/contacts.ts`)
+// ---------------------------------------------------------------------------
+
+/** Every stored contact row, for the engine's directory load. */
+export async function listContactPhones(): Promise<
+  (ContactEntry & { number: string })[]
+> {
+  const db = await getDb();
+  const rows = await db.select<ContactPhoneRow[]>(
+    "SELECT * FROM contact_phones ORDER BY display_name ASC",
+  );
+  return rows.map((row) => ({
+    number: row.number,
+    displayName: row.display_name,
+    hasPhoto: row.has_photo === 1,
+    photoUpdatedAt: row.photo_updated_at,
+    avatarLocalPath: row.avatar_local_path,
+  }));
+}
+
+const CONTACT_PHONE_COLUMNS = [
+  "number",
+  "display_name",
+  "has_photo",
+  "photo_updated_at",
+  "avatar_local_path",
+];
+
+/**
+ * Upsert contact rows. `avatar_local_path` is never clobbered by a
+ * metadata-only upsert (the wire rows carry no path): once an avatar
+ * is downloaded, later snapshot refreshes keep the stored path — the
+ * engine clears it explicitly (via `setContactAvatarPath`) when the
+ * photo version changes. Same COALESCE shape as `upsertAttachments`.
+ */
+export async function upsertContactPhones(
+  rows: (ContactEntry & { number: string })[],
+): Promise<void> {
+  if (rows.length === 0) return;
+  const db = await getDb();
+  const update = CONTACT_PHONE_COLUMNS.slice(1)
+    .map((c) =>
+      c === "avatar_local_path"
+        ? "avatar_local_path = COALESCE(excluded.avatar_local_path, contact_phones.avatar_local_path)"
+        : `${c} = excluded.${c}`,
+    )
+    .join(", ");
+  for (let i = 0; i < rows.length; i += 100) {
+    const chunk = rows.slice(i, i + 100);
+    const values: unknown[] = [];
+    for (const row of chunk) {
+      values.push(
+        row.number,
+        row.displayName,
+        row.hasPhoto ? 1 : 0,
+        row.photoUpdatedAt,
+        row.avatarLocalPath,
+      );
+    }
+    await db.execute(
+      `INSERT INTO contact_phones (${CONTACT_PHONE_COLUMNS.join(", ")}) ` +
+        `VALUES ${placeholders(chunk.length, CONTACT_PHONE_COLUMNS.length)} ` +
+        `ON CONFLICT(number) DO UPDATE SET ${update}`,
+      values,
+    );
+  }
+}
+
+/** Delete contact rows by number (a `contact_deleted` delta, or removed phones). */
+export async function deleteContactPhones(numbers: string[]): Promise<void> {
+  if (numbers.length === 0) return;
+  const db = await getDb();
+  // Chunked: SQLite caps bound variables (999 by default), and an
+  // address book can hold thousands of numbers.
+  for (let i = 0; i < numbers.length; i += 500) {
+    const chunk = numbers.slice(i, i + 500);
+    const params = chunk.map((_, j) => `$${j + 1}`).join(", ");
+    await db.execute(
+      `DELETE FROM contact_phones WHERE number IN (${params})`,
+      chunk,
+    );
+  }
+}
+
+/**
+ * Delete every local contact number NOT in `keepNumbers` — the prune
+ * step once a full contact snapshot has landed. The doomed set is
+ * computed here (one SELECT + a JS diff) so the deletes stay chunked
+ * no matter how large the address book is.
+ */
+export async function pruneContactPhones(
+  keepNumbers: string[],
+): Promise<void> {
+  const db = await getDb();
+  const keep = new Set(keepNumbers);
+  const rows = await db.select<{ number: string }[]>(
+    "SELECT number FROM contact_phones",
+  );
+  const doomed = rows
+    .map((row) => row.number)
+    .filter((number) => !keep.has(number));
+  await deleteContactPhones(doomed);
+}
+
+/** Set (or clear, with `null`) one number's cached avatar path. */
+export async function setContactAvatarPath(
+  number: string,
+  localPath: string | null,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    "UPDATE contact_phones SET avatar_local_path = $1 WHERE number = $2",
+    [localPath, number],
+  );
 }

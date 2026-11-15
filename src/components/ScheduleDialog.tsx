@@ -9,8 +9,9 @@ import { Dialog } from "./Dialog";
  * and time" for anything else. The Schedule button stays disabled until
  * there is a message and a future send time.
  *
- * Mock phase: scheduling stores the message in the Scheduled view; the
- * actual send at the chosen time arrives with phone sync.
+ * The schedule goes to the hub phone (the phone sends it at the chosen
+ * time); the Scheduled view keeps the local record until it fires.
+ * Text only — scheduled media needs its own design.
  */
 export function ScheduleDialog({
   conversationTitle,

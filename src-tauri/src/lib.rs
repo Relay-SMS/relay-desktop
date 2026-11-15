@@ -130,6 +130,44 @@ async fn request_messages(
     manager.send_sync_message(json).await
 }
 
+/// Ask the hub for a full contact snapshot (Slice 5 repair / retry).
+/// The phone answers with `contacts` batches (or `contacts_error` when
+/// it cannot sync contacts); the snapshot rides inside `sync_request`
+/// on a normal sync, so this is only the on-demand path. Errors with
+/// "not connected" when no session is live.
+#[tauri::command]
+async fn request_contacts(
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({ "type": "contacts_request" });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode contacts request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Ask the hub for one contact photo (Slice 5). `address` is the
+/// normalized number, exactly as it appears in the CONTACT payload —
+/// the phone resolves it with the same lookup its own UI uses. The
+/// phone answers with `attachment_chunk` frames (id
+/// `avatar:<number>`, the Slice 4 machinery) or one
+/// `attachment_error`. Errors with "not connected" when no session is
+/// live.
+#[tauri::command]
+async fn request_avatar(
+    address: String,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "avatar_request",
+        "address": address,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode avatar request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
 /// Ask the hub to send a text message in an existing conversation
 /// (Slice 3). `client_message_id` is the desktop's UUID v4 key for this
 /// send — a retry reuses the same key, and the phone's dedup makes the
@@ -137,15 +175,20 @@ async fn request_messages(
 /// quoted message's phone id, when this is a reply; a plain send omits
 /// it entirely (the phone treats a missing id as "not a reply"). The
 /// body goes as typed — the phone appends the user's signature itself,
-/// exactly as its own composer does. Errors with "not connected" when
-/// no session is live. The JS side sends camelCase `conversationId` /
-/// `clientMessageId` / `replyToMessageId`.
+/// exactly as its own composer does. Slice 4 adds an optional
+/// `attachments` array (a JSON value passed through verbatim — each
+/// entry is an upload reference or a sticker, see ARCHITECTURE.md);
+/// a text send omits it entirely and is byte-identical to Slice 3.
+/// Errors with "not connected" when no session is live. The JS side
+/// sends camelCase `conversationId` / `clientMessageId` /
+/// `replyToMessageId` / `attachments`.
 #[tauri::command]
 async fn send_message(
     conversation_id: String,
     body: String,
     client_message_id: String,
     reply_to_message_id: Option<String>,
+    attachments: Option<serde_json::Value>,
     manager: tauri::State<'_, Arc<ChannelManager>>,
 ) -> Result<(), String> {
     let manager = manager.inner().clone();
@@ -158,8 +201,159 @@ async fn send_message(
     if let Some(reply_to) = reply_to_message_id {
         frame["reply_to_message_id"] = serde_json::Value::String(reply_to);
     }
+    if let Some(attachments) = attachments {
+        frame["attachments"] = attachments;
+    }
     let json = serde_json::to_string(&frame)
         .map_err(|e| format!("cannot encode send request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Ask the hub to schedule a text message in an existing conversation
+/// (Phase 2). `client_message_id` is the desktop's UUID v4 key for
+/// this schedule — a retry after a lost ack reuses the same key, and
+/// the phone's dedup makes the retry safe instead of double-
+/// scheduling. `send_at` is the send time in epoch millis. The phone
+/// acks with `message_scheduled`, refuses via `message_failed`, and
+/// the fired message arrives as `message_new` carrying the key. Text
+/// only — scheduled media is out of this phase. Errors with "not
+/// connected" when no session is live. The JS side sends camelCase
+/// `conversationId` / `clientMessageId` / `sendAt`.
+#[tauri::command]
+async fn schedule_message(
+    conversation_id: String,
+    body: String,
+    client_message_id: String,
+    send_at: i64,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "schedule_message",
+        "conversation_id": conversation_id,
+        "body": body,
+        "client_message_id": client_message_id,
+        "send_at": send_at,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode schedule request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Ask the hub to cancel a scheduled message (Phase 2 follow-up).
+/// `client_message_id` is the desktop's UUID v4 key for the schedule —
+/// the same key the `schedule_message` frame carried, so the phone
+/// cancels by it (not by its own row id). The phone acks with
+/// `schedule_cancelled`, idempotently (an unknown or already-fired key
+/// still acks); only a genuine internal failure answers
+/// `message_failed`. Errors with "not connected" when no session is
+/// live — the caller refuses the cancel then, instead of queueing it
+/// (the schedule stays on the phone). The JS side sends camelCase
+/// `clientMessageId`.
+#[tauri::command]
+async fn cancel_scheduled(
+    client_message_id: String,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "cancel_scheduled",
+        "client_message_id": client_message_id,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode cancel request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Ask the hub for one attachment's bytes (Slice 4 download). The phone
+/// answers with `attachment_chunk` frames (64 KiB of raw bytes each,
+/// base64url) or one `attachment_error`; `message_id` is the membership
+/// guard — the phone verifies the attachment belongs to that message
+/// and the message to a non-vault conversation. Errors with "not
+/// connected" when no session is live. The JS side sends camelCase
+/// `attachmentId` / `messageId`.
+#[tauri::command]
+async fn request_attachment(
+    attachment_id: String,
+    message_id: String,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "attachment_request",
+        "attachment_id": attachment_id,
+        "message_id": message_id,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode attachment request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Begin an attachment upload (Slice 4 send path): one file of one
+/// media send. `client_message_id` keys the whole upload session (one
+/// send's attachments share it); `index` is the attachment's position
+/// in the send (0-based). The phone answers `attachment_upload_ready`
+/// (validated, staging file created — no chunks before it) or
+/// `attachment_upload_error`. `file_name` is omitted when the staged
+/// item has none (the phone falls back to a generated name). Errors
+/// with "not connected" when no session is live. The JS side sends
+/// camelCase `clientMessageId` / `mimeType` / `fileName` / `sizeBytes`.
+#[tauri::command]
+async fn upload_attachment_start(
+    client_message_id: String,
+    index: u32,
+    mime_type: String,
+    file_name: Option<String>,
+    size_bytes: u64,
+    sha256: String,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let mut frame = serde_json::json!({
+        "type": "attachment_upload_start",
+        "client_message_id": client_message_id,
+        "index": index,
+        "mime_type": mime_type,
+        "size_bytes": size_bytes,
+        "sha256": sha256,
+    });
+    if let Some(file_name) = file_name {
+        frame["file_name"] = serde_json::Value::String(file_name);
+    }
+    let json = serde_json::to_string(&frame)
+        .map_err(|e| format!("cannot encode upload start: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Send one chunk of an attachment upload (Slice 4 send path): 64 KiB
+/// of raw bytes as base64url, at raw byte `offset` (the phone appends
+/// and checks contiguity — a gap fails the upload). Chunks stream with
+/// no per-chunk ack; the phone answers `attachment_upload_done` (size +
+/// SHA-256 verified) or `attachment_upload_error` after the final
+/// chunk. Errors with "not connected" when no session is live. The JS
+/// side sends camelCase `clientMessageId` / `dataBase64url` /
+/// `isFinal` — the parameter is `is_final` here because `final` is a
+/// reserved Rust keyword; the wire field is still `"final"`.
+#[tauri::command]
+async fn upload_attachment_chunk(
+    client_message_id: String,
+    index: u32,
+    offset: u64,
+    data_base64url: String,
+    is_final: bool,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "attachment_upload_chunk",
+        "client_message_id": client_message_id,
+        "index": index,
+        "offset": offset,
+        "data_base64url": data_base64url,
+        "final": is_final,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode upload chunk: {e}"))?;
     manager.send_sync_message(json).await
 }
 
@@ -296,6 +490,11 @@ pub fn run() {
         // Graph tags through the HTTP plugin (Rust-side reqwest), so
         // the webview never needs CORS. Direct fetches only — no proxy.
         .plugin(tauri_plugin_http::init())
+        // Slice 4: the attachment-bytes cache on disk. Local file IO
+        // only — no network, no telemetry. Scoped to
+        // $APPDATA/attachments/** and $APPDATA/avatars/** (Slice 5
+        // contact photos) in capabilities/default.json.
+        .plugin(tauri_plugin_fs::init())
         .plugin(
             tauri_plugin_sql::Builder::new()
                 .add_migrations("sqlite:relay.db", db::migrations())
@@ -313,7 +512,14 @@ pub fn run() {
             get_connection_status,
             start_sync,
             request_messages,
+            request_contacts,
+            request_avatar,
             send_message,
+            schedule_message,
+            cancel_scheduled,
+            request_attachment,
+            upload_attachment_start,
+            upload_attachment_chunk,
             mark_read,
             mark_all_read,
             conversation_action,

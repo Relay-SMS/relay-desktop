@@ -655,6 +655,17 @@ input {
   justify-content: center;
   flex-shrink: 0;
   user-select: none;
+  overflow: hidden;
+}
+
+/* A contact photo fills the circle (Slice 5); the initials show when
+   there is no photo or the image fails to load. */
+.avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+  display: block;
 }
 
 /* ---------- Thread ---------- */
@@ -779,6 +790,14 @@ input {
   flex: 1;
   overflow-y: auto;
   padding: 16px 20px;
+}
+
+/* The list's content box: the column flex + gap the list itself used
+   to carry. It is a separate element because the re-pin
+   ResizeObserver in ThreadView watches it — the scroll container's
+   own box never grows when content loads, so observing the container
+   would never fire. */
+.message-list-content {
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -1202,9 +1221,10 @@ input {
 /* The message list plus its floating overlays (the pinned banner). */
 .message-list-wrap {
   position: relative;
-  /* z-index: 0 contains the scroll container and its reaction chips in a
-     stacking context below the bubble popup (z-30), so chips never paint
-     on top of an open popup. */
+  /* z-index: 0 keeps the scroll container in its own stacking context.
+     It does NOT keep chips below the bubble popup — WebKitGTK painted
+     chips over the z-30 popup anyway (proven on device), so the chips
+     hide entirely while the popup is open instead (ThreadView). */
   z-index: 0;
   flex: 1;
   min-height: 0;
@@ -1475,9 +1495,9 @@ input {
   background: transparent;
 }
 
-/* "Photos and GIFs from the desktop come in a later update" — the note
-   shown when a media insert is blocked (no media send path yet). Sits
-   above the composer like the reply chip, with an X to dismiss. */
+/* A send refusal (the phone's exact words — the staged items can't fit
+   the MMS budget, or a file couldn't be prepared). Sits above the
+   composer like the reply chip, with an X to dismiss. */
 .media-note {
   display: flex;
   align-items: center;
@@ -2005,6 +2025,15 @@ input {
   background: var(--surface-high);
 }
 
+.detail-action:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.detail-action:disabled:hover {
+  background: transparent;
+}
+
 .detail-action-icon {
   display: flex;
   width: 20px;
@@ -2039,6 +2068,20 @@ input {
   flex-direction: column;
   gap: 6px;
   font-size: 14px;
+}
+
+/* One group member: a 32px avatar beside the resolved name. */
+.detail-member {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.detail-member > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ---------- Empty states ---------- */
@@ -2672,8 +2715,8 @@ input {
   text-align: center;
 }
 
-/* Synced MMS attachment placeholder (Slice 2: metadata only, no bytes
-   yet) — a bordered chip inside the bubble naming the file. */
+/* Synced MMS attachment placeholder (Slice 4: the bytes download lazily
+   — until then a bordered chip inside the bubble naming the file). */
 .sync-attachment {
   display: flex;
   flex-direction: column;
@@ -2692,6 +2735,92 @@ input {
 .sync-attachment-note {
   font-size: 12px;
   color: var(--on-surface-variant);
+}
+
+/* A failed download is a button: tap to retry. The button reset keeps
+   it looking like the placeholder, not a native button. */
+button.sync-attachment.failed {
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  width: 100%;
+}
+
+button.sync-attachment.failed:hover {
+  border-color: var(--on-surface-variant);
+}
+
+/* Downloading: a subtle spinner + percent in the placeholder area. */
+.sync-attachment-downloading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--on-surface-variant);
+}
+
+.sync-download-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid rgba(128, 128, 128, 0.35);
+  border-top-color: var(--on-surface-variant);
+  animation: sync-spin 0.9s linear infinite;
+  flex-shrink: 0;
+}
+
+/* A downloaded photo opens the system viewer on click. */
+.bubble-image.sync-media {
+  cursor: pointer;
+}
+
+/* Video / audio: the player plus its Open affordance, stacked. */
+.sync-media-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.sync-media-video {
+  display: block;
+  width: 240px;
+  max-width: 100%;
+  max-height: 320px;
+  border-radius: 12px;
+  background: #000;
+}
+
+.sync-media-audio {
+  width: 240px;
+  max-width: 100%;
+  height: 40px;
+}
+
+/* File row: the name + an Open button on one line. */
+.sync-attachment.sync-file-row {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sync-file-open {
+  background: transparent;
+  border: none;
+  color: var(--primary);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 4px 0;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.sync-file-open:hover {
+  text-decoration: underline;
 }
 
 /* OTP copy pill — mirrors mobile's OtpCodePill: a border-only, fully

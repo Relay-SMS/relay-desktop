@@ -54,7 +54,7 @@ const PONG_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// far more than any burst needs.
 const OUTBOUND_CAPACITY: usize = 64;
 
-/// Message types the sync engine speaks (Slices 2–3). Rust does no sync
+/// Message types the sync engine speaks (Slices 2–5). Rust does no sync
 /// parsing — these are forwarded verbatim to the frontend as one
 /// `sync-message` Tauri event, and the TypeScript engine in
 /// `src/lib/sync.ts` owns the state machine.
@@ -73,6 +73,27 @@ const SYNC_MESSAGE_TYPES: &[&str] = &[
     "message_sent",
     "message_failed",
     "action_result",
+    // Phase 2: the schedule ack + the cancel ack (failures reuse
+    // `message_failed`).
+    "message_scheduled",
+    "schedule_cancelled",
+    // Slice 4: attachment download + upload acks. These five are every
+    // server→client type §4 defines — the other three §4 types
+    // (`attachment_request`, `attachment_upload_start`,
+    // `attachment_upload_chunk`) travel client→server, and the extended
+    // send reuses the Slice 3 `message_sent` / `message_failed` acks
+    // (`message_failed` gains the `upload_expired` code).
+    "attachment_chunk",
+    "attachment_error",
+    "attachment_upload_ready",
+    "attachment_upload_done",
+    "attachment_upload_error",
+    // Slice 5: the contact snapshot, live deltas, and the
+    // contacts-unavailable signal (message sync proceeds regardless).
+    "contacts",
+    "contact_updated",
+    "contact_deleted",
+    "contacts_error",
 ];
 
 /// The live WebSocket to the hub (TLS stream over TCP).
@@ -867,7 +888,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_types_cover_the_slice2_and_slice3_wire_types() {
+    fn sync_types_cover_the_server_to_client_wire_types() {
         // Every server→client sync type in ARCHITECTURE.md must be
         // forwarded to the frontend; a missing one would be silently
         // ignored by the session loop.
@@ -886,6 +907,20 @@ mod tests {
             "message_sent",
             "message_failed",
             "action_result",
+            // Phase 2: the schedule ack + the cancel ack.
+            "message_scheduled",
+            "schedule_cancelled",
+            // Slice 4: attachment download + upload acks.
+            "attachment_chunk",
+            "attachment_error",
+            "attachment_upload_ready",
+            "attachment_upload_done",
+            "attachment_upload_error",
+            // Slice 5: contact snapshot + live deltas + error signal.
+            "contacts",
+            "contact_updated",
+            "contact_deleted",
+            "contacts_error",
         ] {
             assert!(SYNC_MESSAGE_TYPES.contains(&t), "{t} is not forwarded");
         }

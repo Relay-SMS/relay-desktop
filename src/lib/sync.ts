@@ -1,15 +1,18 @@
 /**
  * The sync engine: the TypeScript state machine that owns conversation +
- * message sync with the hub phone (Slice 2) and sending + write-back
- * (Slice 3). Rust is only a pipe — it forwards raw `sync-message`
- * frames here, and this module parses them, stores batches in
- * `relay.db`, tracks cursors, fills gaps, and pushes live updates into
- * React state via callbacks.
+ * message sync with the hub phone (Slice 2), sending + write-back
+ * (Slice 3), attachment bytes + media sends (Slice 4), scheduled
+ * messages through the phone (Phase 2), and contact sync — names +
+ * avatars (Slice 5). Rust is only a pipe — it forwards raw
+ * `sync-message` frames here, and this module parses them,
+ * stores batches in `relay.db`, tracks cursors, fills gaps, and pushes
+ * live updates into React state via callbacks.
  *
  * Wire contract: ARCHITECTURE.md ("Sync — Slice 2", "Slice 3 — send
- * from the desktop + write-back"). All ids on the wire are decimal
- * strings of the phone's ids; they are compared with BigInt (phone ids
- * are 64-bit and can exceed JS number precision).
+ * from the desktop + write-back", "Slice 4 — attachment bytes + media
+ * sends"). All ids on the wire are decimal strings of the phone's ids;
+ * they are compared with BigInt (phone ids are 64-bit and can exceed
+ * JS number precision).
  *
  * Cursor rule (§7): the global cursor advances only AFTER a batch is
  * durably stored, and it is always the max id actually stored — never
@@ -21,44 +24,91 @@
  * in `relay.db` — the pending outbox is in-memory, keyed by the
  * desktop's UUID v4 client message id, and the phone is the source of
  * truth, so a restart loses the pending row and the next sync shows
- * what actually sent.
+ * what actually sent. Media sends (Slice 4) extend the outbox with the
+ * prepared upload bytes, kept until reconcile so an `upload_expired`
+ * retry can re-upload without re-preparing.
  */
 import {
+  AVATAR_ID_PREFIX,
+  AttachmentDownloader,
+  AttachmentUploader,
+  UploadError,
+  avatarNumber,
+  cacheRelativePath,
+  deleteAttachmentFile,
+  displayUrlFor,
+  isAvatarId,
+  writeVerifiedFile,
+} from "./attachments";
+import {
+  ContactDirectory,
+  normalizePhone,
+  type ContactRow,
+  type StaleAvatar,
+} from "./contacts";
+import {
+  deleteContactPhones,
   deleteConversation,
   getMessageById,
   getSyncState,
   listAllMessages,
+  listContactPhones,
   listConversations,
   markConversationRead,
   markConversationsComplete,
+  pruneContactPhones,
   pruneConversations,
   saveSyncState,
+  setAttachmentLocalPath,
+  setContactAvatarPath,
   setConversationFrontier,
   updateMessageFields,
+  upsertContactPhones,
   upsertConversations,
   upsertMessages,
   wipeCache,
   type MessageFieldPatch,
 } from "./db";
 import {
+  cancelScheduled as invokeCancelScheduled,
   conversationAction,
   markAllRead as invokeMarkAllRead,
   markRead as invokeMarkRead,
   onSyncMessage,
+  requestAttachment as invokeRequestAttachment,
+  requestAvatar as invokeRequestAvatar,
+  requestContacts as invokeRequestContacts,
   requestMessages,
+  scheduleMessage as invokeScheduleMessage,
   sendMessage,
   setPinnedMessage as invokeSetPinnedMessage,
   setReaction as invokeSetReaction,
   startSync,
+  uploadAttachmentChunk,
+  uploadAttachmentStart,
   type ConnectionStatus,
   type ConversationFlagAction,
+  type SendAttachmentWire,
 } from "./link";
+import {
+  MMS_CAP_MESSAGE,
+  MMS_PAYLOAD_CAP_BYTES,
+  MIN_IMAGE_BYTES,
+  partParImage,
+  prepareGif,
+  preparePhoto,
+  utf8ByteLength,
+} from "./mediaPrep";
+import { stickerSvgUrl } from "./twemoji";
 import type {
   ActionRevertInfo,
+  AvatarSource,
   Conversation,
   Message,
+  MessageAttachment,
   MessageStatus,
   SendFailureInfo,
+  StagedItem,
   SyncAttachment,
   SyncMode,
   SyncState,
@@ -88,6 +138,16 @@ export interface SyncUiState {
    * — the warning banner only shows on a definite `false`.
    */
   isDefaultSms: boolean | null;
+  /**
+   * Whether contact sync is working. `false` only after a
+   * `contacts_error` — Settings shows the reason + Retry then.
+   * Starts `true`: no error known yet, and a phone that never sends
+   * contacts (an older build) is a documented mixed-version state,
+   * not an error.
+   */
+  contactsAvailable: boolean;
+  /** The last `contacts_error`, when `contactsAvailable` is false. */
+  contactsError: SyncErrorInfo | null;
 }
 
 /** What the engine reports back to the app (App wires these to setState). */
@@ -125,6 +185,64 @@ export interface SyncEngineCallbacks {
   onSendFailed: (failure: SendFailureInfo) => void;
   /** The phone did not apply an action — revert the optimistic change. */
   onActionReverted: (info: ActionRevertInfo) => void;
+  // ---- Phase 2: scheduled messages ----
+  /**
+   * The phone stored a schedule (`message_scheduled`): the local
+   * Scheduled-view record for `key` gains the phone's
+   * scheduled-message row id (`messageId`, kept for display/debug —
+   * the cancel frame keys by the client key, not the row id).
+   */
+  onScheduleConfirmed: (key: string, messageId: string) => void;
+  /** A schedule failed — drop its local record and tell the user. */
+  onScheduleFailed: (key: string, code: string, message: string) => void;
+  /** A scheduled message fired — clear its local record (the message
+   * itself arrives via `onMessageNew` and lives in the thread). */
+  onScheduleFired: (key: string) => void;
+  /**
+   * The phone cancelled a schedule (`schedule_cancelled`) — clear its
+   * local record. The ack is idempotent, so this also fires for a
+   * cancel of a schedule the phone never held.
+   */
+  onScheduleCancelled: (key: string) => void;
+  /**
+   * The phone failed a cancel (`message_failed` answering
+   * `cancel_scheduled`) — tell the user and KEEP the local record:
+   * the phone still holds the schedule, so the entry must stay until
+   * it fires or a later cancel succeeds.
+   */
+  onScheduleCancelFailed: (
+    key: string,
+    code: string,
+    message: string,
+  ) => void;
+  // ---- Slice 4: attachments ----
+  /**
+   * An attachment's bytes are cached (`localPath` set) — patch the
+   * message's attachment in React state. `localPath: null` clears a
+   * stale path (the cached file was gone or the wrong size) so the
+   * placeholder re-renders and the download starts.
+   */
+  onAttachmentReady: (
+    attachmentId: string,
+    messageId: string,
+    localPath: string | null,
+  ) => void;
+  /** Download progress (received bytes vs the metadata total). */
+  onAttachmentProgress: (
+    attachmentId: string,
+    receivedBytes: number,
+    totalBytes: number,
+  ) => void;
+  /** A download failed for good — the placeholder shows tap-to-retry. */
+  onAttachmentFailed: (attachmentId: string, messageId: string) => void;
+  // ---- Slice 5: contacts ----
+  /**
+   * The contact directory changed (snapshot, live delta, avatar
+   * ready, hub change, re-sync) — re-render the name/avatar surfaces.
+   * The directory itself lives in the engine; App reads it through
+   * `resolveContactName` / `avatarFor` on each render.
+   */
+  onContactsChanged: () => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -252,7 +370,10 @@ function mapWireAttachment(
   };
 }
 
-function mapWireConversation(value: Record<string, unknown>): Conversation | null {
+function mapWireConversation(
+  value: Record<string, unknown>,
+  directory: ContactDirectory,
+): Conversation | null {
   const id = asString(value.id, "");
   if (id === "") return null;
   const addresses = asStringArray(value.addresses);
@@ -273,6 +394,13 @@ function mapWireConversation(value: Record<string, unknown>): Conversation | nul
     ...(isGroup || addresses.length !== 1
       ? {}
       : { phoneNumber: addresses[0] }),
+    // Derived, never stored: true when EVERY address resolves to a
+    // known contact. This closes the Slice 3 cold-pitch loop —
+    // `classifyConversation` reads it, and `false` now means
+    // "checked, not a contact" instead of "unknown". The phone's
+    // title above stays authoritative for display — the desktop never
+    // recomputes 1:1 titles from contacts.
+    isContact: directory.isContact(addresses),
     lastMessage: asString(value.last_message_preview, ""),
     lastMessageAt: asNumber(value.last_message_at, 0),
     unread: asNumber(value.unread, 0),
@@ -293,6 +421,7 @@ function mapWireConversation(value: Record<string, unknown>): Conversation | nul
 function mapWireMessage(
   value: Record<string, unknown>,
   isGroup: boolean,
+  directory: ContactDirectory,
 ): Message | null {
   const id = asString(value.id, "");
   const conversationId = asString(value.conversation_id, "");
@@ -314,10 +443,16 @@ function mapWireMessage(
     isOutgoing: !incoming,
     timestamp: asNumber(value.date, 0),
     status: mapStatus(asString(value.status, "received"), incoming, read),
-    // Group senders show raw until contact sync lands; 1:1 senders get
-    // no name line (the thread header already says who it is).
+    // Group senders resolve to contact names at MAP time (the resolved
+    // name is what gets stored in `relay.db` and React state, so a
+    // message rendered from cache already carries its name); an
+    // unknown sender keeps the raw address. 1:1 senders get no name
+    // line (the thread header already says who it is). A rename does
+    // not rewrite already-stored sender names until those messages
+    // re-sync — the participants lists resolve at render time instead,
+    // so they pick a rename up immediately.
     ...(incoming && isGroup && address !== ""
-      ? { senderName: address }
+      ? { senderName: directory.lookup(address)?.displayName ?? address }
       : {}),
     address,
     type: asString(value.type, "sms") === "mms" ? "mms" : "sms",
@@ -338,6 +473,126 @@ function mapWireMessage(
       : {}),
     ...(syncAttachments.length > 0 ? { syncAttachments } : {}),
   };
+}
+
+/** One CONTACT payload (§3.3): a name + its normalized numbers. */
+interface WireContact {
+  displayName: string;
+  phones: string[];
+  hasPhoto: boolean;
+  photoUpdatedAt: number | null;
+}
+
+/**
+ * Parse a CONTACT payload. Blank names are dropped (a contact with no
+ * name is not useful to display — the phone's glue drops them too),
+ * as are contacts with no usable numbers. Phones are normalized
+ * defensively — the wire contract says normalized, and normalizing an
+ * already-normalized number is a no-op. `photo_updated_at` is kept
+ * only when `has_photo` is true.
+ */
+function mapWireContact(value: Record<string, unknown>): WireContact | null {
+  const displayName = asString(value.display_name, "").trim();
+  if (displayName === "") return null;
+  const phones = asStringArray(value.phones)
+    .map((phone) => normalizePhone(phone))
+    .filter((phone) => phone !== "");
+  if (phones.length === 0) return null;
+  const hasPhoto = asBool(value.has_photo);
+  return {
+    displayName,
+    phones,
+    hasPhoto,
+    photoUpdatedAt: hasPhoto ? asNumberOrNull(value.photo_updated_at) : null,
+  };
+}
+
+/** Fan a CONTACT out to one directory/DB row per number. */
+function contactToRows(contact: WireContact): ContactRow[] {
+  return contact.phones.map((number) => ({
+    number,
+    displayName: contact.displayName,
+    hasPhoto: contact.hasPhoto,
+    photoUpdatedAt: contact.photoUpdatedAt,
+    // The wire carries no avatar path — the directory keeps the
+    // stored path when the photo version is unchanged.
+    avatarLocalPath: null,
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// Slice 4: media sends
+// ---------------------------------------------------------------------------
+
+/** One staged item, prepared for upload (budget-checked, bytes in hand). */
+interface PreparedStaged {
+  /**
+   * Upload index: the item's position in the send (0-based, stickers
+   * included — the phone keys staging by it). -1 for stickers, which
+   * have no upload.
+   */
+  uploadIndex: number;
+  /** Bytes to upload — null for stickers (the phone renders them). */
+  bytes: Uint8Array | null;
+  sizeBytes: number;
+  mimeType: string;
+  fileName: string | null;
+  width: number;
+  height: number;
+  /** Blob URL (photos) or remote URL (GIFs) for the optimistic row. */
+  previewUrl?: string;
+  previewKind: "photo" | "gif" | "sticker" | "file";
+  previewTitle?: string;
+}
+
+/** A media send awaiting its ack: the wire array + the prepared bytes. */
+interface PendingMediaSend {
+  conversationId: string;
+  body: string;
+  replyToMessageId?: string;
+  wire: SendAttachmentWire[];
+  items: PreparedStaged[];
+}
+
+/** The result of `sendMedia`: a refusal is a composer note, not a row. */
+export type SendMediaResult = { ok: true } | { ok: false; message: string };
+
+/** The optimistic row's attachment for a prepared staged item. */
+function optimisticAttachment(item: PreparedStaged): MessageAttachment {
+  switch (item.previewKind) {
+    case "photo":
+      return {
+        kind: "photo",
+        url: item.previewUrl ?? "",
+        width: item.width,
+        height: item.height,
+        title: item.previewTitle,
+      };
+    case "gif":
+      return {
+        kind: "gif",
+        url: item.previewUrl ?? "",
+        width: item.width,
+        height: item.height,
+        title: item.previewTitle,
+      };
+    case "sticker":
+      return {
+        kind: "sticker",
+        url: stickerSvgUrl(item.previewTitle ?? ""),
+        width: 1,
+        height: 1,
+        title: item.previewTitle,
+      };
+    case "file":
+      return {
+        kind: "file",
+        url: "",
+        width: 0,
+        height: 0,
+        title: item.previewTitle,
+      };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -361,6 +616,20 @@ export class SyncEngine {
   private error: SyncErrorInfo | null = null;
   /** Whether the hub app is the phone's default SMS app (`null` = unknown). */
   private isDefaultSms: boolean | null = null;
+
+  // Slice 5 — the contact directory (in-memory Map over the
+  // `contact_phones` table) + avatar display URLs. Debug logging must
+  // never print contact names or numbers — counts only.
+  private readonly directory = new ContactDirectory();
+  /** False only after a `contacts_error` (see `SyncUiState`). */
+  private contactsAvailable = true;
+  private contactsError: SyncErrorInfo | null = null;
+  /** Numbers seen in this run's contact snapshot (prune set). */
+  private snapshotContactNumbers = new Set<string>();
+  /** Stored number → display URL for its cached avatar photo. */
+  private avatarUrls = new Map<string, string>();
+  /** Avatar URL resolutions in flight (dedupes the async resolve). */
+  private avatarUrlPending = new Set<string>();
 
   // Current sync run.
   private runMode: SyncMode = "full";
@@ -416,8 +685,126 @@ export class SyncEngine {
   private markReadInFlight = new Set<string>();
   private markAllReadInFlight = false;
 
+  // Slice 4 — attachment transfers (see src/lib/attachments.ts).
+  private readonly downloader: AttachmentDownloader;
+  private readonly uploader: AttachmentUploader;
+  /**
+   * Media sends awaiting their ack, by client key: the wire attachments
+   * array (a retry re-sends it verbatim) + the prepared bytes (kept
+   * until reconcile — ≤ 280 KB per send — so an `upload_expired`
+   * retry can re-upload without re-preparing, and the reconcile can
+   * link the staged files to the real attachments instead of
+   * re-downloading them).
+   */
+  private pendingMediaSends = new Map<string, PendingMediaSend>();
+  /**
+   * Media sends reconciled but not yet linked: the real message id →
+   * the staged files, waiting for the real row (with its attachment
+   * metadata) to arrive via live push or batch.
+   */
+  private linkingMedia = new Map<
+    string,
+    { key: string; items: PreparedStaged[] }
+  >();
+  /** `upload_expired` re-uploads per key — one automatic re-upload, then the row fails. */
+  private uploadExpiredRetries = new Map<string, number>();
+
+  // Phase 2 — scheduled messages (text only; the phone sends at sendAt).
+  /**
+   * Schedules awaiting their `message_scheduled` ack, by client key.
+   * The entry keeps the frame's fields so a reconnect can re-send with
+   * the SAME key (the phone dedups on it — a lost ack never doubles
+   * the schedule). On disconnect the entries stay: the phone may
+   * already hold the schedule, so failing them would be a lie — and a
+   * fresh schedule with a new key would double-fire.
+   */
+  private pendingSchedules = new Map<
+    string,
+    { conversationId: string; body: string; sendAt: number }
+  >();
+  /**
+   * Schedules the phone confirmed (`message_scheduled`), by client
+   * key — waiting for the fired message (`message_new` carrying the
+   * key), a failure, or a cancel ack. The phone's scheduled-message
+   * row id rides along for display/debug; the cancel frame keys by
+   * the client key, not the row id.
+   */
+  private confirmedSchedules = new Map<
+    string,
+    { conversationId: string; sendAt: number; messageId: string }
+  >();
+  /**
+   * Schedules with a `cancel_scheduled` frame in flight, by client
+   * key. The set exists so `message_failed` can tell a failed CANCEL
+   * (keep the entry — the phone still holds the schedule) from a
+   * failed schedule (drop the entry). A key is added only once the
+   * frame is on the wire, and cleared by the ack, the failure, the
+   * fired message, or a hub change. A key can be here without being
+   * in either schedule map (a restart dropped the in-memory maps
+   * while the localStorage record survived) — the cancel still goes
+   * to the phone, and the ack still clears the record.
+   */
+  private pendingCancels = new Set<string>();
+
   constructor(callbacks: SyncEngineCallbacks) {
     this.callbacks = callbacks;
+    this.downloader = new AttachmentDownloader(
+      {
+        onReady: (attachmentId, messageId, localPath) => {
+          // Slice 5: avatar downloads land here too (namespaced id) —
+          // they persist to `contact_phones`, not to React attachments.
+          if (isAvatarId(attachmentId)) {
+            void this.onAvatarReady(
+              avatarNumber(attachmentId),
+              localPath,
+            );
+            return;
+          }
+          this.callbacks.onAttachmentReady(attachmentId, messageId, localPath);
+        },
+        onProgress: (attachmentId, receivedBytes, totalBytes) => {
+          // Avatars have no progress UI — a thumbnail is one chunk.
+          if (isAvatarId(attachmentId)) return;
+          this.callbacks.onAttachmentProgress(
+            attachmentId,
+            receivedBytes,
+            totalBytes,
+          );
+        },
+        onFailed: (attachmentId, messageId) => {
+          // A failed avatar degrades to initials, silently — no
+          // per-avatar retry UI. It retries on the next session, the
+          // next contact refresh, or a contact update for that number
+          // (the engine clears the failed state then — see
+          // `clearStaleAvatars`).
+          if (isAvatarId(attachmentId)) return;
+          this.callbacks.onAttachmentFailed(attachmentId, messageId);
+        },
+      },
+      (attachmentId, messageId) =>
+        isAvatarId(attachmentId)
+          ? invokeRequestAvatar(avatarNumber(attachmentId))
+          : invokeRequestAttachment(attachmentId, messageId),
+    );
+    this.uploader = new AttachmentUploader({
+      start: (clientMessageId, index, mimeType, fileName, sizeBytes, sha256) =>
+        uploadAttachmentStart(
+          clientMessageId,
+          index,
+          mimeType,
+          fileName,
+          sizeBytes,
+          sha256,
+        ),
+      chunk: (clientMessageId, index, offset, dataBase64url, final) =>
+        uploadAttachmentChunk(
+          clientMessageId,
+          index,
+          offset,
+          dataBase64url,
+          final,
+        ),
+    });
   }
 
   /**
@@ -449,12 +836,34 @@ export class SyncEngine {
 
   /** Load the cached conversations + threads (launch load, Tauri only). */
   async loadCache(): Promise<void> {
+    // The directory loads first: cached names render on an offline
+    // launch, and `isContact` derives from it below. Avatar display
+    // URLs resolve once per stored path (the render-time request
+    // heals a stale path — a file deleted out from under the cache —
+    // by re-downloading it).
+    const contactRows = await listContactPhones().catch(() => []);
+    this.directory.load(contactRows);
+    await Promise.all(
+      contactRows
+        .filter((row) => row.avatarLocalPath !== null)
+        .map((row) =>
+          this.resolveAvatarUrl(row.number, row.avatarLocalPath as string),
+        ),
+    );
     const conversations = await listConversations();
     this.isGroupById = new Map(
       conversations.map((c) => [c.id, c.isGroup]),
     );
-    this.callbacks.onConversations(conversations);
+    // `isContact` is derived, never stored — every cache load
+    // re-derives it from the directory.
+    this.callbacks.onConversations(
+      conversations.map((c) => ({
+        ...c,
+        isContact: this.directory.isContact(c.addresses ?? []),
+      })),
+    );
     this.callbacks.onMessages(await listAllMessages());
+    this.notifyContactsChanged();
   }
 
   /**
@@ -478,17 +887,44 @@ export class SyncEngine {
       // message went out before the drop).
       this.markReadInFlight.clear();
       this.markAllReadInFlight = false;
+      // Slice 4: in-flight downloads become interrupted (the reconnect
+      // re-queues them) and pending uploads fail at once (their sends
+      // fail with them, below — no offline media outbox).
+      this.downloader.handleDisconnect();
+      this.uploader.failAllPending();
       this.failPendingSends();
       if (wasSyncing) this.setUi("idle", null, null);
       else if (hadStatus) this.setUi(this.phase, this.progress, this.error);
       return;
     }
     const hubId = status.hub_id;
+    // Reconnected: re-queue any downloads the drop interrupted (the
+    // thread's request-on-render covers the rest on its next pass).
+    this.downloader.handleReconnect();
     if (hubId !== this.hubId) {
+      // A different hub: its schedules belong to the old phone — they
+      // can never ack or fire here, so they fail now (their local
+      // records go, with an error dialog) instead of lingering
+      // untracked. Skipped on the first connect, when there is no old
+      // hub.
+      if (this.hubId !== null) this.failTrackedSchedules();
       this.hubId = hubId;
       // A different hub: its default-SMS status is unknown until its
       // first sync reports it.
       this.isDefaultSms = null;
+      // A different hub is a different address book: the directory +
+      // avatar URLs clear now (the snapshot inside the next
+      // `sync_request` rebuilds them), and in-flight transfers belong
+      // to the old hub — they drop with them instead of writing the
+      // old hub's bytes into the new hub's cache.
+      this.directory.clear();
+      this.avatarUrls.clear();
+      this.avatarUrlPending.clear();
+      this.snapshotContactNumbers = new Set();
+      this.contactsAvailable = true;
+      this.contactsError = null;
+      this.downloader.reset();
+      this.notifyContactsChanged();
       this.resetRun();
       this.syncState = await getSyncState(hubId).catch(() => null);
       if (!this.syncState) {
@@ -511,6 +947,10 @@ export class SyncEngine {
         this.syncState.globalLastMessageId,
       );
     }
+    // Same hub, reconnected: re-send schedules still awaiting their
+    // ack — the phone dedups on the client key, so a schedule it
+    // already stored is acked again, never doubled.
+    await this.resendPendingSchedules();
   }
 
   /** The user picked a sync mode in the first-connect prompt. */
@@ -548,10 +988,29 @@ export class SyncEngine {
     this.syncState = null;
     this.isGroupById = new Map();
     this.isDefaultSms = null;
+    // Contacts go with the messages: the directory + avatar URLs
+    // clear now (the next sync's snapshot rebuilds them). The rows
+    // went with `wipeCache`; the avatar dir goes in SettingsView (the
+    // same split as the attachments dir).
+    this.directory.clear();
+    this.avatarUrls.clear();
+    this.avatarUrlPending.clear();
+    this.snapshotContactNumbers = new Set();
+    this.contactsAvailable = true;
+    this.contactsError = null;
+    this.notifyContactsChanged();
     // The wipe drops the optimistic rows from React state too, so
-    // their pending entries (and any retry) go with them.
+    // their pending entries (and any retry) go with them. Scheduled
+    // messages are NOT cleared: their local records live in App state
+    // (not the cache), so they survive the wipe — and their acks and
+    // fired messages still resolve them.
     this.pendingSends.clear();
     this.reconciledSends.clear();
+    this.pendingMediaSends.clear();
+    this.linkingMedia.clear();
+    this.uploadExpiredRetries.clear();
+    this.downloader.reset();
+    this.uploader.failAllPending();
     this.markReadInFlight.clear();
     this.markAllReadInFlight = false;
     this.callbacks.onConversations([]);
@@ -609,6 +1068,413 @@ export class SyncEngine {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Phase 2: scheduled messages
+  // -------------------------------------------------------------------------
+
+  /**
+   * Schedule a text message through the hub phone: generate the UUID
+   * v4 client key, record the pending entry, and invoke
+   * `schedule_message`. The key returns to the caller so the local
+   * Scheduled-view record can be keyed by it (the ack, a failure, and
+   * the fired message all match by key). An invoke failure (the
+   * session dropped between the check and the send) drops the pending
+   * entry and returns `{ok: false}` — the caller shows the error and
+   * creates no record. A retry after a lost ack reuses the SAME key
+   * (see `resendPendingSchedules`) — never generate a second key for
+   * the same schedule. Text only: scheduled media is out of this
+   * phase.
+   */
+  async scheduleMessage(
+    conversationId: string,
+    body: string,
+    sendAt: number,
+  ): Promise<{ ok: true; key: string } | { ok: false; message: string }> {
+    const trimmed = body.trim();
+    if (trimmed === "") {
+      return { ok: false, message: "Write a message first." };
+    }
+    const key = uuidV4();
+    this.pendingSchedules.set(key, {
+      conversationId,
+      body: trimmed,
+      sendAt,
+    });
+    try {
+      await invokeScheduleMessage(conversationId, trimmed, key, sendAt);
+    } catch (err) {
+      this.pendingSchedules.delete(key);
+      return {
+        ok: false,
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      };
+    }
+    return { ok: true, key };
+  }
+
+  /**
+   * Cancel a scheduled message through the hub phone: invoke
+   * `cancel_scheduled` with the schedule's client key. The entry
+   * clears only when the `schedule_cancelled` ack arrives (see
+   * `onScheduleCancelled`) — the phone acks idempotently, even for a
+   * key it never held, so a cancel of a pending (unacked) schedule or
+   * of a record that survived a restart is safe. An invoke failure
+   * (the session dropped) returns `{ok: false}` and the caller shows
+   * the error and KEEPS the local record — offline, refuse, don't
+   * queue: the schedule stays on the phone. A `message_failed`
+   * answering the cancel is handled the same way (see
+   * `onMessageFailed`): the entry stays, with an error dialog.
+   */
+  async cancelSchedule(
+    clientMessageId: string,
+  ): Promise<{ ok: true } | { ok: false; message: string }> {
+    if (clientMessageId === "") {
+      return { ok: false, message: "This schedule has no phone record." };
+    }
+    try {
+      await invokeCancelScheduled(clientMessageId);
+    } catch (err) {
+      return {
+        ok: false,
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      };
+    }
+    this.pendingCancels.add(clientMessageId);
+    return { ok: true };
+  }
+
+  // -------------------------------------------------------------------------
+  // Slice 4: media sends + attachment requests
+  // -------------------------------------------------------------------------
+
+  /**
+   * Send a message with media: prepare every staged item against the
+   * phone's budget (photos recompressed, GIFs rendition-walked, files
+   * as-is, stickers byte-free), build the optimistic row, upload each
+   * file in turn, then invoke the extended `send_message`.
+   *
+   * A budget/prep refusal returns `{ok: false}` BEFORE any optimistic
+   * row exists — the composer shows the refusal (the phone's exact
+   * words) and the staged items stay put. Once the row exists, every
+   * later failure (upload refused, session dropped, send refused)
+   * fails the row instead, and the return is `{ok: true}`.
+   */
+  async sendMedia(
+    conversationId: string,
+    body: string,
+    staged: StagedItem[],
+    replyToMessageId?: string,
+    replyTo?: Message["replyTo"],
+  ): Promise<SendMediaResult> {
+    if (staged.length === 0) {
+      return { ok: false, message: "Nothing to send." };
+    }
+    const trimmed = body.trim();
+    const prepared = await this.prepareStaged(staged, trimmed);
+    if (!prepared.ok) return prepared;
+    const key = uuidV4();
+    // The optimistic row renders the FIRST staged item only (a Message
+    // carries one `attachment`) — the reconcile replaces the row with
+    // the real message and its full attachment list moments later.
+    const optimistic: Message = {
+      id: `local-${key}`,
+      conversationId,
+      body: trimmed,
+      isOutgoing: true,
+      timestamp: Date.now(),
+      status: "sending",
+      clientMessageId: key,
+      attachment: optimisticAttachment(prepared.items[0]),
+      ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
+      ...(replyTo !== undefined ? { replyTo } : {}),
+    };
+    this.pendingSends.set(key, optimistic);
+    this.pendingMediaSends.set(key, {
+      conversationId,
+      body: trimmed,
+      ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
+      wire: prepared.wire,
+      items: prepared.items,
+    });
+    this.callbacks.onOptimisticMessage(optimistic);
+    try {
+      for (const item of prepared.items) {
+        if (item.bytes === null || item.uploadIndex < 0) continue;
+        await this.uploader.upload(
+          key,
+          item.uploadIndex,
+          item.bytes,
+          item.mimeType,
+          item.fileName,
+        );
+      }
+    } catch (err) {
+      const code = err instanceof UploadError ? err.code : "internal";
+      this.callbacks.onSendFailed({
+        messageId: optimistic.id,
+        conversationId,
+        code,
+        message:
+          err instanceof Error ? err.message : "Couldn't reach your phone.",
+      });
+      return { ok: true };
+    }
+    try {
+      await sendMessage(
+        conversationId,
+        trimmed,
+        key,
+        replyToMessageId,
+        prepared.wire,
+      );
+    } catch (err) {
+      this.callbacks.onSendFailed({
+        messageId: optimistic.id,
+        conversationId,
+        code: "not_connected",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      });
+    }
+    return { ok: true };
+  }
+
+  /**
+   * Prepare every staged item against the phone's budget. The budget
+   * runs at send time, not staging time: the per-image share depends
+   * on the final text + the full staged set, neither of which is known
+   * while staging. (Staging refuses only the always-unfittable case —
+   * a non-compressible file over the cap on its own.) GIF sizes are
+   * unknown until download, so their check is send-time by necessity.
+   */
+  private async prepareStaged(
+    staged: StagedItem[],
+    body: string,
+  ): Promise<
+    | { ok: true; items: PreparedStaged[]; wire: SendAttachmentWire[] }
+    | { ok: false; message: string }
+  > {
+    const textBytes = utf8ByteLength(body);
+    let otherBytes = 0;
+    let imageCount = 0;
+    for (const item of staged) {
+      if (item.kind === "file") otherBytes += item.file.size;
+      else if (item.kind === "sticker") {
+        // Stickers carry no bytes and take no budget share.
+      } else imageCount += 1;
+    }
+    const share =
+      imageCount > 0 ? partParImage(textBytes, otherBytes, imageCount) : 0;
+    if (imageCount > 0 && share < MIN_IMAGE_BYTES) {
+      return { ok: false, message: MMS_CAP_MESSAGE };
+    }
+    if (imageCount === 0 && textBytes + otherBytes > MMS_PAYLOAD_CAP_BYTES) {
+      return { ok: false, message: MMS_CAP_MESSAGE };
+    }
+    const items: PreparedStaged[] = [];
+    const wire: SendAttachmentWire[] = [];
+    for (let i = 0; i < staged.length; i++) {
+      const item = staged[i];
+      if (item.kind === "sticker") {
+        items.push({
+          uploadIndex: -1,
+          bytes: null,
+          sizeBytes: 0,
+          mimeType: "image/png",
+          fileName: null,
+          width: 512,
+          height: 512,
+          previewKind: "sticker",
+          previewTitle: item.emoji,
+        });
+        wire.push({ sticker_emoji: item.emoji });
+        continue;
+      }
+      if (item.kind === "file") {
+        const bytes = new Uint8Array(await item.file.arrayBuffer());
+        const mimeType = item.file.type || "application/octet-stream";
+        items.push({
+          uploadIndex: i,
+          bytes,
+          sizeBytes: bytes.length,
+          mimeType,
+          fileName: item.file.name,
+          width: 0,
+          height: 0,
+          previewKind: "file",
+          previewTitle: item.file.name,
+        });
+        wire.push({
+          upload_index: i,
+          mime_type: mimeType,
+          file_name: item.file.name,
+        });
+        continue;
+      }
+      if (item.kind === "photo") {
+        const result = await preparePhoto(item.file, share);
+        if (!result.ok) return result;
+        const bytes = new Uint8Array(
+          await result.photo.blob.arrayBuffer(),
+        );
+        items.push({
+          uploadIndex: i,
+          bytes,
+          sizeBytes: bytes.length,
+          mimeType: result.photo.mimeType,
+          fileName: item.file.name,
+          width: result.photo.width,
+          height: result.photo.height,
+          previewUrl: URL.createObjectURL(result.photo.blob),
+          previewKind: "photo",
+          previewTitle: item.file.name,
+        });
+        wire.push({
+          upload_index: i,
+          mime_type: result.photo.mimeType,
+          file_name: item.file.name,
+          ...(result.photo.width > 0 ? { width: result.photo.width } : {}),
+          ...(result.photo.height > 0
+            ? { height: result.photo.height }
+            : {}),
+        });
+        continue;
+      }
+      const result = await prepareGif(item.gif, share);
+      if (!result.ok) return result;
+      items.push({
+        uploadIndex: i,
+        bytes: result.gif.bytes,
+        sizeBytes: result.gif.bytes.length,
+        mimeType: "image/gif",
+        fileName: result.gif.fileName,
+        width: result.gif.width,
+        height: result.gif.height,
+        previewUrl: item.gif.downloadUrl,
+        previewKind: "gif",
+        previewTitle: item.gif.title,
+      });
+      wire.push({
+        upload_index: i,
+        mime_type: "image/gif",
+        file_name: result.gif.fileName,
+        ...(result.gif.width > 0 ? { width: result.gif.width } : {}),
+        ...(result.gif.height > 0 ? { height: result.gif.height } : {}),
+      });
+    }
+    // Safety net: the share math should guarantee the total, but a
+    // prepared item is trusted only after this check.
+    const total =
+      textBytes + items.reduce((sum, item) => sum + item.sizeBytes, 0);
+    if (total > MMS_PAYLOAD_CAP_BYTES) {
+      return { ok: false, message: MMS_CAP_MESSAGE };
+    }
+    return { ok: true, items, wire };
+  }
+
+  /**
+   * Request one attachment's bytes (the thread's request-on-render).
+   * The metadata comes from the cache; the download manager dedupes
+   * and checks the cache before anything goes on the wire.
+   */
+  async requestAttachment(
+    attachmentId: string,
+    messageId: string,
+  ): Promise<void> {
+    if (!this.hubId) return;
+    const message = await getMessageById(messageId).catch(() => null);
+    const attachment = message?.syncAttachments?.find(
+      (a) => a.id === attachmentId,
+    );
+    if (!attachment) return;
+    await this.downloader.request(this.hubId, attachment);
+  }
+
+  /** Tap-to-retry a failed download. */
+  retryAttachment(attachmentId: string): void {
+    this.downloader.retry(attachmentId);
+  }
+
+  // -------------------------------------------------------------------------
+  // Slice 5: contacts (names + avatars)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Resolve an address to its contact name, or null (render-time
+   * lookup for the participants lists — the detail pane, the thread
+   * subtitle). The phone's conversation title stays authoritative
+   * for the list + thread header; names resolve only where the phone
+   * sends raw addresses.
+   */
+  resolveContactName(address: string): string | null {
+    return this.directory.lookup(address)?.displayName ?? null;
+  }
+
+  /**
+   * A contact's avatar as the UI renders it: the cached display URL +
+   * the relative path (the Blob-URL fallback). Null when the address
+   * has no contact, no photo, or no downloaded file yet — the avatar
+   * falls back to initials. The display URL is resolved once per
+   * path (on load, or when the download lands).
+   */
+  avatarFor(address: string): AvatarSource | null {
+    const number = this.directory.lookupNumber(address);
+    if (number === null) return null;
+    const entry = this.directory.get(number);
+    if (entry === null || !entry.hasPhoto || entry.avatarLocalPath === null) {
+      return null;
+    }
+    return {
+      src: this.avatarUrls.get(number) ?? null,
+      path: entry.avatarLocalPath,
+      version: entry.photoUpdatedAt,
+    };
+  }
+
+  /**
+   * Request one contact photo (the list / thread / detail
+   * request-on-render). No-op when not connected, unknown,
+   * photo-less, or already current — the download manager dedupes and
+   * checks the cache before anything goes on the wire, so a render
+   * pass over a long list is safe.
+   */
+  async requestAvatar(address: string): Promise<void> {
+    if (!this.hubId) return;
+    const number = this.directory.lookupNumber(address);
+    if (number === null) return;
+    const entry = this.directory.get(number);
+    if (entry === null || !entry.hasPhoto) return;
+    await this.downloader.requestAvatar(
+      this.hubId,
+      number,
+      entry.avatarLocalPath,
+    );
+  }
+
+  /**
+   * Re-fetch the full contact snapshot without touching messages
+   * (Settings retry, or the repair path after a `contacts_error`).
+   * A failed invoke (no session) leaves `contactsAvailable` false —
+   * the note + Retry stay until a snapshot succeeds, and the next
+   * connect's snapshot (inside `sync_request`) repairs it anyway.
+   */
+  async requestContacts(): Promise<void> {
+    this.snapshotContactNumbers = new Set();
+    try {
+      await invokeRequestContacts();
+    } catch {
+      // No session — the note stays.
+    }
+  }
+
   /**
    * Retry a failed send with the SAME key — the phone's dedup
    * re-dispatches the existing row instead of creating a new one (§3).
@@ -623,12 +1489,18 @@ export class SyncEngine {
   async retrySend(messageId: string): Promise<boolean> {
     for (const [key, optimistic] of this.pendingSends) {
       if (optimistic.id === messageId) {
+        // A media retry re-sends the wire attachments array with the
+        // same key: the phone finds its staged upload (or answers
+        // `upload_expired`, and the engine re-uploads — see
+        // `onMessageFailed`).
+        const media = this.pendingMediaSends.get(key);
         return this.reinvoke(
           key,
           messageId,
           optimistic.conversationId,
           optimistic.body,
           optimistic.replyToMessageId ?? undefined,
+          media?.wire,
         );
       }
     }
@@ -651,9 +1523,16 @@ export class SyncEngine {
     conversationId: string,
     body: string,
     replyToMessageId?: string,
+    attachments?: SendAttachmentWire[],
   ): Promise<boolean> {
     try {
-      await sendMessage(conversationId, body, key, replyToMessageId);
+      await sendMessage(
+        conversationId,
+        body,
+        key,
+        replyToMessageId,
+        attachments,
+      );
       return true;
     } catch (err) {
       this.callbacks.onSendFailed({
@@ -783,6 +1662,7 @@ export class SyncEngine {
     this.total = 0;
     this.maxStoredId = this.syncState?.globalLastMessageId ?? "0";
     this.snapshotIds = new Set();
+    this.snapshotContactNumbers = new Set();
     this.gapFillQueue = [];
     this.gapFillActive = false;
   }
@@ -801,6 +1681,8 @@ export class SyncEngine {
       error,
       hubId: this.hubId,
       isDefaultSms: this.isDefaultSms,
+      contactsAvailable: this.contactsAvailable,
+      contactsError: this.contactsError,
     });
   }
 
@@ -814,6 +1696,8 @@ export class SyncEngine {
       error: this.error,
       hubId: this.hubId,
       isDefaultSms: this.isDefaultSms,
+      contactsAvailable: this.contactsAvailable,
+      contactsError: this.contactsError,
     });
   }
 
@@ -882,14 +1766,47 @@ export class SyncEngine {
         case "hub_status":
           this.onHubStatus(payload);
           break;
+        case "contacts":
+          await this.onContacts(payload);
+          break;
+        case "contact_updated":
+          await this.onContactUpdated(payload);
+          break;
+        case "contact_deleted":
+          await this.onContactDeleted(payload);
+          break;
+        case "contacts_error":
+          this.onContactsError(payload);
+          break;
         case "message_sent":
           await this.onMessageSent(payload);
           break;
         case "message_failed":
-          this.onMessageFailed(payload);
+          await this.onMessageFailed(payload);
+          break;
+        case "message_scheduled":
+          this.onMessageScheduled(payload);
+          break;
+        case "schedule_cancelled":
+          this.onScheduleCancelled(payload);
           break;
         case "action_result":
           this.onActionResult(payload);
+          break;
+        case "attachment_chunk":
+          await this.onAttachmentChunk(payload);
+          break;
+        case "attachment_error":
+          this.onAttachmentError(payload);
+          break;
+        case "attachment_upload_ready":
+          this.onUploadReady(payload);
+          break;
+        case "attachment_upload_done":
+          this.onUploadDone(payload);
+          break;
+        case "attachment_upload_error":
+          this.onUploadError(payload);
           break;
         default:
           // Unknown future type: ignore.
@@ -943,7 +1860,7 @@ export class SyncEngine {
       : [];
     const batch = raw
       .filter(isRecord)
-      .map(mapWireConversation)
+      .map((c) => mapWireConversation(c, this.directory))
       .filter((c): c is Conversation => c !== null);
     if (batch.length > 0) {
       await upsertConversations(batch);
@@ -976,11 +1893,15 @@ export class SyncEngine {
     const isGroup = this.isGroupById.get(conversationId) ?? false;
     const batch = raw
       .filter(isRecord)
-      .map((m) => mapWireMessage(m, isGroup))
+      .map((m) => mapWireMessage(m, isGroup, this.directory))
       .filter((m): m is Message => m !== null);
     if (batch.length > 0) {
       await this.resolveQuotes(batch);
       await upsertMessages(batch);
+      // A batch can carry the real row for an own-sent media message
+      // (the sync refresh after a send): link its staged files instead
+      // of re-downloading them.
+      for (const m of batch) await this.linkStagedFiles(m);
       // The cursor advances only after the durable write (§7).
       for (const m of batch) {
         this.maxStoredId = maxId(this.maxStoredId, m.id);
@@ -1060,9 +1981,25 @@ export class SyncEngine {
     if (!isRecord(payload.message)) return;
     const conversationId = asString(payload.message.conversation_id, "");
     const isGroup = this.isGroupById.get(conversationId) ?? false;
-    const message = mapWireMessage(payload.message, isGroup);
+    const message = mapWireMessage(payload.message, isGroup, this.directory);
     if (!message) return;
     await this.resolveQuotes([message]);
+    // A fired scheduled message: clear the local Scheduled-view
+    // record — the message now lives in the thread. Unlike a send
+    // reconcile there is no optimistic row to replace, so the message
+    // continues down the normal path below (cache + live push).
+    if (
+      message.clientMessageId !== undefined &&
+      (this.pendingSchedules.has(message.clientMessageId) ||
+        this.confirmedSchedules.has(message.clientMessageId))
+    ) {
+      this.pendingSchedules.delete(message.clientMessageId);
+      this.confirmedSchedules.delete(message.clientMessageId);
+      // The schedule fired, so a cancel in flight for it is moot —
+      // a late `message_failed` must not surface as a cancel error.
+      this.pendingCancels.delete(message.clientMessageId);
+      this.callbacks.onScheduleFired(message.clientMessageId);
+    }
     // A live push for a message this desktop sent: reconcile the
     // optimistic row instead of appending a second row. The reconcile
     // delivers the full row (signed body, server date) via
@@ -1078,6 +2015,10 @@ export class SyncEngine {
     await upsertMessages([message]);
     this.maxStoredId = maxId(this.maxStoredId, message.id);
     await this.persistCursor();
+    // A live push can carry the real row for an own-sent media message
+    // whose ack already reconciled: link its staged files before React
+    // renders it, so the row shows the local media at once.
+    await this.linkStagedFiles(message);
     this.callbacks.onMessageNew(message);
   }
 
@@ -1117,7 +2058,7 @@ export class SyncEngine {
     payload: Record<string, unknown>,
   ): Promise<void> {
     if (!isRecord(payload.conversation)) return;
-    const conversation = mapWireConversation(payload.conversation);
+    const conversation = mapWireConversation(payload.conversation, this.directory);
     if (!conversation) return;
     await upsertConversations([conversation]);
     this.isGroupById.set(conversation.id, conversation.isGroup);
@@ -1164,6 +2105,192 @@ export class SyncEngine {
   }
 
   // -------------------------------------------------------------------------
+  // Slice 5: contact frames
+  // -------------------------------------------------------------------------
+
+  /**
+   * One `contacts` snapshot batch (inside `sync_request`, or answering
+   * `contacts_request`). Upserts each batch; on `has_more: false` the
+   * snapshot is complete and local numbers absent from it are pruned
+   * (deletions included, no tombstone feed needed). Contacts stream
+   * before conversations, so the directory is populated before the
+   * first conversation batch renders and `isContact` is correct from
+   * the first paint. `isContact` re-derives only on the final batch —
+   * re-emitting the list per batch would churn React for nothing.
+   */
+  private async onContacts(payload: Record<string, unknown>): Promise<void> {
+    const raw = Array.isArray(payload.contacts) ? payload.contacts : [];
+    const rows: ContactRow[] = [];
+    for (const value of raw) {
+      if (!isRecord(value)) continue;
+      const contact = mapWireContact(value);
+      if (!contact) continue;
+      for (const row of contactToRows(contact)) {
+        rows.push(row);
+        this.snapshotContactNumbers.add(row.number);
+      }
+    }
+    if (rows.length > 0) {
+      const stale = this.directory.upsertRows(rows);
+      await upsertContactPhones(rows);
+      await this.clearStaleAvatars(stale);
+    }
+    if (!asBool(payload.has_more)) {
+      const pruned = this.directory.prune(this.snapshotContactNumbers);
+      await pruneContactPhones([...this.snapshotContactNumbers]);
+      await this.clearStaleAvatars(pruned.avatars);
+      this.contactsAvailable = true;
+      this.contactsError = null;
+      this.setUi(this.phase, this.progress, this.error);
+      await this.refreshIsContact();
+      this.notifyContactsChanged();
+    }
+  }
+
+  /**
+   * One contact changed or was added (live delta). Upserts by phones;
+   * `removed_phones` lists numbers dropped from the contact, deleted
+   * here so a removed number doesn't linger until the next full
+   * snapshot. A photo change re-downloads automatically (the stale
+   * file is deleted and the path cleared — the next render requests
+   * the new photo).
+   */
+  private async onContactUpdated(payload: Record<string, unknown>): Promise<void> {
+    if (!isRecord(payload.contact)) return;
+    const contact = mapWireContact(payload.contact);
+    if (!contact) return;
+    const rows = contactToRows(contact);
+    const stale = this.directory.upsertRows(rows);
+    await upsertContactPhones(rows);
+    await this.clearStaleAvatars(stale);
+    const current = new Set(contact.phones);
+    const removed = asStringArray(payload.removed_phones)
+      .map((phone) => normalizePhone(phone))
+      .filter((phone) => phone !== "" && !current.has(phone));
+    if (removed.length > 0) {
+      const deleted = this.directory.deleteNumbers(removed);
+      await deleteContactPhones(removed);
+      await this.clearStaleAvatars(deleted);
+    }
+    this.contactsAvailable = true;
+    this.contactsError = null;
+    this.setUi(this.phase, this.progress, this.error);
+    await this.refreshIsContact();
+    this.notifyContactsChanged();
+  }
+
+  /** One contact deleted (live delta): its rows and avatar files go. */
+  private async onContactDeleted(payload: Record<string, unknown>): Promise<void> {
+    const phones = asStringArray(payload.phones)
+      .map((phone) => normalizePhone(phone))
+      .filter((phone) => phone !== "");
+    if (phones.length === 0) return;
+    const deleted = this.directory.deleteNumbers(phones);
+    await deleteContactPhones(phones);
+    await this.clearStaleAvatars(deleted);
+    await this.refreshIsContact();
+    this.notifyContactsChanged();
+  }
+
+  /**
+   * The phone cannot sync contacts right now. Separate from
+   * `sync_error` by design: message sync proceeds regardless, and
+   * this never touches the SyncDialog state. Settings shows the
+   * reason with a Retry (which sends `contacts_request`).
+   */
+  private onContactsError(payload: Record<string, unknown>): void {
+    this.contactsAvailable = false;
+    this.contactsError = {
+      code: asString(payload.code, "internal"),
+      message: asString(
+        payload.message,
+        "Your phone couldn't sync contacts right now.",
+      ),
+    };
+    this.setUi(this.phase, this.progress, this.error);
+  }
+
+  /**
+   * An avatar download landed (`localPath`) — or its path was cleared
+   * (`null`: the file was gone when the manager checked). Persists
+   * the path to `contact_phones`, resolves the display URL, and
+   * tells React the directory changed so the photo renders.
+   */
+  private async onAvatarReady(
+    number: string,
+    localPath: string | null,
+  ): Promise<void> {
+    this.directory.setAvatarPath(number, localPath);
+    await setContactAvatarPath(number, localPath).catch(() => {});
+    if (localPath === null) {
+      this.avatarUrls.delete(number);
+      this.notifyContactsChanged();
+      return;
+    }
+    await this.resolveAvatarUrl(number, localPath);
+    this.notifyContactsChanged();
+  }
+
+  /**
+   * Delete stale avatar files (a photo changed, a photo went away, a
+   * contact was deleted or pruned): the file, the stored path, and
+   * the display URL all go, and a refused avatar gets a fresh start
+   * (the next render re-requests it). Counts only — never a name or
+   * a number in a log line.
+   */
+  private async clearStaleAvatars(stale: StaleAvatar[]): Promise<void> {
+    for (const { number, path } of stale) {
+      await deleteAttachmentFile(path).catch(() => {});
+      await setContactAvatarPath(number, null).catch(() => {});
+      this.avatarUrls.delete(number);
+      this.downloader.clearFailed(`${AVATAR_ID_PREFIX}${number}`);
+    }
+  }
+
+  /**
+   * Resolve (once) the display URL for a cached avatar file. The URL
+   * is an `asset://` URL from `convertFileSrc`; the Blob-URL fallback
+   * lives in the Avatar component, for when the asset protocol
+   * doesn't serve app-data files on a given platform.
+   */
+  private async resolveAvatarUrl(
+    number: string,
+    localPath: string,
+  ): Promise<void> {
+    if (this.avatarUrls.has(number) || this.avatarUrlPending.has(number)) {
+      return;
+    }
+    this.avatarUrlPending.add(number);
+    try {
+      const url = await displayUrlFor(localPath);
+      this.avatarUrls.set(number, url);
+    } catch {
+      // No display URL (no Tauri bridge in the preview) — initials.
+    } finally {
+      this.avatarUrlPending.delete(number);
+    }
+  }
+
+  /**
+   * Re-derive `isContact` over the cached conversations and re-emit
+   * the list — a directory change (snapshot, delta, or load) can flip
+   * the classification input `classifyConversation` reads.
+   */
+  private async refreshIsContact(): Promise<void> {
+    const conversations = await listConversations();
+    this.callbacks.onConversations(
+      conversations.map((c) => ({
+        ...c,
+        isContact: this.directory.isContact(c.addresses ?? []),
+      })),
+    );
+  }
+
+  private notifyContactsChanged(): void {
+    this.callbacks.onContactsChanged();
+  }
+
+  // -------------------------------------------------------------------------
   // Slice 3: send + action acks
   // -------------------------------------------------------------------------
 
@@ -1197,13 +2324,117 @@ export class SyncEngine {
   }
 
   /**
+   * The ack to `schedule_message`, matched by `client_message_id`:
+   * the phone stored the schedule. The pending entry moves to
+   * confirmed (awaiting the fired message); the app records the
+   * phone's scheduled-message row id for display/debug. An
+   * ack for an unknown key (a re-send's duplicate ack, or a schedule
+   * from another device) is a no-op.
+   */
+  private onMessageScheduled(payload: Record<string, unknown>): void {
+    const key = asString(payload.client_message_id, "");
+    const pending = this.pendingSchedules.get(key);
+    if (key === "" || !pending) return;
+    const messageId = asString(payload.message_id, "");
+    if (messageId === "") return;
+    this.pendingSchedules.delete(key);
+    this.confirmedSchedules.set(key, {
+      conversationId: asString(
+        payload.conversation_id,
+        pending.conversationId,
+      ),
+      sendAt: asNumber(payload.send_at, pending.sendAt),
+      messageId,
+    });
+    this.callbacks.onScheduleConfirmed(key, messageId);
+  }
+
+  /**
+   * The ack to `cancel_scheduled`, matched by `client_message_id`:
+   * the phone cancelled the schedule (or never held it — the ack is
+   * idempotent). The entry clears from whichever map holds it, and
+   * the app drops the local record. An ack for a key this session
+   * neither tracks nor cancelled (another device's cancel, or a stale
+   * ack after the fired message already cleared the record) is a
+   * no-op.
+   */
+  private onScheduleCancelled(payload: Record<string, unknown>): void {
+    const key = asString(payload.client_message_id, "");
+    if (key === "") return;
+    const tracked =
+      this.pendingSchedules.has(key) ||
+      this.confirmedSchedules.has(key) ||
+      this.pendingCancels.has(key);
+    if (!tracked) return;
+    this.pendingSchedules.delete(key);
+    this.confirmedSchedules.delete(key);
+    this.pendingCancels.delete(key);
+    this.callbacks.onScheduleCancelled(key);
+  }
+
+  /**
+   * Re-send every schedule still awaiting its ack (reconnect path):
+   * the same client key, so the phone's dedup makes it safe even if
+   * the schedule went through before the drop. A failed re-invoke
+   * leaves the entry pending — the next reconnect retries it.
+   */
+  private async resendPendingSchedules(): Promise<void> {
+    for (const [key, schedule] of this.pendingSchedules) {
+      try {
+        await invokeScheduleMessage(
+          schedule.conversationId,
+          schedule.body,
+          key,
+          schedule.sendAt,
+        );
+      } catch {
+        // Session dropped again — stays pending for the next reconnect.
+      }
+    }
+  }
+
+  /**
+   * Fail every tracked schedule (the hub changed — these belong to
+   * the old phone and can never ack or fire here). Their local
+   * records go, with an error dialog each (the dialog state holds
+   * only the last one).
+   */
+  private failTrackedSchedules(): void {
+    const keys = [
+      ...this.pendingSchedules.keys(),
+      ...this.confirmedSchedules.keys(),
+    ];
+    this.pendingSchedules.clear();
+    this.confirmedSchedules.clear();
+    // A cancel in flight belongs to the old phone too — its ack can
+    // never arrive, and a late `message_failed` must not surface as
+    // a cancel error for a record that is already gone.
+    this.pendingCancels.clear();
+    for (const key of keys) {
+      this.callbacks.onScheduleFailed(
+        key,
+        "hub_changed",
+        "The linked phone changed — this scheduled message is no longer tracked on this device.",
+      );
+    }
+  }
+
+  /**
    * The phone refused or failed the send. The pending entry is KEPT —
    * the retry reuses the same key — except for `unknown_conversation`,
    * where the conversation is gone and no retry can help: the entry
    * goes and the app drops the row. A failure for a reconciled key
    * (a retried send refused again) reaches the real row the same way.
+   *
+   * `upload_expired` (Slice 4) is the one code the engine recovers
+   * from itself: the staged upload is gone (TTL sweep, cache clear),
+   * so the pending entry's kept bytes are re-uploaded and the send is
+   * re-invoked with the same key — still dedup-safe. One automatic
+   * re-upload per key; a second `upload_expired` fails the row.
    */
-  private onMessageFailed(payload: Record<string, unknown>): void {
+  private async onMessageFailed(
+    payload: Record<string, unknown>,
+  ): Promise<void> {
     const key = asString(payload.client_message_id, "");
     if (key === "") return;
     const code = asString(payload.code, "internal");
@@ -1211,6 +2442,75 @@ export class SyncEngine {
       payload.message,
       "Your phone couldn't send this message.",
     );
+    // A failed CANCEL, answered by `message_failed` (the contract
+    // reserves that for a genuine internal failure — an unknown or
+    // already-fired key acks instead). Checked BEFORE the failed-
+    // schedule branch below: the entry is KEPT, with an error dialog
+    // — the phone still holds the schedule, so dropping the record
+    // would leave a message that fires with no way to cancel it.
+    if (this.pendingCancels.has(key)) {
+      this.pendingCancels.delete(key);
+      this.callbacks.onScheduleCancelFailed(key, code, message);
+      return;
+    }
+    // A failed schedule: the phone refused it, or failed it at fire
+    // time — the local record goes, with an error dialog. The entry
+    // is NOT kept for retry: the phone never stored this schedule, so
+    // a fresh schedule (a new key) cannot double-fire.
+    if (
+      this.pendingSchedules.has(key) ||
+      this.confirmedSchedules.has(key)
+    ) {
+      this.pendingSchedules.delete(key);
+      this.confirmedSchedules.delete(key);
+      this.callbacks.onScheduleFailed(key, code, message);
+      return;
+    }
+    if (code === "upload_expired") {
+      const media = this.pendingMediaSends.get(key);
+      const pending = this.pendingSends.get(key);
+      const retries = this.uploadExpiredRetries.get(key) ?? 0;
+      if (media && pending && retries < 1) {
+        this.uploadExpiredRetries.set(key, retries + 1);
+        try {
+          for (const item of media.items) {
+            if (item.bytes === null || item.uploadIndex < 0) continue;
+            await this.uploader.upload(
+              key,
+              item.uploadIndex,
+              item.bytes,
+              item.mimeType,
+              item.fileName,
+            );
+          }
+          await sendMessage(
+            media.conversationId,
+            media.body,
+            key,
+            media.replyToMessageId,
+            media.wire,
+          );
+          return;
+        } catch (err) {
+          // The re-upload / re-send failed — the row fails with the
+          // new error, not the stale `upload_expired`.
+          const retryCode =
+            err instanceof UploadError ? err.code : "not_connected";
+          this.callbacks.onSendFailed({
+            messageId: pending.id,
+            conversationId: pending.conversationId,
+            code: retryCode,
+            message:
+              err instanceof Error
+                ? err.message
+                : "Couldn't reach your phone.",
+          });
+          return;
+        }
+      }
+      // No pending media entry (or the re-upload already ran once) —
+      // fall through and fail the row below.
+    }
     const pending = this.pendingSends.get(key);
     if (pending) {
       if (code === "unknown_conversation") this.pendingSends.delete(key);
@@ -1305,10 +2605,122 @@ export class SyncEngine {
         ? { replyToMessageId: optimistic.replyToMessageId }
         : {}),
     });
+    // A media send's staged bytes move to the linking map (keyed by
+    // the real message id), and the optimistic row's Blob URLs are
+    // revoked — the reconciled row replaces it now. When the real row
+    // already carries its attachments (the live-push path), the link
+    // runs before the callback so React renders the local media at
+    // once; on the ack path the link waits for the live push / batch.
+    const media = this.pendingMediaSends.get(key);
+    if (media) {
+      this.pendingMediaSends.delete(key);
+      for (const item of media.items) {
+        if (item.previewUrl?.startsWith("blob:")) {
+          URL.revokeObjectURL(item.previewUrl);
+        }
+      }
+      this.linkingMedia.set(realMessage.id, { key, items: media.items });
+      await this.linkStagedFiles(realMessage);
+    }
     this.callbacks.onSendReconciled(optimistic.id, realMessage);
     await upsertMessages([realMessage]);
     this.maxStoredId = maxId(this.maxStoredId, realMessage.id);
     await this.persistCursor();
+  }
+
+  /**
+   * Link an own-sent media message's staged files to its real
+   * attachments (§2.8): match by order + size (the phone preserves
+   * attachment order and stores the exact bytes it received), move
+   * each staged file into the cache under the new attachment id, and
+   * set `local_path` — the reconciled row renders the local file
+   * immediately, with no download. Stickers have no bytes to link
+   * (their render downloads lazily like any attachment); a size
+   * mismatch (defensive only) falls back to lazy download too.
+   * No-op unless the message is a reconciled media send still waiting
+   * for its link.
+   */
+  private async linkStagedFiles(message: Message): Promise<void> {
+    const linking = this.linkingMedia.get(message.id);
+    if (!linking || !this.hubId) return;
+    const attachments = message.syncAttachments ?? [];
+    if (attachments.length === 0) return;
+    this.linkingMedia.delete(message.id);
+    for (
+      let i = 0;
+      i < attachments.length && i < linking.items.length;
+      i++
+    ) {
+      const staged = linking.items[i];
+      const attachment = attachments[i];
+      if (staged.bytes === null) continue;
+      if (staged.sizeBytes !== attachment.sizeBytes) continue;
+      const relativePath = cacheRelativePath(
+        this.hubId,
+        attachment.id,
+        staged.mimeType,
+      );
+      try {
+        await writeVerifiedFile(relativePath, staged.bytes);
+        await setAttachmentLocalPath(attachment.id, relativePath);
+      } catch {
+        continue;
+      }
+      attachment.localPath = relativePath;
+      this.callbacks.onAttachmentReady(
+        attachment.id,
+        message.id,
+        relativePath,
+      );
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Slice 4: attachment frames
+  // -------------------------------------------------------------------------
+
+  private async onAttachmentChunk(
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const attachmentId = asString(payload.attachment_id, "");
+    if (attachmentId === "") return;
+    await this.downloader.handleChunk(
+      attachmentId,
+      asNumber(payload.offset, 0),
+      asString(payload.data_base64url, ""),
+      asBool(payload.final),
+      asStringOrNull(payload.sha256) ?? undefined,
+      asNumberOrNull(payload.size_bytes) ?? undefined,
+    );
+  }
+
+  private onAttachmentError(payload: Record<string, unknown>): void {
+    const attachmentId = asString(payload.attachment_id, "");
+    if (attachmentId !== "") this.downloader.handleError(attachmentId);
+  }
+
+  private onUploadReady(payload: Record<string, unknown>): void {
+    const key = asString(payload.client_message_id, "");
+    const index = asNumber(payload.index, -1);
+    if (key !== "" && index >= 0) this.uploader.handleReady(key, index);
+  }
+
+  private onUploadDone(payload: Record<string, unknown>): void {
+    const key = asString(payload.client_message_id, "");
+    const index = asNumber(payload.index, -1);
+    if (key !== "" && index >= 0) this.uploader.handleDone(key, index);
+  }
+
+  private onUploadError(payload: Record<string, unknown>): void {
+    const key = asString(payload.client_message_id, "");
+    const index = asNumber(payload.index, -1);
+    if (key === "" || index < 0) return;
+    this.uploader.handleError(
+      key,
+      index,
+      asString(payload.code, "internal"),
+      asString(payload.message, "Your phone couldn't receive this file."),
+    );
   }
 
   /**

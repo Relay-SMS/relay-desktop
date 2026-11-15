@@ -121,13 +121,61 @@ from it get `unknown_device`.
   a `messages_request` (one page of one conversation, newest first).
   Errors with `"not connected"` when no session is live. The JS side
   sends camelCase `conversationId` / `beforeId`.
+- `request_contacts() -> ()` (Slice 5) — enqueue a `contacts_request`
+  (a full contact snapshot on demand; a normal sync carries the
+  snapshot inside `sync_request`). Errors with `"not connected"` when
+  no session is live.
+- `request_avatar(address) -> ()` (Slice 5) — enqueue an
+  `avatar_request` (one contact photo, by normalized number; the phone
+  answers with `attachment_chunk` frames, id `avatar:<number>`, or one
+  `attachment_error`). Errors with `"not connected"` when no session is
+  live.
 - `send_message(conversation_id, body, client_message_id,
   reply_to_message_id?) -> ()` (Slice 3) — enqueue a `send_message`
   (a text send in an existing conversation). `client_message_id` is the
   desktop's UUID v4 key for the send; a retry reuses it. The reply id
   is omitted entirely for a plain send. Errors with `"not connected"`
   when no session is live. The JS side sends camelCase `conversationId`
-  / `clientMessageId` / `replyToMessageId`.
+  / `clientMessageId` / `replyToMessageId`. Slice 4 adds an optional
+  `attachments` parameter (a JSON value passed through verbatim — each
+  entry is an upload reference or a sticker); a text send omits it
+  entirely and is byte-identical to Slice 3.
+- `schedule_message(conversation_id, body, client_message_id,
+  send_at) -> ()` (Phase 2) — enqueue a `schedule_message` (a text
+  message for the phone to send at `send_at`, epoch millis).
+  `client_message_id` is the desktop's UUID v4 key for the schedule;
+  a retry reuses it. The phone acks with `message_scheduled`, refuses
+  via `message_failed`, and the fired message arrives as `message_new`
+  carrying the key. Errors with `"not connected"` when no session is
+  live. The JS side sends camelCase `conversationId` /
+  `clientMessageId` / `sendAt`.
+- `cancel_scheduled(client_message_id) -> ()` (Phase 2 follow-up) —
+  enqueue a `cancel_scheduled` (cancel the schedule keyed by the
+  desktop's UUID v4 client key). The phone acks with
+  `schedule_cancelled` (idempotent — an unknown or already-fired key
+  still acks); only a genuine internal failure answers
+  `message_failed`. Errors with `"not connected"` when no session is
+  live. The JS side sends camelCase `clientMessageId`.
+- `request_attachment(attachment_id, message_id) -> ()` (Slice 4) —
+  enqueue an `attachment_request` (one attachment's bytes; the phone
+  answers with `attachment_chunk` frames or one `attachment_error`).
+  Errors with `"not connected"` when no session is live. The JS side
+  sends camelCase `attachmentId` / `messageId`.
+- `upload_attachment_start(client_message_id, index, mime_type,
+  file_name?, size_bytes, sha256) -> ()` (Slice 4) — enqueue an
+  `attachment_upload_start` (one file of one media send; the phone
+  answers `attachment_upload_ready` or `attachment_upload_error`).
+  Errors with `"not connected"` when no session is live. The JS side
+  sends camelCase `clientMessageId` / `mimeType` / `fileName` /
+  `sizeBytes`.
+- `upload_attachment_chunk(client_message_id, index, offset,
+  data_base64url, final) -> ()` (Slice 4) — enqueue one 64 KiB chunk
+  of an attachment upload (base64url; the phone answers
+  `attachment_upload_done` after the final chunk). Errors with `"not
+  connected"` when no session is live. The JS side sends camelCase
+  `clientMessageId` / `dataBase64url` / `isFinal` (the Rust parameter
+  is `is_final` — `final` is a reserved Rust keyword — but the wire
+  field is still `"final"`).
 - `mark_read(conversation_id) -> ()` (Slice 3) — enqueue a `mark_read`.
   Errors with `"not connected"` when no session is live.
 - `mark_all_read() -> ()` (Slice 3) — enqueue a `mark_all_read`.
@@ -225,11 +273,11 @@ desktop's `sending` / `sent` / `delivered` / `failed`, with `received`
 and `scheduled` showing as `sent`), `error_code`, `reply_to_message_id`,
 `reaction`, `attachments[]`.
 
-**ATTACHMENT** (metadata only in Slice 2 — no bytes): `id`,
-`mime_type`, `file_name`, `size_bytes`, `width`, `height`,
-`duration_ms`. The thread shows an honest placeholder ("Photo · 412 KB",
-"Voice message · 0:12") until a follow-up slice downloads the bytes
-(`local_path` stays NULL until then).
+**ATTACHMENT**: `id`, `mime_type`, `file_name`, `size_bytes`, `width`,
+`height`, `duration_ms`. The thread shows an honest placeholder
+("Photo · 412 KB", "Voice message · 0:12") until Slice 4's lazy
+download caches the bytes (`local_path` set) and the placeholder
+upgrades to the real media.
 
 ### Sync modes
 
@@ -285,7 +333,7 @@ has no deletion feed); the repair path is wipe + re-walk via
 `messages_request`, or "Re-sync messages" for all conversations.
 Reactions on old messages (outside the phone's recent window) are not
 live-pushed; they arrive via the same repair path. Group sender names
-show raw addresses until contact sync lands.
+resolve through contact sync (Slice 5, below).
 
 ## Slice 3 — send from the desktop + write-back
 
@@ -382,14 +430,10 @@ it safe even if the message went out before the drop).
 
 ### What stays out (later slices)
 
-Media sending from the desktop (photos, GIFs, stickers, files, voice)
-needs the attachment-upload path, the inverse of the attachment-bytes
-follow-up — the picker still opens for browsing, but inserting one
-into a send shows "Photos and GIFs from the desktop come in a later
-update" instead of staging it, and forwarding a media message is
-blocked (or text-only, when the message has body text). Deleting,
-blocking, mark-unread, scheduling, and sending to a new conversation
-are also out — see the Slice 3 design doc for the full list.
+Media sending from the desktop landed in Slice 4 (below), and
+scheduling through the phone landed in Phase 2 (below). Deleting,
+blocking, mark-unread, and sending to a new conversation are still
+out — see the Slice 3 design doc for the full list.
 
 ### Local cache (schema v2)
 
@@ -414,6 +458,410 @@ Schema v2 (Slice 2) adds to the v1 scaffold: conversation columns
 arrive); and a `sync_state` table (one row per hub: `mode`,
 `global_last_message_id`, `initial_sync_done`, `last_sync_at`).
 
+Schema v3 (Slice 5) adds the `contact_phones` table — see below.
+
+## Slice 4 — attachment bytes + media sends
+
+The desktop shows real photos, plays the voice messages and videos it
+can, and sends photos, GIFs, stickers, and files through the phone's
+MMS sender. The transfer is chunked base64url over the existing JSON
+envelope — no binary frames, no new transport.
+
+### Wire protocol additions (protocol stays v1)
+
+| Direction | Message | Shape |
+|---|---|---|
+| Client → server | `attachment_request` | `{"type":"attachment_request","attachment_id":"12","message_id":"789"}` (`message_id` is the membership guard — the phone verifies the attachment belongs to that message and the message to a non-vault conversation) |
+| Server → client | `attachment_chunk` | `{"type":"attachment_chunk","attachment_id":"12","offset":0,"data_base64url":"…","final":false}` — one per 64 KiB of raw bytes; the final chunk also carries `sha256` (hex) + `size_bytes` (actual bytes read) |
+| Server → client | `attachment_error` | `{"type":"attachment_error","attachment_id":"12","code":"attachment_unreadable","message":"…"}` (codes: `unknown_attachment`, `attachment_unreadable`, `attachment_too_large` (over the 25 MB download cap), `internal`) |
+| Client → server | `attachment_upload_start` | `{"type":"attachment_upload_start","client_message_id":"3f2a…c41d","index":0,"mime_type":"image/jpeg","file_name":"photo.jpg","size_bytes":198402,"sha256":"ab12…"}` (`index` is the attachment's position in the send, 0-based, stickers included) |
+| Client → server | `attachment_upload_chunk` | `{"type":"attachment_upload_chunk","client_message_id":"3f2a…c41d","index":0,"offset":0,"data_base64url":"…","final":false}` (streamed, no per-chunk ack) |
+| Server → client | `attachment_upload_ready` / `attachment_upload_done` | `{"type":"attachment_upload_ready","client_message_id":"3f2a…c41d","index":0}` (`ready` = validated, staging created — no chunks before it; `done` = all chunks arrived, size + SHA-256 verified) |
+| Server → client | `attachment_upload_error` | `{"type":"attachment_upload_error","client_message_id":"3f2a…c41d","index":0,"code":"upload_too_large","message":"…"}` (codes: `upload_too_large` (one file over 280 KB), `upload_bad_checksum`, `internal`) |
+| Client → server | `send_message` (extended) | The Slice 3 shape gains one optional field: `"attachments":[{"upload_index":0,"mime_type":"image/jpeg","file_name":"photo.jpg","width":1600,"height":1200},{"sticker_emoji":"😂"}]` — each entry is exactly one of an upload reference or a sticker. A text send omits it entirely and is byte-identical to Slice 3. |
+| Server → client | `message_failed` (extended) | Gains one code: `upload_expired` (the staged upload is gone — the desktop re-uploads from the kept bytes, then re-sends with the same key). |
+
+Rust forwards the five new server→client types verbatim as
+`sync-message` events (`channel.rs` `SYNC_MESSAGE_TYPES`); it parses
+nothing new. A Slice 4 desktop talking to a Slice 3 phone gets
+`error` for `attachment_request` — the engine treats that as
+"attachments unavailable" and keeps the placeholders.
+
+### Downloading: lazy only, no prefetch
+
+The initial sync does not prefetch attachments. A download triggers
+when a thread renders a placeholder whose bytes are missing and the
+phone is connected (`SyncAttachmentView` requests on render; the
+engine dedupes). At most 3 downloads run at once, the rest queue
+FIFO (`src/lib/attachments.ts` `AttachmentDownloader`).
+
+- **Integrity:** chunks accumulate in memory with `offset` checks; on
+  the final chunk the desktop verifies size, then SHA-256 via
+  `crypto.subtle` (when the webview offers it — otherwise size-only
+  verification, a device check). A mismatch discards the bytes, with
+  one automatic retry, then tap-to-retry.
+- **Atomic cache write:** verified bytes go to `<id>.part` and are
+  renamed to the final name — a crash mid-write leaves a `.part` file
+  the render path ignores.
+- **Interruption: restart, don't resume.** A dropped socket moves
+  in-flight downloads to the interrupted set; the reconnect re-queues
+  them. A 30 s stall (no chunk for one heartbeat interval) retries
+  once in the manager, then fails. A failed download never
+  auto-retries — scrolling must not restart a download the phone
+  already refused.
+- **No re-fetch:** before requesting, the engine checks the cache
+  (`local_path` set AND the file exists with the expected size). A
+  stale path is cleared and the download starts.
+
+Rendering (`SyncAttachmentView`, §2.6): placeholder → downloading
+(a subtle spinner + percent in the placeholder area) → `<img>` for
+images (GIFs animate natively), `<video controls>` for video,
+`<audio controls>` for playable audio, a file row with "Open" for
+everything else → failed ("Couldn't download — tap to retry").
+Clicking a photo opens the system viewer (no in-app lightbox in
+Slice 4). Display URL: `convertFileSrc` first, Blob-URL fallback on
+error (the asset protocol's app-data scope is a device check).
+
+**Voice messages: the AMR exception.** Voice clips are AMR-NB in a
+3GP container (`audio/3gpp`), and no desktop browser plays AMR
+natively — there is no decoder on either side to reuse. Voice
+messages download like any other file and render as a duration row
+with "Open" (system player). Audio in a playable container
+(mp3/ogg/wav/m4a) plays inline. In-app voice playback is a follow-up
+slice with its own decoder decision.
+
+### The cache (files on disk, not SQLite blobs)
+
+`<appData>/attachments/<hub_id>/<attachment_id>.<ext>` — the id is
+the phone's Room id (decimal), the extension comes from the MIME type
+so the system viewer picks the right app. `attachments.local_path`
+stores the relative path (`attachments/<hub_id>/<id>.jpg`), resolved
+against `appDataDir()` at render time. Files, not blobs: the
+plugin-sql bridge passes values as JSON, so a blob would travel as a
+base64 string per photo and the database would grow by the sum of all
+photos. No eviction, no size cap in Slice 4 — disk is cheap and MMS
+attachments are small. The wipe paths: "Re-sync messages" deletes the
+hub's attachments dir along with its rows, and a local message delete
+deletes its files.
+
+The cache is written through the official `tauri-plugin-fs` (Rust
+crate + npm package, local file IO only — no network, no telemetry),
+scoped in `capabilities/default.json` to
+`$APPDATA/attachments/**` (read, write, mkdir, exists, remove,
+rename, stat). No dialog plugin: file picking uses the web
+`<input type="file">` elements in `ThreadView`.
+
+### Sending: the phone's rules, mirrored exactly
+
+Preparation happens on the desktop, before upload
+(`src/lib/mediaPrep.ts` — a port of the phone's prep rules):
+
+- **Budget** (`partParImage`, pure arithmetic, unit-tested in node):
+  the 280 KB cap minus text bytes minus non-compressible attachments
+  (video, audio, files — served first, never compressed), divided by
+  the number of images; a share below 48 KB is a refusal. The
+  budget runs at send time (the share depends on the final text +
+  the full staged set); staging refuses only the always-unfittable
+  case (a non-compressible file over the cap on its own).
+- **Photos:** the phone's ladder — max dimension 1600 → 1024 → 800 px,
+  JPEG quality 75 → 60 → 45 → 30 via canvas, first fit wins. A photo
+  already under its share goes as-is. An undecodable file (e.g. HEIC)
+  is refused with "This photo couldn't be prepared".
+- **GIFs:** never JPEG-compressed — the desktop downloads the bytes
+  itself (via `tauri-plugin-http`, the direct client-side call) and
+  walks MEDIUM → SMALL → EXTRA-SMALL (`klipy.ts` exposes the XS
+  tier as `xsUrl`), first rendition fitting the budget wins.
+- **Stickers:** no bytes at all — the send carries `sticker_emoji`
+  and the phone renders it. The picker offers exactly the phone's
+  sticker set.
+- **Files / video:** as-is, must fit the remaining budget. No
+  transcoding either way.
+- **Refusals use the phone's exact words:** "MMS limit reached
+  (280 KB). Remove an attachment or shorten the text." The desktop
+  mirrors the phone's behavior and limits exactly — no desktop-only
+  policies.
+
+The upload flow (`AttachmentUploader`, sequential — the total payload
+is ≤ 280 KB): `attachment_upload_start` → await `ready` → stream the
+64 KiB chunks → await `done`, per attachment, then the extended
+`send_message` with the same `client_message_id` key. The Slice 3
+dedup extends to media sends: a retry reuses the key, the phone's
+dedup runs first, and an `upload_expired` answer triggers one
+automatic re-upload from the pending entry's kept bytes, then a
+re-send with the same key. A disconnect mid-upload fails the pending
+send at once (rows become retryable) — offline refuses, never queues,
+same as text. A reply + media sends the reply id (the phone's router
+ignores it for MMS, like its own media sends — the quote drops on
+reconcile).
+
+**Own-sent media never re-downloads:** after the send reconciles,
+the engine links each staged file to the new attachment id on the
+reconciled message (match by order + size), moves it into the cache
+under the new id, and sets `local_path` — the reconciled row renders
+the local file immediately.
+
+### What stays out (later slices)
+
+Prefetch / background attachment sync; server-side thumbnails; an
+in-app lightbox; in-app voice playback for AMR clips; video
+transcoding; voice recording from the desktop; cache eviction /
+storage management UI; upload/download resume; forwarding media
+(a forward sends the text only). Contact avatars (Slice 5) reuse
+this transfer with namespaced ids (`avatar:<normalized-number>`).
+
+## Scheduled messages (Phase 2)
+
+Scheduling from the desktop goes through the hub phone: the desktop
+sends the schedule, the phone stores it and sends the message at the
+chosen time. Text only — scheduled media needs its own design (the
+phone's scheduler + media upload), so the dialog schedules text only.
+
+### Wire protocol additions (protocol stays v1)
+
+| Direction | Message | Shape |
+|---|---|---|
+| Client → server | `schedule_message` | `{"type":"schedule_message","client_message_id":"3f2a…c41d","conversation_id":"123","body":"See you at 6","send_at":1795123456789}` (`send_at` is epoch millis) |
+| Server → client | `message_scheduled` | `{"type":"message_scheduled","client_message_id":"3f2a…c41d","message_id":"789","conversation_id":"123","send_at":1795123456789}` (the schedule ack; `message_id` is the phone's scheduled-message row id) |
+| Client → server | `cancel_scheduled` | `{"type":"cancel_scheduled","client_message_id":"3f2a…c41d"}` (keyed by the schedule's client key, not the phone's row id) |
+| Server → client | `schedule_cancelled` | `{"type":"schedule_cancelled","client_message_id":"3f2a…c41d"}` (the cancel ack — idempotent: the phone acks even for an unknown or already-fired key; only a genuine internal failure answers `message_failed`) |
+| Server → client | `message_failed` | (the existing Slice 3 failure frame, matched by `client_message_id`) — the phone refused the schedule, or failed it at fire time; or a genuine internal failure answering a cancel |
+| Server → client | `message_new` | (the existing live push) — the fired message, carrying the schedule's `client_message_id` |
+
+### The pending schedule (in-memory + local record)
+
+`src/lib/sync.ts` keeps two maps, both keyed by the desktop's UUID v4
+client key: `pendingSchedules` (awaiting the `message_scheduled` ack)
+and `confirmedSchedules` (acked, awaiting the fired message). The
+`relay.scheduled` localStorage entry is the record the Scheduled view
+renders — it is created only once the frame is on the wire, keyed by
+the same client key, and cleared when the fired message arrives or the
+schedule fails.
+
+- `scheduleMessage(conversationId, body, sendAt)` generates the key,
+  records the pending entry, and invokes `schedule_message`. An invoke
+  failure drops the entry and returns `{ok: false}` — the caller shows
+  the error and creates no record.
+- `message_scheduled` moves the entry to confirmed; the app records
+  the phone's row id for display/debug.
+- `message_failed` for a tracked key removes the entry and shows an
+  error dialog. The entry is not kept for retry: the phone never
+  stored this schedule, so a fresh schedule (a new key) cannot
+  double-fire.
+- `message_new` carrying a tracked key clears the record — and the
+  message itself continues down the normal live path, so it lands in
+  the thread like any other message.
+
+### Cancelling (Phase 2 follow-up)
+
+Cancelling goes through the phone too: `cancelSchedule(key)` invokes
+`cancel_scheduled` with the schedule's client key, and the local
+record clears only when the `schedule_cancelled` ack arrives (the ack
+is idempotent, so cancelling a pending — unacked — schedule, or a
+record that survived a restart while the in-memory maps didn't, is
+safe). A failed cancel — the invoke itself, or a `message_failed`
+answering the cancel — shows an error dialog and KEEPS the local
+record: the phone still holds the schedule. The engine tells a failed
+cancel from a failed schedule with a `pendingCancels` set (keys with a
+cancel in flight), checked before the failed-schedule branch. Offline,
+a cancel is refused outright (no queueing): the entry stays and the
+dialog says the message is still scheduled. The hub-not-default rule
+does not apply — cancelling sends nothing. Legacy local-only entries
+without a client key still delete locally, as before.
+
+### Offline: refuse, don't queue (same rule as sends)
+
+While disconnected the schedule entry points are disabled (the
+composer's schedule button via the send-disabled reason, the detail
+pane's Schedule row the same way), and a schedule attempted anyway —
+the connection dropped between the dialog opening and confirming —
+errors clearly instead of queueing. A disconnect does NOT fail a
+schedule awaiting its ack (unlike a send): the phone may already hold
+it, so failing it would be a lie — and a fresh schedule would
+double-fire. Instead the reconnect re-sends the pending schedule with
+the SAME key, and the phone's dedup makes that safe. If the linked
+phone itself changes, the tracked schedules fail at once (they belong
+to the old phone).
+
+### What stays out
+
+Scheduled media is out (see above).
+
+## Slice 5 — contact sync (names + avatars)
+
+The desktop knows the phone's contacts: display names + phone numbers,
+synced over the existing encrypted LAN channel, with contact photos
+(avatars) through Slice 4's chunked transfer. Group sender names, the
+detail pane's member list, and the thread header's group subtitle show
+names instead of raw addresses; 1:1 rows, the thread header, and the
+detail pane show contact photos. `isContact` becomes real, closing the
+loop on the Slice 3 cold-pitch fix (a stranger-only rule finally knows
+what a stranger is).
+
+### Wire protocol additions (protocol stays v1)
+
+| Direction | Message | Shape |
+|---|---|---|
+| Client → server | `contacts_request` | `{"type":"contacts_request"}` (full snapshot on demand — repair / retry; a normal sync carries the snapshot inside `sync_request`) |
+| Client → server | `avatar_request` | `{"type":"avatar_request","address":"+15551234567"}` (one contact photo, by normalized number) |
+| Server → client | `contacts` | `{"type":"contacts","contacts":[CONTACT],"has_more":false}` (batches of 100, display-name order; streamed after `sync_started`, before conversations) |
+| Server → client | `contact_updated` | `{"type":"contact_updated","contact":CONTACT,"removed_phones":["+15550001111"]}` (one contact changed or added — live delta; `removed_phones` only when the contact lost numbers) |
+| Server → client | `contact_deleted` | `{"type":"contact_deleted","phones":["+15551234567"]}` (one contact deleted — live delta; the phones are its last-known numbers) |
+| Server → client | `contacts_error` | `{"type":"contacts_error","code":"hub_no_contacts_access","message":"…"}` (codes: `hub_no_contacts_access`, `internal`) — separate from `sync_error` by design: message sync proceeds regardless |
+| Server → client | `sync_started` (extended) | Gains one optional field: `total_contacts` (the snapshot size, for progress honesty) |
+
+**CONTACT**: `display_name`, `phones[]` (normalized, first = primary),
+`has_photo`, `photo_updated_at` (null when `has_photo` is false). No
+contact id (Android contact ids are reassigned on merge/restore — the
+wire identity is the set of normalized numbers), no emails, no groups.
+
+A Slice 5 desktop talking to a Slice 4 phone sends `contacts_request`
+and gets `error` — the engine treats that as "contacts unavailable"
+and keeps raw addresses + placeholders (mixed-version behavior,
+documented, not an error state). No capability negotiation is needed.
+
+### Matching: one shared normalization, one fallback
+
+`src/lib/contacts.ts` ports the phone's `normalizePhone` exactly
+(keep a leading `+` only at index 0, digits, `*#`; strip the rest;
+alphanumeric senders fall back to the trimmed raw form) and adds the
+NANP suffix fallback at lookup time: after an exact normalized match
+misses, a NANP-shaped number (exactly 10 digits, or 11 starting with
+`1`) retries with its 10-digit suffix — so a contact saved without +1
+still resolves when texts arrive with +1, and vice versa. Within NANP
+the 10 digits are the whole number, so the fallback cannot confuse
+two different people; international numbers match exactly only. Short
+codes and alphanumeric senders never match a contact and show raw.
+The matching is pure functions, covered by a node:test suite
+(`tests/contacts.test.ts` — run with plain node, no test framework).
+
+### The directory + schema v3
+
+Schema v3 adds one table, keyed by number (a multi-number contact
+fans out to one row per number — the number IS the join key):
+
+```sql
+CREATE TABLE IF NOT EXISTS contact_phones (
+    number TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    has_photo INTEGER NOT NULL DEFAULT 0,
+    photo_updated_at INTEGER,
+    avatar_local_path TEXT
+);
+CREATE INDEX IF NOT EXISTS contact_phones_name_idx ON contact_phones(display_name);
+```
+
+No `hub_id` column — the snapshot prune and the resync wipe cover hub
+change, like the conversations/messages tables. The engine also keeps
+an in-memory `ContactDirectory` (a `Map`, loaded from SQLite at init)
+so cached names render on an offline launch and render-time lookups
+never hit the SQL bridge per row; SQLite is the durable cache, the Map
+is the live view. A `contactsVersion` counter in React state re-renders
+the name/avatar surfaces when the directory changes.
+
+- Snapshot: the phone streams the whole list in batches of 100, right
+  after `sync_started` and before the conversation snapshot, in both
+  sync modes (the mode choice is about message history). The desktop
+  upserts each batch and, on `has_more: false`, prunes local numbers
+  absent from the snapshot.
+- Live delta: the phone watches the contacts provider and pushes
+  `contact_updated` / `contact_deleted` the moment a contact changes
+  (a rename shows on the desktop within seconds, no reconnect needed).
+- `contacts_error` sets `SyncUiState.contactsAvailable = false`;
+  Settings → Linked devices shows the reason with a Retry (which sends
+  `contacts_request`). It never touches the SyncDialog state.
+
+### Where names resolve (and where they don't)
+
+The phone's conversation title stays authoritative for the list and
+the thread header — the desktop does NOT recompute 1:1 titles from
+contacts (the phone's `PhoneLookup` matching is more lenient than the
+desktop's join). Names resolve only where the phone sends raw
+addresses: group sender names above bubbles, the detail pane's member
+list, the thread header's group subtitle, and reply quotes (via the
+quoted message's `senderName`).
+
+- `senderName` resolves at MAP time in the engine (`mapWireMessage`,
+  with the directory passed to the mapper) — the resolved name is what
+  gets stored in `relay.db`. A rename does not rewrite already-stored
+  sender names until those messages re-sync.
+- The participants lists resolve at RENDER time from the directory —
+  they are computed from `conversation.addresses` on each render
+  anyway, so a rename shows immediately there.
+
+**`isContact`, finally real.** The engine sets it on every
+conversation at wire-map time, and re-derives it over the cached
+conversations whenever the directory changes (snapshot, delta, or
+engine init load). It is DERIVED, never stored — `relay.db` gains no
+`is_contact` column. The rule: true when EVERY address in the
+conversation resolves to a known contact.
+
+### Avatars through the Slice 4 transfer
+
+A separate `avatar_request` type (avatars have no message, so Slice
+4's `attachment_request` membership guard doesn't apply), but the
+response frames are shared: `attachment_chunk` / `attachment_error`
+with the namespaced id `avatar:<normalized-number>`. The desktop's
+Slice 4 download manager handles avatars with the same queue (max 3
+concurrent, FIFO), the same offset-checked accumulation, and the same
+size + SHA-256 verification — the only branches are the id routing,
+the cache check (existence + non-zero size, since no metadata size is
+known in advance), and the cache path.
+
+- **Cache:** `avatars/<hub_id>/<sha256hex(normalized)>.<ext>` under
+  the app data dir — the Slice 4 layout with an `avatars/` sibling of
+  `attachments/`. The extension comes from sniffing the downloaded
+  bytes' magic (JPEG `FF D8` / PNG `89 50`) — the phone sends no MIME.
+  Write-to-`.part` + rename after verification, same as attachments.
+  The fs capability scope covers `$APPDATA/avatars/**` alongside
+  `$APPDATA/attachments/**`.
+- **Lazy, on render:** a list row / header / detail member renders for
+  a contact with `has_photo` and no current local file → the engine
+  requests `avatar:<number>`. No prefetch. A failed avatar degrades
+  to initials, silently — no per-avatar retry UI. It retries on the
+  next session, the next contact refresh, or a contact update for
+  that number. A refused avatar (no photo on the phone) never
+  re-requests until the contact's `has_photo` flips true.
+- **Staleness:** `photo_updated_at` is the version. A
+  `contact_updated` with a newer version (any contact edit bumps the
+  timestamp, so this is coarse — a name edit also re-downloads the
+  photo) deletes the cached file and clears the path; the next render
+  re-requests. `has_photo` flipping false, a `contact_deleted`, or a
+  snapshot prune deletes the cached file — no orphaned photos for
+  deleted contacts. "Re-sync messages" deletes the hub's `avatars/`
+  dir along with the contact rows.
+- **Display:** `convertFileSrc` first, Blob-URL fallback — the same
+  two-path display as Slice 4. `Avatar.tsx` gains an optional
+  `photoSrc` prop (`<img>` filling the circle, `object-fit: cover`);
+  on load error it falls back to initials. Group rows keep title
+  initials — member photos land in the detail pane's member list
+  (32 px avatars beside the resolved names), where there is room to
+  show them properly. The `showAvatars` setting gates photos and
+  initials alike.
+
+### Privacy
+
+Contacts cross only the existing encrypted LAN channel (TLS 1.2+
+with the TOFU-pinned certificate, plus the Ed25519 device auth) — no
+new endpoint, no cloud, no Google service. The wire carries names,
+numbers, and photo presence/version — nothing else. At rest on the
+desktop, `relay.db` is a plain SQLite file and the avatar files are
+plain files in the app data dir — **no encryption at rest**, exactly
+like the message cache Slice 2 already stores (a deliberate non-goal,
+not an oversight: the protection is the OS user account). Revoking
+the desktop stops all future sync immediately but does not wipe its
+cache. Debug logging never prints contact names or numbers — counts
+only. No new telemetry.
+
+### What stays out (later slices)
+
+Editing or creating contacts from the desktop (the "Create contact"
+stub says adding contacts from the desktop arrives in a later
+update); group creation; calling; contact groups/labels; emails,
+notes, birthdays, postal addresses; the phone's own profile;
+per-conversation custom avatars (phone-local appearance, like bubble
+color); a contacts-list UI (the directory exists to resolve names and
+photos in the messaging UI, not as a destination of its own).
+
 ## Licensing (stub — not enforced yet)
 
 The desktop app will eventually refuse to run without a valid active
@@ -436,10 +884,6 @@ grouped settings.
 
 ## What is not here yet
 
-- Sending media from the desktop (photos, GIFs, stickers, files, voice
-  — needs the attachment-upload path; text sends are Slice 3)
-- Attachment bytes (photos, voice messages, files — metadata only in Slice 2)
-- Contacts / contact-name resolution (group senders show raw addresses)
 - Calling (dial via the hub; audio bridge later)
 - License enforcement (stub only, see above)
 - Mobile onboarding screens (separate mobile work)

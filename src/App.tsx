@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ConversationList, type ConversationListActions } from "./components/ConversationList";
-import { ThreadView } from "./components/ThreadView";
+import { ThreadView, stagedAttachment } from "./components/ThreadView";
 import { DetailPane } from "./components/DetailPane";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar, type CategoryTabData } from "./components/Sidebar";
@@ -34,6 +34,7 @@ import type {
   ScheduledMessage,
   SendDisabledReason,
   SortOrder,
+  StagedItem,
   TextScaleOption,
   ThemePreference,
 } from "./lib/types";
@@ -80,6 +81,11 @@ const PINNED_MESSAGES_KEY = "relay.pinnedMessages";
 const HUB_NOT_DEFAULT_SEND_ERROR =
   "Relay on your phone isn't your default messaging app. " +
   "Set Relay as the default on your phone to send messages.";
+
+/** The same refusal, for a schedule instead of a send. */
+const HUB_NOT_DEFAULT_SCHEDULE_ERROR =
+  "Relay on your phone isn't your default messaging app. " +
+  "Set Relay as the default on your phone to schedule messages.";
 
 /** Titles for the action-error dialog, per write-back action. */
 const ACTION_ERROR_TITLES: Record<string, string> = {
@@ -286,6 +292,11 @@ function App() {
   selectedIdRef.current = selectedId;
   const conversationsRef = useRef(conversations);
   conversationsRef.current = conversations;
+  // The schedule-failure callback needs to know whether the record is
+  // still there (a failure for an entry the user already cancelled is
+  // noise — no dialog).
+  const scheduledRef = useRef(scheduled);
+  scheduledRef.current = scheduled;
   /**
    * Backups for reverting optimistic mark-reads / reactions: the unread
    * count before the optimistic clear, and the reaction before the
@@ -304,6 +315,15 @@ function App() {
   // Anything else failed (sent from the phone, or before the last
   // restart) has no client key to retry with.
   const [retryableIds, setRetryableIds] = useState<string[]>([]);
+  // Slice 4: download progress per attachment id (received / total
+  // bytes — ThreadView renders "Downloading… 45%") and the ids whose
+  // download failed for good (tap-to-retry). Progress clears on
+  // disconnect (those downloads became interrupted, silently); failed
+  // ids survive it.
+  const [attachmentProgress, setAttachmentProgress] = useState<
+    Record<string, { received: number; total: number }>
+  >({});
+  const [failedAttachmentIds, setFailedAttachmentIds] = useState<string[]>([]);
   // Pinned message per conversation, App-owned so pin/unpin can write
   // through to the phone and revert on refusal (ThreadView renders the
   // banner from this). Synced from the phone's rows on every push —
@@ -319,7 +339,14 @@ function App() {
     error: null,
     hubId: null,
     isDefaultSms: null,
+    contactsAvailable: true,
+    contactsError: null,
   });
+  // Slice 5: bumped whenever the contact directory changes (snapshot,
+  // live delta, avatar ready) — the bump itself re-renders the app so
+  // the name/avatar surfaces resolve fresh from the engine's live
+  // directory. The value is never read.
+  const [, setContactsVersion] = useState(0);
   const [syncErrorDismissed, setSyncErrorDismissed] = useState(false);
   const engineRef = useRef<SyncEngine | null>(null);
 
@@ -565,6 +592,113 @@ function App() {
           ),
         }));
       },
+      onScheduleConfirmed: (key, messageId) => {
+        setScheduled((prev) =>
+          prev.map((s) =>
+            s.clientMessageId === key ? { ...s, messageId } : s,
+          ),
+        );
+      },
+      onScheduleFailed: (key, code, message) => {
+        // A failure for an entry the user already cancelled is noise —
+        // the dialog only shows when the record is still there.
+        if (
+          !scheduledRef.current.some((s) => s.clientMessageId === key)
+        ) {
+          return;
+        }
+        setScheduled((prev) =>
+          prev.filter((s) => s.clientMessageId !== key),
+        );
+        setDialog({
+          kind: "action-error",
+          title: "Couldn't schedule message",
+          body:
+            code === "hub_not_default_sms"
+              ? HUB_NOT_DEFAULT_SCHEDULE_ERROR
+              : message,
+        });
+      },
+      onScheduleFired: (key) => {
+        setScheduled((prev) =>
+          prev.filter((s) => s.clientMessageId !== key),
+        );
+      },
+      onScheduleCancelled: (key) => {
+        setScheduled((prev) =>
+          prev.filter((s) => s.clientMessageId !== key),
+        );
+      },
+      onScheduleCancelFailed: (key, _code, message) => {
+        // Same noise guard as `onScheduleFailed`: a late failure for
+        // an entry that already went (fired, or hub-changed) shows
+        // nothing. The entry STAYS — the phone still holds the
+        // schedule, so the user can retry the cancel.
+        if (
+          !scheduledRef.current.some((s) => s.clientMessageId === key)
+        ) {
+          return;
+        }
+        setDialog({
+          kind: "action-error",
+          title: "Couldn't cancel scheduled message",
+          body: `${message} The message is still scheduled.`,
+        });
+      },
+      onAttachmentReady: (attachmentId, messageId, localPath) => {
+        setFailedAttachmentIds((prev) =>
+          prev.filter((id) => id !== attachmentId),
+        );
+        setAttachmentProgress((prev) => {
+          if (!(attachmentId in prev)) return prev;
+          const next = { ...prev };
+          delete next[attachmentId];
+          return next;
+        });
+        // Patch the attachment's path in place (same shape as
+        // `onMessageUpdated`). `localPath: null` clears a stale path
+        // so the placeholder re-renders and the download starts.
+        setMessagesById((prev) => {
+          const next: Record<string, Message[]> = {};
+          for (const [id, list] of Object.entries(prev)) {
+            next[id] = list.map((m) =>
+              m.id === messageId
+                ? {
+                    ...m,
+                    syncAttachments: (m.syncAttachments ?? []).map((a) =>
+                      a.id === attachmentId ? { ...a, localPath } : a,
+                    ),
+                  }
+                : m,
+            );
+          }
+          return next;
+        });
+      },
+      onAttachmentProgress: (attachmentId, received, total) =>
+        setAttachmentProgress((prev) => {
+          const current = prev[attachmentId];
+          if (
+            current &&
+            current.received === received &&
+            current.total === total
+          ) {
+            return prev;
+          }
+          return { ...prev, [attachmentId]: { received, total } };
+        }),
+      onAttachmentFailed: (attachmentId) => {
+        setAttachmentProgress((prev) => {
+          if (!(attachmentId in prev)) return prev;
+          const next = { ...prev };
+          delete next[attachmentId];
+          return next;
+        });
+        setFailedAttachmentIds((prev) =>
+          prev.includes(attachmentId) ? prev : [...prev, attachmentId],
+        );
+      },
+      onContactsChanged: () => setContactsVersion((v) => v + 1),
       onActionReverted: (info) => {
         const { action } = info;
         if (action === "mark_read" || action === "mark_all_read") {
@@ -737,11 +871,16 @@ function App() {
   // resumes) the sync, disconnect pauses it. On a (re)connect with a
   // thread open, re-mark it read — a mark-read sent while offline never
   // reached the phone, and the phone's markRead is idempotent, so this
-  // is harmless when the thread is already read.
+  // is harmless when the thread is already read. A disconnect also
+  // clears download progress (those downloads became interrupted,
+  // silently) so no placeholder shows a stale "Downloading… 45%".
   useEffect(() => {
     void engineRef.current?.handleConnection(connection);
     if (connection.state === "connected" && selectedIdRef.current) {
       void engineRef.current?.markRead(selectedIdRef.current);
+    }
+    if (connection.state !== "connected") {
+      setAttachmentProgress({});
     }
   }, [connection]);
 
@@ -887,17 +1026,12 @@ function App() {
   const selectedMessages = selectedId ? (messagesById[selectedId] ?? []) : [];
 
   /**
-   * A phone counts as linked once it is connected now, this session has
-   * seen a hub (`syncUi.hubId` survives a disconnect — the engine only
-   * sets it, never clears it), or messages are already in the cache
-   * (a previous sync happened, so the phone was linked even if this
-   * launch has not connected yet). The empty state hides its "Link your
-   * phone" prompt while this is true.
+   * The empty state hides its "Link your phone" prompt only while the
+   * phone is connected right now. A phone that was linked before but
+   * is currently disconnected still needs the Link device button —
+   * that is how the user gets back to Settings to reconnect.
    */
-  const isLinked =
-    connection.state === "connected" ||
-    syncUi.hubId !== null ||
-    conversations.length > 0;
+  const isConnected = connection.state === "connected";
 
   /**
    * Why the composer is disabled, if it is (Slice 3 refuses offline
@@ -922,6 +1056,43 @@ function App() {
     () => new Set(retryableIds),
     [retryableIds],
   );
+
+  const failedAttachmentSet = useMemo(
+    () => new Set(failedAttachmentIds),
+    [failedAttachmentIds],
+  );
+
+  // Stable wrappers for the thread's request-on-render effect (an
+  // inline closure would re-fire it on every render).
+  const requestAttachment = useCallback(
+    (attachmentId: string, messageId: string) => {
+      void engineRef.current?.requestAttachment(attachmentId, messageId);
+    },
+    [],
+  );
+  const retryAttachment = useCallback((attachmentId: string) => {
+    engineRef.current?.retryAttachment(attachmentId);
+  }, []);
+
+  // Slice 5: stable wrappers for the engine's contact resolvers (the
+  // directory lives in the engine; these read it live on each render
+  // — the `contactsVersion` bump above is what re-renders the app
+  // when it changes, so the callbacks themselves never go stale).
+  const resolveContactName = useCallback(
+    (address: string) =>
+      engineRef.current?.resolveContactName(address) ?? null,
+    [],
+  );
+  const avatarFor = useCallback(
+    (address: string) => engineRef.current?.avatarFor(address) ?? null,
+    [],
+  );
+  const requestAvatar = useCallback((address: string) => {
+    void engineRef.current?.requestAvatar(address);
+  }, []);
+  const retryContacts = useCallback(() => {
+    void engineRef.current?.requestContacts();
+  }, []);
 
   // Mirror mobile: with "Show categories" off, filtering is off too and
   // the list shows every conversation unfiltered. The stored category is
@@ -1050,6 +1221,76 @@ function App() {
     void engineRef.current?.send(
       conversationId,
       body,
+      replyToMessageId,
+      replyTo,
+    );
+  };
+
+  /**
+   * Send a message with media (Slice 4): the engine prepares, uploads,
+   * and sends. A refusal (budget) comes back as `{ok: false}` and the
+   * composer shows it; anything later fails the optimistic row.
+   * Outside the desktop app there is no phone, so the preview keeps a
+   * mock media send — the first staged item rides along as the message
+   * attachment, like the old mock send.
+   */
+  const sendMediaMessage = async (
+    conversationId: string,
+    body: string,
+    staged: StagedItem[],
+    replyToMessageId?: string,
+    replyTo?: Message["replyTo"],
+  ): Promise<{ ok: true } | { ok: false; message: string }> => {
+    if (!isTauri()) {
+      const attachment = staged
+        .map(stagedAttachment)
+        .find((a) => a !== undefined);
+      const now = Date.now();
+      const message: Message = {
+        id: `local-${now}`,
+        conversationId,
+        body,
+        isOutgoing: true,
+        timestamp: now,
+        status: "sent",
+        ...(replyTo !== undefined ? { replyTo } : {}),
+        ...(attachment !== undefined ? { attachment } : {}),
+      };
+      setMessagesById((prev) => ({
+        ...prev,
+        [conversationId]: [...(prev[conversationId] ?? []), message],
+      }));
+      // An attachment-only message has no text for the list preview —
+      // the kind label stands in (like mobile's attachment labels).
+      const preview =
+        body.trim().length > 0
+          ? body
+          : attachment?.kind === "sticker"
+            ? "Sticker"
+            : attachment?.kind === "gif"
+              ? "GIF"
+              : attachment?.kind === "photo"
+                ? "Photo"
+                : attachment?.kind === "file"
+                  ? "File"
+                  : body;
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === conversationId
+            ? { ...c, lastMessage: preview, lastMessageAt: now }
+            : c,
+        ),
+      );
+      return { ok: true };
+    }
+    const engine = engineRef.current;
+    if (!engine) {
+      return { ok: false, message: "Couldn't reach your phone." };
+    }
+    return engine.sendMedia(
+      conversationId,
+      body,
+      staged,
       replyToMessageId,
       replyTo,
     );
@@ -1231,27 +1472,123 @@ function App() {
     ? conversations.find((c) => c.id === dialog.conversationId)
     : undefined;
 
-  /** Schedule a message from the detail pane: it waits in the Scheduled
-   * view (and the list switches there so it can be seen landing). The
-   * actual send at the chosen time arrives with phone sync. */
-  const scheduleMessage = (conversationId: string, body: string, sendAt: number) => {
+  /**
+   * Schedule a message through the hub phone (text only — scheduled
+   * media is out of this phase): the engine sends the
+   * `schedule_message` frame, and the local entry records it in the
+   * Scheduled view (the list switches there so it can be seen
+   * landing) until it fires or fails. The entry is created only once
+   * the frame is on the wire. Offline, refuse like a send — no
+   * queueing. Resolves false when the schedule didn't go through
+   * (the composer's draft is kept then). Outside the desktop app
+   * there is no phone, so the preview keeps the old local-only entry.
+   */
+  const scheduleMessage = async (
+    conversationId: string,
+    body: string,
+    sendAt: number,
+  ): Promise<boolean> => {
     const target = conversations.find((c) => c.id === conversationId);
-    if (!target) return;
+    if (!target) return false;
+    if (!isTauri()) {
+      setScheduled((prev) => [
+        ...prev,
+        {
+          id: `scheduled-${Date.now()}`,
+          conversationId,
+          title: target.title,
+          body,
+          sendAt,
+        },
+      ]);
+      setListView("scheduled");
+      return true;
+    }
+    if (sendDisabledReason !== null) {
+      setDialog({
+        kind: "action-error",
+        title: "Couldn't schedule message",
+        body:
+          sendDisabledReason === "hub-not-default"
+            ? HUB_NOT_DEFAULT_SCHEDULE_ERROR
+            : "Your phone isn't connected — the message wasn't scheduled.",
+      });
+      return false;
+    }
+    const result = await engineRef.current?.scheduleMessage(
+      conversationId,
+      body,
+      sendAt,
+    );
+    if (!result || !result.ok) {
+      setDialog({
+        kind: "action-error",
+        title: "Couldn't schedule message",
+        body:
+          result && !result.ok && result.message !== "not connected"
+            ? result.message
+            : "Couldn't reach your phone — the message wasn't scheduled.",
+      });
+      return false;
+    }
     setScheduled((prev) => [
       ...prev,
       {
-        id: `scheduled-${Date.now()}`,
+        id: `scheduled-${result.key}`,
         conversationId,
         title: target.title,
         body,
         sendAt,
+        clientMessageId: result.key,
       },
     ]);
     setListView("scheduled");
+    return true;
   };
 
-  const cancelScheduled = (id: string) => {
-    setScheduled((prev) => prev.filter((s) => s.id !== id));
+  /**
+   * Cancel a scheduled message: the engine sends `cancel_scheduled`
+   * to the phone, and the entry disappears only when the
+   * `schedule_cancelled` ack arrives. Offline, refuse like a send —
+   * no queueing, and the entry stays: the schedule lives on the
+   * phone, so dropping the record would leave a message that fires
+   * with no way to cancel it. A failed cancel (invoke or
+   * `message_failed`) shows an error and also keeps the entry. The
+   * hub-not-default rule does NOT apply here — cancelling sends
+   * nothing, so only the connection is checked. Legacy entries
+   * without a client key (local-only, from before phone scheduling,
+   * or the browser preview) have no phone record and still delete
+   * locally.
+   */
+  const cancelScheduled = async (id: string) => {
+    const entry = scheduled.find((s) => s.id === id);
+    if (!entry) return;
+    if (!entry.clientMessageId) {
+      setScheduled((prev) => prev.filter((s) => s.id !== id));
+      return;
+    }
+    if (!isConnected) {
+      setDialog({
+        kind: "action-error",
+        title: "Couldn't cancel scheduled message",
+        body: "Your phone isn't connected — the message is still scheduled.",
+      });
+      return;
+    }
+    const result =
+      await engineRef.current?.cancelSchedule(entry.clientMessageId);
+    if (!result || !result.ok) {
+      setDialog({
+        kind: "action-error",
+        title: "Couldn't cancel scheduled message",
+        body:
+          result && !result.ok && result.message !== "not connected"
+            ? `${result.message} The message is still scheduled.`
+            : "Couldn't reach your phone — the message is still scheduled.",
+      });
+    }
+    // On success the entry clears when the `schedule_cancelled` ack
+    // arrives (via `onScheduleCancelled`).
   };
 
   return (
@@ -1305,6 +1642,9 @@ function App() {
           showDefaultSmsWarning={
             connection.state === "connected" && syncUi.isDefaultSms === false
           }
+          avatarFor={avatarFor}
+          onRequestAvatar={requestAvatar}
+          resolveContactName={resolveContactName}
         />
       </div>
 
@@ -1334,6 +1674,9 @@ function App() {
           onToggleMutedCategory={toggleMutedCategory}
           connection={connection}
           onConnectionChange={setConnection}
+          contactsAvailable={syncUi.contactsAvailable}
+          contactsError={syncUi.contactsError}
+          onRetryContacts={retryContacts}
           onResync={handleResync}
           onBack={() => setView("chat")}
         />
@@ -1344,8 +1687,13 @@ function App() {
             messages={selectedMessages}
             conversations={conversations.filter((c) => !archivedSet.has(c.id))}
             showAvatars={showAvatars}
-            isLinked={isLinked}
+            isConnected={isConnected}
             onSend={sendMessage}
+            onSendMedia={sendMediaMessage}
+            attachmentProgress={attachmentProgress}
+            failedAttachments={failedAttachmentSet}
+            onRequestAttachment={requestAttachment}
+            onRetryAttachment={retryAttachment}
             onReact={reactToMessage}
             onDeleteMessage={deleteMessage}
             onForward={forwardMessage}
@@ -1360,13 +1708,19 @@ function App() {
             pinnedByConversation={pinnedByConversation}
             onPinMessage={pinMessage}
             onUnpinMessage={unpinMessage}
-            canSendMedia={!isTauri()}
+            avatarFor={avatarFor}
+            onRequestAvatar={requestAvatar}
+            resolveContactName={resolveContactName}
           />
           <div className={`detail-wrap${detailOpen && selected ? "" : " closed"}`}>
             <DetailPane
               conversation={selected}
               blocked={selected ? blockedIds.includes(selected.id) : false}
               showAvatars={showAvatars}
+              scheduleDisabled={sendDisabledReason !== null}
+              avatarFor={avatarFor}
+              onRequestAvatar={requestAvatar}
+              resolveContactName={resolveContactName}
               onSchedule={() =>
                 selected &&
                 setDialog({ kind: "schedule", conversationId: selected.id })
@@ -1387,7 +1741,7 @@ function App() {
       {dialog?.kind === "create-contact" && (
         <Dialog
           title="Create contact"
-          body="Creating a contact needs your phone linked — contacts live on the hub phone. Once it is linked, new contacts can be added from here."
+          body="Adding contacts from the desktop arrives in a later update — for now, add contacts on your phone and they will sync to this computer."
           onClose={() => setDialog(null)}
         />
       )}
@@ -1452,6 +1806,15 @@ function App() {
           onChoose={(mode) => void engineRef.current?.chooseMode(mode)}
         />
       )}
+      {/* Overlay root for portaled popups (the bubble menu). It must
+          live INSIDE .app, not on document.body: every theme color
+          is a custom property scoped to .app[data-theme], so a popup
+          portaled to body loses its background, border and text
+          colors entirely. Inside .app it keeps the theme — and as a
+          direct child of .app it is still outside the thread pane's
+          layer tree, so the scrolling message list can't paint over
+          it (the reason for the portal in the first place). */}
+      <div id="overlay-root" />
     </div>
   );
 }

@@ -129,21 +129,67 @@ export async function requestMessages(
 }
 
 /**
+ * Ask the hub for a full contact snapshot (Slice 5 repair / retry).
+ * The phone answers with `contacts` batches (or `contacts_error`)
+ * on the `sync-message` event; a normal sync carries the snapshot
+ * inside `sync_request`, so this is only the on-demand path. Rejects
+ * with "not connected" when no session is live.
+ */
+export async function requestContacts(): Promise<void> {
+  requireTauri();
+  return invoke<void>("request_contacts");
+}
+
+/**
+ * Ask the hub for one contact photo (Slice 5). `address` is the
+ * normalized number, exactly as it appears in the CONTACT payload —
+ * the phone resolves it with the same lookup its own UI uses. The
+ * phone answers with `attachment_chunk` frames (id
+ * `avatar:<number>`, the Slice 4 machinery) or one
+ * `attachment_error` on the `sync-message` event. Rejects with "not
+ * connected" when no session is live.
+ */
+export async function requestAvatar(address: string): Promise<void> {
+  requireTauri();
+  return invoke<void>("request_avatar", { address });
+}
+
+/**
+ * One entry of a media send's `attachments` array (Slice 4 wire shape,
+ * snake_case — Rust passes the value through verbatim). Each entry is
+ * exactly one of: an upload reference (`upload_index` + `mime_type` +
+ * optional `file_name` / `width` / `height` / `duration_ms`) or a
+ * sticker (`sticker_emoji`).
+ */
+export interface SendAttachmentWire {
+  upload_index?: number;
+  sticker_emoji?: string;
+  mime_type?: string;
+  file_name?: string;
+  width?: number;
+  height?: number;
+  duration_ms?: number;
+}
+
+/**
  * Ask the hub to send a text message in an existing conversation
  * (Slice 3). `clientMessageId` is this desktop's UUID v4 key for the
  * send — a retry reuses the same key, and the phone's dedup makes the
  * retry safe instead of double-sending. `replyToMessageId` is the
  * quoted message's phone id, when this is a reply; it is omitted (not
  * null) for a plain send. The body goes as typed — the phone appends
- * the user's signature itself. Rejects with "not connected" when no
+ * the user's signature itself. Slice 4 adds an optional `attachments`
+ * array (a media send — the uploads must already be on the phone);
+ * a text send omits it entirely. Rejects with "not connected" when no
  * session is live. CamelCase keys: `conversationId` /
- * `clientMessageId` / `replyToMessageId`.
+ * `clientMessageId` / `replyToMessageId` / `attachments`.
  */
 export async function sendMessage(
   conversationId: string,
   body: string,
   clientMessageId: string,
   replyToMessageId?: string,
+  attachments?: SendAttachmentWire[],
 ): Promise<void> {
   requireTauri();
   return invoke<void>("send_message", {
@@ -151,6 +197,115 @@ export async function sendMessage(
     body,
     clientMessageId,
     ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
+    ...(attachments !== undefined ? { attachments } : {}),
+  });
+}
+
+/**
+ * Ask the hub to schedule a text message in an existing conversation
+ * (Phase 2). `clientMessageId` is this desktop's UUID v4 key for the
+ * schedule — a retry after a lost ack reuses the same key, and the
+ * phone's dedup makes the retry safe instead of double-scheduling.
+ * `sendAt` is the send time in epoch millis. The phone acks with
+ * `message_scheduled`, refuses via `message_failed`, and the fired
+ * message arrives as `message_new` carrying the key. Text only —
+ * scheduled media is out of this phase. Rejects with "not connected"
+ * when no session is live. CamelCase keys: `conversationId` /
+ * `clientMessageId` / `sendAt`.
+ */
+export async function scheduleMessage(
+  conversationId: string,
+  body: string,
+  clientMessageId: string,
+  sendAt: number,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("schedule_message", {
+    conversationId,
+    body,
+    clientMessageId,
+    sendAt,
+  });
+}
+
+/**
+ * Ask the hub to cancel a scheduled message (Phase 2 follow-up).
+ * `clientMessageId` is this desktop's UUID v4 key for the schedule —
+ * the same key the `schedule_message` frame carried. The phone acks
+ * with `schedule_cancelled` (idempotently — an unknown or already-fired
+ * key still acks); only a genuine internal failure answers
+ * `message_failed`. Rejects with "not connected" when no session is
+ * live — the caller refuses the cancel then, instead of queueing it.
+ * CamelCase key: `clientMessageId`.
+ */
+export async function cancelScheduled(clientMessageId: string): Promise<void> {
+  requireTauri();
+  return invoke<void>("cancel_scheduled", { clientMessageId });
+}
+
+/**
+ * Ask the hub for one attachment's bytes (Slice 4 download). The phone
+ * answers with `attachment_chunk` frames or one `attachment_error` on
+ * the `sync-message` event. Rejects with "not connected" when no
+ * session is live. CamelCase keys: `attachmentId` / `messageId`.
+ */
+export async function requestAttachment(
+  attachmentId: string,
+  messageId: string,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("request_attachment", { attachmentId, messageId });
+}
+
+/**
+ * Begin an attachment upload (Slice 4 send path): one file of one
+ * media send. The phone answers `attachment_upload_ready` (no chunks
+ * before it) or `attachment_upload_error` on the `sync-message` event.
+ * Rejects with "not connected" when no session is live. CamelCase
+ * keys: `clientMessageId` / `mimeType` / `fileName` / `sizeBytes`.
+ */
+export async function uploadAttachmentStart(
+  clientMessageId: string,
+  index: number,
+  mimeType: string,
+  fileName: string | null,
+  sizeBytes: number,
+  sha256: string,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("upload_attachment_start", {
+    clientMessageId,
+    index,
+    mimeType,
+    ...(fileName !== null ? { fileName } : {}),
+    sizeBytes,
+    sha256,
+  });
+}
+
+/**
+ * Send one chunk of an attachment upload (Slice 4 send path): 64 KiB
+ * of raw bytes as base64url, at raw byte `offset`. Chunks stream with
+ * no per-chunk ack; the phone answers `attachment_upload_done` after
+ * the final chunk. Rejects with "not connected" when no session is
+ * live. CamelCase keys: `clientMessageId` / `dataBase64url` /
+ * `isFinal` (the Rust parameter is `is_final` — `final` is a reserved
+ * Rust keyword — but the wire field is still `"final"`).
+ */
+export async function uploadAttachmentChunk(
+  clientMessageId: string,
+  index: number,
+  offset: number,
+  dataBase64url: string,
+  final: boolean,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("upload_attachment_chunk", {
+    clientMessageId,
+    index,
+    offset,
+    dataBase64url,
+    isFinal: final,
   });
 }
 

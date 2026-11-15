@@ -1,3 +1,6 @@
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { mimeForAvatarBytes, readCachedFile } from "../lib/attachments";
+
 /** Circular avatar with initials on the brand tint, like the mobile app. */
 export function initialsFor(title: string): string {
   const words = title.split(" ").filter((w) => w.length > 0);
@@ -9,16 +12,133 @@ export function initialsFor(title: string): string {
 interface AvatarProps {
   title: string;
   size?: number;
+  /**
+   * Display URL for the contact photo (an `asset://` URL from
+   * `convertFileSrc`), when one is cached. Null — or a load error —
+   * falls back to initials.
+   */
+  photoSrc?: string | null;
+  /**
+   * Relative cache path the photo came from (the Blob-URL fallback):
+   * when the asset URL doesn't serve, the bytes are read back through
+   * this path instead. Same two-path display as synced media.
+   */
+  photoPath?: string | null;
+  /**
+   * Photo version (`photo_updated_at`): changes when the contact's photo
+   * changes. A re-download lands at the SAME path — and the same display
+   * URL — so a version change is the only signal that the bytes behind
+   * `photoSrc` are new. Without it, the <img> keeps showing the old
+   * cached photo after a contact changes their picture.
+   */
+  photoVersion?: number | null;
+  /**
+   * Glyph to show instead of initials when there is no photo — the
+   * group thread header, like the phone's group icon (RelayAvatar
+   * renders the group glyph for a group with no custom photo).
+   * Ignored while a photo is showing.
+   */
+  glyph?: ReactNode;
 }
 
-export function Avatar({ title, size = 48 }: AvatarProps) {
+export function Avatar({
+  title,
+  size = 48,
+  photoSrc = null,
+  photoPath = null,
+  photoVersion = null,
+  glyph = null,
+}: AvatarProps) {
+  const [src, setSrc] = useState<string | null>(photoSrc);
+  const [failed, setFailed] = useState(false);
+  const blobUrlRef = useRef<string | null>(null);
+  const fallbackTriedRef = useRef(false);
+  const prevVersionRef = useRef<number | null>(null);
+  const seenVersionRef = useRef(false);
+
+  // A new photo (or a cleared one) resets the fallback state.
+  useEffect(() => {
+    fallbackTriedRef.current = false;
+    setFailed(false);
+    setSrc(photoSrc);
+  }, [photoSrc]);
+
+  // Revoke the Blob-URL fallback when it is replaced or unmounted.
+  useEffect(() => {
+    const current = blobUrlRef.current;
+    return () => {
+      if (current) URL.revokeObjectURL(current);
+    };
+  }, [src]);
+
+  // Read the cached file's CURRENT bytes and render a Blob URL. Used
+  // both when the asset URL doesn't serve (the fallback below) and
+  // when the photo version changes (the re-download lands at the same
+  // path, so a fresh Blob URL is the only way to guarantee the new
+  // photo displays — the asset URL string is unchanged).
+  const loadBlob = useCallback(async (): Promise<boolean> => {
+    if (photoPath === null) return false;
+    try {
+      const bytes = await readCachedFile(photoPath);
+      const blob = new Blob([bytes as BlobPart], {
+        type: mimeForAvatarBytes(bytes),
+      });
+      const url = URL.createObjectURL(blob);
+      if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
+      blobUrlRef.current = url;
+      setSrc(url);
+      return true;
+    } catch {
+      return false;
+    }
+  }, [photoPath]);
+
+  // A photo change re-downloads to the SAME path (and display URL), so
+  // the photoSrc effect above can't see it — the <img> would keep
+  // showing the old cached photo. When the version changes after this
+  // avatar has shown a photo before, rebuild from freshly-read bytes
+  // instead. First mount uses the normal asset path.
+  useEffect(() => {
+    const prev = prevVersionRef.current;
+    const seen = seenVersionRef.current;
+    prevVersionRef.current = photoVersion;
+    if (photoVersion !== null) seenVersionRef.current = true;
+    if (!seen || photoVersion === null || prev === photoVersion) return;
+    fallbackTriedRef.current = true;
+    void loadBlob().then((ok) => {
+      if (!ok) setFailed(true);
+    });
+  }, [photoVersion, loadBlob]);
+
+  // The asset URL didn't serve (whether the asset protocol serves
+  // app-data files is a device check): read the bytes back and render
+  // a Blob URL instead. When that fails too, the initials show — a
+  // failed avatar degrades silently, with no retry UI.
+  const handleError = async () => {
+    if (fallbackTriedRef.current || photoPath === null) {
+      setFailed(true);
+      return;
+    }
+    fallbackTriedRef.current = true;
+    if (!(await loadBlob())) setFailed(true);
+  };
+
   return (
     <div
       className="avatar"
       style={{ width: size, height: size, fontSize: Math.round(size * 0.36) }}
       aria-hidden="true"
     >
-      {initialsFor(title)}
+      {src !== null && !failed ? (
+        <img
+          src={src}
+          alt=""
+          draggable={false}
+          onError={() => void handleError()}
+        />
+      ) : (
+        (glyph ?? initialsFor(title))
+      )}
     </div>
   );
 }

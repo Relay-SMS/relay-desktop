@@ -102,5 +102,27 @@ pub fn migrations() -> Vec<Migration> {
         ",
             kind: MigrationKind::Up,
         },
+        // Slice 5: the contact directory. One row per phone number (a
+        // multi-number contact fans out to one row per number — the
+        // number IS the join key, and the phone's raw contact id never
+        // crosses the wire, so there is no contact-level table). No
+        // hub_id column: the snapshot prune and the resync wipe cover
+        // hub change, like the conversations/messages tables.
+        Migration {
+            version: 3,
+            description: "slice 5 contact sync: contact_phones table",
+            sql: "
+            CREATE TABLE IF NOT EXISTS contact_phones (
+                number TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                has_photo INTEGER NOT NULL DEFAULT 0,
+                photo_updated_at INTEGER,
+                avatar_local_path TEXT
+            );
+            CREATE INDEX IF NOT EXISTS contact_phones_name_idx
+                ON contact_phones(display_name);
+        ",
+            kind: MigrationKind::Up,
+        },
     ]
 }

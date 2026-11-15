@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { Conversation } from "../lib/types";
+import type { AvatarSource, Conversation } from "../lib/types";
 import { Avatar } from "./Avatar";
 import {
   BlockIcon,
@@ -14,10 +14,30 @@ interface DetailPaneProps {
   blocked: boolean;
   /** Settings → Conversations: hide the contact photo (and its camera badge) when off. */
   showAvatars: boolean;
+  /**
+   * Scheduling needs the phone (the schedule goes through it): the
+   * Schedule row is disabled while the composer is — disconnected,
+   * reconnecting, or the hub isn't the default SMS app.
+   */
+  scheduleDisabled?: boolean;
   onSchedule: () => void;
   onExportPdf: () => void;
   onToggleBlock: () => void;
   onDelete: () => void;
+  /**
+   * Resolve an address to its cached avatar (Slice 5) — null when
+   * there is no contact, no photo, or no downloaded file yet.
+   * Absent outside the desktop app (the preview has no directory).
+   */
+  avatarFor?: (address: string) => AvatarSource | null;
+  /** Request contact photos (the pane's request-on-render). */
+  onRequestAvatar?: (address: string) => void;
+  /**
+   * Resolve a participant address to its contact name (Slice 5) —
+   * null when the address is not a known contact. The members list
+   * resolves at render time, so a rename shows immediately.
+   */
+  resolveContactName?: (address: string) => string | null;
 }
 
 /**
@@ -33,13 +53,39 @@ export function DetailPane({
   conversation,
   blocked,
   showAvatars,
+  scheduleDisabled,
   onSchedule,
   onExportPdf,
   onToggleBlock,
   onDelete,
+  avatarFor,
+  onRequestAvatar,
+  resolveContactName,
 }: DetailPaneProps) {
   const [photoNoteOpen, setPhotoNoteOpen] = useState(false);
   const photoRef = useRef<HTMLDivElement>(null);
+
+  // The addresses whose photos this pane shows: the 1:1 contact, or
+  // every group member. Null-safe: this runs before the early return
+  // below, when no conversation is selected yet. The effect keys on
+  // the joined addresses (a member added to the group re-fires it),
+  // not the rebuilt array.
+  const detailAddresses: string[] = [];
+  if (conversation !== null) {
+    if (conversation.isGroup) {
+      detailAddresses.push(...conversation.participants);
+    } else {
+      const address =
+        conversation.phoneNumber ?? conversation.addresses?.[0];
+      if (address !== undefined) detailAddresses.push(address);
+    }
+  }
+  const detailAddressesKey = detailAddresses.join("\n");
+  useEffect(() => {
+    for (const address of detailAddresses) onRequestAvatar?.(address);
+    // The key derives from the same array, so the closure is fresh
+    // whenever it changes.
+  }, [detailAddressesKey, onRequestAvatar]);
 
   useEffect(() => {
     if (!photoNoteOpen) return;
@@ -63,12 +109,25 @@ export function DetailPane({
     return <aside className="detail-pane detail-empty" aria-label="Details" />;
   }
 
+  // The header avatar for a 1:1 conversation (groups keep title
+  // initials). For a 1:1 the addresses list holds just the contact.
+  const detailAvatar =
+    !conversation.isGroup && detailAddresses.length > 0
+      ? (avatarFor?.(detailAddresses[0]) ?? null)
+      : null;
+
   return (
     <aside className="detail-pane" aria-label="Details">
       <div className="detail-contact">
         {showAvatars && (
           <div className="detail-avatar-wrap" ref={photoRef}>
-            <Avatar title={conversation.title} size={80} />
+            <Avatar
+              title={conversation.title}
+              size={80}
+              photoSrc={detailAvatar?.src ?? null}
+              photoPath={detailAvatar?.path ?? null}
+              photoVersion={detailAvatar?.version ?? null}
+            />
             <button
               type="button"
               className="detail-photo-badge"
@@ -100,6 +159,7 @@ export function DetailPane({
           icon={<ScheduleIcon size={20} />}
           label="Schedule"
           onClick={onSchedule}
+          disabled={scheduleDisabled}
         />
         <DetailAction
           icon={<ExportToPdfIcon size={20} />}
@@ -122,9 +182,24 @@ export function DetailPane({
         <section className="detail-section">
           <h3>Members</h3>
           <ul className="detail-members">
-            {conversation.participants.map((name) => (
-              <li key={name}>{name}</li>
-            ))}
+            {conversation.participants.map((address) => {
+              const name = resolveContactName?.(address) ?? address;
+              const memberAvatar = avatarFor?.(address) ?? null;
+              return (
+                <li key={address} className="detail-member">
+                  {showAvatars && (
+                    <Avatar
+                      title={name}
+                      size={32}
+                      photoSrc={memberAvatar?.src ?? null}
+                      photoPath={memberAvatar?.path ?? null}
+                      photoVersion={memberAvatar?.version ?? null}
+                    />
+                  )}
+                  <span>{name}</span>
+                </li>
+              );
+            })}
           </ul>
         </section>
       )}
@@ -148,13 +223,20 @@ function DetailAction({
   icon,
   label,
   onClick,
+  disabled,
 }: {
   icon: React.ReactNode;
   label: string;
   onClick: () => void;
+  disabled?: boolean;
 }) {
   return (
-    <button type="button" className="detail-action" onClick={onClick}>
+    <button
+      type="button"
+      className="detail-action"
+      onClick={onClick}
+      disabled={disabled}
+    >
       <span className="detail-action-icon">{icon}</span>
       <span>{label}</span>
     </button>

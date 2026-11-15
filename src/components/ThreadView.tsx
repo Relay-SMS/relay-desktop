@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type {
   AvatarSource,
@@ -349,7 +349,10 @@ export function ThreadView({
   const highlightTimer = useRef<number | null>(null);
 
   // Keep the thread pinned to the latest message (not while searching).
-  useEffect(() => {
+  // A layout effect, not a plain effect: the scroll position is set
+  // BEFORE the first paint, so opening a conversation shows the bottom
+  // immediately — never a flash of the top followed by a jump down.
+  useLayoutEffect(() => {
     const el = listRef.current;
     if (el && !searchQuery) el.scrollTop = el.scrollHeight;
   }, [messages, conversation?.id, searchQuery]);
@@ -374,13 +377,22 @@ export function ThreadView({
     };
     updatePinned();
     el.addEventListener("scroll", updatePinned, { passive: true });
-    const observer = new ResizeObserver(() => {
+    const repin = () => {
       if (pinnedToBottomRef.current) el.scrollTop = el.scrollHeight;
-    });
+    };
+    const observer = new ResizeObserver(repin);
     observer.observe(content);
+    // Belt and braces: a MutationObserver on the same box. The
+    // ResizeObserver alone did not re-pin on device (the thread still
+    // sat shifted up after previews loaded), so DOM mutations — a card
+    // rendering, an image landing — re-pin too. Both set the same
+    // scrollTop, so a double fire is harmless.
+    const mutations = new MutationObserver(repin);
+    mutations.observe(content, { childList: true, subtree: true });
     return () => {
       el.removeEventListener("scroll", updatePinned);
       observer.disconnect();
+      mutations.disconnect();
     };
   }, [conversation?.id]);
 
@@ -1065,6 +1077,23 @@ export function ThreadView({
           const bigEmoji =
             message.attachment === undefined &&
             isEmojiOnlyMessage(message.body);
+          // Visual media from either source: the local attachment (the
+          // optimistic row of a desktop send) or synced MMS attachments
+          // (images/video — audio and files keep the normal bubble, like
+          // mobile's player/file rows). A reconciled row carries no local
+          // attachment, so without this the media renders inside the
+          // plain blue bubble instead of mobile's bare media bubble.
+          const hasSyncedVisualMedia = (message.syncAttachments ?? []).some(
+            (a) =>
+              a.mimeType.startsWith("image/") ||
+              a.mimeType.startsWith("video/"),
+          );
+          const hasVisualMedia =
+            (message.attachment !== undefined &&
+              message.attachment.kind !== "file") ||
+            hasSyncedVisualMedia;
+          const hasMedia =
+            message.attachment !== undefined || hasSyncedVisualMedia;
           const hasCaption = message.body.trim().length > 0;
           return (
           <div
@@ -1073,7 +1102,7 @@ export function ThreadView({
             className={`message-row${message.isOutgoing ? " outgoing" : " incoming"}${highlightedId === message.id ? " flash" : ""}${message.sendError ? " has-send-error" : ""}`}
           >
             <div
-              className={`bubble${bigEmoji ? " big-emoji" : ""}${message.attachment ? " bubble-media" : ""}${message.attachment?.kind === "sticker" ? " bubble-sticker" : ""}`}
+              className={`bubble${bigEmoji ? " big-emoji" : ""}${hasVisualMedia ? " bubble-media" : ""}${message.attachment?.kind === "sticker" ? " bubble-sticker" : ""}`}
               onClick={(e) => handleBubbleClick(message, e.currentTarget)}
             >
               {message.senderName && (
@@ -1147,7 +1176,7 @@ export function ThreadView({
                   bubbles only — media bubbles show no card on mobile
                   either — and skipped on FAILED messages, where the
                   card tap would fight the tap-to-retry. */}
-              {!message.attachment && message.status !== "failed" && (
+              {!hasMedia && message.status !== "failed" && (
                 <LinkPreviewCard body={message.body} />
               )}
               {hasCaption && <div className="bubble-body">{message.body}</div>}
@@ -1156,7 +1185,7 @@ export function ThreadView({
                   opening the bubble menu (mobile's inner clickable wins
                   the same way). Text bubbles only — a media caption
                   carries no pill, like mobile. */}
-              {!message.attachment && otpById.get(message.id) && (
+              {!hasMedia && otpById.get(message.id) && (
                 <button
                   type="button"
                   className="otp-pill"
@@ -1189,7 +1218,7 @@ export function ThreadView({
                   message — and on ANY failed one, so a failed send is
                   visible even after newer messages arrive. */}
               <div
-                className={`bubble-meta${message.attachment && !hasCaption ? " overlay" : ""}`}
+                className={`bubble-meta${hasVisualMedia && !hasCaption ? " overlay" : ""}`}
               >
                 {formatTime(new Date(message.timestamp))}
                 {message.isOutgoing &&
@@ -1218,18 +1247,23 @@ export function ThreadView({
                 corners, which clipped the chip hanging 12px below the
                 bubble's edge. As a child of the row it keeps the same
                 spot (the row wraps the bubble) and is never clipped.
-                Chips hide entirely while the bubble menu is open: the
-                chip hangs 12px below the bubble and the menu opens 6px
-                below it, so the chip sits directly under the menu's
+                Chips hide while the bubble menu is open — but they stay
+                mounted, hidden with `visibility` (see `.chip-hidden`):
+                the chip hangs 12px below the bubble and the menu opens
+                6px below it, so the chip sits directly under the menu's
                 reaction row — and layering fixes have failed on this
                 device three times (z-index, then the portal, which
-                broke the menu's background instead). Hiding is
-                deterministic and loses nothing: the menu's own
+                broke the menu's background instead). Unmounting them
+                instead shifted the whole conversation: the row's 14px
+                bottom margin only applies while `:has(.reaction-chip)`
+                matches, so every reacted row lost its margin when the
+                popup opened and gained it back when it closed. Hiding
+                keeps the margin and loses nothing: the menu's own
                 reaction row highlights the applied reaction. */}
-            {message.reaction && !popup && (
+            {message.reaction && (
               <button
                 type="button"
-                className="reaction-chip"
+                className={`reaction-chip${popup ? " chip-hidden" : ""}`}
                 onClick={(e) => {
                   e.stopPropagation();
                   removeReaction(message.id, message.reaction as string);

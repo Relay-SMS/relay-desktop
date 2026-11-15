@@ -304,6 +304,7 @@ export type WriteBackAction =
   | "set_pin"
   | "set_archived"
   | "set_muted"
+  | "set_blocked"
   | "set_reaction"
   | "set_pinned_message";
 

@@ -327,8 +327,12 @@ export async function markAllRead(): Promise<void> {
   return invoke<void>("mark_all_read");
 }
 
-/** The pin/archive/mute family, sent as the wire type itself. */
-export type ConversationFlagAction = "set_pin" | "set_archived" | "set_muted";
+/** The pin/archive/mute/block family, sent as the wire type itself. */
+export type ConversationFlagAction =
+  | "set_pin"
+  | "set_archived"
+  | "set_muted"
+  | "set_blocked";
 
 /**
  * Ask the hub to set one flag on one conversation (Slice 3). Rejects

@@ -242,6 +242,20 @@ export async function listMessages(
 }
 
 /**
+ * How many messages are cached for one conversation — the
+ * fetch-on-open gate (a full thread read just to test emptiness would
+ * be wasteful on big threads).
+ */
+export async function countMessages(conversationId: string): Promise<number> {
+  const db = await getDb();
+  const rows = await db.select<{ count: number }[]>(
+    "SELECT COUNT(*) AS count FROM messages WHERE conversation_id = $1",
+    [conversationId],
+  );
+  return rows[0]?.count ?? 0;
+}
+
+/**
  * Every cached message, grouped by conversation — the launch load, in
  * two queries instead of one per conversation. Threads come back oldest
  * first.

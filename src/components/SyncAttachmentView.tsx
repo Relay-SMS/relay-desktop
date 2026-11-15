@@ -170,13 +170,33 @@ export function SyncAttachmentView({
   };
 
   const label = syncAttachmentLabel(attachment);
+  const kind = mediaKind(attachment.mimeType);
+
+  // Reserve the final media box from the first paint: the placeholder,
+  // the resolving row and the image/video all occupy the same box, so
+  // nothing grows as media loads and the thread never drifts up onto
+  // older messages. The synced metadata carries the real dimensions;
+  // without them a 4:3 box is closer than nothing (a square sticker
+  // still grows 60px, not 240px).
+  const isVisualMedia = kind === "image" || kind === "video";
+  const mediaAspect =
+    attachment.width &&
+    attachment.height &&
+    attachment.width > 0 &&
+    attachment.height > 0
+      ? `${attachment.width} / ${attachment.height}`
+      : "4 / 3";
+  const mediaPlaceholderClass = isVisualMedia
+    ? "sync-media-placeholder"
+    : "";
 
   if (localPath === null) {
     if (failed) {
       return (
         <button
           type="button"
-          className="sync-attachment failed"
+          className={`sync-attachment failed ${mediaPlaceholderClass}`.trimEnd()}
+          style={isVisualMedia ? { aspectRatio: mediaAspect } : undefined}
           onClick={(e) => {
             e.stopPropagation();
             onRetry(attachment.id, messageId);
@@ -196,7 +216,10 @@ export function SyncAttachmentView({
           ? Math.round((progress.received / progress.total) * 100)
           : null;
       return (
-        <div className="sync-attachment downloading">
+        <div
+          className={`sync-attachment downloading ${mediaPlaceholderClass}`.trimEnd()}
+          style={isVisualMedia ? { aspectRatio: mediaAspect } : undefined}
+        >
           <span className="sync-attachment-label">{label}</span>
           <span className="sync-attachment-downloading">
             <span className="sync-download-spinner" aria-hidden="true" />
@@ -206,13 +229,28 @@ export function SyncAttachmentView({
       );
     }
     return (
-      <div className="sync-attachment">
+      <div
+        className={`sync-attachment ${mediaPlaceholderClass}`.trimEnd()}
+        style={isVisualMedia ? { aspectRatio: mediaAspect } : undefined}
+      >
         <span className="sync-attachment-label">{label}</span>
       </div>
     );
   }
 
   if (loadFailed || src === null) {
+    if (!loadFailed && isVisualMedia) {
+      // Display URL still resolving — hold the media box so the image
+      // landing changes nothing.
+      return (
+        <div
+          className="sync-attachment sync-media-placeholder"
+          style={{ aspectRatio: mediaAspect }}
+        >
+          <span className="sync-attachment-label">{label}</span>
+        </div>
+      );
+    }
     // No display URL yet (resolving), or the media won't render in the
     // webview at all — the file row with Open is the honest fallback.
     return (
@@ -232,7 +270,6 @@ export function SyncAttachmentView({
     );
   }
 
-  const kind = mediaKind(attachment.mimeType);
   if (kind === "image") {
     return (
       <img
@@ -245,16 +282,7 @@ export function SyncAttachmentView({
           void openInSystemViewer();
         }}
         onError={() => void handleMediaError()}
-        style={
-          attachment.width &&
-          attachment.height &&
-          attachment.width > 0 &&
-          attachment.height > 0
-            ? {
-                aspectRatio: `${attachment.width} / ${attachment.height}`,
-              }
-            : undefined
-        }
+        style={{ aspectRatio: mediaAspect }}
       />
     );
   }
@@ -270,6 +298,7 @@ export function SyncAttachmentView({
           controls
           preload="metadata"
           onError={() => void handleMediaError()}
+          style={{ aspectRatio: mediaAspect }}
         />
         <button
           type="button"

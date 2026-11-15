@@ -92,6 +92,7 @@ const ACTION_ERROR_TITLES: Record<string, string> = {
   set_pin: "Couldn't change the pin",
   set_archived: "Couldn't change the archive",
   set_muted: "Couldn't change the mute",
+  set_blocked: "Couldn't change the block",
   set_reaction: "Couldn't send the reaction",
   set_pinned_message: "Couldn't pin this message",
 };
@@ -392,6 +393,18 @@ function App() {
         });
       },
       onMessages: (byId) => setMessagesById(byId),
+      onThreadMessages: (id, messages) => {
+        setMessagesById((prev) => {
+          // Keep any optimistic (unsent) rows: they live in React
+          // state only, never in the cache, so the fetched thread
+          // can't carry them — a send started mid-fetch must not
+          // vanish when the walk lands.
+          const optimistic = (prev[id] ?? []).filter((m) =>
+            m.id.startsWith("local-"),
+          );
+          return { ...prev, [id]: [...messages, ...optimistic] };
+        });
+      },
       onConversationUpsert: (conv) => {
         setConversations((prev) => {
           const exists = prev.some((c) => c.id === conv.id);
@@ -722,7 +735,8 @@ function App() {
         if (
           action === "set_pin" ||
           action === "set_archived" ||
-          action === "set_muted"
+          action === "set_muted" ||
+          action === "set_blocked"
         ) {
           // Revert from the phone's last-known row value: the row was
           // never optimistically changed, only the list and the cache
@@ -736,14 +750,18 @@ function App() {
               ? "pinned"
               : action === "set_archived"
                 ? "archived"
-                : "muted";
+                : action === "set_muted"
+                  ? "muted"
+                  : "blocked";
           const value = row ? (row[flag] ?? false) : false;
           const setIds =
             flag === "pinned"
               ? setPinnedIds
               : flag === "archived"
                 ? setArchivedIds
-                : setMutedIds;
+                : flag === "muted"
+                  ? setMutedIds
+                  : setBlockedIds;
           setIds((prev) =>
             value
               ? prev.includes(conversationId)
@@ -1127,6 +1145,10 @@ function App() {
     }));
     // The cache update keeps the next launch consistent.
     if (isTauri()) void markConversationRead(id).catch(() => {});
+    // Fetch-on-open: an empty or incomplete thread pulls its history
+    // from the phone instead of sitting empty (the engine no-ops when
+    // the thread is complete, and refuses quietly when offline).
+    if (isTauri()) void engineRef.current?.fetchThread(id);
   };
 
   const selectCategory = (next: MessageCategory | null) => {
@@ -1416,10 +1438,9 @@ function App() {
   /**
    * Toggle a phone-synced flag (pin / archive / mute / block).
    * Optimistic: the list and the cache update at once. Pin, archive,
-   * and mute write through to the phone (Slice 3); a refusal reverts
-   * the toggle via `onActionReverted`, and the live
-   * `conversation_updated` confirms it. Block stays local-only in
-   * Slice 3 — the phone is unaffected.
+   * mute, and block write through to the phone (Slice 3); a refusal
+   * reverts the toggle via `onActionReverted`, and the live
+   * `conversation_updated` confirms it.
    */
   const toggleConversationFlag = (
     ids: string[],
@@ -1440,8 +1461,8 @@ function App() {
             ? "set_archived"
             : flag === "muted"
               ? "set_muted"
-              : null;
-      if (action) void engineRef.current?.setFlag(action, id, next);
+              : "set_blocked";
+      void engineRef.current?.setFlag(action, id, next);
     }
   };
 
@@ -1721,6 +1742,12 @@ function App() {
               avatarFor={avatarFor}
               onRequestAvatar={requestAvatar}
               resolveContactName={resolveContactName}
+              messages={selectedMessages}
+              isConnected={isConnected}
+              attachmentProgress={attachmentProgress}
+              failedAttachments={failedAttachmentSet}
+              onRequestAttachment={requestAttachment}
+              onRetryAttachment={retryAttachment}
               onSchedule={() =>
                 selected &&
                 setDialog({ kind: "schedule", conversationId: selected.id })

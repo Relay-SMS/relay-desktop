@@ -47,6 +47,7 @@ import {
   type StaleAvatar,
 } from "./contacts";
 import {
+  countMessages,
   deleteContactPhones,
   deleteConversation,
   getMessageById,
@@ -54,8 +55,8 @@ import {
   listAllMessages,
   listContactPhones,
   listConversations,
+  listMessages,
   markConversationRead,
-  markConversationsComplete,
   pruneContactPhones,
   pruneConversations,
   saveSyncState,
@@ -158,6 +159,13 @@ export interface SyncEngineCallbacks {
   onConversations: (conversations: Conversation[]) => void;
   /** All cached threads, freshly read from the cache. */
   onMessages: (messagesById: Record<string, Message[]>) => void;
+  /**
+   * One thread's cached messages, freshly read after a fetch-on-open
+   * walk finished (Fix D) — `messages_batch` frames otherwise never
+   * notify the UI, so without this the fetched thread would sit
+   * empty in React state until the next full refresh.
+   */
+  onThreadMessages: (conversationId: string, messages: Message[]) => void;
   /** One conversation row arrived (live push). */
   onConversationUpsert: (conversation: Conversation) => void;
   /** One conversation disappeared on the phone. */
@@ -325,6 +333,7 @@ const WRITE_BACK_ACTIONS: ReadonlySet<string> = new Set([
   "set_pin",
   "set_archived",
   "set_muted",
+  "set_blocked",
   "set_reaction",
   "set_pinned_message",
 ]);
@@ -653,6 +662,16 @@ export class SyncEngine {
   private gapFillQueue: string[] = [];
   private gapFillActive = false;
 
+  // Fetch-on-open (Fix D): conversations with a walk in flight, and
+  // ones already fetched this session. Two sets, not one: a
+  // completed fetch must not look like an in-flight one to a later
+  // stream batch (its frontier rules differ), and a genuinely empty
+  // thread stays empty + complete, so the second set stops a refetch
+  // on every open. Both clear on re-sync / hub change; the in-flight
+  // set also clears on disconnect (its replies will never arrive).
+  private fetchInFlight = new Set<string>();
+  private fetchedThisSession = new Set<string>();
+
   // Slice 3 — pending outbox (in-memory only, never in relay.db).
   /**
    * Sends awaiting their ack, by client key. The value is the
@@ -887,7 +906,10 @@ export class SyncEngine {
       // message went out before the drop).
       this.markReadInFlight.clear();
       this.markAllReadInFlight = false;
-      // Slice 4: in-flight downloads become interrupted (the reconnect
+      // A fetch-on-open walk dies with the socket too — its replies
+      // will never arrive, so the next open must be allowed to retry
+      // (completed fetches stay valid: the cache survived the drop).
+      this.fetchInFlight.clear();
       // re-queues them) and pending uploads fail at once (their sends
       // fail with them, below — no offline media outbox).
       this.downloader.handleDisconnect();
@@ -925,6 +947,10 @@ export class SyncEngine {
       this.contactsError = null;
       this.downloader.reset();
       this.notifyContactsChanged();
+      // A different hub is a different message store: fetch-on-open
+      // state belongs to the old phone.
+      this.fetchInFlight.clear();
+      this.fetchedThisSession.clear();
       this.resetRun();
       this.syncState = await getSyncState(hubId).catch(() => null);
       if (!this.syncState) {
@@ -1013,6 +1039,10 @@ export class SyncEngine {
     this.uploader.failAllPending();
     this.markReadInFlight.clear();
     this.markAllReadInFlight = false;
+    // The cache is gone: fetch-on-open state goes with it, so the
+    // next open re-fetches instead of trusting a wiped cache.
+    this.fetchInFlight.clear();
+    this.fetchedThisSession.clear();
     this.callbacks.onConversations([]);
     this.callbacks.onMessages({});
     this.setUi("prompting", null, null);
@@ -1403,6 +1433,40 @@ export class SyncEngine {
     this.downloader.retry(attachmentId);
   }
 
+  /**
+   * Fetch-on-open (Fix D): when a thread opens with no cached
+   * messages, or an unfinished history, walk its history from the
+   * phone (`messages_request`, the gap-fill machinery) instead of
+   * showing an empty thread forever. The fetched messages reach
+   * React state through `onThreadMessages` when the walk finishes.
+   *
+   * Only fetches when the thread needs it: a complete thread with
+   * cached messages is a no-op, and a complete-but-empty thread
+   * (genuinely empty on the phone, or poisoned by an older build's
+   * `new_only` marking) fetches once per session. A second open
+   * mid-walk is a no-op too. Offline, the request rejects and the
+   * fetch stops quietly — no queueing, no error spam; the next open
+   * retries.
+   */
+  async fetchThread(conversationId: string): Promise<void> {
+    if (this.fetchInFlight.has(conversationId)) return;
+    if (this.fetchedThisSession.has(conversationId)) return;
+    const conversations = await listConversations().catch(() => []);
+    const conversation = conversations.find(
+      (c) => c.id === conversationId,
+    );
+    if (!conversation) return;
+    if (conversation.historyComplete) {
+      const cached = await countMessages(conversationId).catch(() => 0);
+      if (cached > 0) return;
+    }
+    this.fetchInFlight.add(conversationId);
+    await this.requestFetchPage(
+      conversationId,
+      conversation.minSyncedId ?? "0",
+    );
+  }
+
   // -------------------------------------------------------------------------
   // Slice 5: contacts (names + avatars)
   // -------------------------------------------------------------------------
@@ -1578,7 +1642,7 @@ export class SyncEngine {
   }
 
   /**
-   * Set one flag (pin / archive / mute) on the phone. The caller
+   * Set one flag (pin / archive / mute / block) on the phone. The caller
    * toggles optimistically first; if the frame never leaves (no
    * session), the revert fires at once — the phone never saw it, so
    * no ack is coming to revert it.
@@ -1874,14 +1938,13 @@ export class SyncEngine {
     }
     if (!asBool(payload.has_more)) {
       // Snapshot complete: drop local conversations the phone no
-      // longer has, then refresh the list from the cache.
+      // longer has, then refresh the list from the cache. New rows
+      // stay incomplete (`history_complete` defaults to 0): a
+      // `new_only` run streams no messages, so marking them complete
+      // would strand never-walked threads empty forever — gap-fill
+      // only queues incomplete conversations, and the next FULL run's
+      // gap-fill is what walks them.
       await pruneConversations([...this.snapshotIds]);
-      if (this.runMode === "new_only") {
-        // No history is fetched in this mode by choice — record the
-        // snapshot conversations as complete so gap-fill never walks
-        // them (it is also skipped outright in this mode).
-        await markConversationsComplete([...this.snapshotIds]);
-      }
       this.callbacks.onConversations(await listConversations());
     }
   }
@@ -1913,14 +1976,17 @@ export class SyncEngine {
       const hasMore = asBool(payload.has_more);
       const isGapFillReply =
         this.gapFillActive && this.gapFillQueue[0] === conversationId;
+      const isFetchReply = this.fetchInFlight.has(conversationId);
       // A stream batch only advances the walk when it is a gap-fill
-      // reply or the run is a fresh full sync. In a delta run the
-      // phone sends only new messages with `has_more: false` — neither
-      // the frontier nor the complete flag may move, or an unfinished
-      // history would be marked complete (and a finished one
-      // needlessly re-walked). Gap-fill finishes unfinished walks
-      // after `sync_complete`.
-      if (isGapFillReply || !this.runIsDelta) {
+      // reply, a fetch-on-open reply, or the run is a fresh full sync.
+      // In a delta run the phone sends only new messages with
+      // `has_more: false` — neither the frontier nor the complete flag
+      // may move, or an unfinished history would be marked complete
+      // (and a finished one needlessly re-walked). Gap-fill finishes
+      // unfinished walks after `sync_complete`. A fetch-on-open reply
+      // is an explicit walk from the stored frontier, so it always
+      // advances — even in a delta run.
+      if (isGapFillReply || isFetchReply || !this.runIsDelta) {
         await setConversationFrontier(conversationId, minId, !hasMore);
       }
       if (this.runMode !== "new_only") {
@@ -1936,21 +2002,47 @@ export class SyncEngine {
           await this.pumpGapFill();
         }
       }
+      // Fetch-on-open walks the same way, but never shares gap-fill's
+      // queue (unshifting would strand the in-flight page's reply —
+      // it would no longer match the queue head). When gap-fill is
+      // already walking this conversation its branch requests the
+      // next page; the fetch just waits for the final page and then
+      // pushes the thread into React state.
+      if (isFetchReply) {
+        if (hasMore) {
+          if (!isGapFillReply) {
+            const nextBefore = asString(payload.next_before_id, minId);
+            await this.requestFetchPage(conversationId, nextBefore);
+          }
+        } else {
+          this.fetchInFlight.delete(conversationId);
+          this.fetchedThisSession.add(conversationId);
+          await this.pushThread(conversationId);
+        }
+      }
     } else {
       // An empty page means there is nothing more to walk for this
       // conversation — treat it as complete even if `has_more` is set
       // (a page with rows would have carried them). Except in a delta
       // run, where an empty stream batch says nothing about the
       // unfinished walk — leave the frontier alone and let gap-fill
-      // finish it.
+      // finish it. An empty fetch-on-open reply IS the end of the
+      // walk (the phone had nothing before the frontier), so it
+      // completes the conversation even in a delta run.
       const isGapFillReply =
         this.gapFillActive && this.gapFillQueue[0] === conversationId;
-      if (isGapFillReply || !this.runIsDelta) {
+      const isFetchReply = this.fetchInFlight.has(conversationId);
+      if (isGapFillReply || isFetchReply || !this.runIsDelta) {
         await setConversationFrontier(conversationId, null, true);
       }
       if (isGapFillReply) {
         this.gapFillQueue.shift();
         await this.pumpGapFill();
+      }
+      if (isFetchReply) {
+        this.fetchInFlight.delete(conversationId);
+        this.fetchedThisSession.add(conversationId);
+        await this.pushThread(conversationId);
       }
     }
   }
@@ -1970,8 +2062,8 @@ export class SyncEngine {
     this.callbacks.onConversations(await listConversations());
     this.callbacks.onMessages(await listAllMessages());
     // `new_only` fetches no history by choice — there is nothing to
-    // gap-fill. (The snapshot conversations are already marked
-    // complete; this guard is the belt to that suspender.)
+    // gap-fill. Its snapshot rows stay incomplete, so a later FULL
+    // run's gap-fill walks them then.
     if (this.runMode !== "new_only") {
       await this.startGapFill();
     }
@@ -2820,5 +2912,31 @@ export class SyncEngine {
       this.gapFillActive = false;
       this.gapFillQueue = [];
     }
+  }
+
+  /**
+   * One fetch-on-open page. Unlike `requestPage`, a failure here
+   * touches only the fetch: the conversation leaves the in-flight set
+   * (the next open retries) and gap-fill is left alone — a fetch
+   * failure is not a gap-fill failure.
+   */
+  private async requestFetchPage(
+    conversationId: string,
+    beforeId: string,
+  ): Promise<void> {
+    try {
+      await requestMessages(conversationId, beforeId, GAP_FILL_LIMIT);
+    } catch {
+      // Session dropped mid-fetch (or never connected): stop quietly
+      // — the next open retries, and the reconnect resumes from the
+      // stored frontiers.
+      this.fetchInFlight.delete(conversationId);
+    }
+  }
+
+  /** Push one thread's freshly fetched messages into React state. */
+  private async pushThread(conversationId: string): Promise<void> {
+    const messages = await listMessages(conversationId).catch(() => []);
+    this.callbacks.onThreadMessages(conversationId, messages);
   }
 }

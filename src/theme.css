@@ -21,6 +21,14 @@
   --brand: #1e4fd8;
   --brand-pressed: #1740a8;
   --on-brand: #ffffff;
+  /* Menu links (sidebar + detail actions): muted grey by default, the
+     on-surface colour on hover, white on the blue pill. The dark
+     values are sampled from Kristin's mockup (#999999 / #ffffff);
+     light uses the theme's own muted/on-surface greys. The pill blue
+     is the sampled #214FDF, a hair off brand #1E4FD8. */
+  --sidebar-link: #6b6b6b;
+  --sidebar-link-hover: #1b1b1b;
+  --pill-blue: #214fdf;
   --brand-tint: #e4eaff;
   --on-brand-tint: #001c40;
   --bubble-incoming: #e9e9eb;
@@ -46,6 +54,12 @@
   --brand: #1e4fd8;
   --brand-pressed: #1740a8;
   --on-brand: #ffffff;
+  /* Menu links (sidebar + detail actions): muted grey by default, white
+     on hover, white on the blue pill. Sampled from Kristin's mockup
+     (#999999 grey, #214FDF pill blue — a hair off brand #1E4FD8). */
+  --sidebar-link: #999999;
+  --sidebar-link-hover: #ffffff;
+  --pill-blue: #214fdf;
   --brand-tint: #e4eaff;
   --on-brand-tint: #001c40;
   --bubble-incoming: #292929;
@@ -237,30 +251,52 @@ input {
   overflow-y: auto;
 }
 
+/* Sidebar rows follow Kristin's mockup (Relay_Desktop___updated.png,
+   measured in-image, ~1:1 with CSS px): 34px rows, 2px gaps, 15px
+   side margins, icon at 30px from the panel edge, label at 60px,
+   tally at the right edge. Menu links are grey by default, white on
+   hover, and the selected row is a blue pill with white text. */
 .sidebar-categories {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 10px 15px 0;
+  gap: 2px;
+  padding: 12px 15px 0;
 }
 
 .sidebar-category {
-  height: 40px;
-  border-radius: 20px;
-  background: var(--surface-raised);
-  color: var(--on-surface);
+  height: 34px;
+  border-radius: 17px;
+  background: transparent;
+  color: var(--sidebar-link);
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 0 16px;
+  gap: 10px;
+  padding: 0 15px;
   font-size: 14px;
   font-weight: 500;
   white-space: nowrap;
 }
 
+.sidebar-category:hover {
+  background: var(--surface-high);
+  color: var(--sidebar-link-hover);
+}
+
 .sidebar-category.selected {
-  background: var(--brand);
-  color: var(--on-brand);
+  background: var(--pill-blue);
+  color: #ffffff;
+}
+
+.sidebar-category-icon {
+  display: flex;
+  width: 20px;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.sidebar-category-label {
+  flex: 1;
+  text-align: left;
 }
 
 .sidebar-category-unread {
@@ -269,7 +305,7 @@ input {
 }
 
 .sidebar-section {
-  margin: 26px 0 8px;
+  margin: 30px 0 10px;
   padding: 0 20px;
 }
 
@@ -277,33 +313,38 @@ input {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 0 12px;
+  padding: 0 15px;
 }
 
 .sidebar-action {
   display: flex;
   align-items: center;
-  gap: 12px;
-  height: 36px;
-  padding: 0 10px;
-  /* Fully rounded (half the 36px height), like the category pills —
+  gap: 10px;
+  height: 34px;
+  padding: 0 15px;
+  /* Fully rounded (half the 34px height), like the category pills —
      the hover background is a pill, not a rounded square. */
-  border-radius: 18px;
+  border-radius: 17px;
   font-size: 14px;
+  color: var(--sidebar-link);
   text-align: left;
   white-space: nowrap;
 }
 
-.sidebar-action:hover,
-.sidebar-action.active {
+.sidebar-action:hover {
   background: var(--surface-high);
+  color: var(--sidebar-link-hover);
+}
+
+.sidebar-action.active {
+  background: var(--pill-blue);
+  color: #ffffff;
 }
 
 .sidebar-action-icon {
   display: flex;
   width: 20px;
   justify-content: center;
-  color: var(--on-surface-variant);
   flex-shrink: 0;
 }
 
@@ -320,7 +361,7 @@ input {
 
 .sidebar-bottom {
   margin-top: auto;
-  padding: 0 12px;
+  padding: 0 15px;
   flex-shrink: 0;
 }
 
@@ -334,34 +375,62 @@ input {
   overflow-y: auto;
 }
 
+/* The rail's category icons sit above the actions, like the full
+   panel's Categories section above Actions. */
+.sidebar-rail-categories {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-bottom: 12px;
+}
+
 .sidebar-rail-button {
+  position: relative;
   width: 32px;
   height: 32px;
   border-radius: 8px;
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--on-surface-variant);
+  color: var(--sidebar-link);
 }
 
 .sidebar-rail-button:hover,
 .sidebar-rail-button.active {
   background: var(--surface-high);
-  color: var(--on-surface);
+  color: var(--sidebar-link-hover);
+}
+
+/* Unread tally on a rail category icon: a small blue circle at the
+   top-right corner, shown only when the tally is above zero. */
+.sidebar-rail-badge {
+  position: absolute;
+  top: -3px;
+  right: -5px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--brand);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
 }
 
 .sidebar-rail .sidebar-bottom {
   padding: 0;
   /* The gear must not move when the sidebar collapses: in the full
-     panel its centre sits 32px from the left edge (12px bottom padding
-     + 10px action padding + half the 20px icon box) and 30px from the
-     bottom (12px panel padding + half the 36px row). The rail centres
+     panel its centre sits 40px from the left edge (15px bottom padding
+     + 15px action padding + half the 20px icon box) and 29px from the
+     bottom (12px panel padding + half the 34px row). The rail centres
      its 32px button at 36px / 28px instead, so the bottom row is nudged
-     to the same spot: 16px left margin (button spans 16–48px, centre
-     32px) + 2px bottom margin (centre 30px up). */
+     to the same spot: 24px left margin (button spans 24–56px, centre
+     40px) + 1px bottom margin (centre 29px up). */
   align-self: flex-start;
-  margin-left: 16px;
-  margin-bottom: 2px;
+  margin-left: 24px;
+  margin-bottom: 1px;
 }
 
 /* ---------- Conversation list ---------- */
@@ -957,6 +1026,26 @@ input {
 .bubble.bubble-media {
   padding: 0;
   overflow: hidden;
+  background: transparent;
+}
+
+/* Media bubbles carry no blue/grey background at all, like mobile's
+   MediaAttachmentBubble: the image IS the bubble (rounded corners via
+   overflow), and a transparent sticker PNG floats on the thread
+   background. Captions and the non-overlay time read in the surface
+   colour instead of white-on-blue. The outgoing/incoming bubble
+   backgrounds are 3-class selectors, so these match that specificity. */
+.message-row.outgoing .bubble.bubble-media,
+.message-row.incoming .bubble.bubble-media {
+  background: transparent;
+}
+
+.message-row.outgoing .bubble.bubble-media {
+  color: var(--on-surface);
+}
+
+.message-row.outgoing .bubble.bubble-media .bubble-meta:not(.overlay) {
+  color: var(--bubble-meta-incoming);
 }
 
 .bubble-image {
@@ -1035,6 +1124,20 @@ input {
   text-align: left;
 }
 
+/* Loading skeleton for the card above: same box, text-card height, so
+   the thread doesn't grow when the preview lands (the growth shifted
+   the view up onto the card). Image cards are taller — the re-pin
+   observers cover the rest. */
+.link-preview-placeholder {
+  display: block;
+  width: 100%;
+  height: 96px;
+  margin-bottom: 8px;
+  border-radius: 12px;
+  border: 1px solid var(--outline);
+  background: var(--surface);
+}
+
 .link-preview-image {
   display: block;
   width: 100%;
@@ -1101,6 +1204,14 @@ input {
 
 .message-row.outgoing .reaction-chip {
   right: 6px;
+}
+
+/* Hidden while the bubble menu is open, but still mounted: the row's
+   `:has(.reaction-chip)` margin must keep matching, or the whole
+   conversation shifts up when the popup opens and back down when it
+   closes. `visibility` keeps the space and drops hit-testing. */
+.reaction-chip.chip-hidden {
+  visibility: hidden;
 }
 
 /* The bubble popup (click-only, like mobile's tap) is fixed-positioned
@@ -2012,17 +2123,31 @@ input {
 .detail-action {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   height: 34px;
   padding: 0 10px;
   /* Fully rounded (half the 34px height), like the category pills. */
   border-radius: 17px;
   font-size: 14px;
+  color: var(--sidebar-link);
   text-align: left;
 }
 
 .detail-action:hover {
   background: var(--surface-high);
+  color: var(--sidebar-link-hover);
+}
+
+/* Block is the pane's primary action: a full-width blue pill with
+   white text, like the mockup (same #214FDF as the sidebar pills). */
+.detail-action.primary {
+  background: var(--pill-blue);
+  color: #ffffff;
+}
+
+.detail-action.primary:hover {
+  background: var(--brand-pressed);
+  color: #ffffff;
 }
 
 .detail-action:disabled {
@@ -2032,13 +2157,13 @@ input {
 
 .detail-action:disabled:hover {
   background: transparent;
+  color: var(--sidebar-link);
 }
 
 .detail-action-icon {
   display: flex;
   width: 20px;
   justify-content: center;
-  color: var(--on-surface-variant);
   flex-shrink: 0;
 }
 
@@ -2082,6 +2207,179 @@ input {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* ---------- Detail-pane media tabs ---------- */
+/* Photos / Videos / Files, per Kristin's mockup: the active tab is a
+   blue pill, the inactive tabs grey text; grids are 3-column rounded
+   tiles (video tiles carry a play button, photo tiles don't); files
+   are rows with a type icon, name + size, and a download button.
+   Entries group by date (Today / Yesterday / …), like the
+   conversation list. Measurements from the mockup crops. */
+
+.detail-media-tabs {
+  display: flex;
+  gap: 8px;
+}
+
+.detail-media-tab {
+  height: 34px;
+  padding: 0 22px;
+  border-radius: 17px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--sidebar-link);
+  white-space: nowrap;
+}
+
+.detail-media-tab:hover {
+  color: var(--sidebar-link-hover);
+}
+
+.detail-media-tab.active {
+  background: var(--pill-blue);
+  color: #ffffff;
+}
+
+.detail-media-group {
+  margin-top: 28px;
+}
+
+.detail-media-group-title {
+  margin: 0 0 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--on-surface-variant);
+}
+
+.detail-media-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px 14px;
+}
+
+/* One media tile: same rounded box whether it holds a photo, a video
+   placeholder, or a download state, so the grid never shifts as media
+   loads. Photos cover the tile; videos stay a plain tile with a play
+   button (no frame extraction on the desktop). */
+.detail-media-tile {
+  position: relative;
+  aspect-ratio: 11 / 10;
+  border-radius: 16px;
+  background: var(--surface-high);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface-variant);
+  padding: 0;
+}
+
+.detail-media-tile img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* The shared spinner is 44px — too big for a tile or a file row. */
+.detail-media-tile .sync-spinner {
+  width: 28px;
+  height: 28px;
+  border-width: 2px;
+}
+
+.detail-file-action .sync-spinner {
+  width: 20px;
+  height: 20px;
+  border-width: 2px;
+}
+
+.detail-media-tile .detail-media-play {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  display: flex;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.4));
+}
+
+.detail-media-files {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.detail-file-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 11px 14px;
+  background: var(--surface-high);
+  border-radius: 16px;
+  text-align: left;
+}
+
+.detail-file-icon {
+  display: flex;
+  flex-shrink: 0;
+  color: var(--on-surface-variant);
+}
+
+.detail-file-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.detail-file-name {
+  font-size: 14px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.detail-file-size {
+  font-size: 12px;
+  color: var(--on-surface-variant);
+}
+
+.detail-file-action {
+  display: flex;
+  flex-shrink: 0;
+  color: var(--on-surface-variant);
+}
+
+.detail-file-open {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--sidebar-link-hover);
+}
+
+/* Empty tab: the tab's icon in the mockup's mid grey + the same two
+   lines of text, centred. */
+.detail-media-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 14px;
+  padding: 32px 16px 8px;
+  color: var(--on-surface-variant);
+}
+
+.detail-media-empty-icon {
+  color: #696969;
+}
+
+.detail-media-empty p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+  max-width: 210px;
 }
 
 /* ---------- Empty states ---------- */
@@ -2769,6 +3067,21 @@ button.sync-attachment.failed:hover {
   border-top-color: var(--on-surface-variant);
   animation: sync-spin 0.9s linear infinite;
   flex-shrink: 0;
+}
+
+/* Media placeholder reserves the final image/video box (aspect-ratio
+   from the synced metadata, 4:3 fallback), so the placeholder → media
+   swap grows nothing and the thread never drifts up while media loads.
+   Same 240px width and 320px cap as .bubble-image / .sync-media-video,
+   no bottom margin (the image has none), label centered in the box. */
+.sync-attachment.sync-media-placeholder {
+  width: 240px;
+  max-width: 100%;
+  max-height: 320px;
+  margin-bottom: 0;
+  justify-content: center;
+  align-items: center;
+  text-align: center;
 }
 
 /* A downloaded photo opens the system viewer on click. */

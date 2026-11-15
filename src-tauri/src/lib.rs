@@ -389,12 +389,12 @@ async fn mark_all_read(
 }
 
 /// Ask the hub to set one flag on one conversation (Slice 3): `action`
-/// is the wire type itself — `set_pin` | `set_archived` | `set_muted` —
-/// and `value` the new state. One command for the pin/archive/mute
-/// family; anything else is a frontend bug, refused here rather than
-/// sent to the phone as an unknown type. Errors with "not connected"
-/// when no session is live. The JS side sends camelCase
-/// `conversationId`.
+/// is the wire type itself — `set_pin` | `set_archived` | `set_muted` |
+/// `set_blocked` — and `value` the new state. One command for the
+/// pin/archive/mute/block family; anything else is a frontend bug,
+/// refused here rather than sent to the phone as an unknown type.
+/// Errors with "not connected" when no session is live. The JS side
+/// sends camelCase `conversationId`.
 #[tauri::command]
 async fn conversation_action(
     action: String,
@@ -404,7 +404,7 @@ async fn conversation_action(
 ) -> Result<(), String> {
     if !matches!(
         action.as_str(),
-        "set_pin" | "set_archived" | "set_muted"
+        "set_pin" | "set_archived" | "set_muted" | "set_blocked"
     ) {
         return Err(format!("unknown conversation action: {action}"));
     }

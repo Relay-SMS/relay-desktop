@@ -1,13 +1,24 @@
-import { useEffect, useRef, useState } from "react";
-import type { AvatarSource, Conversation } from "../lib/types";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { openPath } from "@tauri-apps/plugin-opener";
+import { absolutePathFor, displayUrlFor, readCachedFile } from "../lib/attachments";
+import { GROUP_ORDER, groupFor, type DateGroup } from "../lib/dateGroups";
+import type { AvatarSource, Conversation, Message, SyncAttachment } from "../lib/types";
 import { Avatar } from "./Avatar";
 import {
   BlockIcon,
   CameraIcon,
+  CloudDownloadIcon,
+  DocumentIcon,
   ExportToPdfIcon,
+  FileTrayFullIcon,
+  ImagesIcon,
+  PersonCircleIcon,
+  PlayOverlayIcon,
   ScheduleIcon,
   TrashIcon,
+  VideocamIcon,
 } from "./icons";
+import { formatBytes } from "./SyncAttachmentView";
 
 interface DetailPaneProps {
   conversation: Conversation | null;
@@ -24,6 +35,23 @@ interface DetailPaneProps {
   onExportPdf: () => void;
   onToggleBlock: () => void;
   onDelete: () => void;
+  /**
+   * The selected conversation's messages, already in React state.
+   * The media tabs derive their entries from each message's
+   * syncAttachments (mimeType, fileName, sizeBytes, localPath, and
+   * the message date for grouping) — no extra database query.
+   */
+  messages: Message[];
+  /**
+   * Attachment plumbing, shared with SyncAttachmentView in the
+   * thread: the media tiles download and open through the same
+   * request/retry callbacks and progress state.
+   */
+  isConnected: boolean;
+  attachmentProgress: Record<string, { received: number; total: number }>;
+  failedAttachments: Set<string>;
+  onRequestAttachment: (attachmentId: string, messageId: string) => void;
+  onRetryAttachment: (attachmentId: string) => void;
   /**
    * Resolve an address to its cached avatar (Slice 5) — null when
    * there is no contact, no photo, or no downloaded file yet.
@@ -58,11 +86,18 @@ export function DetailPane({
   onExportPdf,
   onToggleBlock,
   onDelete,
+  messages,
+  isConnected,
+  attachmentProgress,
+  failedAttachments,
+  onRequestAttachment,
+  onRetryAttachment,
   avatarFor,
   onRequestAvatar,
   resolveContactName,
 }: DetailPaneProps) {
   const [photoNoteOpen, setPhotoNoteOpen] = useState(false);
+  const [mediaTab, setMediaTab] = useState<MediaTab>("photos");
   const photoRef = useRef<HTMLDivElement>(null);
 
   // The addresses whose photos this pane shows: the 1:1 contact, or
@@ -170,6 +205,7 @@ export function DetailPane({
           icon={<BlockIcon size={20} />}
           label={blocked ? "Unblock" : "Block"}
           onClick={onToggleBlock}
+          primary
         />
         <DetailAction
           icon={<TrashIcon size={20} />}
@@ -205,8 +241,33 @@ export function DetailPane({
       )}
 
       <section className="detail-section">
-        <h3>Media</h3>
-        <p className="detail-muted">Photos and files shared in this conversation will show here.</p>
+        <div
+          className="detail-media-tabs"
+          role="tablist"
+          aria-label="Media in this conversation"
+        >
+          {(["photos", "videos", "files"] as const).map((tab) => (
+            <button
+              key={tab}
+              type="button"
+              role="tab"
+              aria-selected={mediaTab === tab}
+              className={`detail-media-tab${mediaTab === tab ? " active" : ""}`}
+              onClick={() => setMediaTab(tab)}
+            >
+              {tab === "photos" ? "Photos" : tab === "videos" ? "Videos" : "Files"}
+            </button>
+          ))}
+        </div>
+        <DetailMediaContent
+          tab={mediaTab}
+          messages={messages}
+          isConnected={isConnected}
+          attachmentProgress={attachmentProgress}
+          failedAttachments={failedAttachments}
+          onRequestAttachment={onRequestAttachment}
+          onRetryAttachment={onRetryAttachment}
+        />
       </section>
 
       <section className="detail-section">
@@ -224,21 +285,353 @@ function DetailAction({
   label,
   onClick,
   disabled,
+  primary,
 }: {
   icon: React.ReactNode;
   label: string;
   onClick: () => void;
   disabled?: boolean;
+  /** The primary action (Block): a full-width blue pill, per the
+   * mockup. */
+  primary?: boolean;
 }) {
   return (
     <button
       type="button"
-      className="detail-action"
+      className={primary ? "detail-action primary" : "detail-action"}
       onClick={onClick}
       disabled={disabled}
     >
       <span className="detail-action-icon">{icon}</span>
       <span>{label}</span>
+    </button>
+  );
+}
+
+type MediaTab = "photos" | "videos" | "files";
+
+type MediaItem = { attachment: SyncAttachment; date: number };
+
+/**
+ * The media tab body: the tab's attachments from the conversation's
+ * messages, newest first, grouped by date (Today / Yesterday / … —
+ * the same grouping as the conversation list). Photos and videos are
+ * 3-column rounded tiles; files are rows. Each tab has its own empty
+ * state, per Kristin's screenshots.
+ */
+function DetailMediaContent({
+  tab,
+  messages,
+  isConnected,
+  attachmentProgress,
+  failedAttachments,
+  onRequestAttachment,
+  onRetryAttachment,
+}: {
+  tab: MediaTab;
+  messages: Message[];
+  isConnected: boolean;
+  attachmentProgress: Record<string, { received: number; total: number }>;
+  failedAttachments: Set<string>;
+  onRequestAttachment: (attachmentId: string, messageId: string) => void;
+  onRetryAttachment: (attachmentId: string) => void;
+}) {
+  const items = useMemo(() => {
+    const collected: MediaItem[] = [];
+    for (const message of messages) {
+      for (const attachment of message.syncAttachments ?? []) {
+        const isPhoto = attachment.mimeType.startsWith("image/");
+        const isVideo = attachment.mimeType.startsWith("video/");
+        if (tab === "photos" && !isPhoto) continue;
+        if (tab === "videos" && !isVideo) continue;
+        if (tab === "files" && (isPhoto || isVideo)) continue;
+        collected.push({ attachment, date: message.timestamp });
+      }
+    }
+    collected.sort((a, b) => b.date - a.date);
+    return collected;
+  }, [messages, tab]);
+
+  const groups = useMemo(() => {
+    const byGroup = new Map<DateGroup, MediaItem[]>();
+    for (const item of items) {
+      const group = groupFor(item.date);
+      const list = byGroup.get(group);
+      if (list) list.push(item);
+      else byGroup.set(group, [item]);
+    }
+    return GROUP_ORDER.filter((group) => byGroup.has(group)).map((group) => ({
+      group,
+      items: byGroup.get(group) ?? [],
+    }));
+  }, [items]);
+
+  if (items.length === 0) {
+    const label = tab === "photos" ? "Photos" : tab === "videos" ? "Videos" : "Files";
+    return (
+      <div className="detail-media-empty">
+        <span className="detail-media-empty-icon">
+          {tab === "photos" ? (
+            <ImagesIcon size={56} />
+          ) : tab === "videos" ? (
+            <VideocamIcon size={56} />
+          ) : (
+            <FileTrayFullIcon size={56} />
+          )}
+        </span>
+        <p>{label} shared in this conversation will show here.</p>
+      </div>
+    );
+  }
+
+  return (
+    <>
+      {groups.map(({ group, items: groupItems }) => (
+        <div key={group} className="detail-media-group">
+          <h4 className="detail-media-group-title">{group}</h4>
+          {tab === "files" ? (
+            <div className="detail-media-files">
+              {groupItems.map(({ attachment }) => (
+                <FileRow
+                  key={attachment.id}
+                  attachment={attachment}
+                  progress={attachmentProgress[attachment.id]}
+                  failed={failedAttachments.has(attachment.id)}
+                  onRequestAttachment={onRequestAttachment}
+                  onRetryAttachment={onRetryAttachment}
+                />
+              ))}
+            </div>
+          ) : (
+            <div className="detail-media-grid">
+              {groupItems.map(({ attachment }) => (
+                <MediaTile
+                  key={attachment.id}
+                  attachment={attachment}
+                  isVideo={tab === "videos"}
+                  isConnected={isConnected}
+                  progress={attachmentProgress[attachment.id]}
+                  failed={failedAttachments.has(attachment.id)}
+                  onRequestAttachment={onRequestAttachment}
+                  onRetryAttachment={onRetryAttachment}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      ))}
+    </>
+  );
+}
+
+/**
+ * One photo or video tile. Photos download as soon as the tile
+ * renders (like the thread) and show the image; videos wait for a
+ * tap — there is no frame to show until the file is on disk, so
+ * downloading one unasked would be invisible work. A downloaded
+ * tile opens the system viewer on tap; a failed one retries.
+ */
+function MediaTile({
+  attachment,
+  isVideo,
+  isConnected,
+  progress,
+  failed,
+  onRequestAttachment,
+  onRetryAttachment,
+}: {
+  attachment: SyncAttachment;
+  isVideo: boolean;
+  isConnected: boolean;
+  progress: { received: number; total: number } | undefined;
+  failed: boolean;
+  onRequestAttachment: (attachmentId: string, messageId: string) => void;
+  onRetryAttachment: (attachmentId: string) => void;
+}) {
+  const downloaded = attachment.localPath !== null;
+  const downloading = progress !== undefined;
+  const localPath = attachment.localPath;
+  const [src, setSrc] = useState<string | null>(null);
+  const blobUrlRef = useRef<string | null>(null);
+  const fallbackTriedRef = useRef(false);
+
+  useEffect(() => {
+    if (isVideo || downloaded || !isConnected) return;
+    onRequestAttachment(attachment.id, attachment.messageId);
+  }, [isVideo, downloaded, isConnected, attachment.id, attachment.messageId, onRequestAttachment]);
+
+  // Resolve the display URL when the cached path lands (or changes) —
+  // the same convertFileSrc + Blob-URL fallback as SyncAttachmentView.
+  useEffect(() => {
+    let cancelled = false;
+    fallbackTriedRef.current = false;
+    if (localPath === null) {
+      setSrc(null);
+      return;
+    }
+    displayUrlFor(localPath)
+      .then((url) => {
+        if (!cancelled) setSrc(url);
+      })
+      .catch(() => {
+        if (!cancelled) setSrc(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [localPath]);
+
+  // Revoke the Blob-URL fallback when it is replaced or unmounted.
+  useEffect(() => {
+    const current = blobUrlRef.current;
+    return () => {
+      if (current) URL.revokeObjectURL(current);
+    };
+  }, [src]);
+
+  const handleClick = async () => {
+    if (downloaded && localPath !== null) {
+      await openPath(await absolutePathFor(localPath));
+      return;
+    }
+    if (failed) {
+      onRetryAttachment(attachment.id);
+      return;
+    }
+    if (isVideo && !downloading) {
+      onRequestAttachment(attachment.id, attachment.messageId);
+    }
+  };
+
+  // The asset URL didn't serve (scope behavior is a device check):
+  // read the bytes back and render a Blob URL instead.
+  const handleImageError = async () => {
+    if (fallbackTriedRef.current || localPath === null) return;
+    fallbackTriedRef.current = true;
+    try {
+      const bytes = await readCachedFile(localPath);
+      const blob = new Blob([bytes as BlobPart], {
+        type: attachment.mimeType,
+      });
+      const url = URL.createObjectURL(blob);
+      if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
+      blobUrlRef.current = url;
+      setSrc(url);
+    } catch {
+      // Undecodable here — the tile keeps its placeholder; the system
+      // viewer may still open it on tap.
+    }
+  };
+
+  const label = attachment.fileName ?? (isVideo ? "Video" : "Photo");
+
+  return (
+    <button
+      type="button"
+      className="detail-media-tile"
+      onClick={() => void handleClick()}
+      aria-label={label}
+      title={label}
+    >
+      {!isVideo && downloaded && src !== null ? (
+        <img
+          src={src}
+          onError={() => void handleImageError()}
+          alt=""
+        />
+      ) : downloading ? (
+        <span className="sync-spinner" aria-label="Downloading…" />
+      ) : failed ? (
+        <CloudDownloadIcon size={28} />
+      ) : !isVideo ? (
+        <ImagesIcon size={28} />
+      ) : null}
+      {isVideo && !downloading && !failed && (
+        <span className="detail-media-play">
+          <PlayOverlayIcon size={18} />
+        </span>
+      )}
+    </button>
+  );
+}
+
+/**
+ * One file row: type icon, name + human size, and a download button
+ * on the right that becomes Open once the file is on disk. The whole
+ * row is the tap target — download, retry, or open.
+ */
+function FileRow({
+  attachment,
+  progress,
+  failed,
+  onRequestAttachment,
+  onRetryAttachment,
+}: {
+  attachment: SyncAttachment;
+  progress: { received: number; total: number } | undefined;
+  failed: boolean;
+  onRequestAttachment: (attachmentId: string, messageId: string) => void;
+  onRetryAttachment: (attachmentId: string) => void;
+}) {
+  const downloaded = attachment.localPath !== null;
+  const downloading = progress !== undefined;
+
+  const handleClick = async () => {
+    if (downloaded && attachment.localPath !== null) {
+      await openPath(await absolutePathFor(attachment.localPath));
+      return;
+    }
+    if (failed) {
+      onRetryAttachment(attachment.id);
+      return;
+    }
+    if (!downloading) {
+      onRequestAttachment(attachment.id, attachment.messageId);
+    }
+  };
+
+  const lowerName = (attachment.fileName ?? "").toLowerCase();
+  const isVcf =
+    lowerName.endsWith(".vcf") ||
+    attachment.mimeType === "text/vcard" ||
+    attachment.mimeType === "text/x-vcard" ||
+    attachment.mimeType === "application/vcard";
+  // Documents are text/* and application/* (PDFs, office files, plain
+  // text); anything else — audio clips, voice notes — gets the image
+  // icon, per Kristin's mockup notes.
+  const isDoc =
+    !isVcf &&
+    (attachment.mimeType.startsWith("text/") ||
+      attachment.mimeType.startsWith("application/"));
+
+  return (
+    <button
+      type="button"
+      className="detail-file-row"
+      onClick={() => void handleClick()}
+    >
+      <span className="detail-file-icon">
+        {isVcf ? (
+          <PersonCircleIcon size={24} />
+        ) : isDoc ? (
+          <DocumentIcon size={24} />
+        ) : (
+          <ImagesIcon size={24} />
+        )}
+      </span>
+      <span className="detail-file-text">
+        <span className="detail-file-name">{attachment.fileName ?? "File"}</span>
+        <span className="detail-file-size">{formatBytes(attachment.sizeBytes)}</span>
+      </span>
+      <span className="detail-file-action">
+        {downloading ? (
+          <span className="sync-spinner" aria-label="Downloading…" />
+        ) : downloaded ? (
+          <span className="detail-file-open">Open</span>
+        ) : (
+          <CloudDownloadIcon size={20} />
+        )}
+      </span>
     </button>
   );
 }

@@ -121,6 +121,18 @@ export async function fetchLinkPreview(url: string): Promise<LinkPreview | null>
 }
 
 /**
+ * The cached preview for `url`, if this process already fetched it: a
+ * preview, `null` for a cached "no preview", or `undefined` when
+ * uncached. Lets a card render its cached preview on first paint
+ * instead of popping in after mount (the pop-in grows the thread and
+ * shifts the view up — the re-pin observers cover it, but no growth at
+ * all is better). Same key cleaning as `fetchLinkPreview`.
+ */
+export function getCachedLinkPreview(url: string): LinkPreview | null | undefined {
+  return cache.get(url.trim());
+}
+
+/**
  * The preview for `url`, per platform (see the module doc): YouTube goes
  * to oEmbed first, X post URLs get their Open Graph tags reshaped to the
  * post, TikTok suppresses its generic shell, and everything else takes

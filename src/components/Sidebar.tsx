@@ -3,12 +3,17 @@ import { CATEGORY_LABELS } from "../lib/categories";
 import type { ListView, SortOrder } from "../lib/types";
 import {
   AddContactIcon,
-  ArchiveIcon,
+  CardIcon,
+  ChatbubbleIcon,
   CheckmarkIcon,
+  FileTrayFullIcon,
   MoreVertIcon,
   NewGroupIcon,
+  PersonIcon,
+  PricetagIcon,
   ScheduleIcon,
   SettingsIcon,
+  ShieldCheckmarkIcon,
 } from "./icons";
 
 export interface CategoryTabData {
@@ -48,9 +53,10 @@ interface SidebarProps {
  * cross-faded while the container width animates, so the collapse slides
  * instead of snapping.
  *
- * Layout follows the mockups (Relay_Desktop___All_open.png /
- * Relay_Desktop___Left_collapsed.png): 212px open, 72px collapsed,
- * 40px category rows with 10px gaps, 15px side margins.
+ * Layout follows the mockups (Relay_Desktop___updated.png): 212px open,
+ * 72px collapsed, 34px rows with 2px gaps, 15px side margins, grey
+ * menu links that go white on hover and sit on a blue pill when active.
+ * The rail carries the same categories as icons, with unread tallies.
  */
 export function Sidebar({
   tabs,
@@ -113,7 +119,10 @@ export function Sidebar({
                   onSelectCategory(isSelected ? null : tab.category);
                 }}
               >
-                <span>{label}</span>
+                <span className="sidebar-category-icon">
+                  <CategoryIcon category={tab.category} size={20} />
+                </span>
+                <span className="sidebar-category-label">{label}</span>
                 {tab.unread > 0 && (
                   <span className="sidebar-category-unread">{tab.unread}</span>
                 )}
@@ -150,7 +159,7 @@ export function Sidebar({
             onClick={onOpenScheduled}
           />
           <SidebarAction
-            icon={<ArchiveIcon size={20} />}
+            icon={<FileTrayFullIcon size={20} />}
             label="Archived"
             count={archivedCount}
             active={listView === "archived"}
@@ -197,6 +206,28 @@ export function Sidebar({
           <MoreVertIcon size={22} />
         </button>
         <div className="sidebar-rail-actions">
+          {showCategories && (
+            <div className="sidebar-rail-categories" role="tablist" aria-label="Conversation categories">
+              {tabs.map((tab) => {
+                const isSelected = tab.category === selectedCategory;
+                const label = tab.category === null ? "All" : CATEGORY_LABELS[tab.category];
+                return (
+                  <RailButton
+                    key={tab.category ?? "all"}
+                    label={label}
+                    onClick={() => {
+                      // Same toggle as the full rows: tapping the
+                      // selected category again clears back to All.
+                      onSelectCategory(isSelected ? null : tab.category);
+                    }}
+                    active={isSelected}
+                    badge={tab.unread}
+                    icon={<CategoryIcon category={tab.category} size={22} />}
+                  />
+                );
+              })}
+            </div>
+          )}
           <RailButton
             label="Mark all read"
             onClick={onMarkAllRead}
@@ -222,7 +253,7 @@ export function Sidebar({
             label="Archived"
             onClick={onOpenArchived}
             active={listView === "archived"}
-            icon={<ArchiveIcon size={22} />}
+            icon={<FileTrayFullIcon size={22} />}
           />
         </div>
         <div className="sidebar-bottom">
@@ -274,11 +305,16 @@ function RailButton({
   icon,
   label,
   active,
+  badge,
   onClick,
 }: {
   icon: React.ReactNode;
   label: string;
   active?: boolean;
+  /** Unread tally circle at the icon's top-right corner, shown only
+   * when above zero (rail categories). Capped at 99+ so the circle
+   * stays small. */
+  badge?: number;
   onClick: () => void;
 }) {
   return (
@@ -290,6 +326,34 @@ function RailButton({
       title={label}
     >
       {icon}
+      {badge !== undefined && badge > 0 && (
+        <span className="sidebar-rail-badge">{badge > 99 ? "99+" : badge}</span>
+      )}
     </button>
   );
+}
+
+/** The icon for a category row (full panel and rail): All keeps the
+ * checkmark; the rest are Kristin's new outline icons. */
+function CategoryIcon({
+  category,
+  size,
+}: {
+  category: MessageCategory | null;
+  size: number;
+}) {
+  switch (category) {
+    case null:
+      return <CheckmarkIcon size={size} />;
+    case "personal":
+      return <PersonIcon size={size} />;
+    case "otp":
+      return <ShieldCheckmarkIcon size={size} />;
+    case "promotional":
+      return <PricetagIcon size={size} />;
+    case "transactions":
+      return <CardIcon size={size} />;
+    case "other":
+      return <ChatbubbleIcon size={size} />;
+  }
 }

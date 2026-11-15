@@ -4,6 +4,7 @@ import {
   displayHost,
   fetchLinkPreview,
   firstPreviewUrl,
+  getCachedLinkPreview,
   type LinkPreview,
 } from "../lib/linkPreview";
 
@@ -24,14 +25,27 @@ import {
 export function LinkPreviewCard({ body }: { body: string }) {
   const url = useMemo(() => firstPreviewUrl(body), [body]);
   // `undefined` while loading, `null` when the page yields no preview.
-  const [preview, setPreview] = useState<LinkPreview | null | undefined>(undefined);
+  // Initialized from the fetch cache, so a re-entered thread renders
+  // its cards on first paint instead of popping them in after mount
+  // (the pop-in grows the thread and shifts the view up).
+  const [preview, setPreview] = useState<LinkPreview | null | undefined>(
+    () => (url ? getCachedLinkPreview(url) : undefined),
+  );
   const [imageFailed, setImageFailed] = useState(false);
 
   useEffect(() => {
     if (!url) return;
     let cancelled = false;
-    setPreview(undefined);
     setImageFailed(false);
+    // A cached URL already renders from the initial state — no reset
+    // to `undefined`, or the card would flash to the placeholder and
+    // grow back on every mount.
+    const cached = getCachedLinkPreview(url);
+    if (cached !== undefined) {
+      setPreview(cached);
+      return;
+    }
+    setPreview(undefined);
     void fetchLinkPreview(url).then((loaded) => {
       if (!cancelled) setPreview(loaded);
     });
@@ -40,7 +54,14 @@ export function LinkPreviewCard({ body }: { body: string }) {
     };
   }, [url]);
 
-  if (!url || preview === undefined || preview === null) return null;
+  if (!url || preview === null) return null;
+  if (preview === undefined) {
+    // Loading: reserve the card's space so the thread doesn't grow
+    // when the preview lands (the growth shifted the view up onto the
+    // card). Text-only cards are ~90px; image cards are taller, and the
+    // re-pin observers cover the rest.
+    return <div className="link-preview-placeholder" aria-hidden="true" />;
+  }
 
   const headline = preview.title ?? preview.description;
   const domain = preview.siteName ?? displayHost(preview.url);

@@ -49,12 +49,12 @@ const BACKOFF_SECS: &[u64] = &[1, 2, 5, 10, 30];
 const FIRST_ATTEMPT_WAIT: Duration = Duration::from_secs(20);
 /// How often the session loop checks for a missed pong.
 const PONG_CHECK_INTERVAL: Duration = Duration::from_secs(1);
-/// Outbound queue depth for sync requests (sync_request /
-/// messages_request). The frontend issues them rarely and one at a time;
-/// 64 is far more than any burst needs.
+/// Outbound queue depth for frontend→hub frames (sync requests, sends,
+/// actions). The frontend issues them rarely and one at a time; 64 is
+/// far more than any burst needs.
 const OUTBOUND_CAPACITY: usize = 64;
 
-/// Message types the sync engine speaks (Slice 2). Rust does no sync
+/// Message types the sync engine speaks (Slices 2–3). Rust does no sync
 /// parsing — these are forwarded verbatim to the frontend as one
 /// `sync-message` Tauri event, and the TypeScript engine in
 /// `src/lib/sync.ts` owns the state machine.
@@ -69,6 +69,10 @@ const SYNC_MESSAGE_TYPES: &[&str] = &[
     "conversation_updated",
     "conversation_deleted",
     "hub_status",
+    // Slice 3: send acks + action acks (same verbatim forwarding).
+    "message_sent",
+    "message_failed",
+    "action_result",
 ];
 
 /// The live WebSocket to the hub (TLS stream over TCP).
@@ -501,10 +505,10 @@ enum SessionEnd {
 /// Run an authenticated session: heartbeat + inbound messages until the
 /// socket drops, the pong times out, or the hub revokes us.
 ///
-/// `outbound_rx` carries JSON the frontend asked to send (sync requests);
-/// whatever arrives is written to the socket. `app` emits the
-/// `sync-message` event for every inbound sync type — Rust forwards the
-/// raw JSON verbatim and never parses sync payloads.
+/// `outbound_rx` carries JSON the frontend asked to send (sync requests,
+/// sends, actions); whatever arrives is written to the socket. `app`
+/// emits the `sync-message` event for every inbound sync type — Rust
+/// forwards the raw JSON verbatim and never parses sync payloads.
 async fn run_session(
     ws: &mut WsStream,
     mut outbound_rx: mpsc::Receiver<String>,
@@ -863,7 +867,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_types_cover_the_slice2_wire_types() {
+    fn sync_types_cover_the_slice2_and_slice3_wire_types() {
         // Every server→client sync type in ARCHITECTURE.md must be
         // forwarded to the frontend; a missing one would be silently
         // ignored by the session loop.
@@ -877,6 +881,11 @@ mod tests {
             "message_updated",
             "conversation_updated",
             "conversation_deleted",
+            "hub_status",
+            // Slice 3: send acks + action acks.
+            "message_sent",
+            "message_failed",
+            "action_result",
         ] {
             assert!(SYNC_MESSAGE_TYPES.contains(&t), "{t} is not forwarded");
         }

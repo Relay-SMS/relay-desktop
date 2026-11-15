@@ -285,14 +285,20 @@ export function classifyMessage(
  * Classifies a conversation by its latest message. Groups pass a null
  * sender, so a group is Personal unless an earlier rule matched its
  * latest message. A conversation with no explicit `isContact` counts as
- * a contact (a named conversation is someone the user knows).
+ * a stranger: the desktop has no contact list yet (contact sync has not
+ * landed), so an unknown sender cannot be assumed known — and the
+ * stranger-only rules (cold sales pitches, political) are narrow enough
+ * that a real friend's messages do not match them. Counting unknowns as
+ * contacts instead silently disables those rules for every synced
+ * conversation, so a cold pitch the phone files as Promotional would
+ * land here as Personal.
  */
 export function classifyConversation(conversation: Conversation): MessageCategory {
   const sender = conversation.isGroup ? null : (conversation.phoneNumber ?? null);
   return classifyMessage(
     conversation.lastMessage,
     sender,
-    conversation.isContact ?? true,
+    conversation.isContact ?? false,
     conversation.isGroup,
   );
 }

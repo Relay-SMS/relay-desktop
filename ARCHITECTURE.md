@@ -121,6 +121,29 @@ from it get `unknown_device`.
   a `messages_request` (one page of one conversation, newest first).
   Errors with `"not connected"` when no session is live. The JS side
   sends camelCase `conversationId` / `beforeId`.
+- `send_message(conversation_id, body, client_message_id,
+  reply_to_message_id?) -> ()` (Slice 3) — enqueue a `send_message`
+  (a text send in an existing conversation). `client_message_id` is the
+  desktop's UUID v4 key for the send; a retry reuses it. The reply id
+  is omitted entirely for a plain send. Errors with `"not connected"`
+  when no session is live. The JS side sends camelCase `conversationId`
+  / `clientMessageId` / `replyToMessageId`.
+- `mark_read(conversation_id) -> ()` (Slice 3) — enqueue a `mark_read`.
+  Errors with `"not connected"` when no session is live.
+- `mark_all_read() -> ()` (Slice 3) — enqueue a `mark_all_read`.
+  Errors with `"not connected"` when no session is live.
+- `conversation_action(action, conversation_id, value) -> ()` (Slice 3)
+  — enqueue one of `set_pin` | `set_archived` | `set_muted` (the action
+  IS the wire type); anything else is refused here. Errors with `"not
+  connected"` when no session is live.
+- `set_reaction(conversation_id, message_id, emoji?) -> ()` (Slice 3)
+  — enqueue a `set_reaction`; `emoji: null` removes the reaction (null
+  is sent explicitly). Errors with `"not connected"` when no session is
+  live.
+- `set_pinned_message(conversation_id, message_id?) -> ()` (Slice 3) —
+  enqueue a `set_pinned_message`; `message_id: null` unpins (null is
+  sent explicitly). Errors with `"not connected"` when no session is
+  live.
 - Event `sync-message`, emitted for every inbound sync frame (payload =
   the raw wire JSON, verbatim). Rust does no sync parsing — the
   TypeScript engine in `src/lib/sync.ts` owns the state machine.
@@ -253,9 +276,9 @@ The exception is `new_only`, where the `sync_started` cursor is the
 **Phone state wins.** The phone's `pinned` / `archived` / `muted` /
 `blocked` arrive in the conversation payload and are stored in
 `relay.db`; the UI reads them from there. The desktop's localStorage
-lists are used only until the first sync completes. Desktop toggles
-update the local cache immediately (optimistic, local-only) and are
-overwritten by the phone's values on the next sync.
+lists are used only until the first sync completes. Desktop toggles of
+pin / archive / mute write through to the phone (Slice 3, optimistic
+with revert on refusal); block stays local-only.
 
 **Known gaps (Slice 2):** message deletions are not synced (the phone
 has no deletion feed); the repair path is wipe + re-walk via
@@ -263,6 +286,110 @@ has no deletion feed); the repair path is wipe + re-walk via
 Reactions on old messages (outside the phone's recent window) are not
 live-pushed; they arrive via the same repair path. Group sender names
 show raw addresses until contact sync lands.
+
+## Slice 3 — send from the desktop + write-back
+
+The desktop is a real messaging client: it sends text messages through
+the hub phone, marks conversations read, and applies pin / archive /
+mute / reactions / pinned messages onto the phone. The phone stays the
+source of truth — every desktop change is optimistic until the phone
+acks it, and the live push corrects it either way.
+
+### Wire protocol additions (protocol stays v1)
+
+| Direction | Message | Shape |
+|---|---|---|
+| Client → server | `send_message` | `{"type":"send_message","client_message_id":"3f2a…c41d","conversation_id":"123","body":"See you at 6","reply_to_message_id":"555"}` (`reply_to_message_id` omitted when not a reply) |
+| Client → server | `mark_read` | `{"type":"mark_read","conversation_id":"123"}` |
+| Client → server | `mark_all_read` | `{"type":"mark_all_read"}` |
+| Client → server | `set_pin` / `set_archived` / `set_muted` | `{"type":"set_pin","conversation_id":"123","value":true}` |
+| Client → server | `set_reaction` | `{"type":"set_reaction","conversation_id":"123","message_id":"789","emoji":"❤️"}` (`emoji: null` removes it) |
+| Client → server | `set_pinned_message` | `{"type":"set_pinned_message","conversation_id":"123","message_id":"789"}` (`message_id: null` unpins) |
+| Server → client | `message_sent` | `{"type":"message_sent","client_message_id":"3f2a…c41d","message_id":"789","conversation_id":"123","status":"pending"}` (the send ack; `status` is the phone-side status at ack time, normally `pending`) |
+| Server → client | `message_failed` | `{"type":"message_failed","client_message_id":"3f2a…c41d","conversation_id":"123","code":"hub_not_default_sms","message":"…"}` (codes: `hub_not_default_sms`, `unknown_conversation`, `blocked_recipient`, `message_too_long`, `send_failed`, `internal`) |
+| Server → client | `action_result` | `{"type":"action_result","action":"set_pin","conversation_id":"123","ok":true}` (the ack for every action type; `action` echoes the request type, `message_id` present for `set_reaction` / `set_pinned_message`) |
+
+**MESSAGE gains `client_message_id`** (optional): present only on
+messages this desktop sent — the phone stamps the key on the row at
+send time. It is matched in memory, never stored in `relay.db`.
+
+### The pending outbox (in-memory only)
+
+`src/lib/sync.ts` keeps `pendingSends: Map<clientKey, optimistic
+Message>` — no SQLite table, no v3 schema change. The optimistic row
+(id `local-<key>`, status `sending`, body as typed — the phone appends
+the signature, never the desktop) lives in React state only. A desktop
+restart loses the pending row, and the next sync shows what actually
+sent.
+
+- `send(conversationId, body, replyToMessageId?)` generates the UUID v4
+  key, hands the optimistic row to React via `onOptimisticMessage`,
+  records the pending entry, and invokes `send_message`. An invoke
+  failure marks the row failed at once.
+- `reconcileSend(key, realMessage)` is the one reconcile, called from
+  the `message_sent` handler (the ack carries only ids, so the
+  reconcile swaps id/status on the optimistic row and the full row
+  follows via live push) and from `onMessageNew` when the incoming
+  message carries a matching `client_message_id`. Whichever arrives
+  first wins; the second is a no-op for the row (the key is gone) and
+  an idempotent cache upsert. The `sync_complete` refresh is the third
+  reconciler: it replaces React state from the cache, dropping any
+  optimistic row the ack never reconciled.
+- `retrySend(messageId)` re-invokes `send_message` with the SAME key —
+  the phone's dedup re-dispatches the existing row instead of creating
+  a new one, so a retry can never double-send. It works for an
+  optimistic row (still pending) and for a reconciled row that later
+  failed at the radio (the key + original unsigned body are kept in
+  `reconciledSends`, by real message id). A failed message this session
+  didn't send has no key to retry with, so it isn't tappable.
+
+### Write-back actions
+
+`markRead` / `markAllRead` / `setFlag` / `setReaction` /
+`setPinnedMessage` invoke the matching command after the UI applies
+the optimistic change. `action_result` with `ok: false` reverts it
+via `onActionReverted` (and a brief error dialog, except for
+mark-read, where the reappearing unread badge is the signal); the live
+`conversation_updated` / `message_updated` confirms a success. A
+reaction whose SMS didn't go out (`send_failed`) is NOT reverted —
+the local reaction stays set on the phone, matching the phone's own
+behavior, so the desktop's optimistic reaction already matches. An
+invoke failure (no session) reverts flag / reaction / pin changes at
+once — the phone never saw them, so no ack is coming — but not
+mark-read: the user IS reading the thread, and the app re-marks the
+open thread on reconnect.
+
+Mark-read triggers: opening a thread with unread > 0, a `message_new`
+for the open thread, and reconnect with a thread open. Coalesced to
+one in flight per conversation (the phone's markRead is idempotent
+anyway). Mark-unread, block, delete, and scheduling stay local-only
+in Slice 3 — those menu items keep their current behavior and the
+phone is unaffected.
+
+### Offline: refuse, don't queue
+
+While disconnected, the composer is disabled with a short hint
+("Reconnecting…" / "Not connected") — there is no offline outbox in
+Slice 3. An SMS is a charged, real-world action, and a message typed
+at noon silently going out at 6pm violates what "send" means. A queue
+is a product decision for later, not an engineering default. The
+composer is likewise disabled while the hub phone isn't the default
+SMS app (the list banner carries the explanation); a send refused
+for `hub_not_default_sms` shows the reason inline under the bubble,
+in the banner's words. A disconnect mid-send fails the pending rows
+at once so they can be retried (same key — the phone's dedup makes
+it safe even if the message went out before the drop).
+
+### What stays out (later slices)
+
+Media sending from the desktop (photos, GIFs, stickers, files, voice)
+needs the attachment-upload path, the inverse of the attachment-bytes
+follow-up — the picker still opens for browsing, but inserting one
+into a send shows "Photos and GIFs from the desktop come in a later
+update" instead of staging it, and forwarding a media message is
+blocked (or text-only, when the message has body text). Deleting,
+blocking, mark-unread, scheduling, and sending to a new conversation
+are also out — see the Slice 3 design doc for the full list.
 
 ### Local cache (schema v2)
 
@@ -309,7 +436,8 @@ grouped settings.
 
 ## What is not here yet
 
-- Sending from the desktop, and any desktop→phone write-back (Slice 3)
+- Sending media from the desktop (photos, GIFs, stickers, files, voice
+  — needs the attachment-upload path; text sends are Slice 3)
 - Attachment bytes (photos, voice messages, files — metadata only in Slice 2)
 - Contacts / contact-name resolution (group senders show raw addresses)
 - Calling (dial via the hub; audio bridge later)

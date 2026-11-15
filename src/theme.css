@@ -803,6 +803,24 @@ input {
   margin-bottom: 14px;
 }
 
+/* A failed send carries its reason on a line of its own under the
+   bubble (danger red, right-aligned under an outgoing bubble). The row
+   wraps so the line drops below the bubble instead of beside it. */
+.message-row.has-send-error {
+  flex-wrap: wrap;
+}
+
+.send-error {
+  flex-basis: 100%;
+  max-width: 70%;
+  margin-left: auto;
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--danger);
+  text-align: right;
+}
+
 .bubble {
   position: relative;
   max-width: 70%;
@@ -1438,6 +1456,58 @@ input {
 
 .composer-input::placeholder {
   color: var(--on-surface-variant);
+}
+
+/* Disabled composer (offline, or the hub isn't the default SMS app):
+   the input and buttons dim, and the placeholder carries the hint. */
+.composer-input:disabled {
+  opacity: 0.6;
+}
+
+.composer-icon-button:disabled,
+.mic-button:disabled,
+.schedule-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.composer-icon-button:disabled:hover {
+  background: transparent;
+}
+
+/* "Photos and GIFs from the desktop come in a later update" — the note
+   shown when a media insert is blocked (no media send path yet). Sits
+   above the composer like the reply chip, with an X to dismiss. */
+.media-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 20px 4px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--surface-high);
+  flex-shrink: 0;
+}
+
+.media-note-text {
+  flex: 1;
+  font-size: 13px;
+  color: var(--on-surface-variant);
+}
+
+.media-note-close {
+  display: flex;
+  padding: 0 2px;
+  border: none;
+  background: transparent;
+  color: var(--on-surface-variant);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.media-note-close:hover {
+  color: var(--on-surface);
 }
 
 .schedule-button,

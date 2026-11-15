@@ -129,6 +129,106 @@ export async function requestMessages(
 }
 
 /**
+ * Ask the hub to send a text message in an existing conversation
+ * (Slice 3). `clientMessageId` is this desktop's UUID v4 key for the
+ * send — a retry reuses the same key, and the phone's dedup makes the
+ * retry safe instead of double-sending. `replyToMessageId` is the
+ * quoted message's phone id, when this is a reply; it is omitted (not
+ * null) for a plain send. The body goes as typed — the phone appends
+ * the user's signature itself. Rejects with "not connected" when no
+ * session is live. CamelCase keys: `conversationId` /
+ * `clientMessageId` / `replyToMessageId`.
+ */
+export async function sendMessage(
+  conversationId: string,
+  body: string,
+  clientMessageId: string,
+  replyToMessageId?: string,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("send_message", {
+    conversationId,
+    body,
+    clientMessageId,
+    ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
+  });
+}
+
+/**
+ * Ask the hub to mark one conversation read (Slice 3). Rejects with
+ * "not connected" when no session is live.
+ */
+export async function markRead(conversationId: string): Promise<void> {
+  requireTauri();
+  return invoke<void>("mark_read", { conversationId });
+}
+
+/**
+ * Ask the hub to mark every conversation read (Slice 3). Rejects with
+ * "not connected" when no session is live.
+ */
+export async function markAllRead(): Promise<void> {
+  requireTauri();
+  return invoke<void>("mark_all_read");
+}
+
+/** The pin/archive/mute family, sent as the wire type itself. */
+export type ConversationFlagAction = "set_pin" | "set_archived" | "set_muted";
+
+/**
+ * Ask the hub to set one flag on one conversation (Slice 3). Rejects
+ * with "not connected" when no session is live.
+ */
+export async function conversationAction(
+  action: ConversationFlagAction,
+  conversationId: string,
+  value: boolean,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("conversation_action", {
+    action,
+    conversationId,
+    value,
+  });
+}
+
+/**
+ * Ask the hub to react to a message (Slice 3, second tier). `emoji:
+ * null` removes the reaction — null is sent explicitly, so the phone
+ * can tell "remove" from "no emoji given". Rejects with "not
+ * connected" when no session is live.
+ */
+export async function setReaction(
+  conversationId: string,
+  messageId: string,
+  emoji: string | null,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("set_reaction", {
+    conversationId,
+    messageId,
+    emoji,
+  });
+}
+
+/**
+ * Ask the hub to pin a message in its thread, or unpin it (Slice 3,
+ * second tier). `messageId: null` unpins — null is sent explicitly, so
+ * the phone can tell "unpin" from "no message given". Rejects with
+ * "not connected" when no session is live.
+ */
+export async function setPinnedMessage(
+  conversationId: string,
+  messageId: string | null,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("set_pinned_message", {
+    conversationId,
+    messageId,
+  });
+}
+
+/**
  * Subscribe to the "sync-message" event the backend emits for every
  * inbound sync frame (`sync_started`, `conversations`, `messages_batch`,
  * `message_new`, ...). The payload is the raw wire JSON, verbatim —

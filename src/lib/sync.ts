@@ -1,19 +1,27 @@
 /**
  * The sync engine: the TypeScript state machine that owns conversation +
- * message sync with the hub phone (Slice 2). Rust is only a pipe — it
- * forwards raw `sync-message` frames here, and this module parses them,
- * stores batches in `relay.db`, tracks cursors, fills gaps, and pushes
- * live updates into React state via callbacks.
+ * message sync with the hub phone (Slice 2) and sending + write-back
+ * (Slice 3). Rust is only a pipe — it forwards raw `sync-message`
+ * frames here, and this module parses them, stores batches in
+ * `relay.db`, tracks cursors, fills gaps, and pushes live updates into
+ * React state via callbacks.
  *
- * Wire contract: ARCHITECTURE.md ("Sync — Slice 2"). All ids on the wire
- * are decimal strings of the phone's ids; they are compared with BigInt
- * (phone ids are 64-bit and can exceed JS number precision).
+ * Wire contract: ARCHITECTURE.md ("Sync — Slice 2", "Slice 3 — send
+ * from the desktop + write-back"). All ids on the wire are decimal
+ * strings of the phone's ids; they are compared with BigInt (phone ids
+ * are 64-bit and can exceed JS number precision).
  *
  * Cursor rule (§7): the global cursor advances only AFTER a batch is
  * durably stored, and it is always the max id actually stored — never
  * the server's cursor from `sync_complete` (a live message could still
  * be in flight past it). The one exception is `new_only` mode, where
  * there are no batches: the `sync_started` cursor IS the "now" baseline.
+ *
+ * Send rule (Slice 3): optimistic rows live in React state only, never
+ * in `relay.db` — the pending outbox is in-memory, keyed by the
+ * desktop's UUID v4 client message id, and the phone is the source of
+ * truth, so a restart loses the pending row and the next sync shows
+ * what actually sent.
  */
 import {
   deleteConversation,
@@ -33,18 +41,28 @@ import {
   type MessageFieldPatch,
 } from "./db";
 import {
+  conversationAction,
+  markAllRead as invokeMarkAllRead,
+  markRead as invokeMarkRead,
   onSyncMessage,
   requestMessages,
+  sendMessage,
+  setPinnedMessage as invokeSetPinnedMessage,
+  setReaction as invokeSetReaction,
   startSync,
   type ConnectionStatus,
+  type ConversationFlagAction,
 } from "./link";
 import type {
+  ActionRevertInfo,
   Conversation,
   Message,
   MessageStatus,
+  SendFailureInfo,
   SyncAttachment,
   SyncMode,
   SyncState,
+  WriteBackAction,
 } from "./types";
 
 export type SyncPhase = "idle" | "prompting" | "syncing" | "live" | "error";
@@ -94,6 +112,19 @@ export interface SyncEngineCallbacks {
   ) => void;
   /** The phone marked a whole conversation read (`unread: 0`). */
   onConversationRead: (conversationId: string) => void;
+  // ---- Slice 3: send + write-back ----
+  /** A send just started: the optimistic row, to append to the thread. */
+  onOptimisticMessage: (message: Message) => void;
+  /**
+   * The optimistic row with `localId` is now the real message (ack or
+   * live push won the race): replace the row. A no-op when the row is
+   * already gone (a `sync_complete` refresh dropped it first).
+   */
+  onSendReconciled: (localId: string, message: Message) => void;
+  /** A send failed — mark the row failed (or drop it, see the code). */
+  onSendFailed: (failure: SendFailureInfo) => void;
+  /** The phone did not apply an action — revert the optimistic change. */
+  onActionReverted: (info: ActionRevertInfo) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -143,6 +174,45 @@ function compareIds(a: string, b: string): number {
 
 function maxId(a: string, b: string): string {
   return compareIds(a, b) >= 0 ? a : b;
+}
+
+/**
+ * UUID v4 for client message ids (§3): `crypto.randomUUID` when the
+ * webview offers it, else a `getRandomValues` fallback (same version +
+ * variant bits). No dependency — a UUID is 16 random bytes.
+ */
+function uuidV4(): string {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
+    return crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = [...bytes]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  return (
+    `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}` +
+    `-${hex.slice(16, 20)}-${hex.slice(20)}`
+  );
+}
+
+const WRITE_BACK_ACTIONS: ReadonlySet<string> = new Set([
+  "mark_read",
+  "mark_all_read",
+  "set_pin",
+  "set_archived",
+  "set_muted",
+  "set_reaction",
+  "set_pinned_message",
+]);
+
+function isWriteBackAction(value: string): value is WriteBackAction {
+  return WRITE_BACK_ACTIONS.has(value);
 }
 
 /** Wire status → desktop status (§3.3). */
@@ -258,6 +328,11 @@ function mapWireMessage(
     starred: asBool(value.starred),
     errorCode: asNumberOrNull(value.error_code),
     replyToMessageId: asStringOrNull(value.reply_to_message_id),
+    // Slice 3 §2.3: present only on messages this desktop sent — the
+    // key that reconciles a live push with its optimistic row.
+    ...(asString(value.client_message_id, "") !== ""
+      ? { clientMessageId: asString(value.client_message_id, "") }
+      : {}),
     ...(asString(value.reaction, "") !== ""
       ? { reaction: asString(value.reaction, "") }
       : {}),
@@ -308,6 +383,38 @@ export class SyncEngine {
   // Gap-fill (runs after sync_complete, silent background work).
   private gapFillQueue: string[] = [];
   private gapFillActive = false;
+
+  // Slice 3 — pending outbox (in-memory only, never in relay.db).
+  /**
+   * Sends awaiting their ack, by client key. The value is the
+   * optimistic row itself: it already carries the local id, the
+   * conversation, the body as typed (a retry re-sends it verbatim),
+   * the reply target, and the quote snapshot for the ack-path
+   * reconcile. A failed send KEEPS its entry — the retry reuses the
+   * same key, and the phone's dedup re-dispatches instead of
+   * double-sending.
+   */
+  private pendingSends = new Map<string, Message>();
+  /**
+   * Sends already reconciled, by real message id: the key + the
+   * original (unsigned) body, so a message that fails at the radio
+   * after its ack can still be retried with the same key. The entry
+   * keeps the optimistic body, not the reconciled one — the live push
+   * carries the phone's signed body, and re-sending that would double
+   * the signature if the key were ever unknown to the phone.
+   */
+  private reconciledSends = new Map<
+    string,
+    {
+      key: string;
+      conversationId: string;
+      body: string;
+      replyToMessageId?: string;
+    }
+  >();
+  /** Mark-read coalescing: one in flight per conversation. */
+  private markReadInFlight = new Set<string>();
+  private markAllReadInFlight = false;
 
   constructor(callbacks: SyncEngineCallbacks) {
     this.callbacks = callbacks;
@@ -365,6 +472,13 @@ export class SyncEngine {
       // banner hides until the next sync reports it.
       const hadStatus = this.isDefaultSms !== null;
       this.isDefaultSms = null;
+      // Acks die with the socket: in-flight mark-reads may be retried,
+      // and pending sends fail now so the user can retry them (same
+      // key — the phone's dedup makes the retry safe even if the
+      // message went out before the drop).
+      this.markReadInFlight.clear();
+      this.markAllReadInFlight = false;
+      this.failPendingSends();
       if (wasSyncing) this.setUi("idle", null, null);
       else if (hadStatus) this.setUi(this.phase, this.progress, this.error);
       return;
@@ -434,9 +548,229 @@ export class SyncEngine {
     this.syncState = null;
     this.isGroupById = new Map();
     this.isDefaultSms = null;
+    // The wipe drops the optimistic rows from React state too, so
+    // their pending entries (and any retry) go with them.
+    this.pendingSends.clear();
+    this.reconciledSends.clear();
+    this.markReadInFlight.clear();
+    this.markAllReadInFlight = false;
     this.callbacks.onConversations([]);
     this.callbacks.onMessages({});
     this.setUi("prompting", null, null);
+  }
+
+  // -------------------------------------------------------------------------
+  // Slice 3: send + write-back
+  // -------------------------------------------------------------------------
+
+  /**
+   * Send a text message: build the optimistic row (id `local-<key>`,
+   * status `sending`, body as typed — the phone appends the signature,
+   * never the desktop), hand it to React, record the pending entry,
+   * and invoke `send_message`. A blank body (after trim) is refused
+   * here and never sent. If the invoke itself fails (session dropped
+   * between the check and the send), the row fails immediately — the
+   * user retries explicitly, with the same key.
+   */
+  async send(
+    conversationId: string,
+    body: string,
+    replyToMessageId?: string,
+    replyTo?: Message["replyTo"],
+  ): Promise<void> {
+    const trimmed = body.trim();
+    if (trimmed === "") return;
+    const key = uuidV4();
+    const optimistic: Message = {
+      id: `local-${key}`,
+      conversationId,
+      body: trimmed,
+      isOutgoing: true,
+      timestamp: Date.now(),
+      status: "sending",
+      clientMessageId: key,
+      ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
+      ...(replyTo !== undefined ? { replyTo } : {}),
+    };
+    this.pendingSends.set(key, optimistic);
+    this.callbacks.onOptimisticMessage(optimistic);
+    try {
+      await sendMessage(conversationId, trimmed, key, replyToMessageId);
+    } catch (err) {
+      this.callbacks.onSendFailed({
+        messageId: optimistic.id,
+        conversationId,
+        code: "not_connected",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      });
+    }
+  }
+
+  /**
+   * Retry a failed send with the SAME key — the phone's dedup
+   * re-dispatches the existing row instead of creating a new one (§3).
+   * Works for an optimistic row (still pending) and for a reconciled
+   * row (acked, then failed at the radio). Returns false when this
+   * session has no key for the message (a phone-sent failure, or a
+   * send from before the last restart) — there is nothing safe to
+   * retry with. The caller flips the row back to `sending`
+   * optimistically; a failed invoke re-marks it failed via
+   * `onSendFailed`.
+   */
+  async retrySend(messageId: string): Promise<boolean> {
+    for (const [key, optimistic] of this.pendingSends) {
+      if (optimistic.id === messageId) {
+        return this.reinvoke(
+          key,
+          messageId,
+          optimistic.conversationId,
+          optimistic.body,
+          optimistic.replyToMessageId ?? undefined,
+        );
+      }
+    }
+    const reconciled = this.reconciledSends.get(messageId);
+    if (reconciled) {
+      return this.reinvoke(
+        reconciled.key,
+        messageId,
+        reconciled.conversationId,
+        reconciled.body,
+        reconciled.replyToMessageId,
+      );
+    }
+    return false;
+  }
+
+  private async reinvoke(
+    key: string,
+    messageId: string,
+    conversationId: string,
+    body: string,
+    replyToMessageId?: string,
+  ): Promise<boolean> {
+    try {
+      await sendMessage(conversationId, body, key, replyToMessageId);
+      return true;
+    } catch (err) {
+      this.callbacks.onSendFailed({
+        messageId,
+        conversationId,
+        code: "not_connected",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      });
+      return false;
+    }
+  }
+
+  /**
+   * Mark one conversation read on the phone. Coalesced to one in
+   * flight per conversation (the phone's markRead is idempotent, so
+   * duplicates would be harmless anyway). An invoke failure just
+   * clears the flag — the local state stays optimistic and the next
+   * sync (or the app's reconnect re-mark of the open thread) corrects
+   * it; there is no revert, because the user IS reading the thread.
+   */
+  async markRead(conversationId: string): Promise<void> {
+    if (this.markReadInFlight.has(conversationId)) return;
+    this.markReadInFlight.add(conversationId);
+    try {
+      await invokeMarkRead(conversationId);
+    } catch {
+      this.markReadInFlight.delete(conversationId);
+    }
+  }
+
+  /** Mark every conversation read on the phone (same no-revert rule). */
+  async markAllRead(): Promise<void> {
+    if (this.markAllReadInFlight) return;
+    this.markAllReadInFlight = true;
+    try {
+      await invokeMarkAllRead();
+    } catch {
+      this.markAllReadInFlight = false;
+    }
+  }
+
+  /**
+   * Set one flag (pin / archive / mute) on the phone. The caller
+   * toggles optimistically first; if the frame never leaves (no
+   * session), the revert fires at once — the phone never saw it, so
+   * no ack is coming to revert it.
+   */
+  async setFlag(
+    action: ConversationFlagAction,
+    conversationId: string,
+    value: boolean,
+  ): Promise<void> {
+    try {
+      await conversationAction(action, conversationId, value);
+    } catch (err) {
+      this.callbacks.onActionReverted({
+        action,
+        conversationId,
+        code: "not_connected",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      });
+    }
+  }
+
+  /**
+   * React to a message on the phone (`emoji: null` removes the
+   * reaction). Same immediate-revert rule as `setFlag`.
+   */
+  async setReaction(
+    conversationId: string,
+    messageId: string,
+    emoji: string | null,
+  ): Promise<void> {
+    try {
+      await invokeSetReaction(conversationId, messageId, emoji);
+    } catch (err) {
+      this.callbacks.onActionReverted({
+        action: "set_reaction",
+        conversationId,
+        messageId,
+        code: "not_connected",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      });
+    }
+  }
+
+  /**
+   * Pin a message in its thread on the phone (`messageId: null`
+   * unpins). Same immediate-revert rule as `setFlag`.
+   */
+  async setPinnedMessage(
+    conversationId: string,
+    messageId: string | null,
+  ): Promise<void> {
+    try {
+      await invokeSetPinnedMessage(conversationId, messageId);
+    } catch (err) {
+      this.callbacks.onActionReverted({
+        action: "set_pinned_message",
+        conversationId,
+        ...(messageId !== null ? { messageId } : {}),
+        code: "not_connected",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      });
+    }
   }
 
   private async ready(): Promise<boolean> {
@@ -547,6 +881,15 @@ export class SyncEngine {
           break;
         case "hub_status":
           this.onHubStatus(payload);
+          break;
+        case "message_sent":
+          await this.onMessageSent(payload);
+          break;
+        case "message_failed":
+          this.onMessageFailed(payload);
+          break;
+        case "action_result":
+          this.onActionResult(payload);
           break;
         default:
           // Unknown future type: ignore.
@@ -720,6 +1063,18 @@ export class SyncEngine {
     const message = mapWireMessage(payload.message, isGroup);
     if (!message) return;
     await this.resolveQuotes([message]);
+    // A live push for a message this desktop sent: reconcile the
+    // optimistic row instead of appending a second row. The reconcile
+    // delivers the full row (signed body, server date) via
+    // `onSendReconciled`, so the `onMessageNew` callback is skipped —
+    // the row is already in React state.
+    if (
+      message.clientMessageId !== undefined &&
+      this.pendingSends.has(message.clientMessageId)
+    ) {
+      await this.reconcileSend(message.clientMessageId, message);
+      return;
+    }
     await upsertMessages([message]);
     this.maxStoredId = maxId(this.maxStoredId, message.id);
     await this.persistCursor();
@@ -806,6 +1161,170 @@ export class SyncEngine {
     if (payload.is_default_sms === this.isDefaultSms) return;
     this.isDefaultSms = payload.is_default_sms;
     this.setUi(this.phase, this.progress, this.error);
+  }
+
+  // -------------------------------------------------------------------------
+  // Slice 3: send + action acks
+  // -------------------------------------------------------------------------
+
+  /**
+   * The ack to `send_message`, matched by `client_message_id`. The ack
+   * carries only ids, so the reconcile swaps id/status on the
+   * optimistic row — the full row (signed body, server date) follows
+   * via live push, which replaces it by id. When the live push won
+   * the race the key is already gone and the ack is a no-op.
+   */
+  private async onMessageSent(
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const key = asString(payload.client_message_id, "");
+    const pending = this.pendingSends.get(key);
+    if (key === "" || !pending) return;
+    const messageId = asString(payload.message_id, "");
+    if (messageId === "") return;
+    const status =
+      STATUS_MAP[asString(payload.status, "pending")] ?? "sending";
+    await this.reconcileSend(key, {
+      ...pending,
+      id: messageId,
+      conversationId: asString(
+        payload.conversation_id,
+        pending.conversationId,
+      ),
+      status,
+      sendError: undefined,
+    });
+  }
+
+  /**
+   * The phone refused or failed the send. The pending entry is KEPT —
+   * the retry reuses the same key — except for `unknown_conversation`,
+   * where the conversation is gone and no retry can help: the entry
+   * goes and the app drops the row. A failure for a reconciled key
+   * (a retried send refused again) reaches the real row the same way.
+   */
+  private onMessageFailed(payload: Record<string, unknown>): void {
+    const key = asString(payload.client_message_id, "");
+    if (key === "") return;
+    const code = asString(payload.code, "internal");
+    const message = asString(
+      payload.message,
+      "Your phone couldn't send this message.",
+    );
+    const pending = this.pendingSends.get(key);
+    if (pending) {
+      if (code === "unknown_conversation") this.pendingSends.delete(key);
+      this.callbacks.onSendFailed({
+        messageId: pending.id,
+        conversationId: pending.conversationId,
+        code,
+        message,
+      });
+      return;
+    }
+    for (const [realId, reconciled] of this.reconciledSends) {
+      if (reconciled.key !== key) continue;
+      if (code === "unknown_conversation") {
+        this.reconciledSends.delete(realId);
+      }
+      this.callbacks.onSendFailed({
+        messageId: realId,
+        conversationId: reconciled.conversationId,
+        code,
+        message,
+      });
+      return;
+    }
+    // Unknown key: a late failure for a send reconciled long ago, or
+    // from another device — nothing to fail here.
+  }
+
+  /**
+   * The ack for every action type. `ok: true` keeps the optimistic
+   * change (the live `conversation_updated` / `message_updated`
+   * confirms it); `ok: false` reverts it via `onActionReverted`.
+   * Mark-read acks also clear the coalescing flag, success or failure.
+   * One exception: a reaction whose SMS didn't go out (`send_failed`)
+   * stays set on the phone — the phone's own behavior — so the
+   * desktop's optimistic reaction matches and there is nothing to
+   * revert.
+   */
+  private onActionResult(payload: Record<string, unknown>): void {
+    const action = asString(payload.action, "");
+    if (!isWriteBackAction(action)) return;
+    const conversationId = asString(payload.conversation_id, "");
+    // Every action carries its conversation except `mark_all_read`,
+    // which has none.
+    if (action !== "mark_all_read" && conversationId === "") return;
+    if (action === "mark_read") {
+      this.markReadInFlight.delete(conversationId);
+    }
+    if (action === "mark_all_read") this.markAllReadInFlight = false;
+    if (asBool(payload.ok)) return;
+    const code = asString(payload.code, "internal");
+    if (action === "set_reaction" && code === "send_failed") return;
+    const messageId = asString(payload.message_id, "");
+    this.callbacks.onActionReverted({
+      action,
+      ...(conversationId !== "" ? { conversationId } : {}),
+      ...(messageId !== "" ? { messageId } : {}),
+      code,
+      message: asString(
+        payload.message,
+        "Your phone couldn't apply this change.",
+      ),
+    });
+  }
+
+  /**
+   * One reconcile, three callers: the `message_sent` ack, the live
+   * push carrying a matching `client_message_id`, and — implicitly —
+   * the `sync_complete` refresh, which replaces React state from the
+   * cache and drops any optimistic row the ack never reconciled.
+   * Whichever arrives first wins; the second is a no-op (the key is
+   * gone) and an idempotent cache upsert.
+   *
+   * The callback fires BEFORE the cache write: if the write throws,
+   * the dispatch error path reports it, but the row is already
+   * reconciled in React state — never stranded as "sending".
+   */
+  private async reconcileSend(
+    key: string,
+    realMessage: Message,
+  ): Promise<void> {
+    const optimistic = this.pendingSends.get(key);
+    if (!optimistic) return;
+    this.pendingSends.delete(key);
+    // Keep the ORIGINAL body for a later retry (see the field comment).
+    this.reconciledSends.set(realMessage.id, {
+      key,
+      conversationId: optimistic.conversationId,
+      body: optimistic.body,
+      ...(optimistic.replyToMessageId !== undefined &&
+      optimistic.replyToMessageId !== null
+        ? { replyToMessageId: optimistic.replyToMessageId }
+        : {}),
+    });
+    this.callbacks.onSendReconciled(optimistic.id, realMessage);
+    await upsertMessages([realMessage]);
+    this.maxStoredId = maxId(this.maxStoredId, realMessage.id);
+    await this.persistCursor();
+  }
+
+  /**
+   * Fail every pending send (the socket dropped, so their acks are
+   * lost). The entries stay for retry; the app marks the rows failed.
+   * Idempotent — the app re-marks the same rows on a repeated call.
+   */
+  private failPendingSends(): void {
+    for (const optimistic of this.pendingSends.values()) {
+      this.callbacks.onSendFailed({
+        messageId: optimistic.id,
+        conversationId: optimistic.conversationId,
+        code: "not_connected",
+        message: "Couldn't reach your phone.",
+      });
+    }
   }
 
   /**

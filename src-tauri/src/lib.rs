@@ -130,6 +130,147 @@ async fn request_messages(
     manager.send_sync_message(json).await
 }
 
+/// Ask the hub to send a text message in an existing conversation
+/// (Slice 3). `client_message_id` is the desktop's UUID v4 key for this
+/// send — a retry reuses the same key, and the phone's dedup makes the
+/// retry safe instead of double-sending. `reply_to_message_id` is the
+/// quoted message's phone id, when this is a reply; a plain send omits
+/// it entirely (the phone treats a missing id as "not a reply"). The
+/// body goes as typed — the phone appends the user's signature itself,
+/// exactly as its own composer does. Errors with "not connected" when
+/// no session is live. The JS side sends camelCase `conversationId` /
+/// `clientMessageId` / `replyToMessageId`.
+#[tauri::command]
+async fn send_message(
+    conversation_id: String,
+    body: String,
+    client_message_id: String,
+    reply_to_message_id: Option<String>,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let mut frame = serde_json::json!({
+        "type": "send_message",
+        "conversation_id": conversation_id,
+        "body": body,
+        "client_message_id": client_message_id,
+    });
+    if let Some(reply_to) = reply_to_message_id {
+        frame["reply_to_message_id"] = serde_json::Value::String(reply_to);
+    }
+    let json = serde_json::to_string(&frame)
+        .map_err(|e| format!("cannot encode send request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Ask the hub to mark one conversation read (Slice 3). Errors with
+/// "not connected" when no session is live. The JS side sends camelCase
+/// `conversationId`.
+#[tauri::command]
+async fn mark_read(
+    conversation_id: String,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "mark_read",
+        "conversation_id": conversation_id,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode mark-read request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Ask the hub to mark every conversation read (Slice 3). Errors with
+/// "not connected" when no session is live.
+#[tauri::command]
+async fn mark_all_read(
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({ "type": "mark_all_read" });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode mark-all-read request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Ask the hub to set one flag on one conversation (Slice 3): `action`
+/// is the wire type itself — `set_pin` | `set_archived` | `set_muted` —
+/// and `value` the new state. One command for the pin/archive/mute
+/// family; anything else is a frontend bug, refused here rather than
+/// sent to the phone as an unknown type. Errors with "not connected"
+/// when no session is live. The JS side sends camelCase
+/// `conversationId`.
+#[tauri::command]
+async fn conversation_action(
+    action: String,
+    conversation_id: String,
+    value: bool,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    if !matches!(
+        action.as_str(),
+        "set_pin" | "set_archived" | "set_muted"
+    ) {
+        return Err(format!("unknown conversation action: {action}"));
+    }
+    let manager = manager.inner().clone();
+    let frame = serde_json::json!({
+        "type": action,
+        "conversation_id": conversation_id,
+        "value": value,
+    });
+    let json = serde_json::to_string(&frame)
+        .map_err(|e| format!("cannot encode conversation action: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Ask the hub to react to a message (Slice 3, second tier). `emoji:
+/// null` removes the reaction — the field is always sent, null when
+/// removing, so the phone can tell "remove" from "no emoji given".
+/// Errors with "not connected" when no session is live. The JS side
+/// sends camelCase `conversationId` / `messageId`.
+#[tauri::command]
+async fn set_reaction(
+    conversation_id: String,
+    message_id: String,
+    emoji: Option<String>,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "set_reaction",
+        "conversation_id": conversation_id,
+        "message_id": message_id,
+        "emoji": emoji,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode reaction request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Ask the hub to pin a message in its thread, or unpin it (Slice 3,
+/// second tier). `message_id: null` unpins — the field is always sent,
+/// null when unpinning, so the phone can tell "unpin" from "no message
+/// given". Errors with "not connected" when no session is live. The JS
+/// side sends camelCase `conversationId` / `messageId`.
+#[tauri::command]
+async fn set_pinned_message(
+    conversation_id: String,
+    message_id: Option<String>,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "set_pinned_message",
+        "conversation_id": conversation_id,
+        "message_id": message_id,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode pin request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
 /// List the devices linked to the hub phone (stub: empty until pairing
 /// lands — see `sync`).
 #[tauri::command]
@@ -172,6 +313,12 @@ pub fn run() {
             get_connection_status,
             start_sync,
             request_messages,
+            send_message,
+            mark_read,
+            mark_all_read,
+            conversation_action,
+            set_reaction,
+            set_pinned_message,
             list_linked_devices
         ])
         .run(tauri::generate_context!())

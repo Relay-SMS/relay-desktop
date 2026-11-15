@@ -29,8 +29,10 @@ import type {
   ListDensityOption,
   ListView,
   Message,
+  PinnedEntry,
   PreviewModeOption,
   ScheduledMessage,
+  SendDisabledReason,
   SortOrder,
   TextScaleOption,
   ThemePreference,
@@ -43,7 +45,8 @@ type DialogState =
   | { kind: "new-group" }
   | { kind: "export-pdf" }
   | { kind: "schedule"; conversationId: string }
-  | { kind: "delete-conversation"; id: string };
+  | { kind: "delete-conversation"; id: string }
+  | { kind: "action-error"; title: string; body: string };
 
 const THEME_STORAGE_KEY = "relay.theme";
 const SORT_STORAGE_KEY = "relay.sort";
@@ -65,6 +68,27 @@ const PREVIEW_MODE_STORAGE_KEY = "relay.previewMode";
 const MUTED_CATEGORIES_STORAGE_KEY = "relay.mutedCategories";
 const SELECTED_CATEGORY_STORAGE_KEY = "relay.selectedCategory";
 const SCHEDULED_STORAGE_KEY = "relay.scheduled";
+const PINNED_MESSAGES_KEY = "relay.pinnedMessages";
+
+/**
+ * Why a send failed when the phone isn't the default SMS app — the
+ * same words as the list banner ("Relay on your phone isn't your
+ * default messaging app… Set Relay as the default on your phone…"),
+ * with a send-specific ending, so the user gets one consistent
+ * explanation wherever the refusal shows up.
+ */
+const HUB_NOT_DEFAULT_SEND_ERROR =
+  "Relay on your phone isn't your default messaging app. " +
+  "Set Relay as the default on your phone to send messages.";
+
+/** Titles for the action-error dialog, per write-back action. */
+const ACTION_ERROR_TITLES: Record<string, string> = {
+  set_pin: "Couldn't change the pin",
+  set_archived: "Couldn't change the archive",
+  set_muted: "Couldn't change the mute",
+  set_reaction: "Couldn't send the reaction",
+  set_pinned_message: "Couldn't pin this message",
+};
 
 const TEXT_SCALES: TextScaleOption[] = ["xs", "s", "medium", "l", "xl", "xxl"];
 const DENSITIES: ListDensityOption[] = ["comfort", "standard", "compact"];
@@ -134,6 +158,35 @@ function loadMutedCategories(): MessageCategory[] {
 
 function toggleInList(list: string[], id: string): string[] {
   return list.includes(id) ? list.filter((v) => v !== id) : [...list, id];
+}
+
+/** conversationId → pinned messageId, one pin per conversation (like mobile). */
+function loadPinned(): Record<string, PinnedEntry> {
+  const value = loadJson<unknown>(PINNED_MESSAGES_KEY, {});
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const out: Record<string, PinnedEntry> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      // Legacy form (round 3): a bare message id — the pin date falls
+      // back to the message's own timestamp at render time.
+      if (typeof v === "string") {
+        out[k] = { messageId: v, pinnedAt: 0 };
+      } else if (
+        v &&
+        typeof v === "object" &&
+        typeof (v as PinnedEntry).messageId === "string"
+      ) {
+        out[k] = {
+          messageId: (v as PinnedEntry).messageId,
+          pinnedAt:
+            typeof (v as PinnedEntry).pinnedAt === "number"
+              ? (v as PinnedEntry).pinnedAt
+              : 0,
+        };
+      }
+    }
+    return out;
+  }
+  return {};
 }
 
 function App() {
@@ -225,6 +278,38 @@ function App() {
   // latest connection without re-subscribing).
   const connectionRef = useRef(connection);
   connectionRef.current = connection;
+  // Same mirrors for the engine's callbacks: the mark-read trigger
+  // (a live message in the open thread) and the action-revert handler
+  // (which reads the phone's last-known row value) both need current
+  // state from callbacks registered once at mount.
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
+  const conversationsRef = useRef(conversations);
+  conversationsRef.current = conversations;
+  /**
+   * Backups for reverting optimistic mark-reads / reactions: the unread
+   * count before the optimistic clear, and the reaction before the
+   * optimistic toggle. Flags and pinned messages revert from the
+   * conversation row instead (the row is never optimistically changed),
+   * so they need no backup. Entries clear once the phone confirms
+   * (unread 0 arrives) or the revert consumes them.
+   */
+  const readBackupRef = useRef<Map<string, number>>(new Map());
+  const reactionBackupRef = useRef<Map<string, string | undefined>>(
+    new Map(),
+  );
+
+  // Slice 3: ids of messages this session sent (optimistic `local-` ids
+  // and their reconciled real ids) — a failed one is tappable to retry.
+  // Anything else failed (sent from the phone, or before the last
+  // restart) has no client key to retry with.
+  const [retryableIds, setRetryableIds] = useState<string[]>([]);
+  // Pinned message per conversation, App-owned so pin/unpin can write
+  // through to the phone and revert on refusal (ThreadView renders the
+  // banner from this). Synced from the phone's rows on every push —
+  // the phone is the source of truth.
+  const [pinnedByConversation, setPinnedByConversation] =
+    useState<Record<string, PinnedEntry>>(loadPinned);
 
   // Sync state, owned by the engine (`src/lib/sync.ts`): the dialog,
   // the mode prompt, and the error variant all read from here.
@@ -255,16 +340,81 @@ function App() {
         setMutedIds(list.filter((c) => c.muted).map((c) => c.id));
         setArchivedIds(list.filter((c) => c.archived).map((c) => c.id));
         setBlockedIds(list.filter((c) => c.blocked).map((c) => c.id));
+        // Same for pinned messages: the phone's rows are the truth. A
+        // desktop-only pin from before the first sync is dropped here
+        // — it was never on the phone. Rows without the field (mock
+        // data) leave the map alone.
+        setPinnedByConversation((prev) => {
+          const next = { ...prev };
+          let changed = false;
+          for (const c of list) {
+            if (c.pinnedMessageId === undefined) continue;
+            const current = next[c.id]?.messageId ?? null;
+            if (current === c.pinnedMessageId) continue;
+            changed = true;
+            if (c.pinnedMessageId) {
+              next[c.id] = {
+                messageId: c.pinnedMessageId,
+                pinnedAt: c.pinnedMessageAt ?? 0,
+              };
+            } else {
+              delete next[c.id];
+            }
+          }
+          return changed ? next : prev;
+        });
       },
       onMessages: (byId) => setMessagesById(byId),
-      onConversationUpsert: (conv) =>
+      onConversationUpsert: (conv) => {
         setConversations((prev) => {
           const exists = prev.some((c) => c.id === conv.id);
           if (!exists) return [conv, ...prev];
           return prev.map((c) =>
             c.id === conv.id ? { ...c, ...conv } : c,
           );
-        }),
+        });
+        // A live push is the phone's current row: the flag lists and
+        // the pin map follow it, so a pin / mute / read applied on the
+        // phone (or by this desktop's own write-back) shows at once.
+        // An optimistic toggle can flicker if a stale push lands
+        // between the tap and the phone applying it — the push that
+        // follows the apply corrects it.
+        const syncList = (
+          setIds: React.Dispatch<React.SetStateAction<string[]>>,
+          value: boolean | undefined,
+        ) =>
+          setIds((prev) =>
+            value
+              ? prev.includes(conv.id)
+                ? prev
+                : [...prev, conv.id]
+              : prev.filter((v) => v !== conv.id),
+          );
+        syncList(setPinnedIds, conv.pinned);
+        syncList(setMutedIds, conv.muted);
+        syncList(setArchivedIds, conv.archived);
+        syncList(setBlockedIds, conv.blocked);
+        if (conv.pinnedMessageId !== undefined) {
+          setPinnedByConversation((prev) => {
+            const current = prev[conv.id]?.messageId ?? null;
+            if (current === conv.pinnedMessageId) return prev;
+            const next = { ...prev };
+            if (conv.pinnedMessageId) {
+              next[conv.id] = {
+                messageId: conv.pinnedMessageId,
+                pinnedAt: conv.pinnedMessageAt ?? 0,
+              };
+            } else {
+              delete next[conv.id];
+            }
+            return next;
+          });
+        }
+        // The phone confirmed this conversation read: the mark-read
+        // backup is obsolete (a later revert must not resurrect a
+        // stale unread count).
+        if (conv.unread === 0) readBackupRef.current.delete(conv.id);
+      },
       onConversationDeleted: (id) => {
         setConversations((prev) => prev.filter((c) => c.id !== id));
         setMessagesById((prev) => {
@@ -276,20 +426,49 @@ function App() {
         setMutedIds((prev) => prev.filter((v) => v !== id));
         setArchivedIds((prev) => prev.filter((v) => v !== id));
         setBlockedIds((prev) => prev.filter((v) => v !== id));
+        setPinnedByConversation((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
         setSelectedId((prev) => (prev === id ? null : prev));
       },
-      onMessageNew: (message) =>
+      onMessageNew: (message) => {
         setMessagesById((prev) => {
           const thread = prev[message.conversationId] ?? [];
-          // A live message can duplicate one that arrived in a batch
-          // during the initial stream — upserts dedupe in the cache,
-          // so dedupe here too.
-          if (thread.some((m) => m.id === message.id)) return prev;
+          const existing = thread.find((m) => m.id === message.id);
+          if (!existing) {
+            return {
+              ...prev,
+              [message.conversationId]: [...thread, message],
+            };
+          }
+          // Same row, fuller content: the live push after an ack
+          // carries the signed body + server date, where the
+          // reconciled row still has the body as typed. Replace — but
+          // keep a reaction the user set optimistically that the push
+          // doesn't know about yet.
+          const merged =
+            existing.reaction && !message.reaction
+              ? { ...message, reaction: existing.reaction }
+              : message;
           return {
             ...prev,
-            [message.conversationId]: [...thread, message],
+            [message.conversationId]: thread.map((m) =>
+              m.id === message.id ? merged : m,
+            ),
           };
-        }),
+        });
+        // An incoming message in the open thread is read at once —
+        // the user is looking at it.
+        if (
+          !message.isOutgoing &&
+          message.conversationId === selectedIdRef.current
+        ) {
+          void engineRef.current?.markRead(message.conversationId);
+        }
+      },
       onMessageUpdated: (conversationId, messageId, patch) =>
         setMessagesById((prev) => ({
           ...prev,
@@ -310,6 +489,194 @@ function App() {
             read: true,
           })),
         }));
+      },
+      onOptimisticMessage: (message) => {
+        setMessagesById((prev) => ({
+          ...prev,
+          [message.conversationId]: [
+            ...(prev[message.conversationId] ?? []),
+            message,
+          ],
+        }));
+        setRetryableIds((prev) => [...prev, message.id]);
+        // Instant list feedback, like the phone's composer: the
+        // conversation bumps to the top with the text as typed. The
+        // live `conversation_updated` corrects the preview to the
+        // signed body.
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === message.conversationId
+              ? {
+                  ...c,
+                  lastMessage: message.body,
+                  lastMessageAt: message.timestamp,
+                }
+              : c,
+          ),
+        );
+      },
+      onSendReconciled: (localId, message) => {
+        setMessagesById((prev) => {
+          const thread = prev[message.conversationId] ?? [];
+          // The row may already be gone (a `sync_complete` refresh
+          // dropped the optimistic row first) — then there is nothing
+          // to replace, and the real row is already in state.
+          if (!thread.some((m) => m.id === localId)) return prev;
+          return {
+            ...prev,
+            [message.conversationId]: thread.map((m) =>
+              m.id === localId ? message : m,
+            ),
+          };
+        });
+        setRetryableIds((prev) => [
+          ...prev.filter((id) => id !== localId),
+          message.id,
+        ]);
+      },
+      onSendFailed: (failure) => {
+        if (failure.code === "unknown_conversation") {
+          // The conversation is gone: drop the optimistic row. The
+          // list refreshes via the `conversation_deleted` push / next
+          // sync.
+          setMessagesById((prev) => ({
+            ...prev,
+            [failure.conversationId]: (
+              prev[failure.conversationId] ?? []
+            ).filter((m) => m.id !== failure.messageId),
+          }));
+          setRetryableIds((prev) =>
+            prev.filter((id) => id !== failure.messageId),
+          );
+          return;
+        }
+        const reason =
+          failure.code === "hub_not_default_sms"
+            ? HUB_NOT_DEFAULT_SEND_ERROR
+            : failure.message;
+        setMessagesById((prev) => ({
+          ...prev,
+          [failure.conversationId]: (
+            prev[failure.conversationId] ?? []
+          ).map((m) =>
+            m.id === failure.messageId
+              ? { ...m, status: "failed", sendError: reason }
+              : m,
+          ),
+        }));
+      },
+      onActionReverted: (info) => {
+        const { action } = info;
+        if (action === "mark_read" || action === "mark_all_read") {
+          // Restore the unread counts the optimistic clear took.
+          // Silent — the badge reappearing is the signal; a modal for
+          // a failed mark-read would be noise. (The messages' own read
+          // flags stay set; the next sync refresh converges them.)
+          setConversations((prev) =>
+            prev.map((c) => {
+              const backedUp = readBackupRef.current.get(c.id);
+              if (backedUp === undefined) return c;
+              if (action === "mark_read" && c.id !== info.conversationId) {
+                return c;
+              }
+              readBackupRef.current.delete(c.id);
+              return { ...c, unread: backedUp };
+            }),
+          );
+          return;
+        }
+        if (
+          action === "set_pin" ||
+          action === "set_archived" ||
+          action === "set_muted"
+        ) {
+          // Revert from the phone's last-known row value: the row was
+          // never optimistically changed, only the list and the cache
+          // were — so the row is still the phone's truth.
+          const conversationId = info.conversationId ?? "";
+          const row = conversationsRef.current.find(
+            (c) => c.id === conversationId,
+          );
+          const flag =
+            action === "set_pin"
+              ? "pinned"
+              : action === "set_archived"
+                ? "archived"
+                : "muted";
+          const value = row ? (row[flag] ?? false) : false;
+          const setIds =
+            flag === "pinned"
+              ? setPinnedIds
+              : flag === "archived"
+                ? setArchivedIds
+                : setMutedIds;
+          setIds((prev) =>
+            value
+              ? prev.includes(conversationId)
+                ? prev
+                : [...prev, conversationId]
+              : prev.filter((v) => v !== conversationId),
+          );
+          if (isTauri()) {
+            const flags: ConversationFlags = {};
+            flags[flag] = value;
+            void updateConversationFlags(conversationId, flags).catch(
+              () => {},
+            );
+          }
+          setDialog({
+            kind: "action-error",
+            title: ACTION_ERROR_TITLES[action] ?? "Change not applied",
+            body: info.message,
+          });
+          return;
+        }
+        if (action === "set_reaction" && info.messageId) {
+          const prevReaction = reactionBackupRef.current.get(
+            info.messageId,
+          );
+          reactionBackupRef.current.delete(info.messageId);
+          const messageId = info.messageId;
+          const conversationId = info.conversationId ?? "";
+          setMessagesById((prev) => ({
+            ...prev,
+            [conversationId]: (prev[conversationId] ?? []).map((m) =>
+              m.id === messageId ? { ...m, reaction: prevReaction } : m,
+            ),
+          }));
+          setDialog({
+            kind: "action-error",
+            title: ACTION_ERROR_TITLES[action] ?? "Change not applied",
+            body: info.message,
+          });
+          return;
+        }
+        if (action === "set_pinned_message") {
+          // Revert from the phone's last-known row value, like the
+          // flags.
+          const conversationId = info.conversationId ?? "";
+          const row = conversationsRef.current.find(
+            (c) => c.id === conversationId,
+          );
+          setPinnedByConversation((prev) => {
+            const next = { ...prev };
+            if (row?.pinnedMessageId) {
+              next[conversationId] = {
+                messageId: row.pinnedMessageId,
+                pinnedAt: row.pinnedMessageAt ?? 0,
+              };
+            } else {
+              delete next[conversationId];
+            }
+            return next;
+          });
+          setDialog({
+            kind: "action-error",
+            title: ACTION_ERROR_TITLES[action] ?? "Change not applied",
+            body: info.message,
+          });
+          return;
+        }
       },
     });
     engineRef.current = engine;
@@ -367,9 +734,15 @@ function App() {
   }, []);
 
   // Every connection change goes to the engine: connect starts (or
-  // resumes) the sync, disconnect pauses it.
+  // resumes) the sync, disconnect pauses it. On a (re)connect with a
+  // thread open, re-mark it read — a mark-read sent while offline never
+  // reached the phone, and the phone's markRead is idempotent, so this
+  // is harmless when the thread is already read.
   useEffect(() => {
     void engineRef.current?.handleConnection(connection);
+    if (connection.state === "connected" && selectedIdRef.current) {
+      void engineRef.current?.markRead(selectedIdRef.current);
+    }
   }, [connection]);
 
   // A fresh sync error shows again even after an earlier one was dismissed.
@@ -413,6 +786,9 @@ function App() {
   useEffect(() => {
     saveJson(BLOCKED_STORAGE_KEY, blockedIds);
   }, [blockedIds]);
+  useEffect(() => {
+    saveJson(PINNED_MESSAGES_KEY, pinnedByConversation);
+  }, [pinnedByConversation]);
   useEffect(() => {
     saveJson(DETAIL_STORAGE_KEY, detailOpen);
   }, [detailOpen]);
@@ -510,6 +886,43 @@ function App() {
   const selected = conversations.find((c) => c.id === selectedId) ?? null;
   const selectedMessages = selectedId ? (messagesById[selectedId] ?? []) : [];
 
+  /**
+   * A phone counts as linked once it is connected now, this session has
+   * seen a hub (`syncUi.hubId` survives a disconnect — the engine only
+   * sets it, never clears it), or messages are already in the cache
+   * (a previous sync happened, so the phone was linked even if this
+   * launch has not connected yet). The empty state hides its "Link your
+   * phone" prompt while this is true.
+   */
+  const isLinked =
+    connection.state === "connected" ||
+    syncUi.hubId !== null ||
+    conversations.length > 0;
+
+  /**
+   * Why the composer is disabled, if it is (Slice 3 refuses offline
+   * sends instead of queueing — an SMS going out hours after it was
+   * typed violates what "send" means). The preview (no bridge) always
+   * sends via the mock, so it is never disabled. An unknown default
+   * status (`null`) does not disable: the phone refuses with
+   * `hub_not_default_sms` if it isn't the default, and the failure
+   * explains itself inline.
+   */
+  const sendDisabledReason: SendDisabledReason | null = !isTauri()
+    ? null
+    : connection.state === "connected"
+      ? syncUi.isDefaultSms === false
+        ? "hub-not-default"
+        : null
+      : connection.state === "connecting" || connection.state === "failed"
+        ? "reconnecting"
+        : "not-connected";
+
+  const retryableIdSet = useMemo(
+    () => new Set(retryableIds),
+    [retryableIds],
+  );
+
   // Mirror mobile: with "Show categories" off, filtering is off too and
   // the list shows every conversation unfiltered. The stored category is
   // kept, so filtering resumes with it when the toggle comes back on.
@@ -525,6 +938,15 @@ function App() {
   const selectConversation = (id: string) => {
     setSelectedId(id);
     setView("chat");
+    // Opening a thread marks it read on the phone (Slice 3 write-back),
+    // once the unread count is backed up for a revert. The local clear
+    // below is optimistic; the phone confirms via `conversation_updated`.
+    const prevUnread =
+      conversations.find((c) => c.id === id)?.unread ?? 0;
+    if (prevUnread > 0) {
+      readBackupRef.current.set(id, prevUnread);
+      if (isTauri()) void engineRef.current?.markRead(id);
+    }
     setConversations((prev) =>
       prev.map((c) => (c.id === id ? { ...c, unread: 0 } : c)),
     );
@@ -532,8 +954,7 @@ function App() {
       ...prev,
       [id]: (prev[id] ?? []).map((m) => ({ ...m, read: true })),
     }));
-    // Local-only until write-back lands (Slice 3): the phone is not
-    // told. The cache update keeps the next launch consistent.
+    // The cache update keeps the next launch consistent.
     if (isTauri()) void markConversationRead(id).catch(() => {});
   };
 
@@ -544,6 +965,11 @@ function App() {
   };
 
   const markAllRead = () => {
+    // Back up every unread count for a revert, then clear optimistically
+    // and tell the phone (Slice 3 write-back).
+    for (const c of conversations) {
+      if (c.unread > 0) readBackupRef.current.set(c.id, c.unread);
+    }
     setConversations((prev) => prev.map((c) => ({ ...c, unread: 0 })));
     setMessagesById((prev) => {
       const next: Record<string, Message[]> = {};
@@ -553,76 +979,140 @@ function App() {
       return next;
     });
     if (isTauri()) {
+      void engineRef.current?.markAllRead();
       for (const c of conversations) {
         void markConversationRead(c.id).catch(() => {});
       }
     }
   };
 
-  // Mock send: appends locally and bumps the conversation to the top.
-  // The sync phase replaces this with a send-request to the hub phone.
-  // `replyTo` carries the reply quote for messages sent as replies.
-  // `attachment` carries a staged GIF or sticker through to the message.
+  /**
+   * Send a text message (Slice 3): the engine builds the optimistic
+   * row, sends the frame, and reconciles on the ack / live push. The
+   * body goes as typed — the phone appends the signature itself, so
+   * the desktop must NOT (the old mock did, and keeping that in the
+   * real send would double it). Outside the desktop app there is no
+   * phone, so the preview keeps the old mock send, signature included
+   * — the preview of what the phone does for a real send.
+   */
   const sendMessage = (
     conversationId: string,
     body: string,
+    replyToMessageId?: string,
     replyTo?: Message["replyTo"],
     attachment?: Message["attachment"],
   ) => {
-    const now = Date.now();
-    // Mirror mobile (SendSmsUseCase): a non-blank signature is appended
-    // to every outgoing TEXT message after a "--" separator line. Media
-    // sends (SendMediaMmsUseCase) carry no signature, so a message with
-    // an attachment keeps its body as typed — a GIF-only send stays
-    // caption-free.
-    const sig = signature.trim();
-    const finalBody =
-      attachment === undefined && sig.length > 0
-        ? `${body}\n--\n${sig}`
-        : body;
-    const message: Message = {
-      id: `local-${now}`,
+    if (!isTauri()) {
+      const now = Date.now();
+      // Mirror mobile (SendSmsUseCase): a non-blank signature is
+      // appended to every outgoing TEXT message after a "--" separator
+      // line. Media sends carry no signature, so a message with an
+      // attachment keeps its body as typed — a GIF-only send stays
+      // caption-free.
+      const sig = signature.trim();
+      const finalBody =
+        attachment === undefined && sig.length > 0
+          ? `${body}\n--\n${sig}`
+          : body;
+      const message: Message = {
+        id: `local-${now}`,
+        conversationId,
+        body: finalBody,
+        isOutgoing: true,
+        timestamp: now,
+        status: "sent",
+        ...(replyTo !== undefined ? { replyTo } : {}),
+        ...(attachment !== undefined ? { attachment } : {}),
+      };
+      setMessagesById((prev) => ({
+        ...prev,
+        [conversationId]: [...(prev[conversationId] ?? []), message],
+      }));
+      // An attachment-only message has no text for the list preview —
+      // the kind label stands in (like mobile's attachment labels).
+      const preview =
+        finalBody.trim().length > 0
+          ? finalBody
+          : attachment?.kind === "sticker"
+            ? "Sticker"
+            : attachment?.kind === "gif"
+              ? "GIF"
+              : finalBody;
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === conversationId
+            ? { ...c, lastMessage: preview, lastMessageAt: now }
+            : c,
+        ),
+      );
+      return;
+    }
+    void engineRef.current?.send(
       conversationId,
-      body: finalBody,
-      isOutgoing: true,
-      timestamp: now,
-      status: "sent",
-      ...(replyTo !== undefined ? { replyTo } : {}),
-      ...(attachment !== undefined ? { attachment } : {}),
-    };
-    setMessagesById((prev) => ({
-      ...prev,
-      [conversationId]: [...(prev[conversationId] ?? []), message],
-    }));
-    // An attachment-only message has no text for the list preview — the
-    // kind label stands in (like mobile's attachment labels).
-    const preview =
-      finalBody.trim().length > 0
-        ? finalBody
-        : attachment?.kind === "sticker"
-          ? "Sticker"
-          : attachment?.kind === "gif"
-            ? "GIF"
-            : finalBody;
-    setConversations((prev) =>
-      prev.map((c) =>
-        c.id === conversationId
-          ? { ...c, lastMessage: preview, lastMessageAt: now }
-          : c,
-      ),
+      body,
+      replyToMessageId,
+      replyTo,
     );
   };
 
-  // Tapping the same emoji again removes the reaction.
+  /**
+   * Retry a failed send with the same client key (the phone's dedup
+   * re-dispatches instead of double-sending). The row flips back to
+   * `sending` at once; the engine re-marks it failed if the invoke
+   * itself fails.
+   */
+  const retrySend = (messageId: string) => {
+    setMessagesById((prev) => {
+      const next: Record<string, Message[]> = {};
+      for (const [id, list] of Object.entries(prev)) {
+        next[id] = list.map((m) =>
+          m.id === messageId
+            ? { ...m, status: "sending", sendError: undefined }
+            : m,
+        );
+      }
+      return next;
+    });
+    void engineRef.current?.retrySend(messageId);
+  };
+
+  /**
+   * Forwarding is a send to another conversation (same path as the
+   * composer, no reply quote). Attachments only ride along in the
+   * preview mock — the linked app has no media send path yet, and the
+   * thread blocks forwarding a media message there.
+   */
+  const forwardMessage = (
+    conversationId: string,
+    body: string,
+    attachment?: Message["attachment"],
+  ) => {
+    sendMessage(conversationId, body, undefined, undefined, attachment);
+  };
+
+  // Tapping the same emoji again removes the reaction. In the linked
+  // app the toggle writes through to the phone (a reaction is one SMS,
+  // exactly as reacting on the phone); the previous reaction is backed
+  // up so a refusal can revert it.
   const reactToMessage = (conversationId: string, messageId: string, emoji: string) => {
+    const current = (messagesById[conversationId] ?? []).find(
+      (m) => m.id === messageId,
+    )?.reaction;
+    reactionBackupRef.current.set(messageId, current);
+    const next = current === emoji ? undefined : emoji;
     setMessagesById((prev) => ({
       ...prev,
       [conversationId]: (prev[conversationId] ?? []).map((m) =>
-        m.id === messageId
-          ? { ...m, reaction: m.reaction === emoji ? undefined : emoji }
-          : m,
+        m.id === messageId ? { ...m, reaction: next } : m,
       ),
     }));
+    if (isTauri()) {
+      void engineRef.current?.setReaction(
+        conversationId,
+        messageId,
+        next ?? null,
+      );
+    }
   };
 
   const deleteMessage = (conversationId: string, messageId: string) => {
@@ -630,6 +1120,38 @@ function App() {
       ...prev,
       [conversationId]: (prev[conversationId] ?? []).filter((m) => m.id !== messageId),
     }));
+    // Deleting the pinned message clears the pin with it (local-only —
+    // message deletion doesn't sync in Slice 3).
+    setPinnedByConversation((prev) => {
+      if (prev[conversationId]?.messageId !== messageId) return prev;
+      const next = { ...prev };
+      delete next[conversationId];
+      return next;
+    });
+  };
+
+  /** Pin a message in its thread (Slice 3 write-back, second tier). */
+  const pinMessage = (conversationId: string, messageId: string) => {
+    setPinnedByConversation((prev) => ({
+      ...prev,
+      [conversationId]: { messageId, pinnedAt: Date.now() },
+    }));
+    if (isTauri()) {
+      void engineRef.current?.setPinnedMessage(conversationId, messageId);
+    }
+  };
+
+  /** Unpin the conversation's pinned message (Slice 3 write-back). */
+  const unpinMessage = (conversationId: string) => {
+    setPinnedByConversation((prev) => {
+      if (!(conversationId in prev)) return prev;
+      const next = { ...prev };
+      delete next[conversationId];
+      return next;
+    });
+    if (isTauri()) {
+      void engineRef.current?.setPinnedMessage(conversationId, null);
+    }
   };
 
   const deleteConversation = (id: string) => {
@@ -645,15 +1167,18 @@ function App() {
     setBlockedIds((prev) => prev.filter((v) => v !== id));
     setSelectedId((prev) => (prev === id ? null : prev));
     // Local-only: the phone still has the conversation, so the next
-    // sync brings it back. Write-back is Slice 3.
+    // sync brings it back. Deleting from the desktop is out of Slice 3
+    // (it would delete the phone's messages permanently).
     if (isTauri()) void deleteConversationFromDb(id).catch(() => {});
   };
 
   /**
    * Toggle a phone-synced flag (pin / archive / mute / block).
-   * Optimistic and local-only: the cache updates immediately, and the
-   * phone's values overwrite it on the next sync (write-back is
-   * Slice 3).
+   * Optimistic: the list and the cache update at once. Pin, archive,
+   * and mute write through to the phone (Slice 3); a refusal reverts
+   * the toggle via `onActionReverted`, and the live
+   * `conversation_updated` confirms it. Block stays local-only in
+   * Slice 3 — the phone is unaffected.
    */
   const toggleConversationFlag = (
     ids: string[],
@@ -667,6 +1192,15 @@ function App() {
       const flags: ConversationFlags = {};
       flags[flag] = next;
       void updateConversationFlags(id, flags).catch(() => {});
+      const action =
+        flag === "pinned"
+          ? "set_pin"
+          : flag === "archived"
+            ? "set_archived"
+            : flag === "muted"
+              ? "set_muted"
+              : null;
+      if (action) void engineRef.current?.setFlag(action, id, next);
     }
   };
 
@@ -810,15 +1344,23 @@ function App() {
             messages={selectedMessages}
             conversations={conversations.filter((c) => !archivedSet.has(c.id))}
             showAvatars={showAvatars}
+            isLinked={isLinked}
             onSend={sendMessage}
             onReact={reactToMessage}
             onDeleteMessage={deleteMessage}
-            onForward={sendMessage}
+            onForward={forwardMessage}
             onScheduleMessage={scheduleMessage}
             onOpenConversation={selectConversation}
             detailOpen={detailOpen}
             onToggleDetail={() => setDetailOpen((v) => !v)}
             onOpenSettings={() => setView("settings")}
+            sendDisabledReason={sendDisabledReason}
+            retryableIds={retryableIdSet}
+            onRetrySend={retrySend}
+            pinnedByConversation={pinnedByConversation}
+            onPinMessage={pinMessage}
+            onUnpinMessage={unpinMessage}
+            canSendMedia={!isTauri()}
           />
           <div className={`detail-wrap${detailOpen && selected ? "" : " closed"}`}>
             <DetailPane
@@ -879,6 +1421,13 @@ function App() {
           confirmLabel="Delete"
           destructive
           onConfirm={() => deleteConversation(deleteTarget.id)}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog?.kind === "action-error" && (
+        <Dialog
+          title={dialog.title}
+          body={dialog.body}
           onClose={() => setDialog(null)}
         />
       )}

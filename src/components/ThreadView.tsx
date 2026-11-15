@@ -1,8 +1,11 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type {
   Conversation,
   Message,
   MessageAttachment,
+  PinnedEntry,
+  SendDisabledReason,
   SyncAttachment,
 } from "../lib/types";
 import { formatTime } from "../lib/dateGroups";
@@ -43,19 +46,33 @@ interface ThreadViewProps {
   conversations: Conversation[];
   /** Settings → Conversations: hide avatars in the thread header and forward picker when off. */
   showAvatars: boolean;
+  /**
+   * True once a phone has been linked (connected now, a hub seen this
+   * session, or messages already in the cache). The empty state hides
+   * its "Link your phone" hint and Link device button when true — the
+   * phone is already linked, so prompting to link again is wrong. The
+   * prompt stays for the genuinely unlinked case.
+   */
+  isLinked: boolean;
+  /**
+   * Send a text message. `replyToMessageId` is the quoted message's
+   * phone id (for the wire); `replyTo` is the quote snapshot for the
+   * optimistic row. `attachment` only rides along in the browser
+   * preview — the linked app has no media send path yet.
+   */
   onSend: (
     conversationId: string,
     body: string,
+    replyToMessageId?: string,
     replyTo?: Message["replyTo"],
     attachment?: MessageAttachment,
   ) => void;
   onReact: (conversationId: string, messageId: string, emoji: string) => void;
   onDeleteMessage: (conversationId: string, messageId: string) => void;
-  /** Mock forward: appends the body (and any attachment) to the target conversation. */
+  /** Forward is a send to another conversation (text only when linked). */
   onForward: (
     conversationId: string,
     body: string,
-    replyTo?: Message["replyTo"],
     attachment?: MessageAttachment,
   ) => void;
   /** Schedule the composer's text (the alarm-clock button when typing). */
@@ -69,10 +86,24 @@ interface ThreadViewProps {
   detailOpen: boolean;
   onToggleDetail: () => void;
   onOpenSettings: () => void;
+  /** Why the composer is disabled, if it is (`null` = ready to send). */
+  sendDisabledReason: SendDisabledReason | null;
+  /** Ids of messages this session sent — tap a failed one to retry. */
+  retryableIds: Set<string>;
+  onRetrySend: (messageId: string) => void;
+  /** Pinned message per conversation (App-owned; synced from the phone). */
+  pinnedByConversation: Record<string, PinnedEntry>;
+  onPinMessage: (conversationId: string, messageId: string) => void;
+  onUnpinMessage: (conversationId: string) => void;
+  /**
+   * False in the linked app: media has no send path yet (Slice 3), so
+   * GIF / sticker / file inserts show a note instead of staging. True
+   * in the browser preview, where the mock send accepts them.
+   */
+  canSendMedia: boolean;
 }
 
 const RECENT_REACTIONS_KEY = "relay.recentReactions";
-const PINNED_MESSAGES_KEY = "relay.pinnedMessages";
 /** Mobile's QuickReactionBar defaults, in mobile's order. */
 const DEFAULT_RECENTS = ["❤️", "👍", "😂", "😮", "😢", "🙏"];
 
@@ -173,42 +204,6 @@ function loadRecents(): string[] {
     : DEFAULT_RECENTS;
 }
 
-/** conversationId → pinned messageId, one pin per conversation (like mobile). */
-/** One pin per conversation: which message, and when it was pinned (the
- * banner shows the pin date, like mobile's `pinnedAt`). */
-interface PinnedEntry {
-  messageId: string;
-  pinnedAt: number;
-}
-
-function loadPinned(): Record<string, PinnedEntry> {
-  const value = loadJson<unknown>(PINNED_MESSAGES_KEY, {});
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    const out: Record<string, PinnedEntry> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      // Legacy form (round 3): a bare message id — the pin date falls
-      // back to the message's own timestamp at render time.
-      if (typeof v === "string") {
-        out[k] = { messageId: v, pinnedAt: 0 };
-      } else if (
-        v &&
-        typeof v === "object" &&
-        typeof (v as PinnedEntry).messageId === "string"
-      ) {
-        out[k] = {
-          messageId: (v as PinnedEntry).messageId,
-          pinnedAt:
-            typeof (v as PinnedEntry).pinnedAt === "number"
-              ? (v as PinnedEntry).pinnedAt
-              : 0,
-        };
-      }
-    }
-    return out;
-  }
-  return {};
-}
-
 interface PopupAnchor {
   messageId: string;
   /** Viewport x of the bubble edge the popup aligns to. */
@@ -231,6 +226,7 @@ export function ThreadView({
   messages,
   conversations,
   showAvatars,
+  isLinked,
   onSend,
   onReact,
   onDeleteMessage,
@@ -240,6 +236,13 @@ export function ThreadView({
   detailOpen,
   onToggleDetail,
   onOpenSettings,
+  sendDisabledReason,
+  retryableIds,
+  onRetrySend,
+  pinnedByConversation,
+  onPinMessage,
+  onUnpinMessage,
+  canSendMedia,
 }: ThreadViewProps) {
   const [draft, setDraft] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -270,8 +273,10 @@ export function ThreadView({
   const [pendingUnpin, setPendingUnpin] = useState(false);
   const [copiedOtpId, setCopiedOtpId] = useState<string | null>(null);
   const otpCopyTimerRef = useRef<number | null>(null);
-  const [pinnedByConversation, setPinnedByConversation] =
-    useState<Record<string, PinnedEntry>>(loadPinned);
+  // "Photos and GIFs from the desktop come in a later update" — shown
+  // when a GIF / sticker / file insert is blocked (no media send path
+  // yet). Cleared on send, on conversation switch, or by its X.
+  const [mediaNote, setMediaNote] = useState(false);
   // The banner shows the pinned message — or, while it animates out,
   // the last pinned one (mobile's `lastPinned` pattern: unpinning clears
   // the pin immediately, so without this the exit animation would have
@@ -380,6 +385,7 @@ export function ThreadView({
     setPendingDelete(null);
     setPendingUnpin(false);
     setHighlightedId(null);
+    setMediaNote(false);
   }, [conversation?.id]);
 
   useEffect(() => {
@@ -476,26 +482,36 @@ export function ThreadView({
           </span>
           <p className="thread-empty-name">Relay Desktop</p>
           <p className="thread-empty-line">Select a conversation to start messaging.</p>
-          <p className="thread-empty-hint">
-            Link your phone to see your messages here.
-          </p>
-          <button
-            type="button"
-            className="link-device-button"
-            onClick={onOpenSettings}
-          >
-            Link device
-          </button>
+          {/* Only prompt to link when no phone is linked yet — once a
+              phone is linked (notably on the Scheduled view, which
+              always shows this empty state) the hint and button are
+              wrong: there is nothing left to link. */}
+          {!isLinked && (
+            <>
+              <p className="thread-empty-hint">
+                Link your phone to see your messages here.
+              </p>
+              <button
+                type="button"
+                className="link-device-button"
+                onClick={onOpenSettings}
+              >
+                Link device
+              </button>
+            </>
+          )}
         </div>
       </div>
     );
   }
 
   const send = () => {
+    if (sendDisabledReason !== null) return;
     const body = draft.trim();
-    // One image attachment per message (mock phase): the first staged
-    // GIF or sticker rides along; file chips are mock-only and clear.
-    // A GIF/sticker-only message (no text) sends fine.
+    // One image attachment per message (preview only — the linked app
+    // never stages one, so this is always undefined there): the first
+    // staged GIF or sticker rides along; file chips are mock-only and
+    // clear. A GIF/sticker-only message (no text) sends fine.
     const attachment = staged
       .map(stagedAttachment)
       .find((a) => a !== undefined);
@@ -503,11 +519,13 @@ export function ThreadView({
     onSend(
       conversation.id,
       body,
+      replyTo?.messageId,
       replyTo ? { sender: replyTo.sender, body: replyTo.body } : undefined,
       attachment,
     );
     setDraft("");
     setReplyTo(null);
+    setMediaNote(false);
     // Staged files are mock-only: sending clears them. Real attachment
     // sending arrives with the sync protocol.
     setStaged([]);
@@ -527,13 +545,23 @@ export function ThreadView({
   // Like mobile (ThreadScreen): a GIF or sticker tap stages the file
   // through the attachment path and closes the panel — the staged chip
   // sits in the composer bar above, and Send dispatches it with the
-  // message.
+  // message. In the linked app there is no media send path yet, so the
+  // tap shows the note instead and the picker stays open for browsing
+  // (silently dropping the attachment would be worse).
   const stageGif = (gif: KlipyGif) => {
+    if (!canSendMedia) {
+      setMediaNote(true);
+      return;
+    }
     setStaged((prev) => [...prev, { kind: "gif", gif }]);
     setPickerOpen(false);
   };
 
   const stageSticker = (emoji: string) => {
+    if (!canSendMedia) {
+      setMediaNote(true);
+      return;
+    }
     setStaged((prev) => [...prev, { kind: "sticker", emoji }]);
     setPickerOpen(false);
   };
@@ -552,6 +580,30 @@ export function ThreadView({
             picker: false,
           },
     );
+  };
+
+  /**
+   * Bubble tap: a failed send retries (like the phone) — but only for
+   * messages this session sent, which have a client key to retry with.
+   * A failed message from the phone (or an earlier session) opens the
+   * menu as usual. A message still sending has no phone id yet, so
+   * there is nothing to react to, reply to, or pin — the tap does
+   * nothing until the ack lands.
+   */
+  const handleBubbleClick = (message: Message, el: HTMLElement) => {
+    if (
+      message.isOutgoing &&
+      message.status === "failed" &&
+      retryableIds.has(message.id)
+    ) {
+      setPopup(null);
+      onRetrySend(message.id);
+      return;
+    }
+    if (message.id.startsWith("local-") && message.status === "sending") {
+      return;
+    }
+    openPopup(message, el);
   };
 
   const pickReaction = (messageId: string, emoji: string) => {
@@ -632,7 +684,6 @@ export function ThreadView({
     onForward(
       targetId,
       forwardMessage.body,
-      undefined,
       forwardMessage.attachment,
     );
     setForwardMessage(null);
@@ -642,46 +693,25 @@ export function ThreadView({
 
   // Pinning needs no confirm; unpinning does (like mobile). One pin per
   // conversation — pinning another message replaces the current pin.
+  // The pin writes through to the phone (App owns the map); a refusal
+  // reverts it there.
   const togglePin = (message: Message) => {
     setPopup(null);
     if (pinnedByConversation[conversation.id]?.messageId === message.id) {
       setPendingUnpin(true);
     } else {
-      setPinnedByConversation((prev) => {
-        const next = {
-          ...prev,
-          [conversation.id]: { messageId: message.id, pinnedAt: Date.now() },
-        };
-        saveJson(PINNED_MESSAGES_KEY, next);
-        return next;
-      });
+      onPinMessage(conversation.id, message.id);
     }
   };
 
   const unpin = () => {
-    setPinnedByConversation((prev) => {
-      const next = { ...prev };
-      delete next[conversation.id];
-      saveJson(PINNED_MESSAGES_KEY, next);
-      return next;
-    });
+    onUnpinMessage(conversation.id);
     setPendingUnpin(false);
   };
 
   const confirmDelete = () => {
     if (!pendingDelete) return;
     onDeleteMessage(conversation.id, pendingDelete.id);
-    // Deleting the pinned message clears the pin with it.
-    if (
-      pinnedByConversation[conversation.id]?.messageId === pendingDelete.id
-    ) {
-      setPinnedByConversation((prev) => {
-        const next = { ...prev };
-        delete next[conversation.id];
-        saveJson(PINNED_MESSAGES_KEY, next);
-        return next;
-      });
-    }
     setPendingDelete(null);
   };
 
@@ -701,6 +731,18 @@ export function ThreadView({
 
   const lastOutgoing = [...messages].reverse().find((m) => m.isOutgoing);
   const showMic = draft.trim().length === 0;
+  // The composer hint doubles as the disabled-state explanation: while
+  // the hub isn't the default app the list banner carries the full
+  // story, so the placeholder reuses its words in short form.
+  const composerPlaceholder =
+    sendDisabledReason === "reconnecting"
+      ? "Reconnecting…"
+      : sendDisabledReason === "not-connected"
+        ? "Not connected"
+        : sendDisabledReason === "hub-not-default"
+          ? "Set Relay as the default on your phone to send"
+          : "Relay message";
+  const composerDisabled = sendDisabledReason !== null;
   const popupMessage = popup
     ? messages.find((m) => m.id === popup.messageId)
     : undefined;
@@ -708,6 +750,24 @@ export function ThreadView({
     conversation !== null &&
     popupMessage !== undefined &&
     pinnedByConversation[conversation.id]?.messageId === popupMessage.id;
+
+  // Forwarding a media message in the linked app: with no body text
+  // there is nothing sendable (the note replaces the target list);
+  // with text, only the text goes, and the dialog says so up front.
+  const forwardHasMedia =
+    forwardMessage !== null &&
+    (forwardMessage.attachment !== undefined ||
+      (forwardMessage.syncAttachments?.length ?? 0) > 0);
+  const forwardBlocked =
+    forwardMessage !== null &&
+    !canSendMedia &&
+    forwardHasMedia &&
+    forwardMessage.body.trim() === "";
+  const forwardTextOnly =
+    forwardMessage !== null &&
+    !canSendMedia &&
+    forwardHasMedia &&
+    forwardMessage.body.trim() !== "";
 
   return (
     <div className="thread-pane">
@@ -877,11 +937,11 @@ export function ThreadView({
           <div
             key={message.id}
             id={`message-${message.id}`}
-            className={`message-row${message.isOutgoing ? " outgoing" : " incoming"}${highlightedId === message.id ? " flash" : ""}`}
+            className={`message-row${message.isOutgoing ? " outgoing" : " incoming"}${highlightedId === message.id ? " flash" : ""}${message.sendError ? " has-send-error" : ""}`}
           >
             <div
               className={`bubble${bigEmoji ? " big-emoji" : ""}${message.attachment ? " bubble-media" : ""}${message.attachment?.kind === "sticker" ? " bubble-sticker" : ""}`}
-              onClick={(e) => openPopup(message, e.currentTarget)}
+              onClick={(e) => handleBubbleClick(message, e.currentTarget)}
             >
               {message.senderName && (
                 <div className="bubble-sender">{message.senderName}</div>
@@ -982,16 +1042,34 @@ export function ThreadView({
               {/* No caption on a media message: the time overlays the
                   image's bottom-right corner (white on a dark scrim),
                   like mobile's media bubble. Otherwise it sits below the
-                  text as usual. */}
+                  text as usual. The status shows on the last outgoing
+                  message — and on ANY failed one, so a failed send is
+                  visible even after newer messages arrive. */}
               <div
                 className={`bubble-meta${message.attachment && !hasCaption ? " overlay" : ""}`}
               >
                 {formatTime(new Date(message.timestamp))}
-                {message.isOutgoing && message.id === lastOutgoing?.id && (
-                  <span className="bubble-status"> · {statusLabel(message.status)}</span>
-                )}
+                {message.isOutgoing &&
+                  (message.id === lastOutgoing?.id ||
+                    message.status === "failed") && (
+                    <span className="bubble-status">
+                      {" · "}
+                      {message.status === "failed" &&
+                      retryableIds.has(message.id)
+                        ? "Failed · Tap to retry"
+                        : statusLabel(message.status)}
+                    </span>
+                  )}
               </div>
             </div>
+            {/* Why the send failed, inline under the bubble — the
+                hub-not-default wording matches the list banner, so the
+                user gets one consistent explanation. */}
+            {message.sendError && (
+              <div className="send-error" role="alert">
+                {message.sendError}
+              </div>
+            )}
             {/* The reaction chip lives OUTSIDE the bubble: media bubbles
                 (GIF / sticker / image) hide overflow to round the image
                 corners, which clipped the chip hanging 12px below the
@@ -1017,8 +1095,15 @@ export function ThreadView({
         </div>
       </div>
 
-      {popup && popupMessage && (
-        <div
+      {/* Portaled to body: the popup must paint above the scrolling
+          message list, and WebKitGTK composites the list's layer above
+          a z-30 fixed sibling inside the thread pane no matter the
+          z-index (proven on device) — the portal takes it out of the
+          thread pane's layer tree entirely. Fixed positioning + viewport
+          coordinates are unchanged, so placement is identical. */}
+      {popup && popupMessage &&
+        createPortal(
+          <div
           className={`bubble-menu${popup.outgoing ? " outgoing" : ""}${popup.picker ? " picker" : ""}`}
           style={{
             left: popup.x,
@@ -1167,8 +1252,9 @@ export function ThreadView({
               </button>
             </>
           )}
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
 
       {pickerOpen && (
         <PickerDrawer
@@ -1252,6 +1338,22 @@ export function ThreadView({
               </button>
             </div>
           )}
+          {mediaNote && (
+            <div className="media-note" role="status">
+              <span className="media-note-text">
+                Photos and GIFs from the desktop come in a later update.
+              </span>
+              <button
+                type="button"
+                className="media-note-close"
+                onClick={() => setMediaNote(false)}
+                aria-label="Dismiss"
+                title="Dismiss"
+              >
+                ×
+              </button>
+            </div>
+          )}
           <form
             className="composer"
             onSubmit={(e) => {
@@ -1262,11 +1364,19 @@ export function ThreadView({
             <div className="attach-anchor" ref={attachRef}>
               {/* The + stays a + while the drawer is open: on desktop there
                   is a physical keyboard, so the mobile backspace swap is
-                  not needed (round 3). */}
+                  not needed (round 3). In the linked app there is no media
+                  send path yet, so + shows the note instead of the menu. */}
               <button
                 type="button"
                 className="composer-icon-button"
-                onClick={() => setAttachOpen((v) => !v)}
+                onClick={() => {
+                  if (!canSendMedia) {
+                    setMediaNote(true);
+                    return;
+                  }
+                  setAttachOpen((v) => !v);
+                }}
+                disabled={composerDisabled}
                 aria-label="Attach photos or files"
                 aria-haspopup="menu"
                 aria-expanded={attachOpen}
@@ -1330,6 +1440,7 @@ export function ThreadView({
               type="button"
               className={`composer-icon-button${pickerOpen ? " active" : ""}`}
               onClick={() => setPickerOpen((v) => !v)}
+              disabled={composerDisabled}
               aria-label="Emoji, GIFs and stickers"
               aria-expanded={pickerOpen}
               title="Emoji, GIFs and stickers"
@@ -1346,9 +1457,10 @@ export function ThreadView({
               ref={inputRef}
               className="composer-input"
               type="text"
-              placeholder="Relay message"
+              placeholder={composerPlaceholder}
               value={draft}
               onChange={(e) => setDraft(e.currentTarget.value)}
+              disabled={composerDisabled}
               aria-label="Relay message"
             />
             {showMic ? (
@@ -1356,6 +1468,7 @@ export function ThreadView({
                 type="button"
                 className="mic-button"
                 onClick={() => setVoiceOpen(true)}
+                disabled={composerDisabled}
                 aria-label="Voice message"
                 title="Voice message"
               >
@@ -1371,6 +1484,7 @@ export function ThreadView({
                 type="button"
                 className="schedule-button"
                 onClick={() => setScheduleOpen(true)}
+                disabled={composerDisabled}
                 aria-label="Schedule message"
                 title="Schedule this message"
               >
@@ -1399,21 +1513,35 @@ export function ThreadView({
           cancelLabel="Cancel"
           onClose={() => setForwardMessage(null)}
         >
-          <div className="forward-list">
-            {conversations
-              .filter((c) => c.id !== conversation.id)
-              .map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  className="forward-item"
-                  onClick={() => forwardTo(c.id)}
-                >
-                  {showAvatars && <Avatar title={c.title} size={36} />}
-                  <span className="forward-item-title">{c.title}</span>
-                </button>
-              ))}
-          </div>
+          {forwardBlocked ? (
+            <p className="dialog-body">
+              Photos and GIFs from the desktop come in a later update.
+            </p>
+          ) : (
+            <>
+              {forwardTextOnly && (
+                <p className="dialog-body">
+                  Only the message text will be forwarded — photos and
+                  GIFs from the desktop come in a later update.
+                </p>
+              )}
+              <div className="forward-list">
+                {conversations
+                  .filter((c) => c.id !== conversation.id)
+                  .map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      className="forward-item"
+                      onClick={() => forwardTo(c.id)}
+                    >
+                      {showAvatars && <Avatar title={c.title} size={36} />}
+                      <span className="forward-item-title">{c.title}</span>
+                    </button>
+                  ))}
+              </div>
+            </>
+          )}
         </Dialog>
       )}
 

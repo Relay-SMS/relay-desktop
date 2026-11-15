@@ -29,8 +29,9 @@ export interface Conversation {
   customName?: string | null;
   /**
    * Phone-side flags. After the first sync completes the phone is the
-   * source of truth for these; desktop toggles are local-only until
-   * write-back lands (Slice 3).
+   * source of truth for these; desktop toggles write through to the
+   * phone (Slice 3) and revert if the phone refuses. Block stays
+   * local-only — the phone is unaffected by it.
    */
   pinned?: boolean;
   archived?: boolean;
@@ -147,6 +148,20 @@ export interface Message {
   errorCode?: number | null;
   /** Phone id of the message this replies to, when it is a reply. */
   replyToMessageId?: string | null;
+  // ---- Slice 3 (send from the desktop) ----
+  /**
+   * The desktop's UUID v4 key for this send, present only on messages
+   * this desktop sent (the phone stamps it on the row at send time).
+   * Matched in memory, never stored in relay.db — it is what lets a
+   * live push reconcile with the optimistic row.
+   */
+  clientMessageId?: string;
+  /**
+   * Why a send failed, shown inline under the bubble (React state only
+   * — never written to relay.db). Set on `message_failed`; cleared on
+   * retry and on reconcile.
+   */
+  sendError?: string;
   /**
    * Synced MMS attachments (metadata only in Slice 2 — no bytes yet, so
    * the thread shows honest placeholders until the follow-up slice
@@ -186,3 +201,61 @@ export interface SyncState {
   /** Unix milliseconds of the last completed sync, if any. */
   lastSyncAt: number | null;
 }
+
+// ---- Slice 3: send from the desktop + write-back ----
+
+/** One pin per conversation: which message, and when it was pinned (the
+ * banner shows the pin date, like mobile's `pinnedAt`). */
+export interface PinnedEntry {
+  messageId: string;
+  pinnedAt: number;
+}
+
+/** The write-back actions the desktop can send (§2.1): each maps 1:1 to
+ * a wire type, and `action_result` echoes it back. */
+export type WriteBackAction =
+  | "mark_read"
+  | "mark_all_read"
+  | "set_pin"
+  | "set_archived"
+  | "set_muted"
+  | "set_reaction"
+  | "set_pinned_message";
+
+/**
+ * A send the phone refused (`message_failed`) or that never reached the
+ * phone (invoke failure / disconnect). `messageId` is the optimistic
+ * row id (`local-<key>`) or the real id after reconcile;
+ * `conversationId` locates the thread. `code` is the wire code
+ * (`hub_not_default_sms`, `unknown_conversation`, `blocked_recipient`,
+ * `message_too_long`, `send_failed`, `internal`, or the engine's own
+ * `not_connected`); `message` is human-readable, never a stack trace.
+ */
+export interface SendFailureInfo {
+  messageId: string;
+  conversationId: string;
+  code: string;
+  message: string;
+}
+
+/**
+ * An action the phone did not apply (`action_result` with `ok: false`,
+ * or an invoke failure that means the frame never left). The app
+ * reverts its optimistic change from the phone's last-known row value
+ * (or its own backup for mark-read / reactions). `messageId` is present
+ * for `set_reaction` / `set_pinned_message`; `conversationId` is
+ * absent for `mark_all_read`, which has no single conversation.
+ */
+export interface ActionRevertInfo {
+  action: WriteBackAction;
+  conversationId?: string;
+  messageId?: string;
+  code: string;
+  message: string;
+}
+
+/** Why the composer is disabled, if it is (`null` = ready to send). */
+export type SendDisabledReason =
+  | "reconnecting"
+  | "not-connected"
+  | "hub-not-default";

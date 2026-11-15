@@ -373,6 +373,25 @@ input {
   min-height: 0;
 }
 
+/* Default-SMS warning, above the search pill: the phone app linked to
+   this computer is not the phone's default messaging app, so new
+   messages only reach it on app open or the periodic import — live
+   sync lags until the user makes it the default. Persistent and
+   non-dismissible by design: it clears on its own when the phone
+   reports it is the default again. Same pale BrandBlocked orange
+   treatment as the blocked rows. */
+.default-sms-banner {
+  margin: 12px 15px 0;
+  padding: 10px 12px;
+  background: rgba(230, 81, 0, 0.08);
+  border: 1px solid rgba(230, 81, 0, 0.45);
+  border-radius: 12px;
+  color: var(--on-surface);
+  font-size: 13px;
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+
 .search-wrap {
   position: relative;
   padding: 17px 15px 12px;
@@ -1165,6 +1184,10 @@ input {
 /* The message list plus its floating overlays (the pinned banner). */
 .message-list-wrap {
   position: relative;
+  /* z-index: 0 contains the scroll container and its reaction chips in a
+     stacking context below the bubble popup (z-30), so chips never paint
+     on top of an open popup. */
+  z-index: 0;
   flex: 1;
   min-height: 0;
   display: flex;

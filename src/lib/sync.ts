@@ -64,6 +64,12 @@ export interface SyncUiState {
   progress: SyncProgress | null;
   error: SyncErrorInfo | null;
   hubId: string | null;
+  /**
+   * Whether the hub phone app is the phone's default SMS app.
+   * `null` = unknown (not connected yet, or no sync has reported it)
+   * — the warning banner only shows on a definite `false`.
+   */
+  isDefaultSms: boolean | null;
 }
 
 /** What the engine reports back to the app (App wires these to setState). */
@@ -278,6 +284,8 @@ export class SyncEngine {
   private phase: SyncPhase = "idle";
   private progress: SyncProgress | null = null;
   private error: SyncErrorInfo | null = null;
+  /** Whether the hub app is the phone's default SMS app (`null` = unknown). */
+  private isDefaultSms: boolean | null = null;
 
   // Current sync run.
   private runMode: SyncMode = "full";
@@ -352,12 +360,21 @@ export class SyncEngine {
     if (this.disposed) return;
     if (!(await this.ready())) return;
     if (status.state !== "connected" || !status.hub_id) {
-      if (this.phase === "syncing") this.setUi("idle", null, null);
+      const wasSyncing = this.phase === "syncing";
+      // Disconnected: the phone's status is unknown again, so the
+      // banner hides until the next sync reports it.
+      const hadStatus = this.isDefaultSms !== null;
+      this.isDefaultSms = null;
+      if (wasSyncing) this.setUi("idle", null, null);
+      else if (hadStatus) this.setUi(this.phase, this.progress, this.error);
       return;
     }
     const hubId = status.hub_id;
     if (hubId !== this.hubId) {
       this.hubId = hubId;
+      // A different hub: its default-SMS status is unknown until its
+      // first sync reports it.
+      this.isDefaultSms = null;
       this.resetRun();
       this.syncState = await getSyncState(hubId).catch(() => null);
       if (!this.syncState) {
@@ -416,6 +433,7 @@ export class SyncEngine {
     await wipeCache(this.hubId);
     this.syncState = null;
     this.isGroupById = new Map();
+    this.isDefaultSms = null;
     this.callbacks.onConversations([]);
     this.callbacks.onMessages({});
     this.setUi("prompting", null, null);
@@ -448,6 +466,7 @@ export class SyncEngine {
       progress,
       error,
       hubId: this.hubId,
+      isDefaultSms: this.isDefaultSms,
     });
   }
 
@@ -460,6 +479,7 @@ export class SyncEngine {
       progress: this.progress,
       error: this.error,
       hubId: this.hubId,
+      isDefaultSms: this.isDefaultSms,
     });
   }
 
@@ -525,6 +545,9 @@ export class SyncEngine {
         case "sync_error":
           this.onSyncError(payload);
           break;
+        case "hub_status":
+          this.onHubStatus(payload);
+          break;
         default:
           // Unknown future type: ignore.
           break;
@@ -545,6 +568,12 @@ export class SyncEngine {
   private async onSyncStarted(payload: Record<string, unknown>): Promise<void> {
     const mode = asString(payload.mode, this.runMode);
     this.runMode = mode === "new_only" ? "new_only" : "full";
+    // Every sync reports whether the hub app is the phone's default
+    // SMS app. A missing field (an older phone build) leaves the
+    // status unknown — never a false banner.
+    if (typeof payload.hub_is_default_sms === "boolean") {
+      this.isDefaultSms = payload.hub_is_default_sms;
+    }
     // Full mode counts messages; `new_only` streams no messages, so it
     // counts conversations instead (else the dialog would sit at
     // "0 of N messages" and then complete).
@@ -764,6 +793,19 @@ export class SyncEngine {
         "Your phone couldn't sync messages right now.",
       ),
     });
+  }
+
+  /**
+   * The phone's default-SMS status changed (the user switched the
+   * default app in Settings). Re-emit the UI state so the banner
+   * clears — or appears — at once. A missing field (an older phone
+   * build) leaves the status unknown: no false banner.
+   */
+  private onHubStatus(payload: Record<string, unknown>): void {
+    if (typeof payload.is_default_sms !== "boolean") return;
+    if (payload.is_default_sms === this.isDefaultSms) return;
+    this.isDefaultSms = payload.is_default_sms;
+    this.setUi(this.phase, this.progress, this.error);
   }
 
   /**

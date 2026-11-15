@@ -68,6 +68,7 @@ const SYNC_MESSAGE_TYPES: &[&str] = &[
     "message_updated",
     "conversation_updated",
     "conversation_deleted",
+    "hub_status",
 ];
 
 /// The live WebSocket to the hub (TLS stream over TCP).

@@ -155,7 +155,7 @@ any JS number-precision concern; the engine compares them with BigInt).
 |---|---|---|
 | Client → server | `sync_request` | `{"type":"sync_request","mode":"full"\|"new_only","since_message_id":"12345"}` |
 | Client → server | `messages_request` | `{"type":"messages_request","conversation_id":"123","before_id":"789","limit":200}` |
-| Server → client | `sync_started` | `{"type":"sync_started","mode":"full","total_conversations":87,"total_messages":12340,"cursor_message_id":"98765"}` |
+| Server → client | `sync_started` | `{"type":"sync_started","mode":"full","total_conversations":87,"total_messages":12340,"cursor_message_id":"98765","hub_is_default_sms":true}` |
 | Server → client | `conversations` | `{"type":"conversations","conversations":[CONVERSATION],"has_more":false}` (batches of 100, most recent first) |
 | Server → client | `messages_batch` | `{"type":"messages_batch","conversation_id":"123","messages":[MESSAGE],"has_more":true,"next_before_id":"456"}` (newest first) |
 | Server → client | `sync_complete` | `{"type":"sync_complete","cursor_message_id":"98765"}` |
@@ -164,6 +164,7 @@ any JS number-precision concern; the engine compares them with BigInt).
 | Server → client | `conversation_updated` | `{"type":"conversation_updated","conversation":CONVERSATION}` (full row; `unread: 0` is the read-state signal — the phone only ever marks whole conversations read) |
 | Server → client | `conversation_deleted` | `{"type":"conversation_deleted","conversation_id":"123"}` |
 | Server → client | `sync_error` | `{"type":"sync_error","code":"hub_no_sms_access","message":"..."}` (codes: `hub_no_sms_access`, `hub_mirror_empty`, `internal`) |
+| Server → client | `hub_status` | `{"type":"hub_status","is_default_sms":false}` (the phone's default-SMS role changed) |
 
 Flow: one `sync_request` starts a server-driven stream (snapshot, then
 every conversation's messages newest-first for `full`; conversations
@@ -172,6 +173,19 @@ only for `new_only`), ending in `sync_complete`. Live push
 `conversation_deleted`) runs from auth onwards, concurrently with the
 stream — upserts by id make duplicates harmless. Resume and repair are
 client-driven via `messages_request` with a `before_id` cursor.
+
+**Default-SMS warning:** every `sync_started` carries
+`hub_is_default_sms`, and the phone pushes `hub_status` to all
+connected devices the moment the role changes (the service listens
+for the system's default-SMS-change broadcast and answers it with
+an immediate re-check; a 30 s re-check stays as a safety net).
+When the hub app is not the phone's default SMS app, new messages
+only reach its mirror on app open or the periodic import — so the
+engine keeps the flag in `SyncUiState.isDefaultSms` (`null` =
+unknown, never a false banner) and App renders a persistent,
+non-dismissible banner above the conversation search whenever
+connected and the flag is `false`. It clears on its own when the
+phone reports it is the default again.
 
 **CONVERSATION**: `id`, `thread_id` (nullable), `addresses[]`,
 `display_name`, `custom_name`, `title` (the phone's computed title —

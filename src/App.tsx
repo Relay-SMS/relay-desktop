@@ -233,6 +233,7 @@ function App() {
     progress: null,
     error: null,
     hubId: null,
+    isDefaultSms: null,
   });
   const [syncErrorDismissed, setSyncErrorDismissed] = useState(false);
   const engineRef = useRef<SyncEngine | null>(null);
@@ -767,6 +768,9 @@ function App() {
           actions={listActions}
           scheduled={scheduled}
           onCancelScheduled={cancelScheduled}
+          showDefaultSmsWarning={
+            connection.state === "connected" && syncUi.isDefaultSms === false
+          }
         />
       </div>
 

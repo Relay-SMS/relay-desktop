@@ -564,6 +564,15 @@ export function ThreadView({
     setPopup(null);
   };
 
+  // Chip tap = removal only. It must NOT touch recents: removing someone
+  // else's reaction (or your own, via the chip) is not "using" the emoji,
+  // and feeding it into recents would change the popup's quick-reaction
+  // row for an unrelated action.
+  const removeReaction = (messageId: string, emoji: string) => {
+    onReact(conversation.id, messageId, emoji);
+    setPopup(null);
+  };
+
   const copyMessage = async (body: string) => {
     try {
       await navigator.clipboard.writeText(body);
@@ -994,7 +1003,7 @@ export function ThreadView({
                 className="reaction-chip"
                 onClick={(e) => {
                   e.stopPropagation();
-                  pickReaction(message.id, message.reaction as string);
+                  removeReaction(message.id, message.reaction as string);
                 }}
                 aria-label={`Remove ${message.reaction} reaction`}
                 title="Remove reaction"
@@ -1020,7 +1029,10 @@ export function ThreadView({
               8,
               Math.min(popup.y + 6, window.innerHeight - (popup.picker ? 478 : 348)),
             ),
-            transform: popup.outgoing ? "translateX(-100%)" : undefined,
+            // `translate` (not `transform`) so the pop-in keyframes, which
+            // animate `transform`, don't override the shift during the
+            // 120ms animation and make the popup jump sideways.
+            translate: popup.outgoing ? "-100% 0" : undefined,
           }}
         >
           {popup.picker ? (

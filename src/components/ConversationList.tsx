@@ -42,6 +42,13 @@ interface ConversationListProps {
   scheduled: ScheduledMessage[];
   /** Cancel a scheduled message (removes it from the Scheduled view). */
   onCancelScheduled: (id: string) => void;
+  /**
+   * Connected, and the phone reports it is not the default SMS app:
+   * show the persistent live-sync warning above the search pill. It
+   * has no dismiss — it clears on its own when the phone reports it
+   * is the default again.
+   */
+  showDefaultSmsWarning: boolean;
 }
 
 /**
@@ -82,6 +89,7 @@ export function ConversationList({
   actions,
   scheduled,
   onCancelScheduled,
+  showDefaultSmsWarning,
 }: ConversationListProps) {
   const [menu, setMenu] = useState<{ x: number; y: number; id: string } | null>(null);
   const [multiSelected, setMultiSelected] = useState<Set<string> | null>(null);
@@ -282,6 +290,13 @@ export function ConversationList({
 
   return (
     <div className="list-pane">
+      {showDefaultSmsWarning && (
+        <div className="default-sms-banner" role="alert">
+          Relay on your phone isn't your default messaging app, so new
+          messages won't reach this computer. Set Relay as the default
+          on your phone to turn on live sync.
+        </div>
+      )}
       <div className={`search-wrap${listView !== "conversations" ? " has-close" : ""}`}>
         <span className="search-icon" aria-hidden="true">
           <SearchIcon size={19} />

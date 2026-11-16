@@ -5,6 +5,7 @@ import { DetailPane } from "./components/DetailPane";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar, type CategoryTabData } from "./components/Sidebar";
 import { Dialog } from "./components/Dialog";
+import { NewGroupDialog } from "./components/NewGroupDialog";
 import { ScheduleDialog } from "./components/ScheduleDialog";
 import { SyncDialog } from "./components/SyncDialog";
 import { SyncModePrompt } from "./components/SyncModePrompt";
@@ -259,6 +260,12 @@ function App() {
     loadJson<boolean>(SIDEBAR_STORAGE_KEY, false),
   );
   const [dialog, setDialog] = useState<DialogState | null>(null);
+  // New group: the phone's refusal for the in-flight create, shown
+  // inside the dialog (which stays open). Cleared on close and on
+  // retry, so a stale refusal never greets the next open.
+  const [createGroupError, setCreateGroupError] = useState<string | null>(
+    null,
+  );
   const [scheduled, setScheduled] = useState<ScheduledMessage[]>(() => {
     const stored = loadJson<unknown>(SCHEDULED_STORAGE_KEY, []);
     if (!Array.isArray(stored)) return [];
@@ -299,6 +306,15 @@ function App() {
   // noise — no dialog).
   const scheduledRef = useRef(scheduled);
   scheduledRef.current = scheduled;
+  // Same for the group-create failure: a refusal for a dialog the
+  // user already closed is noise — no stale error on the next open.
+  const dialogRef = useRef(dialog);
+  dialogRef.current = dialog;
+  // The group-created callback opens the new group, but it is
+  // registered at mount — before `selectConversation` is defined —
+  // so it calls through this mirror, kept current every render.
+  const selectConversationRef = useRef<(id: string) => void>(() => {});
+  // (Assigned below, right after `selectConversation` is defined.)
   /**
    * Backups for reverting optimistic mark-reads / reactions: the unread
    * count before the optimistic clear, and the reaction before the
@@ -474,6 +490,19 @@ function App() {
           return next;
         });
         setSelectedId((prev) => (prev === id ? null : prev));
+      },
+      onConversationCreated: (id) => {
+        // The phone created (or found) the group: close the dialog
+        // and open it. The list already carries the new row — the
+        // engine refreshed it before this callback fired.
+        setDialog(null);
+        setCreateGroupError(null);
+        selectConversationRef.current(id);
+      },
+      onConversationCreateFailed: (info) => {
+        // A refusal for a dialog the user already closed is noise.
+        if (dialogRef.current?.kind !== "new-group") return;
+        setCreateGroupError(info.message);
       },
       onMessageNew: (message) => {
         setMessagesById((prev) => {
@@ -1170,6 +1199,9 @@ function App() {
     // the thread is complete, and refuses quietly when offline).
     if (isTauri()) void engineRef.current?.fetchThread(id);
   };
+  // Keep the engine-callback mirror current (see its declaration
+  // above the engine mount effect).
+  selectConversationRef.current = selectConversation;
 
   const selectCategory = (next: MessageCategory | null) => {
     setCategory(next);
@@ -1588,6 +1620,45 @@ function App() {
   };
 
   /**
+   * Create a group (the New Group dialog): the engine sends
+   * `create_conversation` to the phone, which answers asynchronously
+   * — success opens the group via `onConversationCreated`, a refusal
+   * shows in the dialog via `onConversationCreateFailed`. This only
+   * reports whether the frame LEFT: offline, the invoke fails and the
+   * dialog shows the honest refusal (the raw "not connected" becomes
+   * a sentence, like the schedule flow) — the dialog stays open with
+   * the picks intact, so the user can retry. The dialog still opens
+   * while offline; the refusal is visible on Create, never a hidden
+   * button.
+   */
+  const createGroup = async (
+    addresses: string[],
+    customName?: string,
+  ): Promise<{ ok: true } | { ok: false; message: string }> => {
+    setCreateGroupError(null);
+    if (!isTauri()) {
+      return {
+        ok: false,
+        message: "Creating a group needs the desktop app.",
+      };
+    }
+    const result = await engineRef.current?.createConversation(
+      addresses,
+      customName,
+    );
+    if (!result || !result.ok) {
+      return {
+        ok: false,
+        message:
+          result && !result.ok && result.message !== "not connected"
+            ? result.message
+            : "Couldn't reach your phone — the group wasn't created.",
+      };
+    }
+    return { ok: true };
+  };
+
+  /**
    * Cancel a scheduled message: the engine sends `cancel_scheduled`
    * to the phone, and the entry disappears only when the
    * `schedule_cancelled` ack arrives. Offline, refuse like a send —
@@ -1794,10 +1865,15 @@ function App() {
         />
       )}
       {dialog?.kind === "new-group" && (
-        <Dialog
-          title="New group"
-          body="Starting a group needs your phone linked — group messages go through the hub phone. Once it is linked, groups can be created from here."
-          onClose={() => setDialog(null)}
+        <NewGroupDialog
+          contacts={engineRef.current?.listContacts() ?? []}
+          avatarFor={avatarFor}
+          error={createGroupError}
+          onCreate={createGroup}
+          onClose={() => {
+            setDialog(null);
+            setCreateGroupError(null);
+          }}
         />
       )}
       {dialog?.kind === "export-pdf" && (

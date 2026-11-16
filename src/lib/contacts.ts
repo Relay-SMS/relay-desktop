@@ -190,6 +190,24 @@ export class ContactDirectory {
     return { numbers, avatars };
   }
 
+  /**
+   * Every directory row (one per number — a multi-number contact fans
+   * out), sorted by display name for the group picker, ties broken by
+   * number so the order is stable. A fresh array of fresh row objects:
+   * callers can filter and sort it without touching the directory.
+   * Named `listAll` (not `entries`) because the backing Map already
+   * owns that name — a method would be shadowed by the field.
+   */
+  listAll(): ContactRow[] {
+    return [...this.entries.entries()]
+      .map(([number, entry]) => ({ number, ...entry }))
+      .sort(
+        (a, b) =>
+          a.displayName.localeCompare(b.displayName) ||
+          a.number.localeCompare(b.number),
+      );
+  }
+
   /** Resolve an address to its entry: exact match, then NANP suffix. */
   lookup(address: string): ContactEntry | null {
     const number = this.lookupNumber(address);

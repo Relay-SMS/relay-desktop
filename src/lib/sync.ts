@@ -74,6 +74,7 @@ import {
 import {
   cancelScheduled as invokeCancelScheduled,
   conversationAction,
+  createConversation as invokeCreateConversation,
   markAllRead as invokeMarkAllRead,
   markRead as invokeMarkRead,
   onSyncMessage,
@@ -106,6 +107,7 @@ import type {
   ActionRevertInfo,
   AvatarSource,
   Conversation,
+  ConversationCreateFailureInfo,
   Message,
   MessageAttachment,
   MessageStatus,
@@ -171,6 +173,19 @@ export interface SyncEngineCallbacks {
   onConversationUpsert: (conversation: Conversation) => void;
   /** One conversation disappeared on the phone. */
   onConversationDeleted: (id: string) => void;
+  // ---- New group ----
+  /**
+   * The phone created the group (or found the existing one with the
+   * same members — same frame): the conversation is already upserted
+   * and the list refreshed, so the app just opens it.
+   */
+  onConversationCreated: (conversationId: string) => void;
+  /**
+   * The phone refused a `create_conversation` request — the dialog
+   * stays open and shows the phone's message. No conversation id,
+   * no optimistic change to revert.
+   */
+  onConversationCreateFailed: (info: ConversationCreateFailureInfo) => void;
   /** One live message arrived. */
   onMessageNew: (message: Message) => void;
   /** One message's state changed (status / reaction / read / starred). */
@@ -1108,6 +1123,50 @@ export class SyncEngine {
   }
 
   // -------------------------------------------------------------------------
+  // New group
+  // -------------------------------------------------------------------------
+
+  /**
+   * Create a conversation with the given addresses (the New Group
+   * flow): invoke `create_conversation` and let the phone answer
+   * asynchronously — `conversation_created` (the full conversation,
+   * existing or new) opens it via `onConversationCreated`, and an
+   * `action_result` refusal surfaces via
+   * `onConversationCreateFailed`. The returned `{ok}` only says
+   * whether the frame LEFT: an invoke failure (the session dropped
+   * between the check and the send) returns `{ok: false}` and the
+   * caller shows the error — offline, refuse, don't queue (Slice 3's
+   * rule). There is no optimistic conversation: the phone is the
+   * source of truth for the new thread's id, so the list only changes
+   * when the phone answers. A blank name is sent as no name at all —
+   * the phone shows member names for an unnamed group.
+   */
+  async createConversation(
+    addresses: string[],
+    customName?: string,
+  ): Promise<{ ok: true } | { ok: false; message: string }> {
+    if (addresses.length === 0) {
+      return { ok: false, message: "Pick at least one person first." };
+    }
+    const name = customName?.trim();
+    try {
+      await invokeCreateConversation(
+        addresses,
+        name !== undefined && name !== "" ? name : undefined,
+      );
+    } catch (err) {
+      return {
+        ok: false,
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      };
+    }
+    return { ok: true };
+  }
+
+  // -------------------------------------------------------------------------
   // Phase 2: scheduled messages
   // -------------------------------------------------------------------------
 
@@ -1481,6 +1540,16 @@ export class SyncEngine {
   // -------------------------------------------------------------------------
 
   /**
+   * Every directory row (one per number), sorted by display name —
+   * the group picker's list. A fresh array each call, so the picker
+   * can filter it freely; the `onContactsChanged` bump re-renders the
+   * app when the directory changes, so the list stays fresh.
+   */
+  listContacts(): ContactRow[] {
+    return this.directory.listAll();
+  }
+
+  /**
    * Resolve an address to its contact name, or null (render-time
    * lookup for the participants lists — the detail pane, the thread
    * subtitle). The phone's conversation title stays authoritative
@@ -1833,6 +1902,9 @@ export class SyncEngine {
         case "conversation_deleted":
           await this.onConversationDeleted(payload);
           break;
+        case "conversation_created":
+          await this.onConversationCreated(payload);
+          break;
         case "sync_error":
           this.onSyncError(payload);
           break;
@@ -2180,6 +2252,24 @@ export class SyncEngine {
     await deleteConversation(id);
     this.isGroupById.delete(id);
     this.callbacks.onConversationDeleted(id);
+  }
+
+  /**
+   * The phone created the group — or found the existing one with the
+   * same members, in the same frame (no special-casing): upsert the
+   * row like a live push, refresh the list from the cache so the new
+   * group appears, and tell the app to open it.
+   */
+  private async onConversationCreated(
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    if (!isRecord(payload.conversation)) return;
+    const conversation = mapWireConversation(payload.conversation, this.directory);
+    if (!conversation) return;
+    await upsertConversations([conversation]);
+    this.isGroupById.set(conversation.id, conversation.isGroup);
+    this.callbacks.onConversations(await listConversations());
+    this.callbacks.onConversationCreated(conversation.id);
   }
 
   private onSyncError(payload: Record<string, unknown>): void {
@@ -2654,6 +2744,24 @@ export class SyncEngine {
    */
   private onActionResult(payload: Record<string, unknown>): void {
     const action = asString(payload.action, "");
+    // `create_conversation` is NOT a write-back action — it carries
+    // no `conversation_id` and made no optimistic change — so it
+    // branches here, before the write-back check below would drop it
+    // (and before the missing-`conversation_id` guard). A refusal
+    // goes to the dialog, which stays open and shows the phone's
+    // message. `ok: true` needs nothing: the `conversation_created`
+    // frame carries the result.
+    if (action === "create_conversation") {
+      if (asBool(payload.ok)) return;
+      this.callbacks.onConversationCreateFailed({
+        code: asString(payload.code, "internal"),
+        message: asString(
+          payload.message,
+          "Your phone couldn't create the group.",
+        ),
+      });
+      return;
+    }
     if (!isWriteBackAction(action)) return;
     const conversationId = asString(payload.conversation_id, "");
     // Every action carries its conversation except `mark_all_read`,

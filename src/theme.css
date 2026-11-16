@@ -2140,10 +2140,11 @@ input {
   color: var(--sidebar-link-hover);
 }
 
-/* Block is the pane's primary action: it turns into the full-width blue
-   pill on hover only. The mockup's blue was the hover state, not the
-   default — it must not sit highlighted at all times. */
-.detail-action.primary:hover {
+/* The primary action (Block while the conversation IS blocked — the row
+   reads "Unblock"): blue means active, never hover. The rule sits
+   after the hover rule, like the sidebar's selected row, so the active
+   row stays blue on hover instead of going gray. */
+.detail-action.primary {
   background: var(--pill-blue);
   color: #ffffff;
 }
@@ -2625,6 +2626,196 @@ input {
 .schedule-custom-input:focus {
   outline: none;
   border-color: var(--brand);
+}
+
+/* ---------- New group dialog ---------- */
+
+/* A picker dialog, wider and taller than a confirmation: the contact
+   list scrolls inside it (overlay scrollbars, like every other list —
+   never a permanent bar). */
+.dialog-card.new-group-card {
+  width: 440px;
+  max-height: calc(100vh - 96px);
+  display: flex;
+  flex-direction: column;
+}
+
+/* The search pill: a fixed single line, like the phone's — the picked
+   members live in their own wrapping row below it, never inside it. */
+.new-group-search {
+  width: 100%;
+  height: 40px;
+  border-radius: 20px;
+  background: var(--surface);
+  padding: 0 16px;
+  font-size: 14px;
+  box-sizing: border-box;
+  margin-bottom: 12px;
+  flex-shrink: 0;
+}
+
+.new-group-search::placeholder {
+  color: var(--on-surface-variant);
+}
+
+.new-group-search:focus {
+  outline: none;
+  box-shadow: 0 0 0 1px var(--brand);
+}
+
+/* Picked members as removable chips, wrapping above the list. */
+.new-group-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+  flex-shrink: 0;
+}
+
+.new-group-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 6px 6px 12px;
+  border-radius: 16px;
+  background: var(--surface-raised);
+  font-size: 13px;
+  max-width: 100%;
+}
+
+.new-group-chip-remove {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  font-size: 16px;
+  line-height: 1;
+  color: var(--on-surface-variant);
+  flex-shrink: 0;
+}
+
+.new-group-chip-remove:hover {
+  color: var(--on-surface);
+}
+
+/* The contact list: one row per number, scrolling when long. */
+.new-group-list {
+  overflow-y: auto;
+  min-height: 0;
+  margin: 0 -8px 16px;
+  padding: 0 8px;
+}
+
+.new-group-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 8px;
+  border-radius: 10px;
+  text-align: left;
+}
+
+.new-group-row:hover {
+  background: var(--surface-raised);
+}
+
+.new-group-row.selected {
+  background: var(--surface-raised);
+}
+
+.new-group-row:disabled {
+  cursor: default;
+}
+
+.new-group-row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.new-group-row-name {
+  font-size: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.new-group-row-number {
+  font-size: 12px;
+  color: var(--on-surface-variant);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The phone's selection circle: a 24px ring when unselected, a
+   brand disc with a white check when selected. */
+.selection-circle {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2px solid var(--on-surface-variant);
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--on-brand);
+}
+
+.selection-circle.selected {
+  background: var(--brand);
+  border-color: var(--brand);
+}
+
+.new-group-empty {
+  margin: 0;
+  padding: 24px 8px;
+  font-size: 14px;
+  text-align: center;
+  color: var(--on-surface-variant);
+}
+
+/* The optional group name, with the selected members' preview avatar
+   beside it once two are picked. */
+.new-group-name-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 16px;
+  flex-shrink: 0;
+}
+
+.new-group-name-input {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  border: 1px solid var(--outline);
+  border-radius: 12px;
+  padding: 0 12px;
+  font-size: 14px;
+  background: var(--surface);
+  color: var(--on-surface);
+  box-sizing: border-box;
+}
+
+.new-group-name-input:focus {
+  outline: none;
+  border-color: var(--brand);
+}
+
+/* A refusal, inline above the actions — the phone's message, like the
+   send error under a bubble. */
+.new-group-error {
+  margin: 0 0 16px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--danger);
 }
 
 /* ---------- Scheduled rows (the Scheduled list view) ---------- */

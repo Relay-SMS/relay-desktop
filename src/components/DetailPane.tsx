@@ -13,13 +13,14 @@ import {
   ExportToPdfIcon,
   FileTrayFullIcon,
   ImagesIcon,
+  MicIcon,
   PersonCircleIcon,
   PlayOverlayIcon,
   ScheduleIcon,
   TrashIcon,
   VideocamIcon,
 } from "./icons";
-import { formatBytes } from "./SyncAttachmentView";
+import { formatBytes, syncAttachmentLabel } from "./SyncAttachmentView";
 
 /**
  * True once the element is near the viewport (200px margin) — and true
@@ -271,7 +272,7 @@ export function DetailPane({
           icon={<BlockIcon size={20} />}
           label={blocked ? "Unblock" : "Block"}
           onClick={onToggleBlock}
-          primary
+          primary={blocked}
         />
         <DetailAction
           icon={<TrashIcon size={20} />}
@@ -352,9 +353,9 @@ function DetailAction({
   label: string;
   onClick: () => void;
   disabled?: boolean;
-  /** The primary action (Block): it turns into the full-width blue
-   * pill on hover only — the mockup's blue was the hover state, not
-   * the default. */
+  /** The primary action (Block while the conversation IS blocked — the
+   * row reads "Unblock"): blue means active, never hover. An
+   * unblocked conversation's Block row hovers gray like the others. */
   primary?: boolean;
 }) {
   return (
@@ -373,6 +374,24 @@ function DetailAction({
 type MediaTab = "photos" | "videos" | "files";
 
 type MediaItem = { attachment: SyncAttachment; date: number };
+
+/**
+ * Sticker or not, by heuristic — the sync metadata carries no sticker
+ * marker, and the phone doesn't distinguish stickers from photos
+ * either. A sticker file name (`sticker-…`, kept when the MMS part
+ * kept it), or a 512×512 PNG on a message with no text (every sticker
+ * renders as a 512px PNG). A real 512×512 square PNG photo sent with
+ * no caption is hidden too — rare, and accepted.
+ */
+function isStickerAttachment(attachment: SyncAttachment, body: string): boolean {
+  if (attachment.fileName?.startsWith("sticker-")) return true;
+  return (
+    attachment.mimeType === "image/png" &&
+    attachment.width === 512 &&
+    attachment.height === 512 &&
+    body.trim().length === 0
+  );
+}
 
 /**
  * The media tab body: the tab's attachments from the conversation's
@@ -404,9 +423,21 @@ function DetailMediaContent({
       for (const attachment of message.syncAttachments ?? []) {
         const isPhoto = attachment.mimeType.startsWith("image/");
         const isVideo = attachment.mimeType.startsWith("video/");
-        if (tab === "photos" && !isPhoto) continue;
+        if (tab === "photos") {
+          if (!isPhoto) continue;
+          // Photos only: GIFs and stickers live in the thread, not
+          // here. GIFs are exact (image/gif); stickers are the
+          // heuristic above.
+          if (attachment.mimeType === "image/gif") continue;
+          if (isStickerAttachment(attachment, message.body)) continue;
+        }
         if (tab === "videos" && !isVideo) continue;
-        if (tab === "files" && (isPhoto || isVideo)) continue;
+        if (tab === "files") {
+          if (isPhoto || isVideo) continue;
+          // A 0-byte file has no bytes to open (a voice message whose
+          // transfer never carried over) — hide the row entirely.
+          if (attachment.sizeBytes <= 0) continue;
+        }
         collected.push({ attachment, date: message.timestamp });
       }
     }
@@ -680,12 +711,19 @@ function FileRow({
     attachment.mimeType === "text/x-vcard" ||
     attachment.mimeType === "application/vcard";
   // Documents are text/* and application/* (PDFs, office files, plain
-  // text); anything else — audio clips, voice notes — gets the image
-  // icon, per Kristin's mockup notes.
+  // text); anything else gets the image icon, per Kristin's mockup
+  // notes — except audio, which presents as a voice message (below).
   const isDoc =
     !isVcf &&
     (attachment.mimeType.startsWith("text/") ||
       attachment.mimeType.startsWith("application/"));
+  // Audio rows present as audio, not as raw file names: the thread's
+  // own label ("Voice message · 0:12", or "Audio · 84 KB" with no
+  // duration). The no-duration label already carries the size, so the
+  // size line below would repeat it — hidden then.
+  const isAudio = attachment.mimeType.startsWith("audio/");
+  const audioLabel = isAudio ? syncAttachmentLabel(attachment) : null;
+  const showSize = !isAudio || (attachment.durationMs ?? 0) > 0;
 
   return (
     <button
@@ -698,20 +736,29 @@ function FileRow({
           <PersonCircleIcon size={24} />
         ) : isDoc ? (
           <DocumentIcon size={24} />
+        ) : isAudio ? (
+          <MicIcon size={24} />
         ) : (
           <ImagesIcon size={24} />
         )}
       </span>
       <span className="detail-file-text">
-        <span className="detail-file-name">{attachment.fileName ?? "File"}</span>
-        <span className="detail-file-size">{formatBytes(attachment.sizeBytes)}</span>
+        <span className="detail-file-name">
+          {audioLabel ?? attachment.fileName ?? "File"}
+        </span>
+        {showSize && (
+          <span className="detail-file-size">{formatBytes(attachment.sizeBytes)}</span>
+        )}
       </span>
       <span className="detail-file-action">
         {downloading ? (
           <span className="sync-spinner" aria-label="Downloading…" />
-        ) : downloaded ? (
+        ) : downloaded && !isAudio ? (
           <span className="detail-file-open">Open</span>
         ) : (
+          // Audio rows keep the download icon even once downloaded —
+          // tapping the row still opens it in the system player; only
+          // the button's look changes, not the behavior.
           <CloudDownloadIcon size={20} />
         )}
       </span>

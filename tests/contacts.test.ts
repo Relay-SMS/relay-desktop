@@ -162,6 +162,71 @@ describe("ContactDirectory lookup", () => {
   });
 });
 
+describe("ContactDirectory.listAll (the group picker list)", () => {
+  test("sorted by display name, ties broken by number", () => {
+    const dir = new ContactDirectory();
+    dir.load([
+      row("+15557654321", "Pat"),
+      row("+15551234567", "Marie"),
+      row("+15551111111", "Marie"),
+      row("+15559999999", "anaïs"),
+    ]);
+    assert.deepEqual(
+      dir.listAll().map((e) => `${e.displayName} ${e.number}`),
+      [
+        "anaïs +15559999999",
+        "Marie +15551111111",
+        "Marie +15551234567",
+        "Pat +15557654321",
+      ],
+    );
+  });
+
+  test("one row per number — a multi-number contact fans out", () => {
+    const dir = new ContactDirectory();
+    dir.load([
+      row("+15551234567", "Marie"),
+      row("+15557654321", "Marie"),
+    ]);
+    const entries = dir.listAll();
+    assert.equal(entries.length, 2);
+    assert.deepEqual(
+      entries.map((e) => e.number),
+      ["+15551234567", "+15557654321"],
+    );
+  });
+
+  test("empty directory returns an empty list", () => {
+    const dir = new ContactDirectory();
+    assert.deepEqual(dir.listAll(), []);
+    dir.load([row("+15551234567", "Marie")]);
+    dir.clear();
+    assert.deepEqual(dir.listAll(), []);
+  });
+
+  test("a fresh array of fresh rows — mutating it leaves the directory alone", () => {
+    const dir = new ContactDirectory();
+    dir.load([row("+15551234567", "Marie")]);
+    const entries = dir.listAll();
+    entries[0].displayName = "Changed";
+    entries.push(row("+15559999999", "Pat"));
+    assert.equal(dir.lookup("+15551234567")?.displayName, "Marie");
+    assert.equal(dir.size, 1);
+    assert.deepEqual(dir.listAll().map((e) => e.displayName), ["Marie"]);
+  });
+
+  test("reflects upserts and deletes", () => {
+    const dir = new ContactDirectory();
+    dir.load([row("+15551234567", "Marie"), row("+15557654321", "Pat")]);
+    dir.upsertRows([row("+15550000000", "Amy")]);
+    dir.deleteNumbers(["+15557654321"]);
+    assert.deepEqual(
+      dir.listAll().map((e) => e.displayName),
+      ["Amy", "Marie"],
+    );
+  });
+});
+
 describe("ContactDirectory.isContact", () => {
   test("true when every address resolves", () => {
     const dir = new ContactDirectory();

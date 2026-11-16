@@ -466,6 +466,36 @@ async fn set_pinned_message(
     manager.send_sync_message(json).await
 }
 
+/// Ask the hub to create a conversation with the given addresses (the
+/// New Group flow). `addresses` is a non-empty array of normalized
+/// numbers, exactly as the desktop stores them; `custom_name` is the
+/// optional group name — omitted when the group is unnamed, so the
+/// phone shows member names. There is no client message id: the phone
+/// answers with `conversation_created` carrying the full CONVERSATION
+/// payload (the existing conversation, when a group with the same
+/// members already exists), or refuses with an `action_result` for
+/// `create_conversation`. Errors with "not connected" when no session
+/// is live — the caller refuses then, instead of queueing. The JS side
+/// sends camelCase `customName`.
+#[tauri::command]
+async fn create_conversation(
+    addresses: Vec<String>,
+    custom_name: Option<String>,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let mut frame = serde_json::json!({
+        "type": "create_conversation",
+        "addresses": addresses,
+    });
+    if let Some(name) = custom_name {
+        frame["custom_name"] = serde_json::Value::String(name);
+    }
+    let json = serde_json::to_string(&frame)
+        .map_err(|e| format!("cannot encode create request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
 /// List the devices linked to the hub phone (stub: empty until pairing
 /// lands — see `sync`).
 #[tauri::command]
@@ -532,6 +562,7 @@ pub fn run() {
             conversation_action,
             set_reaction,
             set_pinned_message,
+            create_conversation,
             list_linked_devices,
             // TEMPORARY diagnostics (remove before release).
             diag::log_diag,

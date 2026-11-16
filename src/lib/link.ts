@@ -371,6 +371,30 @@ export async function setReaction(
 }
 
 /**
+ * Ask the hub to create a conversation with the given addresses (the
+ * New Group flow). `addresses` is a non-empty array of normalized
+ * numbers, exactly as stored in the contact directory; `customName`
+ * is the optional group name — omitted (not blank) when the group is
+ * unnamed, so the phone shows member names. There is no client
+ * message id: the phone answers with `conversation_created` carrying
+ * the full CONVERSATION payload (the existing conversation, when a
+ * group with the same members already exists), or refuses with an
+ * `action_result` for `create_conversation`. Rejects with "not
+ * connected" when no session is live — the caller refuses then,
+ * instead of queueing. CamelCase key: `customName`.
+ */
+export async function createConversation(
+  addresses: string[],
+  customName?: string,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("create_conversation", {
+    addresses,
+    ...(customName !== undefined ? { customName } : {}),
+  });
+}
+
+/**
  * Ask the hub to pin a message in its thread, or unpin it (Slice 3,
  * second tier). `messageId: null` unpins — null is sent explicitly, so
  * the phone can tell "unpin" from "no message given". Rejects with

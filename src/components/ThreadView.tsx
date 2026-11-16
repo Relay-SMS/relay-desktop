@@ -154,6 +154,17 @@ function quickReactionEmojis(recents: string[]): string[] {
   return [...new Set([...recents, ...DEFAULT_RECENTS])].slice(0, 6);
 }
 
+/**
+ * Thread windowing: a very long thread mounts every message at once
+ * without this and blocks the UI thread for minutes in WebKitGTK (the
+ * freeze). Only the newest messages render; older ones load in pages
+ * as the user scrolls up.
+ */
+const INITIAL_WINDOW = 60;
+const WINDOW_PAGE = 60;
+/** Scroll-up loads trigger this far from the top of the list. */
+const LOAD_MORE_THRESHOLD_PX = 600;
+
 /** The message attachment for a staged item (the preview mock's send path — the linked app sends via the engine, which builds its own). */
 export function stagedAttachment(item: StagedItem): MessageAttachment | undefined {
   if (item.kind === "gif") {
@@ -340,6 +351,29 @@ export function ThreadView({
   // (scrollHeight does), so the re-pin ResizeObserver below watches
   // this wrapper instead.
   const contentRef = useRef<HTMLDivElement>(null);
+  // The mounted window: the newest `count` messages of the visible
+  // list. Keyed by conversation, so the first paint of a newly opened
+  // thread always starts at the initial window — never the previous
+  // thread's grown count (the effective count below falls back while
+  // the id is stale).
+  const [renderWindow, setRenderWindow] = useState<{
+    id: string | null;
+    count: number;
+  }>({ id: conversation?.id ?? null, count: INITIAL_WINDOW });
+  // Scroll position captured before a prepend, so the layout effect
+  // below can keep the view exactly where it was.
+  const prependRef = useRef<{
+    scrollHeight: number;
+    scrollTop: number;
+  } | null>(null);
+  // A jump to the pinned message that needs the window to grow first.
+  const pendingJumpRef = useRef<string | null>(null);
+  // Guards duplicate scroll-up loads while a growth commit is in flight.
+  const growPendingRef = useRef(false);
+  // Mirror of the live window for the scroll listener (its effect only
+  // re-runs on conversation change, so it must not close over stale
+  // counts).
+  const windowMirrorRef = useRef({ count: INITIAL_WINDOW, total: 0 });
   const inputRef = useRef<HTMLInputElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const photoInputRef = useRef<HTMLInputElement>(null);
@@ -352,10 +386,22 @@ export function ThreadView({
   // A layout effect, not a plain effect: the scroll position is set
   // BEFORE the first paint, so opening a conversation shows the bottom
   // immediately — never a flash of the top followed by a jump down.
+  // It also compensates scroll-up window growth: prepending older
+  // messages grows the content above the viewport, so the saved
+  // position is shifted down by exactly the added height — the view
+  // does not move. Both run before paint, so neither is ever seen.
   useLayoutEffect(() => {
     const el = listRef.current;
-    if (el && !searchQuery) el.scrollTop = el.scrollHeight;
-  }, [messages, conversation?.id, searchQuery]);
+    if (!el) return;
+    growPendingRef.current = false;
+    if (prependRef.current) {
+      const { scrollHeight, scrollTop } = prependRef.current;
+      prependRef.current = null;
+      el.scrollTop = scrollTop + (el.scrollHeight - scrollHeight);
+      return;
+    }
+    if (!searchQuery) el.scrollTop = el.scrollHeight;
+  }, [messages, conversation?.id, searchQuery, renderWindow]);
 
   // Re-pin on late content growth (link-preview scroll fix): preview
   // cards pop in after the scroll-to-bottom above has run, each growing
@@ -374,6 +420,28 @@ export function ThreadView({
     const updatePinned = () => {
       pinnedToBottomRef.current =
         el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
+      // Scroll-up loading: within a screenful of the top, with older
+      // messages still unmounted, grow the window by a page. The scroll
+      // position is captured here so the layout effect above can
+      // compensate the prepend before paint — the view does not move.
+      // The mirror holds the effective count for this thread (the
+      // state's id may still be the previous conversation's).
+      const { count, total } = windowMirrorRef.current;
+      if (
+        !growPendingRef.current &&
+        count < total &&
+        el.scrollTop < LOAD_MORE_THRESHOLD_PX
+      ) {
+        growPendingRef.current = true;
+        prependRef.current = {
+          scrollHeight: el.scrollHeight,
+          scrollTop: el.scrollTop,
+        };
+        setRenderWindow({
+          id: conversation?.id ?? null,
+          count: count + WINDOW_PAGE,
+        });
+      }
     };
     updatePinned();
     el.addEventListener("scroll", updatePinned, { passive: true });
@@ -478,6 +546,7 @@ export function ThreadView({
     setPendingUnpin(false);
     setHighlightedId(null);
     setStageError(null);
+    pendingJumpRef.current = null;
   }, [conversation?.id]);
 
   useEffect(() => {
@@ -503,6 +572,76 @@ export function ThreadView({
     if (!q) return messages;
     return messages.filter((m) => m.body.toLowerCase().includes(q));
   }, [messages, searchQuery]);
+
+  // The mounted window: the newest `count` messages of the visible
+  // list. A conversation switch falls back to the initial window while
+  // the state's id is still the previous thread's, so the first paint
+  // is always small. While searching, the window applies to the
+  // matches, not the whole thread.
+  const effectiveWindowCount =
+    renderWindow.id === conversation?.id
+      ? renderWindow.count
+      : INITIAL_WINDOW;
+  const windowedMessages = useMemo(
+    () =>
+      visibleMessages.slice(
+        Math.max(0, visibleMessages.length - effectiveWindowCount),
+      ),
+    [visibleMessages, effectiveWindowCount],
+  );
+
+  // Mirror the live window for the scroll listener: its effect only
+  // re-runs on conversation change, so the listener reads this ref
+  // instead of closing over a stale count.
+  useEffect(() => {
+    windowMirrorRef.current = {
+      count: effectiveWindowCount,
+      total: visibleMessages.length,
+    };
+  });
+
+  // Fill the viewport on open: if the initial window is shorter than
+  // the list (short messages, tall window), the user could not scroll
+  // up to load more — there would be no scroll range at all. Grow
+  // until the content exceeds the viewport, or everything is mounted.
+  // Only while pinned to the bottom (open, or a new message landing):
+  // a user reading older messages must never be yanked by a growth.
+  // A layout effect: the growth lands before paint, and the pin effect
+  // above re-pins to the bottom in the same pass — no visible jump.
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    if (!pinnedToBottomRef.current) return;
+    if (
+      effectiveWindowCount < visibleMessages.length &&
+      el.scrollHeight <= el.clientHeight + LOAD_MORE_THRESHOLD_PX
+    ) {
+      setRenderWindow({
+        id: conversation?.id ?? null,
+        count: effectiveWindowCount + WINDOW_PAGE,
+      });
+    }
+  }, [effectiveWindowCount, visibleMessages.length, conversation?.id]);
+
+  // Complete a jump to the pinned message once the window has grown to
+  // include it. Declared after the pin-to-bottom effect above so this
+  // scroll wins when both run in the same commit.
+  useLayoutEffect(() => {
+    const targetId = pendingJumpRef.current;
+    if (targetId === null) return;
+    const el = document.getElementById(`message-${targetId}`);
+    if (!el) return;
+    pendingJumpRef.current = null;
+    el.scrollIntoView({ block: "center", behavior: "smooth" });
+    setHighlightedId(targetId);
+    if (highlightTimer.current !== null) {
+      window.clearTimeout(highlightTimer.current);
+    }
+    highlightTimer.current = window.setTimeout(
+      () => setHighlightedId(null),
+      1500,
+    );
+  }, [renderWindow]);
 
   // Picker-mode search: same keyword matching as the drawer.
   const pickerSearchResults = useMemo(() => {
@@ -839,6 +978,20 @@ export function ThreadView({
   };
 
   const jumpToPinned = (message: Message) => {
+    const idx = visibleMessages.findIndex((m) => m.id === message.id);
+    if (idx === -1) return;
+    const windowStart = visibleMessages.length - effectiveWindowCount;
+    if (idx < windowStart) {
+      // Outside the mounted window: grow the window to include it
+      // (plus a few messages above for context), then jump once it
+      // mounts — the layout effect above completes the jump.
+      pendingJumpRef.current = message.id;
+      setRenderWindow({
+        id: conversation?.id ?? null,
+        count: visibleMessages.length - idx + 10,
+      });
+      return;
+    }
     const el = document.getElementById(`message-${message.id}`);
     if (!el) return;
     el.scrollIntoView({ block: "center", behavior: "smooth" });
@@ -1069,7 +1222,7 @@ export function ThreadView({
             </p>
           </div>
         )}
-        {visibleMessages.map((message) => {
+        {windowedMessages.map((message) => {
           // Round 17 — a message that is only emoji (1–3) renders big
           // with no bubble background; the timestamp stays below the
           // emoji. Media messages never take the big-emoji path (mobile

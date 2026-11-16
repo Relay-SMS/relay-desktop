@@ -340,6 +340,19 @@ export interface ActionRevertInfo {
   message: string;
 }
 
+/**
+ * The phone refused a `create_conversation` request (`action_result`
+ * with `action: "create_conversation"`, `ok: false`) — or the frame
+ * never left (invoke failure). Unlike a write-back failure there is
+ * no `conversation_id` and no optimistic change to revert: the dialog
+ * stays open and shows the phone's `message`. `code` is the wire code
+ * (or the engine's own `not_connected`).
+ */
+export interface ConversationCreateFailureInfo {
+  code: string;
+  message: string;
+}
+
 /** Why the composer is disabled, if it is (`null` = ready to send). */
 export type SendDisabledReason =
   | "reconnecting"

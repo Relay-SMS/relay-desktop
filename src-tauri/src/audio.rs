@@ -8,7 +8,21 @@
 // rodio (cpal + symphonia) drives the OS audio device directly from
 // Rust, bypassing the webview's media pipeline entirely.
 //
-// One clip at a time: a single `Sink` lives in the managed state; a
+// Thread ownership (why the player looks like this): rodio's
+// `OutputStream` is NOT `Send` on macOS — cpal's CoreAudio backend
+// wraps a `Box<dyn FnMut()>` property-listener callback that cannot
+// cross threads — so managed state holding the stream fails Tauri's
+// `Send + Sync` bound (E0277) and CI refuses to build. The stream
+// and sink therefore live on ONE dedicated audio thread that owns
+// them for the app's lifetime; no rodio type ever crosses a thread
+// boundary. The Tauri-managed `AudioPlayer` holds only `Send +
+// Sync` types by construction — a mutex-guarded command-channel
+// sender and shared atomics for the playhead — and the commands
+// talk to the thread with plain data (bytes, u64s) over std mpsc
+// channels, with per-request oneshot replies where a result is
+// needed.
+//
+// One clip at a time: a single `Sink` lives on the audio thread; a
 // new play drops the old sink (dropping a sink stops its sounds).
 // The output stream opens lazily on the first play and is kept for
 // the session — opening the device is the fallible step, and a
@@ -28,7 +42,9 @@
 // No network, no telemetry — local playback only.
 
 use std::io::Cursor;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -42,35 +58,230 @@ use serde::Serialize;
 /// allocating unbounded memory.
 const MAX_CLIP_BYTES: usize = 64 * 1024 * 1024;
 
-/// The one voice player for the whole app (managed state).
-pub struct AudioPlayer {
-    inner: Mutex<AudioPlayerInner>,
+/// How long a command waits for the audio thread to answer a
+/// request (play / seek). Inside the frontend's 10 s play timeout,
+/// so a stuck thread errors out before the frontend gives up and
+/// fires `audio_stop`.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// How often the audio thread wakes to refresh the playhead
+/// atomics when no command arrives. The frontend polls
+/// `audio_position` every 250 ms, so a 50 ms tick keeps the
+/// reported playhead fresh without spinning.
+const TICK_INTERVAL: Duration = Duration::from_millis(50);
+
+/// A request for the audio thread. Plain data only — no rodio type
+/// crosses the channel, which is what keeps `AudioPlayer` Send +
+/// Sync. Requests that need an answer carry a oneshot reply sender.
+enum AudioCommand {
+    Play {
+        bytes: Vec<u8>,
+        start_ms: u64,
+        /// The decoded duration in ms, or an error string.
+        reply: Sender<Result<u64, String>>,
+    },
+    Pause,
+    Resume,
+    Seek {
+        position_ms: u64,
+        reply: Sender<Result<(), String>>,
+    },
+    Stop,
 }
 
-struct AudioPlayerInner {
-    /// The output stream — kept alive for the session, since dropping
-    /// it ends playback and invalidates the sink.
-    stream: Option<OutputStream>,
-    /// The live sink (playing or paused), if any.
-    sink: Option<Sink>,
+/// The one voice player for the whole app (managed state).
+///
+/// Holds ONLY `Send + Sync` types by construction: the command
+/// channel sender behind a mutex (`Mutex<Sender<T>>` is Send +
+/// Sync whenever `T: Send`, regardless of whether bare `Sender`
+/// implements `Sync`), and shared atomics for the playhead. The
+/// rodio stream and sink live on the dedicated audio thread
+/// spawned in `new()` and never leave it.
+pub struct AudioPlayer {
+    tx: Mutex<Sender<AudioCommand>>,
+    /// The live clip's playhead in ms, refreshed by the audio
+    /// thread (0 when nothing is playing).
+    position_ms: Arc<AtomicU64>,
+    /// True when nothing is playing or the clip has finished.
+    ended: Arc<AtomicBool>,
 }
 
 impl AudioPlayer {
     pub fn new() -> Self {
+        let (tx, rx) = mpsc::channel::<AudioCommand>();
+        let position_ms = Arc::new(AtomicU64::new(0));
+        let ended = Arc::new(AtomicBool::new(true));
+        let thread_position = position_ms.clone();
+        let thread_ended = ended.clone();
+        // The one audio thread, spawned exactly once: it owns the
+        // rodio stream and sink for the app's lifetime. A spawn
+        // failure is not fatal — the receiver drops with the
+        // closure, so every later command degrades to the
+        // "audio thread stopped" error / no-op instead of panicking.
+        let _ = std::thread::Builder::new()
+            .name("relay-audio".to_string())
+            .spawn(move || audio_thread(rx, thread_position, thread_ended));
         AudioPlayer {
-            inner: Mutex::new(AudioPlayerInner {
-                stream: None,
-                sink: None,
-            }),
+            tx: Mutex::new(tx),
+            position_ms,
+            ended,
         }
     }
 
-    /// The inner state, recovering from a poisoned lock (a command
-    /// that panicked mid-play must not wedge every later call).
-    fn lock_inner(&self) -> MutexGuard<'_, AudioPlayerInner> {
-        self.inner
+    /// Send a command to the audio thread, recovering from a
+    /// poisoned lock (a command that panicked mid-send must not
+    /// wedge every later call). `Err(())` when the thread is gone
+    /// (its receiver dropped).
+    fn send(&self, cmd: AudioCommand) -> Result<(), ()> {
+        let tx = self
+            .tx
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tx.send(cmd).map_err(|_| ())
+    }
+}
+
+/// The audio thread's main loop: the ONLY place rodio types exist.
+/// It owns the output stream (opened lazily on first play, kept for
+/// the session) and the live sink, and refreshes the shared
+/// playhead atomics after every command and on every tick. When the
+/// managed state is dropped (app shutdown) the command channel
+/// disconnects and the loop exits cleanly — no panic.
+fn audio_thread(
+    rx: Receiver<AudioCommand>,
+    position_ms: Arc<AtomicU64>,
+    ended: Arc<AtomicBool>,
+) {
+    let mut stream: Option<OutputStream> = None;
+    let mut sink: Option<Sink> = None;
+    loop {
+        match rx.recv_timeout(TICK_INTERVAL) {
+            Ok(cmd) => {
+                handle_command(cmd, &mut stream, &mut sink, &position_ms, &ended);
+                tick(&sink, &position_ms, &ended);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                tick(&sink, &position_ms, &ended);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+/// Refresh the shared playhead from the live sink: the playhead in
+/// ms and whether the clip has finished (the sink drained). No sink
+/// means finished, exactly as `audio_position` reported before the
+/// thread split. A paused clip keeps its sink, so its playhead
+/// still reports; a finished clip is NOT dropped — it keeps
+/// reporting its end position with `ended` true.
+fn tick(sink: &Option<Sink>, position_ms: &AtomicU64, ended: &AtomicBool) {
+    match sink {
+        Some(sink) => {
+            position_ms.store(sink.get_pos().as_millis() as u64, Ordering::Relaxed);
+            ended.store(sink.empty(), Ordering::Relaxed);
+        }
+        None => {
+            position_ms.store(0, Ordering::Relaxed);
+            ended.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Handle one command on the audio thread. Replies are best-effort
+/// (`let _ =`): a command thread that timed out already dropped its
+/// receiver, and a failed reply send must never panic the thread.
+fn handle_command(
+    cmd: AudioCommand,
+    stream: &mut Option<OutputStream>,
+    sink: &mut Option<Sink>,
+    position_ms: &AtomicU64,
+    ended: &AtomicBool,
+) {
+    match cmd {
+        AudioCommand::Play {
+            bytes,
+            start_ms,
+            reply,
+        } => {
+            // Decode BEFORE dropping the old sink: a failed decode
+            // leaves the current clip playing.
+            let byte_len = bytes.len() as u64;
+            let decoder = match Decoder::builder()
+                .with_data(Cursor::new(bytes))
+                .with_byte_len(byte_len)
+                .with_seekable(true)
+                .build()
+            {
+                Ok(decoder) => decoder,
+                Err(e) => {
+                    let _ = reply.send(Err(format!("cannot decode this audio file: {e}")));
+                    return;
+                }
+            };
+            let duration_ms = decoder
+                .total_duration()
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            // Stop the old clip first (dropping its sink stops its
+            // sounds).
+            *sink = None;
+            // Open the device lazily (the fallible step).
+            if stream.is_none() {
+                match OutputStreamBuilder::open_default_stream() {
+                    Ok(new_stream) => *stream = Some(new_stream),
+                    Err(e) => {
+                        let _ = reply.send(Err(format!("cannot open the audio device: {e}")));
+                        return;
+                    }
+                }
+            }
+            let Some(stream) = stream.as_ref() else {
+                let _ = reply.send(Err("cannot open the audio device".to_string()));
+                return;
+            };
+            let new_sink = Sink::connect_new(&stream.mixer());
+            new_sink.append(decoder);
+            // A failed start seek is not a failed play: the clip
+            // starts from the beginning and the frontend's position
+            // poll corrects the playhead within a tick.
+            if start_ms > 0 {
+                let _ = new_sink.try_seek(Duration::from_millis(start_ms));
+            }
+            new_sink.play();
+            *sink = Some(new_sink);
+            // Refresh the atomics BEFORE replying, so a position
+            // poll right after the play resolves never sees the
+            // previous clip's playhead.
+            tick(sink, position_ms, ended);
+            let _ = reply.send(Ok(duration_ms));
+        }
+        AudioCommand::Pause => {
+            if let Some(sink) = sink.as_ref() {
+                sink.pause();
+            }
+        }
+        AudioCommand::Resume => {
+            if let Some(sink) = sink.as_ref() {
+                sink.play();
+            }
+        }
+        AudioCommand::Seek {
+            position_ms,
+            reply,
+        } => {
+            let result = match sink.as_ref() {
+                Some(sink) => sink
+                    .try_seek(Duration::from_millis(position_ms))
+                    .map_err(|e| format!("cannot seek this clip: {e}")),
+                None => Ok(()),
+            };
+            let _ = reply.send(result);
+        }
+        AudioCommand::Stop => {
+            // Dropping the sink stops its sounds; the tick right
+            // after this resets the atomics to (0, true).
+            *sink = None;
+        }
     }
 }
 
@@ -95,8 +306,11 @@ pub struct AudioPosition {
 /// `start_ms`. Stops whatever is playing first. Errors when the
 /// bytes are not base64url, the clip is too large, the audio device
 /// cannot be opened, or the bytes do not decode — every failure is a
-/// plain `Err`, never a panic. The JS side sends camelCase
-/// `dataBase64url` / `startMs`.
+/// plain `Err`, never a panic. The base64url / empty / size checks
+/// run here (cheap plain-data validation); the decode and playback
+/// run on the audio thread, which decodes before dropping the old
+/// sink so a bad clip leaves the current one playing. The JS side
+/// sends camelCase `dataBase64url` / `startMs`.
 #[tauri::command]
 pub fn audio_play(
     data_base64url: String,
@@ -112,62 +326,36 @@ pub fn audio_play(
     if bytes.len() > MAX_CLIP_BYTES {
         return Err("audio clip is too large".to_string());
     }
-    // Decode BEFORE taking the lock and dropping the old sink: a
-    // failed decode leaves the current clip playing.
-    let byte_len = bytes.len() as u64;
-    let decoder = Decoder::builder()
-        .with_data(Cursor::new(bytes))
-        .with_byte_len(byte_len)
-        .with_seekable(true)
-        .build()
-        .map_err(|e| format!("cannot decode this audio file: {e}"))?;
-    let duration_ms = decoder
-        .total_duration()
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-
-    let mut inner = player.lock_inner();
-    // Stop the old clip first (dropping its sink stops its sounds).
-    inner.sink = None;
-    // Open the device lazily (the fallible step).
-    if inner.stream.is_none() {
-        match OutputStreamBuilder::open_default_stream() {
-            Ok(stream) => inner.stream = Some(stream),
-            Err(e) => return Err(format!("cannot open the audio device: {e}")),
+    let (reply_tx, reply_rx) = mpsc::channel::<Result<u64, String>>();
+    player
+        .send(AudioCommand::Play {
+            bytes,
+            start_ms,
+            reply: reply_tx,
+        })
+        .map_err(|_| "the audio thread stopped".to_string())?;
+    match reply_rx.recv_timeout(REPLY_TIMEOUT) {
+        Ok(Ok(duration_ms)) => Ok(AudioPlayInfo { duration_ms }),
+        Ok(Err(e)) => Err(e),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err("the audio thread did not answer".to_string())
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err("the audio thread stopped".to_string())
         }
     }
-    let Some(stream) = inner.stream.as_ref() else {
-        return Err("cannot open the audio device".to_string());
-    };
-    let sink = Sink::connect_new(&stream.mixer());
-    sink.append(decoder);
-    // A failed start seek is not a failed play: the clip starts from
-    // the beginning and the frontend's position poll corrects the
-    // playhead within a tick.
-    if start_ms > 0 {
-        let _ = sink.try_seek(Duration::from_millis(start_ms));
-    }
-    sink.play();
-    inner.sink = Some(sink);
-    Ok(AudioPlayInfo { duration_ms })
 }
 
 /// Pause the live clip (no-op when nothing is playing).
 #[tauri::command]
 pub fn audio_pause(player: tauri::State<'_, AudioPlayer>) {
-    let inner = player.lock_inner();
-    if let Some(sink) = inner.sink.as_ref() {
-        sink.pause();
-    }
+    let _ = player.send(AudioCommand::Pause);
 }
 
 /// Resume a paused clip (no-op when nothing is paused).
 #[tauri::command]
 pub fn audio_resume(player: tauri::State<'_, AudioPlayer>) {
-    let inner = player.lock_inner();
-    if let Some(sink) = inner.sink.as_ref() {
-        sink.play();
-    }
+    let _ = player.send(AudioCommand::Resume);
 }
 
 /// Seek the live clip to `position_ms` (no-op when nothing is
@@ -179,35 +367,40 @@ pub fn audio_seek(
     position_ms: u64,
     player: tauri::State<'_, AudioPlayer>,
 ) -> Result<(), String> {
-    let inner = player.lock_inner();
-    if let Some(sink) = inner.sink.as_ref() {
-        sink.try_seek(Duration::from_millis(position_ms))
-            .map_err(|e| format!("cannot seek this clip: {e}"))?;
+    let (reply_tx, reply_rx) = mpsc::channel::<Result<(), String>>();
+    player
+        .send(AudioCommand::Seek {
+            position_ms,
+            reply: reply_tx,
+        })
+        .map_err(|_| "the audio thread stopped".to_string())?;
+    match reply_rx.recv_timeout(REPLY_TIMEOUT) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err("the audio thread did not answer".to_string())
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err("the audio thread stopped".to_string())
+        }
     }
-    Ok(())
 }
 
 /// Stop the live clip, if any (dropping the sink stops its sounds).
 /// Infallible — the frontend fires it on unmount without awaiting.
 #[tauri::command]
 pub fn audio_stop(player: tauri::State<'_, AudioPlayer>) {
-    player.lock_inner().sink = None;
+    let _ = player.send(AudioCommand::Stop);
 }
 
 /// The live clip's playhead, and whether it has finished. No sink
 /// means finished (the frontend ends the clip if the player lost
 /// it). Infallible — a position poll must never error the clip.
+/// Reads the atomics the audio thread refreshes (no channel
+/// round-trip), so a poll is cheap even at 4 Hz.
 #[tauri::command]
 pub fn audio_position(player: tauri::State<'_, AudioPlayer>) -> AudioPosition {
-    let inner = player.lock_inner();
-    match inner.sink.as_ref() {
-        Some(sink) => AudioPosition {
-            position_ms: sink.get_pos().as_millis() as u64,
-            ended: sink.empty(),
-        },
-        None => AudioPosition {
-            position_ms: 0,
-            ended: true,
-        },
+    AudioPosition {
+        position_ms: player.position_ms.load(Ordering::Relaxed),
+        ended: player.ended.load(Ordering::Relaxed),
     }
 }

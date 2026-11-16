@@ -59,6 +59,24 @@ const LINKIFY_INPUT_CAP = 2_000;
 /** In-memory preview cache, 256 entries, eldest evicted (like mobile). */
 const MAX_CACHE_ENTRIES = 256;
 const cache = new Map<string, LinkPreview | null>();
+/** In-flight preview fetches, deduped by URL: N cards showing the same
+    uncached URL mount at once (a link pasted twice in one thread) and
+    must fetch it once, not N times. */
+const pendingFetches = new Map<string, Promise<LinkPreview | null>>();
+/**
+ * OG-image blob cache: remote image URL → blob URL. The preview
+ * metadata cache makes re-entry instant for the card's TEXT, but the
+ * card's image is a plain remote `<img>` — re-fetched from the
+ * network on every mount, which is the "site URLs reload each time"
+ * she sees on re-entry. The first mount warms this cache in the
+ * background (`warmPreviewImage`); the next mount renders the blob
+ * URL instantly, no network. Bounded (64 entries, eldest evicted
+ * with its blob URL revoked) — OG images are small, and a session
+ * rarely shows more distinct ones.
+ */
+const MAX_IMAGE_CACHE_ENTRIES = 64;
+const imageCache = new Map<string, string>();
+const imagePending = new Set<string>();
 
 /**
  * The first fetchable URL in `text`, for the link preview card — a port
@@ -105,19 +123,29 @@ export async function fetchLinkPreview(url: string): Promise<LinkPreview | null>
   if (scheme !== "http" && scheme !== "https") return null;
   const cached = cache.get(clean);
   if (cached !== undefined) return cached;
-  let preview: LinkPreview | null = null;
+  const inflight = pendingFetches.get(clean);
+  if (inflight) return inflight;
+  const promise = (async () => {
+    let preview: LinkPreview | null = null;
+    try {
+      preview = await resolvePreview(clean);
+    } catch {
+      preview = null;
+    }
+    if (cache.size >= MAX_CACHE_ENTRIES) {
+      // Elide the eldest entry (Map keeps insertion order).
+      const eldest = cache.keys().next().value;
+      if (eldest !== undefined) cache.delete(eldest);
+    }
+    cache.set(clean, preview);
+    return preview;
+  })();
+  pendingFetches.set(clean, promise);
   try {
-    preview = await resolvePreview(clean);
-  } catch {
-    preview = null;
+    return await promise;
+  } finally {
+    pendingFetches.delete(clean);
   }
-  if (cache.size >= MAX_CACHE_ENTRIES) {
-    // Elide the eldest entry (Map keeps insertion order).
-    const eldest = cache.keys().next().value;
-    if (eldest !== undefined) cache.delete(eldest);
-  }
-  cache.set(clean, preview);
-  return preview;
 }
 
 /**
@@ -125,11 +153,70 @@ export async function fetchLinkPreview(url: string): Promise<LinkPreview | null>
  * preview, `null` for a cached "no preview", or `undefined` when
  * uncached. Lets a card render its cached preview on first paint
  * instead of popping in after mount (the pop-in grows the thread and
- * shifts the view up — the re-pin observers cover it, but no growth at
- * all is better). Same key cleaning as `fetchLinkPreview`.
+ * shifts the view up — the scroll-anchoring polyfill covers it, but
+ * no growth at all is better). Same key cleaning as `fetchLinkPreview`.
  */
 export function getCachedLinkPreview(url: string): LinkPreview | null | undefined {
   return cache.get(url.trim());
+}
+
+/**
+ * The cached blob URL for a preview image, or `undefined` when it
+ * hasn't been warmed yet (sync for render — the card falls back to
+ * the remote URL and warms the cache in the background).
+ */
+export function getCachedPreviewImageUrl(imageUrl: string): string | undefined {
+  return imageCache.get(imageUrl.trim());
+}
+
+/**
+ * Fetch a preview image into the blob cache (fire-and-forget): the
+ * bytes come down once per session, and later mounts render them
+ * instantly instead of re-fetching from the network. Fail-soft —
+ * a refused image just never lands in the cache, and the card keeps
+ * using the remote URL. The URL is validated the same way a
+ * preview fetch is (http/https only, same timeouts, same UA);
+ * non-image content is never cached.
+ */
+export function warmPreviewImage(imageUrl: string): void {
+  const clean = imageUrl.trim();
+  const scheme = clean.slice(0, clean.indexOf("://")).toLowerCase();
+  if (scheme !== "http" && scheme !== "https") return;
+  if (imageCache.has(clean) || imagePending.has(clean)) return;
+  imagePending.add(clean);
+  void (async () => {
+    // Same timeout shape as the page fetches: a connect timeout on
+    // the request plus an abort timer for the whole read.
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), READ_TIMEOUT_MS);
+    try {
+      const response = await tauriFetch(clean, {
+        method: "GET",
+        headers: { "User-Agent": USER_AGENT },
+        redirect: "follow",
+        connectTimeout: CONNECT_TIMEOUT_MS,
+        signal: controller.signal,
+      });
+      if (response.status !== 200) return;
+      const contentType = response.headers.get("content-type") ?? "";
+      if (!contentType.toLowerCase().startsWith("image/")) return;
+      const bytes = await response.arrayBuffer();
+      const blob = new Blob([bytes], { type: contentType.split(";")[0] });
+      if (imageCache.size >= MAX_IMAGE_CACHE_ENTRIES) {
+        const eldest = imageCache.keys().next().value;
+        if (eldest !== undefined) {
+          URL.revokeObjectURL(imageCache.get(eldest) as string);
+          imageCache.delete(eldest);
+        }
+      }
+      imageCache.set(clean, URL.createObjectURL(blob));
+    } catch {
+      // Fail-soft: the remote URL stays the card's source.
+    } finally {
+      clearTimeout(timer);
+      imagePending.delete(clean);
+    }
+  })();
 }
 
 /**

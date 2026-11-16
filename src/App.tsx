@@ -4,6 +4,7 @@ import { ConversationList, type ConversationListActions } from "./components/Con
 import { ThreadView, stagedAttachment } from "./components/ThreadView";
 import { DetailPane } from "./components/DetailPane";
 import { ExportPrintView } from "./components/ExportPrintView";
+import { MediaLightbox, type ForwardTarget } from "./components/MediaLightbox";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar, type CategoryTabData } from "./components/Sidebar";
 import { Dialog } from "./components/Dialog";
@@ -11,6 +12,9 @@ import { NewGroupDialog } from "./components/NewGroupDialog";
 import { ScheduleDialog } from "./components/ScheduleDialog";
 import { SyncDialog } from "./components/SyncDialog";
 import { SyncModePrompt } from "./components/SyncModePrompt";
+import { readCachedFile } from "./lib/attachments";
+import { useAttachmentSave } from "./lib/attachmentSave";
+import { findDirectConversation, lightboxItems } from "./lib/lightbox";
 import { MOCK_CONVERSATIONS, MOCK_MESSAGES } from "./lib/mockData";
 import { CATEGORY_ORDER, classifyConversation, type MessageCategory } from "./lib/categories";
 import {
@@ -39,6 +43,7 @@ import type {
   SendDisabledReason,
   SortOrder,
   StagedItem,
+  SyncAttachment,
   TextScaleOption,
   ThemePreference,
 } from "./lib/types";
@@ -316,6 +321,40 @@ function App() {
   // so it calls through this mirror, kept current every render.
   const selectConversationRef = useRef<(id: string) => void>(() => {});
   // (Assigned below, right after `selectConversation` is defined.)
+  // Same mirror for the media send: the conversation-created callback
+  // (registered at mount) sends a pending lightbox forward into the
+  // new 1:1, so it calls the current send through this ref.
+  const sendMediaMessageRef = useRef<
+    (
+      conversationId: string,
+      body: string,
+      staged: StagedItem[],
+    ) => Promise<{ ok: true } | { ok: false; message: string }>
+  >(async () => ({ ok: false, message: "Couldn't reach your phone." }));
+  // (Assigned below, right after `sendMediaMessage` is defined.)
+  /**
+   * A lightbox forward waiting on its 1:1 create: the staged file +
+   * the resolver for the promise `forwardAttachment` returned. The
+   * conversation-created callback sends into the new conversation and
+   * resolves it; a refusal (or the 20 s timeout) resolves it with the
+   * phone's words instead. Only one create is ever in flight (the
+   * engine's single `createPending`), so one slot is enough.
+   */
+  const pendingForwardRef = useRef<{
+    staged: StagedItem;
+    resolve: (
+      result:
+        | { ok: true; conversationId: string }
+        | { ok: false; message: string },
+    ) => void;
+  } | null>(null);
+  // The lightbox's open attachment id (null = closed). The items list
+  // derives from the open conversation's messages, so the id is
+  // enough to find the index — and a deleted attachment just closes
+  // the lightbox (its id is no longer in the list).
+  const [lightboxAttachmentId, setLightboxAttachmentId] = useState<
+    string | null
+  >(null);
   /**
    * Backups for reverting optimistic mark-reads / reactions: the unread
    * count before the optimistic clear, and the reaction before the
@@ -493,14 +532,43 @@ function App() {
         setSelectedId((prev) => (prev === id ? null : prev));
       },
       onConversationCreated: (id) => {
+        // A lightbox forward waiting on its 1:1 create: send the file
+        // into the new conversation, resolve the forward, and open
+        // it. Only one create is ever in flight, so a pending forward
+        // owns this answer. The list already carries the new row —
+        // the engine refreshed it before this callback fired.
+        const pending = pendingForwardRef.current;
+        if (pending) {
+          pendingForwardRef.current = null;
+          void (async () => {
+            const result = await sendMediaMessageRef.current(id, "", [
+              pending.staged,
+            ]);
+            pending.resolve(
+              result.ok
+                ? { ok: true, conversationId: id }
+                : { ok: false, message: result.message },
+            );
+            if (result.ok) selectConversationRef.current(id);
+          })();
+          return;
+        }
         // The phone created (or found) the group: close the dialog
-        // and open it. The list already carries the new row — the
-        // engine refreshed it before this callback fired.
+        // and open it.
         setDialog(null);
         setCreateGroupError(null);
         selectConversationRef.current(id);
       },
       onConversationCreateFailed: (info) => {
+        // A lightbox forward waiting on its 1:1 create: the create
+        // failed (refusal, timeout, or disconnect) — the forward
+        // fails with the phone's words, shown in the picker.
+        const pending = pendingForwardRef.current;
+        if (pending) {
+          pendingForwardRef.current = null;
+          pending.resolve({ ok: false, message: info.message });
+          return;
+        }
         // A refusal for a dialog the user already closed is noise.
         if (dialogRef.current?.kind !== "new-group") return;
         setCreateGroupError(info.message);
@@ -1416,6 +1484,114 @@ function App() {
       replyTo,
     );
   };
+  // Keep the engine-callback mirror current (see its declaration
+  // above the engine mount effect).
+  sendMediaMessageRef.current = sendMediaMessage;
+
+  /**
+   * A cached attachment as a staged item for the send path: the bytes
+   * read back into a `File`, staged as a photo (images recompress to
+   * the MMS budget at send time, like a photo attached from disk) or
+   * a file (videos go as-is — over the cap the send refuses with the
+   * phone's words, like the composer). Null when the file can't be
+   * read (deleted out from under the cache).
+   */
+  const stagedFileForForward = async (
+    attachment: SyncAttachment,
+  ): Promise<StagedItem | null> => {
+    if (attachment.localPath === null) return null;
+    try {
+      const bytes = await readCachedFile(attachment.localPath);
+      const file = new File(
+        [bytes as BlobPart],
+        attachment.fileName ?? `relay-${attachment.id}`,
+        { type: attachment.mimeType },
+      );
+      return attachment.mimeType.startsWith("image/")
+        ? { kind: "photo", file }
+        : { kind: "file", file };
+    } catch {
+      return null;
+    }
+  };
+
+  /**
+   * Forward a cached file from the lightbox: send it to the target
+   * conversation via the Slice 4 send-attachment path (no caption —
+   * the file is the message). An address target first looks for an
+   * existing 1:1 (no duplicate threads); without one it creates the
+   * 1:1 via `create_conversation` and the send goes out when the
+   * phone answers (see the conversation-created callback above —
+   * this promise resolves then). A refusal — the MMS cap, the phone
+   * unreachable — comes back as `{ok: false}` and the picker shows
+   * it. The file must be cached; the lightbox downloads first.
+   */
+  const forwardAttachment = async (
+    target: ForwardTarget,
+    attachment: SyncAttachment,
+  ): Promise<
+    { ok: true; conversationId: string } | { ok: false; message: string }
+  > => {
+    if (!isTauri()) {
+      return { ok: false, message: "Forwarding needs the desktop app." };
+    }
+    const staged = await stagedFileForForward(attachment);
+    if (staged === null) {
+      return { ok: false, message: "Couldn't read this file." };
+    }
+    let conversationId: string | null = null;
+    if ("conversationId" in target) {
+      conversationId = target.conversationId;
+    } else {
+      const existing = findDirectConversation(conversations, target.address);
+      if (existing) {
+        conversationId = existing.id;
+      } else {
+        const created = await engineRef.current?.createConversation([
+          target.address,
+        ]);
+        if (!created || !created.ok) {
+          return {
+            ok: false,
+            message:
+              created && !created.ok && created.message !== "not connected"
+                ? created.message
+                : "Couldn't reach your phone — the conversation wasn't created.",
+          };
+        }
+        // The frame left — the answer arrives via the callbacks.
+        return new Promise((resolve) => {
+          pendingForwardRef.current = { staged, resolve };
+        });
+      }
+    }
+    const result = await sendMediaMessage(conversationId, "", [staged]);
+    return result.ok
+      ? { ok: true, conversationId }
+      : { ok: false, message: result.message };
+  };
+
+  // Save-as (Fix 10, shared): one hook instance for the detail pane's
+  // tiles/rows AND the lightbox's Download button.
+  const {
+    requestSave,
+    pendingSaveId,
+    saveFailedId,
+  } = useAttachmentSave({
+    messages: selectedMessages,
+    failedAttachments: failedAttachmentSet,
+    onRequestAttachment: requestAttachment,
+    onRetryAttachment: retryAttachment,
+  });
+
+  // The lightbox's items: the open conversation's images + videos.
+  const lightboxList = useMemo(
+    () => lightboxItems(selectedMessages),
+    [selectedMessages],
+  );
+  const lightboxIndex = lightboxList.findIndex(
+    (item) => item.attachment.id === lightboxAttachmentId,
+  );
 
   /**
    * Retry a failed send with the same client key (the phone's dedup
@@ -1858,6 +2034,7 @@ function App() {
             onForward={forwardMessage}
             onScheduleMessage={scheduleMessage}
             onOpenConversation={selectConversation}
+            onOpenLightbox={setLightboxAttachmentId}
             detailOpen={detailOpen}
             onToggleDetail={() => setDetailOpen((v) => !v)}
             onOpenSettings={() => setView("settings")}
@@ -1887,6 +2064,10 @@ function App() {
               failedAttachments={failedAttachmentSet}
               onRequestAttachment={requestAttachment}
               onRetryAttachment={retryAttachment}
+              onOpenLightbox={setLightboxAttachmentId}
+              onSave={requestSave}
+              savePendingId={pendingSaveId}
+              saveFailedId={saveFailedId}
               onSchedule={() =>
                 selected &&
                 setDialog({ kind: "schedule", conversationId: selected.id })
@@ -1904,6 +2085,37 @@ function App() {
         </>
       )}
 
+      {/* The media lightbox: images/videos open in the app (thread +
+          detail-pane tiles both open it). A stale id (the attachment
+          vanished while open) renders nothing — the id clears when
+          the user closes or navigates. */}
+      {lightboxAttachmentId !== null && lightboxIndex !== -1 && (
+        <MediaLightbox
+          items={lightboxList}
+          index={lightboxIndex}
+          onNavigate={(next) => {
+            const item = lightboxList[next];
+            if (item) setLightboxAttachmentId(item.attachment.id);
+          }}
+          onClose={() => setLightboxAttachmentId(null)}
+          onDownload={requestSave}
+          downloadPendingId={pendingSaveId}
+          downloadFailedId={saveFailedId}
+          conversations={conversations.filter((c) => !archivedSet.has(c.id))}
+          currentConversationId={selectedId ?? ""}
+          contacts={engineRef.current?.listContacts() ?? []}
+          showAvatars={showAvatars}
+          avatarFor={avatarFor}
+          sendDisabledReason={sendDisabledReason}
+          onForwardAttachment={forwardAttachment}
+          onOpenConversation={selectConversation}
+          isConnected={isConnected}
+          attachmentProgress={attachmentProgress}
+          failedAttachments={failedAttachmentSet}
+          onRequestAttachment={requestAttachment}
+          onRetryAttachment={retryAttachment}
+        />
+      )}
       {dialog?.kind === "create-contact" && (
         <Dialog
           title="Create contact"

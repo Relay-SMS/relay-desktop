@@ -560,10 +560,23 @@ function ConversationRow({
   // A joined key, so the request effect re-runs exactly when the
   // member list changes (the array identity is not stable).
   const memberKey = memberAddresses.join("\0");
+  // The avatar paths this row renders (1:1 path + member paths):
+  // the connect-time directory upsert can INVALIDATE a cached avatar
+  // (the phone's photo version moved — the file is deleted, the path
+  // clears) while the row stays mounted, and the request effect's
+  // deps (address, members) don't change — without this key the row
+  // never re-requests and the avatar stays gone until a remount
+  // (a category click). A path change re-fires the request; the
+  // download manager cache-checks first, so a landed download
+  // re-fires once and returns cached.
+  const avatarPathsKey = [
+    avatar?.path ?? "",
+    ...memberAddresses.map((m) => avatarFor?.(m)?.path ?? ""),
+  ].join("\0");
   useEffect(() => {
     if (address !== null) onRequestAvatar?.(address);
     for (const member of memberAddresses) onRequestAvatar?.(member);
-  }, [address, memberKey, onRequestAvatar]);
+  }, [address, memberKey, avatarPathsKey, onRequestAvatar]);
 
   return (
     <button

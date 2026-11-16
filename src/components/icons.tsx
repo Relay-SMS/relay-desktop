@@ -556,6 +556,34 @@ export function ChevronDownIcon(props: IconProps) {
   );
 }
 
+/** Chevron left / right — the same two-segment stroke chevrons, for
+ * the lightbox's prev/next arrows. */
+export function ChevronLeftIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 24 24" fill="none" stroke="currentColor">
+      <path
+        d="M15 6l-6 6 6 6"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </Base>
+  );
+}
+
+export function ChevronRightIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 24 24" fill="none" stroke="currentColor">
+      <path
+        d="M9 6l6 6-6 6"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </Base>
+  );
+}
+
 /*
  * Desktop UI round (2026-11-15) — Kristin's new Ionicons set
  * (~/workspace/user/files/*-outline.svg, supplied 2026-11-15) for the

@@ -23,6 +23,11 @@ export interface CategoryTabData {
   unread: number;
 }
 
+/** A tally badge caps at 99 — above it the badge reads "99+". */
+function formatTally(count: number): string {
+  return count > 99 ? "99+" : String(count);
+}
+
 interface SidebarProps {
   tabs: CategoryTabData[];
   selectedCategory: MessageCategory | null;
@@ -125,7 +130,9 @@ export function Sidebar({
                 </span>
                 <span className="sidebar-category-label">{label}</span>
                 {tab.unread > 0 && (
-                  <span className="sidebar-category-unread">{tab.unread}</span>
+                  <span className="sidebar-category-unread">
+                    {formatTally(tab.unread)}
+                  </span>
                 )}
               </button>
             );
@@ -206,7 +213,9 @@ export function Sidebar({
         >
           <MoreVertIcon size={22} />
         </button>
-        <div className="sidebar-rail-actions">
+        <div
+          className={`sidebar-rail-actions${showCategories ? "" : " no-categories"}`}
+        >
           {showCategories && (
             <div className="sidebar-rail-categories" role="tablist" aria-label="Conversation categories">
               {tabs.map((tab) => {
@@ -259,13 +268,13 @@ export function Sidebar({
           />
         </div>
         <div className="sidebar-bottom">
-          {/* The gear is 22px in the 36px panel row; at 22px in the 32px
-              rail button it reads larger, so it renders at 20px here to
-              keep the same proportion. */}
+          {/* The gear is 22px in the full panel's 34px row, and the
+              rail button is 34px too now, so it renders at 22px here
+              — same size, same centre, no shift on collapse. */}
           <RailButton
             label="Settings"
             onClick={onOpenSettings}
-            icon={<SettingsIcon size={20} />}
+            icon={<SettingsIcon size={22} />}
           />
         </div>
       </div>
@@ -297,7 +306,7 @@ function SidebarAction({
       <span className="sidebar-action-icon">{icon}</span>
       <span className="sidebar-action-label">{label}</span>
       {count !== undefined && count > 0 && (
-        <span className="sidebar-category-unread">{count}</span>
+        <span className="sidebar-category-unread">{formatTally(count)}</span>
       )}
     </button>
   );
@@ -329,7 +338,7 @@ function RailButton({
     >
       {icon}
       {badge !== undefined && badge > 0 && (
-        <span className="sidebar-rail-badge">{badge > 99 ? "99+" : badge}</span>
+        <span className="sidebar-rail-badge">{formatTally(badge)}</span>
       )}
     </button>
   );

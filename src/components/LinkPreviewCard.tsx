@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   displayHost,
   fetchLinkPreview,
   firstPreviewUrl,
   getCachedLinkPreview,
+  getCachedPreviewImageUrl,
+  warmPreviewImage,
   type LinkPreview,
 } from "../lib/linkPreview";
 
@@ -21,8 +23,20 @@ import {
  * The caller (ThreadView) skips this on FAILED messages: the card tap
  * would fight the tap-to-retry, the same reason linkification is off
  * there on mobile.
+ *
+ * `onContentChange` (optional) fires after every layout commit that
+ * changes the card's height, so the thread's scroll-anchoring
+ * polyfill can re-pin the view — the card's own `setPreview`
+ * re-renders only the card, and the parent would otherwise never see
+ * the growth.
  */
-export function LinkPreviewCard({ body }: { body: string }) {
+export function LinkPreviewCard({
+  body,
+  onContentChange,
+}: {
+  body: string;
+  onContentChange?: () => void;
+}) {
   const url = useMemo(() => firstPreviewUrl(body), [body]);
   // `undefined` while loading, `null` when the page yields no preview.
   // Initialized from the fetch cache, so a re-entered thread renders
@@ -32,6 +46,12 @@ export function LinkPreviewCard({ body }: { body: string }) {
     () => (url ? getCachedLinkPreview(url) : undefined),
   );
   const [imageFailed, setImageFailed] = useState(false);
+  // The image source is pinned when the preview lands: the cached
+  // blob URL when the image was already warmed (instant on re-entry),
+  // else the remote URL — which this mount then warms for the next
+  // one. Pinned in state so a blob landing mid-mount never swaps the
+  // src under a loading image.
+  const [imageSrc, setImageSrc] = useState<string | null>(null);
 
   useEffect(() => {
     if (!url) return;
@@ -54,12 +74,33 @@ export function LinkPreviewCard({ body }: { body: string }) {
     };
   }, [url]);
 
+  // Pin the image source when the preview (or its image URL) lands.
+  const imageUrl = preview?.imageUrl;
+  useEffect(() => {
+    if (!imageUrl) {
+      setImageSrc(null);
+      return;
+    }
+    setImageSrc(getCachedPreviewImageUrl(imageUrl) ?? imageUrl);
+    warmPreviewImage(imageUrl);
+  }, [imageUrl]);
+
+  // Tell the thread the card's height changed (preview resolved, the
+  // image source pinned in and the image appeared, or the image
+  // failed and dropped out). Layout effect: the parent re-renders
+  // and re-pins before paint, so the view never jumps.
+  // `onContentChange` is intentionally NOT a dep — the parent passes
+  // a stable callback, and re-running on its identity would loop.
+  useLayoutEffect(() => {
+    onContentChange?.();
+  }, [preview, imageFailed, imageSrc]);
+
   if (!url || preview === null) return null;
   if (preview === undefined) {
     // Loading: reserve the card's space so the thread doesn't grow
     // when the preview lands (the growth shifted the view up onto the
     // card). Text-only cards are ~90px; image cards are taller, and the
-    // re-pin observers cover the rest.
+    // scroll-anchoring polyfill covers the rest.
     return <div className="link-preview-placeholder" aria-hidden="true" />;
   }
 
@@ -92,10 +133,10 @@ export function LinkPreviewCard({ body }: { body: string }) {
         }
       }}
     >
-      {preview.imageUrl && !imageFailed && (
+      {preview.imageUrl && !imageFailed && imageSrc && (
         <img
           className="link-preview-image"
-          src={preview.imageUrl}
+          src={imageSrc}
           // Decorative: the title below carries the meaning.
           alt=""
           draggable={false}

@@ -1,7 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { downloadDir, join } from "@tauri-apps/api/path";
-import { save } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { absolutePathFor, displayUrlFor, readCachedFile } from "../lib/attachments";
 import { GROUP_ORDER, groupFor, type DateGroup } from "../lib/dateGroups";
@@ -104,6 +101,18 @@ interface DetailPaneProps {
   failedAttachments: Set<string>;
   onRequestAttachment: (attachmentId: string, messageId: string) => void;
   onRetryAttachment: (attachmentId: string) => void;
+  /** Open a photo/video tile in the in-app lightbox (App-owned). */
+  onOpenLightbox?: (attachmentId: string) => void;
+  /**
+   * Save-as (App-owned hook — the same pending-save flow as the
+   * lightbox's Download button, so two saves can never open two
+   * dialogs at once).
+   */
+  onSave: (attachment: SyncAttachment) => void;
+  /** The attachment id waiting on its download before the dialog opens. */
+  savePendingId: string | null;
+  /** The attachment id whose save failed (dialog or copy). */
+  saveFailedId: string | null;
   /**
    * Resolve an address to its cached avatar (Slice 5) — null when
    * there is no contact, no photo, or no downloaded file yet.
@@ -145,6 +154,10 @@ export function DetailPane({
   failedAttachments,
   onRequestAttachment,
   onRetryAttachment,
+  onOpenLightbox,
+  onSave,
+  savePendingId,
+  saveFailedId,
   avatarFor,
   onRequestAvatar,
   resolveContactName,
@@ -169,11 +182,19 @@ export function DetailPane({
     }
   }
   const detailAddressesKey = detailAddresses.join("\n");
+  // The avatar paths this pane renders: the connect-time directory
+  // upsert can INVALIDATE a cached avatar (the phone's photo version
+  // moved — the file is deleted, the path clears) while the pane
+  // stays mounted, and the address key doesn't change — without this
+  // key the pane never re-requests (the list's bug, same root cause).
+  const detailAvatarPathsKey = detailAddresses
+    .map((a) => avatarFor?.(a)?.path ?? "")
+    .join("\0");
   useEffect(() => {
     for (const address of detailAddresses) onRequestAvatar?.(address);
-    // The key derives from the same array, so the closure is fresh
-    // whenever it changes.
-  }, [detailAddressesKey, onRequestAvatar]);
+    // The keys derive from the same array, so the closure is fresh
+    // whenever either changes.
+  }, [detailAddressesKey, detailAvatarPathsKey, onRequestAvatar]);
 
   useEffect(() => {
     if (!photoNoteOpen) return;
@@ -342,6 +363,10 @@ export function DetailPane({
             failedAttachments={failedAttachments}
             onRequestAttachment={onRequestAttachment}
             onRetryAttachment={onRetryAttachment}
+            onOpenLightbox={onOpenLightbox}
+            onSave={onSave}
+            savePendingId={savePendingId}
+            saveFailedId={saveFailedId}
           />
         </section>
       )}
@@ -425,6 +450,10 @@ function DetailMediaContent({
   failedAttachments,
   onRequestAttachment,
   onRetryAttachment,
+  onOpenLightbox,
+  onSave,
+  savePendingId,
+  saveFailedId,
 }: {
   tab: MediaTab;
   messages: Message[];
@@ -433,6 +462,10 @@ function DetailMediaContent({
   failedAttachments: Set<string>;
   onRequestAttachment: (attachmentId: string, messageId: string) => void;
   onRetryAttachment: (attachmentId: string) => void;
+  onOpenLightbox?: (attachmentId: string) => void;
+  onSave: (attachment: SyncAttachment) => void;
+  savePendingId: string | null;
+  saveFailedId: string | null;
 }) {
   // Sticker ids classified by DOWNLOADED dimensions (Fix 4): the
   // tile reports its photo's real size on load, and a 512×512 PNG
@@ -465,83 +498,10 @@ function DetailMediaContent({
     [messages],
   );
 
-  // Save-as (Fix 10): the attachment id waiting on its download
-  // before the save dialog opens, and the id whose save failed.
-  const [pendingSaveId, setPendingSaveId] = useState<string | null>(null);
-  const [saveFailedId, setSaveFailedId] = useState<string | null>(null);
-
-  // The dialog + copy for a file that IS cached: native save dialog
-  // (original file name, starting in Downloads), then the Rust
-  // command copies the cache file to the chosen path. Cancel = the
-  // dialog returns null and nothing happens.
-  const runSaveCopy = useCallback(async (attachment: SyncAttachment) => {
-    if (attachment.localPath === null) return;
-    setSaveFailedId(null);
-    const fileName = attachment.fileName ?? `relay-${attachment.id}`;
-    let defaultPath = fileName;
-    try {
-      defaultPath = await join(await downloadDir(), fileName);
-    } catch {
-      // No Downloads dir known — the dialog picks its own start.
-    }
-    let dest: string | null;
-    try {
-      dest = await save({ defaultPath, title: "Save a copy" });
-    } catch (e: unknown) {
-      // TEMP-DIAG: the dialog itself failed (message only, no paths).
-      diag("error", `save dialog failed: ${e instanceof Error ? e.message : "unknown"}`);
-      setSaveFailedId(attachment.id);
-      return;
-    }
-    if (dest === null) return;
-    try {
-      await invoke("save_cached_file", { source: attachment.localPath, dest });
-    } catch (e: unknown) {
-      // TEMP-DIAG: the copy failed (message only, no paths).
-      diag("error", `save copy failed: ${e instanceof Error ? e.message : "unknown"}`);
-      setSaveFailedId(attachment.id);
-    }
-  }, []);
-
-  const requestSave = useCallback(
-    (attachment: SyncAttachment) => {
-      if (attachment.localPath !== null) {
-        void runSaveCopy(attachment);
-        return;
-      }
-      setPendingSaveId(attachment.id);
-      if (failedAttachments.has(attachment.id)) {
-        onRetryAttachment(attachment.id);
-      } else {
-        onRequestAttachment(attachment.id, attachment.messageId);
-      }
-    },
-    [failedAttachments, onRequestAttachment, onRetryAttachment, runSaveCopy],
-  );
-
-  // A save waiting on a download: the bytes landed — open the dialog.
-  // (Or the download failed — the tile/row shows its retry state.)
-  useEffect(() => {
-    if (pendingSaveId === null) return;
-    for (const message of messages) {
-      const att = (message.syncAttachments ?? []).find(
-        (a) => a.id === pendingSaveId,
-      );
-      if (!att) continue;
-      if (failedAttachments.has(att.id)) {
-        setPendingSaveId(null);
-        return;
-      }
-      if (att.localPath !== null) {
-        setPendingSaveId(null);
-        void runSaveCopy(att);
-      }
-      return;
-    }
-    // The attachment vanished (conversation switched) — drop it.
-    setPendingSaveId(null);
-  }, [messages, pendingSaveId, failedAttachments, runSaveCopy]);
-
+  // Save-as (Fix 10) is App-owned now (`useAttachmentSave` — one
+  // instance for these tiles/rows AND the lightbox's Download
+  // button): `onSave` / `savePendingId` / `saveFailedId` arrive as
+  // props, so the dialog + pending-save watcher live in one place.
   const items = useMemo(() => {
     const collected: MediaItem[] = [];
     for (const message of messages) {
@@ -620,8 +580,8 @@ function DetailMediaContent({
                   failed={failedAttachments.has(attachment.id)}
                   onRequestAttachment={onRequestAttachment}
                   onRetryAttachment={onRetryAttachment}
-                  onSave={requestSave}
-                  savePending={pendingSaveId === attachment.id}
+                  onSave={onSave}
+                  savePending={savePendingId === attachment.id}
                   saveFailed={saveFailedId === attachment.id}
                 />
               ))}
@@ -639,8 +599,9 @@ function DetailMediaContent({
                   onRequestAttachment={onRequestAttachment}
                   onRetryAttachment={onRetryAttachment}
                   onPhotoDimensions={handlePhotoDimensions}
-                  onSave={requestSave}
-                  savePending={pendingSaveId === attachment.id}
+                  onOpenLightbox={onOpenLightbox}
+                  onSave={onSave}
+                  savePending={savePendingId === attachment.id}
                   saveFailed={saveFailedId === attachment.id}
                 />
               ))}
@@ -657,12 +618,15 @@ function DetailMediaContent({
  * renders (like the thread) and show the image; videos wait for a
  * tap — there is no frame to show until the file is on disk, so
  * downloading one unasked would be invisible work. A downloaded
- * tile opens the system viewer on tap; a failed one retries.
+ * tile opens the in-app lightbox on tap (photos play there too —
+ * videos play in it); without a lightbox (the preview) the tap
+ * opens the system viewer. A failed tile retries.
  *
  * Videos show a captured frame (videoThumbnails.ts) with the play
- * button overlaid — capture runs only for downloaded videos whose
- * tile is visible, one at a time, with a timeout; on any failure
- * the tile stays the plain dark tile + play button.
+ * button overlaid bottom-right, per the mockup — capture runs only
+ * for downloaded videos whose tile is visible, one at a time, from
+ * a blob URL, with a timeout; on any failure the tile stays the
+ * plain dark tile + play button.
  *
  * The tile is a wrapper div (tile button + download icon-button
  * overlaid top-right) — nested buttons are invalid HTML, so the
@@ -679,6 +643,7 @@ function MediaTile({
   onRequestAttachment,
   onRetryAttachment,
   onPhotoDimensions,
+  onOpenLightbox,
   onSave,
   savePending,
   saveFailed,
@@ -695,6 +660,7 @@ function MediaTile({
     width: number,
     height: number,
   ) => void;
+  onOpenLightbox?: (attachmentId: string) => void;
   onSave: (attachment: SyncAttachment) => void;
   savePending: boolean;
   saveFailed: boolean;
@@ -718,10 +684,13 @@ function MediaTile({
 
   // Resolve the display URL when the cached path lands (or changes) —
   // the same convertFileSrc + Blob-URL fallback as SyncAttachmentView.
+  // Photos only: videos show a captured frame (below) and never need
+  // a display URL — and the thumbnail probe reads the cached bytes
+  // itself, so a video tile touches no asset URL at all.
   useEffect(() => {
     let cancelled = false;
     fallbackTriedRef.current = false;
-    if (localPath === null || !nearViewport) {
+    if (localPath === null || !nearViewport || isVideo) {
       setSrc(null);
       return;
     }
@@ -735,7 +704,7 @@ function MediaTile({
     return () => {
       cancelled = true;
     };
-  }, [localPath, nearViewport]);
+  }, [localPath, nearViewport, isVideo]);
 
   // Revoke the Blob-URL fallback when it is replaced or unmounted.
   useEffect(() => {
@@ -747,20 +716,41 @@ function MediaTile({
 
   // Video thumbnail: only for a downloaded video whose tile is
   // visible (the capture itself is queued + timed out inside
-  // videoThumbnails.ts). Null = capture failed — plain tile.
+  // videoThumbnails.ts, and reads the cached bytes from a blob URL —
+  // never the asset URL, which froze this tab on a 3GP). Null =
+  // capture failed — plain tile.
   useEffect(() => {
-    if (!isVideo || !downloaded || src === null || !nearViewport) return;
+    if (!isVideo || !downloaded || localPath === null || !nearViewport) {
+      return;
+    }
     let cancelled = false;
-    void getVideoThumbnail(attachment.id, src).then((thumb) => {
+    void getVideoThumbnail(
+      attachment.id,
+      localPath,
+      attachment.mimeType,
+    ).then((thumb) => {
       if (!cancelled) setThumbnail(thumb);
     });
     return () => {
       cancelled = true;
     };
-  }, [isVideo, downloaded, src, nearViewport, attachment.id]);
+  }, [
+    isVideo,
+    downloaded,
+    localPath,
+    nearViewport,
+    attachment.id,
+    attachment.mimeType,
+  ]);
 
   const handleClick = async () => {
     if (downloaded && localPath !== null) {
+      // The lightbox is the viewer now (photos and videos both play
+      // there); without one (the preview) the system viewer opens.
+      if (onOpenLightbox) {
+        onOpenLightbox(attachment.id);
+        return;
+      }
       try {
         await openPath(await absolutePathFor(localPath));
         setOpenFailed(false);

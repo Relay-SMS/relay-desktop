@@ -7,14 +7,16 @@
  *   node --test tests/audioWaveform.test.ts
  *
  * The controller (`audioPlayback.ts`) and the component
- * (`VoicePlayer.tsx`) need WebAudio + React and are device-verified,
- * not covered here.
+ * (`VoicePlayer.tsx`) need the `<audio>` element + React and are
+ * device-verified, not covered here.
  */
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import {
   WAVE_BAR_COUNT,
   computePeaks,
+  decodeWavPcm,
+  encodeWavPcm,
   formatDurationMs,
 } from "../src/lib/audioWaveform.ts";
 import { decodeAmr, extractAmrFrom3gp } from "../src/lib/amr.ts";
@@ -362,5 +364,104 @@ describe("decodeAmr (WASM)", () => {
       decodeAmr(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])),
       /not valid AMR/,
     );
+  });
+});
+
+describe("encodeWavPcm", () => {
+  const ascii = (bytes: Uint8Array, offset: number, length: number) =>
+    String.fromCharCode(...bytes.slice(offset, offset + length));
+
+  test("writes a valid 16-bit mono WAV header", () => {
+    const wav = encodeWavPcm(new Float32Array([0, 0.5, -0.5, 1, -1]), 8000);
+    assert.equal(wav.length, 44 + 10);
+    assert.equal(ascii(wav, 0, 4), "RIFF");
+    assert.equal(ascii(wav, 8, 4), "WAVE");
+    assert.equal(ascii(wav, 12, 4), "fmt ");
+    assert.equal(ascii(wav, 36, 4), "data");
+    const view = new DataView(wav.buffer);
+    assert.equal(view.getUint32(4, true), 36 + 10);
+    assert.equal(view.getUint16(20, true), 1); // PCM
+    assert.equal(view.getUint16(22, true), 1); // mono
+    assert.equal(view.getUint32(24, true), 8000);
+    assert.equal(view.getUint32(28, true), 16000); // byte rate
+    assert.equal(view.getUint16(34, true), 16); // bits per sample
+    assert.equal(view.getUint32(40, true), 10);
+  });
+
+  test("scales and clamps samples to int16", () => {
+    const wav = encodeWavPcm(
+      new Float32Array([0, 0.5, -0.5, 1, -1, 2, -2]),
+      8000,
+    );
+    const view = new DataView(wav.buffer);
+    const samples = [0, 1, 2, 3, 4, 5, 6].map((i) =>
+      view.getInt16(44 + i * 2, true),
+    );
+    assert.deepEqual(samples, [0, 16384, -16384, 32767, -32768, 32767, -32768]);
+  });
+
+  test("an empty clip encodes to a header-only file", () => {
+    const wav = encodeWavPcm(new Float32Array(0), 8000);
+    assert.equal(wav.length, 44);
+    assert.equal(new DataView(wav.buffer).getUint32(40, true), 0);
+  });
+
+  test("round-trips through decodeWavPcm", () => {
+    const pcm = new Float32Array([0, 0.25, -0.25, 0.5, -0.5, 1, -1]);
+    const parsed = decodeWavPcm(encodeWavPcm(pcm, 16000));
+    assert.ok(parsed !== null);
+    assert.equal(parsed.sampleRate, 16000);
+    assert.equal(parsed.pcm.length, pcm.length);
+    for (let i = 0; i < pcm.length; i++) {
+      // 16-bit quantization: within one step of the original.
+      assert.ok(Math.abs(parsed.pcm[i] - pcm[i]) < 1 / 32768 + 1e-6);
+    }
+  });
+});
+
+describe("decodeWavPcm", () => {
+  test("rejects non-WAV bytes", () => {
+    assert.equal(decodeWavPcm(new Uint8Array(100)), null);
+    assert.equal(decodeWavPcm(new Uint8Array([1, 2, 3])), null);
+  });
+
+  test("reads 8-bit unsigned PCM", () => {
+    // 8-bit mono WAV: silence (128), full-scale high (255), low (0).
+    const wav = encodeWavPcm(new Float32Array(0), 8000);
+    const bytes = new Uint8Array(44 + 3);
+    bytes.set(wav.subarray(0, 44), 0);
+    const view = new DataView(bytes.buffer);
+    view.setUint16(34, 8, true);
+    view.setUint32(28, 8000, true);
+    view.setUint32(40, 3, true);
+    view.setUint32(4, 36 + 3, true);
+    bytes.set([128, 255, 0], 44);
+    const parsed = decodeWavPcm(bytes);
+    assert.ok(parsed !== null);
+    assert.equal(parsed.pcm.length, 3);
+    assert.equal(parsed.pcm[0], 0);
+    assert.ok(Math.abs(parsed.pcm[1] - 127 / 128) < 1e-6);
+    assert.equal(parsed.pcm[2], -1);
+  });
+
+  test("reads channel 0 of a stereo file", () => {
+    const pcm = new Float32Array([0.5, -0.5, 0.25, -0.25]);
+    const wav = encodeWavPcm(pcm, 8000);
+    // Re-tag the mono file as stereo: the parser takes every other
+    // frame's first channel (frames are L,R pairs here).
+    const view = new DataView(wav.buffer);
+    view.setUint16(22, 2, true);
+    view.setUint32(28, 32000, true);
+    const parsed = decodeWavPcm(wav);
+    assert.ok(parsed !== null);
+    assert.equal(parsed.pcm.length, 2);
+    assert.ok(Math.abs(parsed.pcm[0] - 0.5) < 1 / 32768 + 1e-6);
+    assert.ok(Math.abs(parsed.pcm[1] - 0.25) < 1 / 32768 + 1e-6);
+  });
+
+  test("rejects a truncated data chunk", () => {
+    const wav = encodeWavPcm(new Float32Array([0, 0.5, 0.5]), 8000);
+    const cut = wav.slice(0, 46); // header + one sample of three
+    assert.equal(decodeWavPcm(cut), null);
   });
 });

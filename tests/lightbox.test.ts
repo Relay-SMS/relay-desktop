@@ -1,0 +1,256 @@
+/**
+ * node:test for the lightbox helpers in `src/lib/lightbox.ts` and the
+ * video MIME sniffing in `src/lib/videoMime.ts` (pure logic — the
+ * component itself needs React + the `<video>` element and is
+ * device-verified). Run with plain node (no test framework in
+ * package.json):
+ *
+ *   node --test tests/lightbox.test.ts
+ */
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  clampLightboxIndex,
+  findDirectConversation,
+  lightboxItems,
+  nextLightboxIndex,
+  prevLightboxIndex,
+} from "../src/lib/lightbox.ts";
+import { sniffVideoMimeType } from "../src/lib/videoMime.ts";
+import type {
+  Conversation,
+  Message,
+  SyncAttachment,
+} from "../src/lib/types.ts";
+
+function attachment(
+  id: string,
+  mimeType: string,
+  messageId = "m1",
+): SyncAttachment {
+  return {
+    id,
+    messageId,
+    mimeType,
+    fileName: `${id}.bin`,
+    sizeBytes: 100,
+    width: null,
+    height: null,
+    durationMs: null,
+    localPath: null,
+  };
+}
+
+function message(id: string, attachments: SyncAttachment[]): Message {
+  return {
+    id,
+    conversationId: "c1",
+    body: "",
+    isOutgoing: false,
+    timestamp: 0,
+    status: "sent",
+    syncAttachments: attachments,
+  };
+}
+
+function conversation(
+  id: string,
+  opts: Partial<Conversation> = {},
+): Conversation {
+  return {
+    id,
+    title: id,
+    isGroup: false,
+    participants: [],
+    lastMessage: "",
+    lastMessageAt: 0,
+    unread: 0,
+    ...opts,
+  };
+}
+
+describe("lightboxItems", () => {
+  test("keeps images and videos in message order, drops audio and files", () => {
+    const items = lightboxItems([
+      message("m1", [
+        attachment("a1", "image/jpeg"),
+        attachment("a2", "audio/amr"),
+      ]),
+      message("m2", [
+        attachment("a3", "application/pdf"),
+        attachment("a4", "video/mp4"),
+      ]),
+      message("m3", [attachment("a5", "image/gif")]),
+    ]);
+    assert.deepEqual(
+      items.map((i) => i.attachment.id),
+      ["a1", "a4", "a5"],
+    );
+    assert.deepEqual(
+      items.map((i) => i.messageId),
+      ["m1", "m2", "m3"],
+    );
+  });
+
+  test("an empty thread has no lightbox items", () => {
+    assert.deepEqual(lightboxItems([]), []);
+    assert.deepEqual(
+      lightboxItems([message("m1", [attachment("a1", "audio/ogg")])]),
+      [],
+    );
+  });
+
+  test("a message without syncAttachments contributes nothing", () => {
+    const plain: Message = {
+      id: "m1",
+      conversationId: "c1",
+      body: "hi",
+      isOutgoing: false,
+      timestamp: 0,
+      status: "sent",
+    };
+    assert.deepEqual(lightboxItems([plain]), []);
+  });
+});
+
+describe("clampLightboxIndex", () => {
+  test("clamps below and above the list", () => {
+    assert.equal(clampLightboxIndex(-3, 5), 0);
+    assert.equal(clampLightboxIndex(0, 5), 0);
+    assert.equal(clampLightboxIndex(4, 5), 4);
+    assert.equal(clampLightboxIndex(9, 5), 4);
+  });
+
+  test("an empty list clamps to 0", () => {
+    assert.equal(clampLightboxIndex(0, 0), 0);
+    assert.equal(clampLightboxIndex(7, 0), 0);
+  });
+});
+
+describe("prevLightboxIndex / nextLightboxIndex", () => {
+  test("prev is null at the first item, next is null at the last", () => {
+    assert.equal(prevLightboxIndex(0), null);
+    assert.equal(prevLightboxIndex(2), 1);
+    assert.equal(nextLightboxIndex(2, 3), null);
+    assert.equal(nextLightboxIndex(0, 3), 1);
+  });
+
+  test("a single-item list has no neighbours", () => {
+    assert.equal(prevLightboxIndex(0), null);
+    assert.equal(nextLightboxIndex(0, 1), null);
+  });
+});
+
+describe("findDirectConversation", () => {
+  const conversations = [
+    conversation("c1", { phoneNumber: "+1 (555) 123-4567" }),
+    conversation("c2", { addresses: ["5559876543"] }),
+    conversation("c3", { isGroup: true, addresses: ["5551112222"] }),
+    conversation("c4", { phoneNumber: "77233" }),
+  ];
+
+  test("matches by exact digits, ignoring formatting", () => {
+    assert.equal(
+      findDirectConversation(conversations, "15551234567")?.id,
+      "c1",
+    );
+    assert.equal(
+      findDirectConversation(conversations, "+1-555-123-4567")?.id,
+      "c1",
+    );
+  });
+
+  test("matches by the 10-digit NANP suffix across +1", () => {
+    assert.equal(
+      findDirectConversation(conversations, "5551234567")?.id,
+      "c1",
+    );
+    assert.equal(
+      findDirectConversation(conversations, "+15559876543")?.id,
+      "c2",
+    );
+  });
+
+  test("never matches a group, even with the same address", () => {
+    assert.equal(
+      findDirectConversation(conversations, "5551112222"),
+      null,
+    );
+  });
+
+  test("short codes match exactly only", () => {
+    assert.equal(findDirectConversation(conversations, "77233")?.id, "c4");
+    assert.equal(findDirectConversation(conversations, "177233"), null);
+  });
+
+  test("no match and empty input return null", () => {
+    assert.equal(findDirectConversation(conversations, "5550000000"), null);
+    assert.equal(findDirectConversation(conversations, ""), null);
+    assert.equal(findDirectConversation([], "5551234567"), null);
+  });
+});
+
+describe("sniffVideoMimeType", () => {
+  /** An `ftyp` box with the given 4-char major brand. */
+  function ftyp(brand: string): Uint8Array {
+    const bytes = new Uint8Array(12);
+    bytes[0] = 0;
+    bytes[1] = 0;
+    bytes[2] = 0;
+    bytes[3] = 24;
+    bytes[4] = 0x66; // f
+    bytes[5] = 0x74; // t
+    bytes[6] = 0x79; // y
+    bytes[7] = 0x70; // p
+    for (let i = 0; i < 4; i++) bytes[8 + i] = brand.charCodeAt(i);
+    return bytes;
+  }
+
+  test("MP4 brands sniff as video/mp4, even with a 3gpp fallback", () => {
+    for (const brand of ["isom", "mp42", "iso2", "avc1", "dash", "M4V "]) {
+      assert.equal(
+        sniffVideoMimeType(ftyp(brand), "video/3gpp"),
+        "video/mp4",
+        brand,
+      );
+    }
+  });
+
+  test("3GP brands sniff as video/3gpp", () => {
+    for (const brand of ["3gp4", "3gp5", "3g2a"]) {
+      assert.equal(
+        sniffVideoMimeType(ftyp(brand), "video/mp4"),
+        "video/3gpp",
+        brand,
+      );
+    }
+  });
+
+  test("an EBML header sniffs as video/webm", () => {
+    assert.equal(
+      sniffVideoMimeType(
+        new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x01, 0x02]),
+        "video/mp4",
+      ),
+      "video/webm",
+    );
+  });
+
+  test("unknown bytes fall back to the sync MIME type", () => {
+    assert.equal(
+      sniffVideoMimeType(new Uint8Array([1, 2, 3, 4, 5]), "video/3gpp"),
+      "video/3gpp",
+    );
+    assert.equal(
+      sniffVideoMimeType(new Uint8Array(0), "video/mp4"),
+      "video/mp4",
+    );
+  });
+
+  test("an ftyp box with an unknown brand falls back", () => {
+    assert.equal(
+      sniffVideoMimeType(ftyp("zzzz"), "video/3gpp"),
+      "video/3gpp",
+    );
+  });
+});

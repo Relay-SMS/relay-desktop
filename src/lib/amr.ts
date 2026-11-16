@@ -3,7 +3,9 @@
  * (`audio/amr`, raw) or AMR-NB inside a 3GP container (`audio/3gpp`)
  * — the webview plays neither natively, so they decode through the
  * opencore-amr WASM in `@audio/amr-decode` (Apache-2.0, local only,
- * no network, no telemetry) and play as PCM via WebAudio.
+ * no network, no telemetry) and play as a WAV blob in the `<audio>`
+ * element (see `audioPlayback.ts` — the Web Audio engine could not
+ * start an audio device on the AppImage at all).
  *
  * The package's whole-file `decode()` auto-detects AMR-NB vs AMR-WB
  * from the magic header and returns `{ channelData, sampleRate }`.
@@ -14,8 +16,7 @@
 import decodeAmrFile from "@audio/amr-decode";
 
 export interface DecodedPcm {
-  /** Fresh copy — decoupled from the WASM heap, `ArrayBuffer`-backed
-      so `AudioBuffer.copyToChannel` accepts it. */
+  /** Fresh copy — decoupled from the WASM heap. */
   pcm: Float32Array<ArrayBuffer>;
   sampleRate: number;
 }

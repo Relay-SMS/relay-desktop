@@ -1,5 +1,7 @@
 mod channel;
 mod db;
+#[cfg(target_os = "linux")]
+mod desktop_integration;
 mod diag;
 mod discovery;
 mod keys;
@@ -542,6 +544,14 @@ fn save_cached_file(app: tauri::AppHandle, source: String, dest: String) -> Resu
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // AppImage desktop integration (Linux only): a first launch from an
+    // AppImage writes the .desktop entry + icons into ~/.local/share so
+    // Wayland docks can match the window to Relay's icon. Runs before
+    // anything else so the entry exists before the window's app id is
+    // ever resolved. Best-effort, never fails the launch.
+    #[cfg(target_os = "linux")]
+    desktop_integration::install();
+
     // License gate (stub): currently always passes. When enforcement
     // lands, a non-valid result aborts launch before the window opens.
     if !license::check_license().is_valid() {
@@ -577,6 +587,20 @@ pub fn run() {
             // dir just skips the hook — never a launch failure.
             if let Ok(data_dir) = app.path().app_data_dir() {
                 diag::install_panic_hook(data_dir);
+            }
+            // Linux (X11): set the window icon from the embedded 128px
+            // master so panels reading the window pixmap show Relay's
+            // icon. Wayland ignores this — the .desktop integration in
+            // run() covers it. macOS/Windows bundles carry the icon
+            // themselves; skip them. Best-effort: a missing window or
+            // a failed set just leaves the default. (Compile-time
+            // decode via include_image!: the runtime from_bytes needs
+            // the image-png feature, which would pull the image crate
+            // into the build for one icon.)
+            #[cfg(target_os = "linux")]
+            if let Some(window) = app.get_webview_window("main") {
+                let icon = tauri::include_image!("icons/128x128.png");
+                let _ = window.set_icon(icon);
             }
             Ok(())
         })

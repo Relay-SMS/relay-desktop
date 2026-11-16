@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type {
   AvatarSource,
@@ -95,6 +95,8 @@ interface ThreadViewProps {
   /** Tap-to-retry a failed download. */
   onRetryAttachment: (attachmentId: string, messageId: string) => void;
   onReact: (conversationId: string, messageId: string, emoji: string) => void;
+  /** Open an image/video in the in-app lightbox (App-owned). */
+  onOpenLightbox?: (attachmentId: string) => void;
   onDeleteMessage: (conversationId: string, messageId: string) => void;
   /** Forward is a send to another conversation (text only when linked). */
   onForward: (
@@ -288,6 +290,7 @@ export function ThreadView({
   onRequestAttachment,
   onRetryAttachment,
   onReact,
+  onOpenLightbox,
   onDeleteMessage,
   onForward,
   onScheduleMessage,
@@ -352,10 +355,25 @@ export function ThreadView({
   const pinWasVisible = useRef(false);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  // The list's content box: the scroll container's own box never grows
-  // (scrollHeight does), so the re-pin ResizeObserver below watches
-  // this wrapper instead.
-  const contentRef = useRef<HTMLDivElement>(null);
+  // Whether the user is pinned to the bottom (within ~40px), tracked
+  // by the scroll listener below. The anchoring polyfill and the pin
+  // effect read it — a scroll gesture away from the bottom clears it
+  // immediately, so a user reading older messages is never yanked.
+  const pinnedToBottomRef = useRef(true);
+  // The scroll height at the previous commit, for the anchoring
+  // polyfill below.
+  const prevScrollHeightRef = useRef(0);
+  // The conversation the polyfill's baseline belongs to — a switch
+  // resets it (the delta between two different threads is meaningless).
+  const anchorConversationRef = useRef<string | null>(null);
+  // Bumped by a child preview card when its content resolves, so the
+  // thread commits and the anchoring polyfill runs (a card's own
+  // setState re-renders only the card — the parent's effects would
+  // otherwise never run for the growth). The value itself is unused.
+  const [, setContentTick] = useState(0);
+  const bumpContentTick = useCallback(() => {
+    setContentTick((tick) => tick + 1);
+  }, []);
   // The mounted window: messages [start, end) of the visible list —
   // a SLIDING window, not a growing one. It opens on the newest
   // INITIAL_WINDOW messages; scrolling up grows it upward and
@@ -401,6 +419,41 @@ export function ThreadView({
   const phoneRef = useRef<HTMLDivElement>(null);
   const highlightTimer = useRef<number | null>(null);
 
+  // Scroll anchoring (the polyfill — replaces the ResizeObserver +
+  // MutationObserver re-pin, which failed twice on device): after
+  // EVERY commit, while pinned to the bottom, shift scrollTop by
+  // exactly the scrollHeight delta since the previous commit — so
+  // content growing above (a preview card resolving, an image
+  // landing) pushes the view UP with it instead of shifting the
+  // latest message off-screen. A layout effect with NO dep array: it
+  // runs after every ThreadView commit, before paint, so the shift
+  // is never seen. Declared BEFORE the pin effect below so it sees
+  // a pending windowing adjustment while it is still set — the pin
+  // effect owns those commits and this one skips them. The pinned
+  // check reads the ref (the pre-growth state): a live geometry read
+  // here would see the post-growth height and wrongly read "not
+  // pinned". No `overflow-anchor`: WebKitGTK does not implement
+  // scroll anchoring.
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const currentHeight = el.scrollHeight;
+    const prevHeight = prevScrollHeightRef.current;
+    prevScrollHeightRef.current = currentHeight;
+    const conversationId = conversation?.id ?? null;
+    if (anchorConversationRef.current !== conversationId) {
+      // A conversation switch: the pin effect below owns the switch
+      // (scroll to the bottom); the baseline resets here.
+      anchorConversationRef.current = conversationId;
+      return;
+    }
+    if (prevHeight === 0) return; // first paint — the pin owns it
+    if (scrollAdjustRef.current !== null) return; // windowing owns it
+    if (!pinnedToBottomRef.current) return;
+    const delta = currentHeight - prevHeight;
+    if (delta !== 0) el.scrollTop += delta;
+  });
+
   // Keep the thread pinned to the latest message (not while searching).
   // A layout effect, not a plain effect: the scroll position is set
   // BEFORE the first paint, so opening a conversation shows the bottom
@@ -425,20 +478,15 @@ export function ThreadView({
     if (!searchQuery) el.scrollTop = el.scrollHeight;
   }, [messages, conversation?.id, searchQuery, renderWindow]);
 
-  // Re-pin on late content growth (link-preview scroll fix): preview
-  // cards pop in after the scroll-to-bottom above has run, each growing
-  // its message ~90-300px, and nothing re-pins — the absolute scrollTop
-  // leaves the view shifted up onto a preview. A scroll listener tracks
-  // whether the user is pinned to the bottom (within ~40px); a
-  // ResizeObserver on the content box re-pins on growth while pinned.
-  // A scroll gesture away from the bottom clears the pin immediately,
-  // so a user reading older messages is never yanked. No
-  // `overflow-anchor`: WebKitGTK does not implement scroll anchoring.
-  const pinnedToBottomRef = useRef(true);
+  // Scroll tracking: a listener updates the pinned-to-bottom ref
+  // (read by the anchoring polyfill and the pin effect) and grows
+  // the sliding window near the edges. Late content growth is
+  // handled by the polyfill above — the ResizeObserver +
+  // MutationObserver re-pin that used to live here failed twice on
+  // device and is gone.
   useEffect(() => {
     const el = listRef.current;
-    const content = contentRef.current;
-    if (!el || !content) return;
+    if (!el) return;
     const updatePinned = () => {
       pinnedToBottomRef.current =
         el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
@@ -487,22 +535,8 @@ export function ThreadView({
     };
     updatePinned();
     el.addEventListener("scroll", updatePinned, { passive: true });
-    const repin = () => {
-      if (pinnedToBottomRef.current) el.scrollTop = el.scrollHeight;
-    };
-    const observer = new ResizeObserver(repin);
-    observer.observe(content);
-    // Belt and braces: a MutationObserver on the same box. The
-    // ResizeObserver alone did not re-pin on device (the thread still
-    // sat shifted up after previews loaded), so DOM mutations — a card
-    // rendering, an image landing — re-pin too. Both set the same
-    // scrollTop, so a double fire is harmless.
-    const mutations = new MutationObserver(repin);
-    mutations.observe(content, { childList: true, subtree: true });
     return () => {
       el.removeEventListener("scroll", updatePinned);
-      observer.disconnect();
-      mutations.disconnect();
     };
   }, [conversation?.id]);
 
@@ -605,9 +639,18 @@ export function ThreadView({
   const threadAddress = !conversation?.isGroup
     ? (conversation?.phoneNumber ?? conversation?.addresses?.[0] ?? null)
     : null;
+  // The header avatar's path: the connect-time directory upsert can
+  // INVALIDATE a cached avatar (the phone's photo version moved —
+  // the file is deleted, the path clears) while the thread stays
+  // mounted, and the address doesn't change — without this dep the
+  // header never re-requests (the list's bug, same root cause).
+  const threadAvatarPath =
+    threadAddress !== null
+      ? (avatarFor?.(threadAddress)?.path ?? null)
+      : null;
   useEffect(() => {
     if (threadAddress !== null) onRequestAvatar?.(threadAddress);
-  }, [threadAddress, onRequestAvatar]);
+  }, [threadAddress, threadAvatarPath, onRequestAvatar]);
 
   const visibleMessages = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -1337,7 +1380,7 @@ export function ThreadView({
         )}
 
         <div className="message-list" ref={listRef}>
-        <div className="message-list-content" ref={contentRef}>
+        <div className="message-list-content">
         {visibleMessages.length === 0 && searchQuery.trim() && (
           <div className="empty-state">
             <p className="empty-title">No matches</p>
@@ -1458,6 +1501,7 @@ export function ThreadView({
                   isOutgoing={message.isOutgoing}
                   onRequest={onRequestAttachment}
                   onRetry={onRetryAttachment}
+                  onOpenLightbox={onOpenLightbox}
                 />
               ))}
               {/* Link preview (mobile round 17): the first URL in the
@@ -1466,7 +1510,10 @@ export function ThreadView({
                   either — and skipped on FAILED messages, where the
                   card tap would fight the tap-to-retry. */}
               {!hasMedia && message.status !== "failed" && (
-                <LinkPreviewCard body={message.body} />
+                <LinkPreviewCard
+                  body={message.body}
+                  onContentChange={bumpContentTick}
+                />
               )}
               {showCaption && <div className="bubble-body">{message.body}</div>}
               {/* Mobile's OTP copy pill: the code + copy icon under the

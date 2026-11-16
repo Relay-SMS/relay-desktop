@@ -58,6 +58,12 @@ interface SyncAttachmentViewProps {
   isOutgoing: boolean;
   onRequest: (attachmentId: string, messageId: string) => void;
   onRetry: (attachmentId: string, messageId: string) => void;
+  /**
+   * Open an image/video in the in-app lightbox. Absent outside the
+   * desktop app (the preview has no lightbox) — images/videos fall
+   * back to the system viewer there.
+   */
+  onOpenLightbox?: (attachmentId: string) => void;
 }
 
 /**
@@ -71,14 +77,15 @@ interface SyncAttachmentViewProps {
  *
  * Display URL: `convertFileSrc` first, Blob-URL fallback on error
  * (the asset protocol's app-data scope is a device check) — images
- * only. Clicking a photo opens the system viewer; a video renders
- * a dark tile with a play button and opens the system viewer on
- * tap — NO `<video>` element mounts in the thread (mounting one
- * froze the thread at the same spot every time: WebKitGTK/GStreamer
- * probing the MMS 3GP on the UI thread). Audio never needs a
- * display URL — the voice player reads the cached bytes itself.
- * Media clicks stop propagation — the bubble's tap opens the popup,
- * and a tap on a photo must not.
+ * only. Clicking a photo or a video tile opens the in-app lightbox;
+ * a video renders a dark tile with a big CENTRED play button (the
+ * old small bottom-right one overlapped the timestamp) — NO `<video>`
+ * element mounts in the thread (mounting one froze the thread at the
+ * same spot every time: WebKitGTK/GStreamer probing the MMS 3GP on
+ * the UI thread). The lightbox is the one place a video element
+ * mounts. Audio never needs a display URL — the voice player reads
+ * the cached bytes itself. Media clicks stop propagation — the
+ * bubble's tap opens the popup, and a tap on a photo must not.
  */
 export function SyncAttachmentView({
   attachment,
@@ -89,11 +96,11 @@ export function SyncAttachmentView({
   isOutgoing,
   onRequest,
   onRetry,
+  onOpenLightbox,
 }: SyncAttachmentViewProps) {
   const localPath = attachment.localPath;
   const [src, setSrc] = useState<string | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [openFailed, setOpenFailed] = useState(false);
   const blobUrlRef = useRef<string | null>(null);
   const fallbackTriedRef = useRef(false);
 
@@ -165,13 +172,13 @@ export function SyncAttachmentView({
     if (localPath === null) return;
     try {
       await openPath(await absolutePathFor(localPath));
-      setOpenFailed(false);
     } catch (e: unknown) {
       // TEMP-DIAG: the viewer refused the file (message only — the
-      // path itself carries the hub id). The video tile shows a
-      // retry state; images/files keep their old silent behavior.
+      // path itself carries the hub id). Images/videos open the
+      // lightbox now, so a failed open here is silent in the UI (the
+      // file rows keep their old silent behavior); the lightbox
+      // shows its own retry state for unplayable media.
       diag("error", `media open failed: ${e instanceof Error ? e.message : "unknown"}`);
-      setOpenFailed(true);
     }
   };
 
@@ -261,10 +268,12 @@ export function SyncAttachmentView({
   // because a video has no display URL at all. NO <video> element
   // mounts until she taps: mounting one froze the thread at the
   // same spot every time (WebKitGTK/GStreamer probing the MMS 3GP
-  // on the UI thread). Tap opens the system viewer — the safer
-  // playback story for a codec the webview may not handle — and the
-  // whole tile is the target, like the Videos tab. No thumbnail
-  // here: capture must never run during thread scroll.
+  // on the UI thread). Tap opens the lightbox, where the video plays
+  // (the lightbox is the one place a video element mounts); without
+  // a lightbox (the preview) the tap opens the system viewer. The
+  // play button is big and CENTRED — the old small bottom-right one
+  // overlapped the timestamp (image-54). No thumbnail here: capture
+  // must never run during thread scroll.
   if (kind === "video") {
     return (
       <button
@@ -273,19 +282,15 @@ export function SyncAttachmentView({
         style={{ aspectRatio: mediaAspect }}
         onClick={(e) => {
           e.stopPropagation();
-          void openInSystemViewer();
+          if (onOpenLightbox) onOpenLightbox(attachment.id);
+          else void openInSystemViewer();
         }}
         aria-label={label}
-        title={openFailed ? "Couldn't open — tap to retry" : label}
+        title={label}
       >
-        <span className="detail-media-play">
-          <PlayOverlayIcon size={18} />
+        <span className="sync-video-play">
+          <PlayOverlayIcon size={44} />
         </span>
-        {openFailed && (
-          <span className="sync-video-open-failed">
-            Couldn&apos;t open — tap to retry
-          </span>
-        )}
       </button>
     );
   }
@@ -331,7 +336,8 @@ export function SyncAttachmentView({
         alt={attachment.fileName ?? "Photo"}
         onClick={(e) => {
           e.stopPropagation();
-          void openInSystemViewer();
+          if (onOpenLightbox) onOpenLightbox(attachment.id);
+          else void openInSystemViewer();
         }}
         onError={() => void handleMediaError()}
         style={{ aspectRatio: mediaAspect }}

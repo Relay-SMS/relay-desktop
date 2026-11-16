@@ -354,17 +354,17 @@ input {
    ancestor, so the icon stays grey while the text turns white.
    Coloring the svg directly makes every sidebar icon follow its row
    (categories, actions, sort, settings, rail). The rail's active
-   state is a grey pill, not blue, so its icon takes the hover color
-   like the hover state does. */
+   state is a blue circle, like the full panel's blue pill, so its
+   icon takes white like the other active states. */
 .sidebar-category:hover svg,
 .sidebar-action:hover svg,
-.sidebar-rail-button:hover svg,
-.sidebar-rail-button.active svg {
+.sidebar-rail-button:hover svg {
   color: var(--sidebar-link-hover);
 }
 
 .sidebar-category.selected svg,
-.sidebar-action.active svg {
+.sidebar-action.active svg,
+.sidebar-rail-button.active svg {
   color: #ffffff;
 }
 
@@ -392,13 +392,25 @@ input {
   flex-shrink: 0;
 }
 
+/* The rail's vertical rhythm matches the full panel's, so the icons
+   do not move when the panel collapses (width change only): the ⋮
+   button already shares the header's 36px height and 19px top, so
+   the rail's first category sits where the full panel's first row
+   sits (67px from the top: 19px padding + 36px header + 12px
+   categories padding) — 8px margin + 4px padding here. Buttons are
+   34px with 2px gaps (36px pitch, like the full rows), and the
+   categories-to-actions spacing (57px margin + 2px gap = 59px)
+   stands in for the full panel's Actions section title (30px top
+   margin + ~19px title + 10px bottom margin = 59px). With categories
+   hidden the actions start at 114px (55px margin + 4px padding),
+   where the full panel's actions start without categories. */
 .sidebar-rail-actions {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 3px;
-  margin-top: 25px;
-  /* Breathing room for the tally badges: a badge overhangs its 32px
+  gap: 2px;
+  margin-top: 8px;
+  /* Breathing room for the tally badges: a badge overhangs its 34px
      button by 5px on the right and 3px on top, and overflow-y: auto
      below forces horizontal clipping too, so without this padding the
      scroll box slices the badge's right edge off. */
@@ -408,30 +420,41 @@ input {
   overflow-y: auto;
 }
 
+.sidebar-rail-actions.no-categories {
+  margin-top: 55px;
+}
+
 /* The rail's category icons sit above the actions, like the full
    panel's Categories section above Actions. */
 .sidebar-rail-categories {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  margin-bottom: 12px;
+  gap: 2px;
+  margin-bottom: 57px;
 }
 
 .sidebar-rail-button {
   position: relative;
-  width: 32px;
-  height: 32px;
-  border-radius: 8px;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
   color: var(--sidebar-link);
 }
 
-.sidebar-rail-button:hover,
-.sidebar-rail-button.active {
+/* Hover stays grey (blue means active/selected, never hover); the
+   active rail item is a blue circle, like the full panel's blue
+   pill — see the collapsed-rail mockup (image-56). */
+.sidebar-rail-button:hover {
   background: var(--surface-high);
   color: var(--sidebar-link-hover);
+}
+
+.sidebar-rail-button.active {
+  background: var(--pill-blue);
+  color: #ffffff;
 }
 
 /* Unread tally on a rail category icon: a small blue circle at the
@@ -457,13 +480,12 @@ input {
   /* The gear must not move when the sidebar collapses: in the full
      panel its centre sits 40px from the left edge (15px bottom padding
      + 15px action padding + half the 20px icon box) and 29px from the
-     bottom (12px panel padding + half the 34px row). The rail centres
-     its 32px button at 36px / 28px instead, so the bottom row is nudged
-     to the same spot: 24px left margin (button spans 24–56px, centre
-     40px) + 1px bottom margin (centre 29px up). */
+     bottom (12px panel padding + half the 34px row). The rail's 34px
+     button is nudged to the same spot: 23px left margin (button spans
+     23–57px, centre 40px) and no bottom margin (centre 29px up). */
   align-self: flex-start;
-  margin-left: 24px;
-  margin-bottom: 1px;
+  margin-left: 23px;
+  margin-bottom: 0;
 }
 
 /* ---------- Conversation list ---------- */
@@ -2388,8 +2410,6 @@ input {
   gap: 12px;
   width: 100%;
   padding: 11px 14px;
-  background: var(--surface-high);
-  border-radius: 16px;
   text-align: left;
 }
 
@@ -2443,11 +2463,17 @@ input {
 
 /* The row's wrapper: the row button fills it and the save-as button
    sits to its right. Nested buttons are invalid HTML, so the save
-   action can't live inside the row button. */
+   action can't live inside the row button. The WRAPPER is the
+   rounded-rectangle box (her initial design — the download icon
+   sits inside the box at the right edge, not beside it), so it
+   carries the background and radius; the row button is transparent. */
 .detail-file-row-wrap {
   display: flex;
   align-items: center;
   gap: 8px;
+  background: var(--surface-high);
+  border-radius: 16px;
+  padding-right: 10px;
 }
 
 .detail-file-row-wrap .detail-file-row {
@@ -2469,7 +2495,7 @@ input {
 }
 
 .detail-file-save:hover {
-  background: var(--surface-high);
+  background: var(--surface-raised);
   color: var(--on-surface);
 }
 
@@ -2635,12 +2661,35 @@ input {
 }
 
 .dialog-card {
+  position: relative;
   width: 380px;
   max-width: calc(100vw - 48px);
   background: var(--surface-high);
   border-radius: 16px;
   padding: 24px;
   box-shadow: 0 16px 48px rgba(0, 0, 0, 0.35);
+}
+
+/* The X close button, top-right of a dialog card (New group, the
+   lightbox) — a 32px circle, grey until hovered. */
+.dialog-close {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 22px;
+  line-height: 1;
+  color: var(--on-surface-variant);
+}
+
+.dialog-close:hover {
+  background: var(--surface-raised);
+  color: var(--on-surface);
 }
 
 .dialog-title {
@@ -2761,6 +2810,11 @@ input {
   max-height: calc(100vh - 96px);
   display: flex;
   flex-direction: column;
+}
+
+/* A little space below the "New group" title, before the search. */
+.dialog-card.new-group-card .dialog-title {
+  margin-bottom: 16px;
 }
 
 /* The search pill: a fixed single line, like the phone's — the picked
@@ -2975,6 +3029,141 @@ input {
   font-size: 13px;
   line-height: 1.4;
   color: var(--danger);
+}
+
+/* ---------- Media lightbox ---------- */
+
+/* Images/videos open in the app (the same dialog shell as New group,
+   wider): the media centred and fitted, Forward + Download below it,
+   prev/next arrows at the sides. The X close button is the shared
+   .dialog-close. */
+.dialog-card.lightbox-card {
+  width: min(880px, calc(100vw - 48px));
+  max-height: calc(100vh - 96px);
+  display: flex;
+  flex-direction: column;
+  padding: 16px;
+}
+
+.lightbox-media {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+
+.lightbox-image,
+.lightbox-video {
+  max-width: 100%;
+  max-height: 62vh;
+  object-fit: contain;
+  border-radius: 12px;
+}
+
+/* Prev/next arrows: dark circles over the media's sides, vertically
+   centred. Disabled at the ends — 50% opacity, no pointer. */
+.lightbox-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.45);
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1;
+}
+
+.lightbox-nav-prev {
+  left: 8px;
+}
+
+.lightbox-nav-next {
+  right: 8px;
+}
+
+.lightbox-nav:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* The loading / not-downloaded / unplayable state, centred in the
+   media area. */
+.lightbox-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  text-align: center;
+  color: var(--on-surface-variant);
+  padding: 48px 16px;
+}
+
+.lightbox-open-failed {
+  color: var(--danger);
+  font-size: 13px;
+  margin: 0;
+}
+
+.lightbox-caption {
+  margin: 12px 0 0;
+  text-align: center;
+  font-size: 13px;
+  color: var(--on-surface-variant);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lightbox-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+  margin-top: 12px;
+}
+
+.lightbox-actions .dialog-button.save-failed {
+  color: var(--danger);
+}
+
+/* The forward picker replaces the media view: a back arrow + title,
+   a status line, and the target list (conversations, then contacts
+   without a conversation) scrolling inside the card. */
+.lightbox-forward-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.lightbox-forward-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.lightbox-forward-status {
+  margin: 0 0 8px;
+  font-size: 13px;
+  color: var(--on-surface-variant);
+}
+
+.lightbox-forward-list {
+  overflow-y: auto;
+  flex: 1;
+  min-height: 0;
+}
+
+.lightbox-forward-section {
+  margin: 12px 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--on-surface-variant);
 }
 
 /* ---------- Scheduled rows (the Scheduled list view) ---------- */
@@ -3449,9 +3638,11 @@ button.sync-attachment.failed:hover {
 /* Video in the thread: a click-to-play tile (Fix 8) — NO <video>
    element mounts here (mounting one froze the thread at the same
    spot every time: WebKitGTK/GStreamer probing the MMS 3GP on the
-   UI thread). Tap opens the system viewer. Same 240px width and
-   320px cap as .bubble-image; the play button sits bottom-right
-   like the Videos tab. */
+   UI thread). Tap opens the lightbox, where the video plays. Same
+   240px width and 320px cap as .bubble-image; the play button is
+   big (44px) and CENTRED by the tile's flex centring — the old
+   small bottom-right button overlapped the timestamp (image-54).
+   The Videos tab keeps its bottom-right play button per the mockup. */
 .sync-video-tile {
   position: relative;
   display: flex;
@@ -3466,19 +3657,9 @@ button.sync-attachment.failed:hover {
   padding: 0;
 }
 
-.sync-video-tile .detail-media-play {
-  position: absolute;
-  right: 8px;
-  bottom: 8px;
+.sync-video-play {
   display: flex;
   filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.4));
-}
-
-.sync-video-open-failed {
-  font-size: 12px;
-  color: var(--danger);
-  padding: 0 12px;
-  text-align: center;
 }
 
 .sync-media-audio {

@@ -155,6 +155,14 @@ export function NewGroupDialog({
         aria-modal="true"
         aria-label="New group"
       >
+        <button
+          type="button"
+          className="dialog-close"
+          onClick={onClose}
+          aria-label="Close"
+        >
+          ×
+        </button>
         <h2 className="dialog-title">New group</h2>
         {screen === "pick" ? (
           <>

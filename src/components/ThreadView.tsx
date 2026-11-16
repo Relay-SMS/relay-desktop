@@ -620,7 +620,7 @@ export function ThreadView({
   // previous thread's, so the first paint is always small. While
   // searching, the window applies to the matches, not the whole
   // thread.
-  const windowStale = renderWindow.id !== conversation?.id;
+  const windowStale = renderWindow.id !== (conversation?.id ?? null);
   const effectiveStart = windowStale
     ? Math.max(0, visibleMessages.length - INITIAL_WINDOW)
     : Math.min(
@@ -686,7 +686,7 @@ export function ThreadView({
   // effect: the correction lands before paint.
   useLayoutEffect(() => {
     const total = visibleMessages.length;
-    if (renderWindow.id !== conversation?.id) {
+    if (renderWindow.id !== (conversation?.id ?? null)) {
       setRenderWindow({
         id: conversation?.id ?? null,
         start: Math.max(0, total - INITIAL_WINDOW),

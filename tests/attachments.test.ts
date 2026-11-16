@@ -1,7 +1,8 @@
 /**
  * node:test for the attachment downloader in `src/lib/attachments.ts`
- * — the 0-byte-transfer fix: an empty transfer is refused (never
- * cached as a playable attachment), the received byte count is
+ * — the 0-byte-transfer fix: a verified empty transfer is
+ * confirmed-empty (`onEmpty`, never cached, never retried — the UI
+ * shows the empty state, not a retry), the received byte count is
  * cross-checked against the metadata size when known, and a 0-byte
  * cached file is stale, never cached.
  *
@@ -72,10 +73,11 @@ interface Events {
     localPath: string | null;
   }>;
   failed: Array<{ attachmentId: string; messageId: string }>;
+  empty: Array<{ attachmentId: string; messageId: string }>;
 }
 
 function makeDownloader() {
-  const events: Events = { ready: [], failed: [] };
+  const events: Events = { ready: [], failed: [], empty: [] };
   const requests: Array<{ attachmentId: string; messageId: string }> = [];
   const downloader = new AttachmentDownloader(
     {
@@ -85,6 +87,9 @@ function makeDownloader() {
       onProgress: () => {},
       onFailed: (attachmentId, messageId) => {
         events.failed.push({ attachmentId, messageId });
+      },
+      onEmpty: (attachmentId, messageId) => {
+        events.empty.push({ attachmentId, messageId });
       },
     },
     async (attachmentId, messageId) => {
@@ -124,6 +129,18 @@ async function writeCacheFile(
   await writeFile(join(root, relativePath), bytes);
 }
 
+/** Feed one final chunk (a verified empty transfer needs just one). */
+async function feedFinalOnce(
+  downloader: AttachmentDownloader,
+  attachmentId: string,
+  bytes: Uint8Array,
+  finalSize: number,
+): Promise<void> {
+  const chunk = base64urlEncode(bytes);
+  const digest = sha256Hex(bytes);
+  await downloader.handleChunk(attachmentId, 0, chunk, true, digest, finalSize);
+}
+
 /**
  * Feed one final chunk, twice: the first bad transfer earns the one
  * automatic retry, the second fails for good.
@@ -134,24 +151,24 @@ async function feedFinalTwice(
   bytes: Uint8Array,
   finalSize: number,
 ): Promise<void> {
-  const chunk = base64urlEncode(bytes);
-  const digest = sha256Hex(bytes);
-  await downloader.handleChunk(attachmentId, 0, chunk, true, digest, finalSize);
-  await downloader.handleChunk(attachmentId, 0, chunk, true, digest, finalSize);
+  await feedFinalOnce(downloader, attachmentId, bytes, finalSize);
+  await feedFinalOnce(downloader, attachmentId, bytes, finalSize);
 }
 
-describe("empty transfers are refused, never cached", () => {
-  test("an empty transfer with unknown metadata size fails, no file", async (t) => {
+describe("empty transfers are confirmed-empty, never cached, never retried", () => {
+  test("an empty transfer with unknown metadata size reports onEmpty, no file", async (t) => {
     const root = await freshRoot(t);
     const { downloader, events, requests } = makeDownloader();
     try {
       await downloader.request(HUB, makeAttachment("42", 0, null));
       assert.equal(requests.length, 1);
-      await feedFinalTwice(downloader, "42", new Uint8Array(0), 0);
-      assert.equal(requests.length, 2);
-      assert.deepEqual(events.failed, [
+      await feedFinalOnce(downloader, "42", new Uint8Array(0), 0);
+      // No automatic retry: an empty file won't grow.
+      assert.equal(requests.length, 1);
+      assert.deepEqual(events.empty, [
         { attachmentId: "42", messageId: "m1" },
       ]);
+      assert.equal(events.failed.length, 0);
       assert.equal(events.ready.length, 0);
       assert.equal(localPathWrites.length, 0);
       assert.equal(
@@ -163,33 +180,54 @@ describe("empty transfers are refused, never cached", () => {
     }
   });
 
-  test("an empty transfer with a known metadata size fails too", async (t) => {
+  test("an empty transfer with a known metadata size reports onEmpty too", async (t) => {
     await freshRoot(t);
     const { downloader, events } = makeDownloader();
     try {
       await downloader.request(HUB, makeAttachment("43", 100, null));
-      await feedFinalTwice(downloader, "43", new Uint8Array(0), 0);
-      assert.equal(events.failed.length, 1);
+      await feedFinalOnce(downloader, "43", new Uint8Array(0), 0);
+      assert.equal(events.empty.length, 1);
+      assert.equal(events.failed.length, 0);
       assert.equal(events.ready.length, 0);
     } finally {
       downloader.reset();
     }
   });
 
-  test("an empty avatar transfer fails, no avatar file", async (t) => {
+  test("an empty avatar transfer reports onEmpty, no avatar file", async (t) => {
     const root = await freshRoot(t);
     const { downloader, events } = makeDownloader();
     try {
       await downloader.requestAvatar(HUB, "+15551234567", null);
-      await feedFinalTwice(
+      await feedFinalOnce(
         downloader,
         "avatar:+15551234567",
         new Uint8Array(0),
         0,
       );
-      assert.equal(events.failed.length, 1);
+      assert.equal(events.empty.length, 1);
+      assert.equal(events.failed.length, 0);
       assert.equal(events.ready.length, 0);
       assert.equal(await exists(join(root, "avatars", HUB)), false);
+    } finally {
+      downloader.reset();
+    }
+  });
+
+  test("after onEmpty, auto-requests stop but a manual retry re-checks", async (t) => {
+    await freshRoot(t);
+    const { downloader, events, requests } = makeDownloader();
+    try {
+      await downloader.request(HUB, makeAttachment("44", 0, null));
+      await feedFinalOnce(downloader, "44", new Uint8Array(0), 0);
+      assert.equal(events.empty.length, 1);
+      // The render loop re-requests on every pass while the file is
+      // uncached — the empty id must not re-download in a loop.
+      await downloader.request(HUB, makeAttachment("44", 0, null));
+      assert.equal(requests.length, 1);
+      // A manual retry re-checks (the file may have grown since).
+      downloader.retry("44");
+      assert.equal(requests.length, 2);
     } finally {
       downloader.reset();
     }

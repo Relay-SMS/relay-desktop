@@ -90,6 +90,8 @@ interface ThreadViewProps {
   attachmentProgress: Record<string, { received: number; total: number }>;
   /** Attachment ids whose download failed for good (tap-to-retry). */
   failedAttachments: Set<string>;
+  /** Attachment ids a download attempt confirmed empty (no retry). */
+  emptyAttachments: Set<string>;
   /** Request one attachment's bytes (the thread's request-on-render). */
   onRequestAttachment: (attachmentId: string, messageId: string) => void;
   /** Tap-to-retry a failed download. */
@@ -287,6 +289,7 @@ export function ThreadView({
   onSendMedia,
   attachmentProgress,
   failedAttachments,
+  emptyAttachments,
   onRequestAttachment,
   onRetryAttachment,
   onReact,
@@ -1497,6 +1500,7 @@ export function ThreadView({
                   messageId={message.id}
                   progress={attachmentProgress[syncAttachment.id]}
                   failed={failedAttachments.has(syncAttachment.id)}
+                  empty={emptyAttachments.has(syncAttachment.id)}
                   isConnected={isConnected}
                   isOutgoing={message.isOutgoing}
                   onRequest={onRequestAttachment}

@@ -115,8 +115,15 @@ fn append_line(data_dir: &std::path::Path, level: &str, message: &str) {
 /// invoke — a logging failure is silent.
 #[tauri::command]
 pub fn log_diag(app: tauri::AppHandle, level: String, message: String) {
+    log_line(&app, &level, &message);
+}
+
+/// Append one timestamped line from Rust-side code (same file as
+/// the frontend `log_diag` command). Never fails — a logging
+/// failure is silent.
+pub fn log_line(app: &tauri::AppHandle, level: &str, message: &str) {
     if let Ok(data_dir) = app.path().app_data_dir() {
-        append_line(&data_dir, &level, &message);
+        append_line(&data_dir, level, message);
     }
 }
 

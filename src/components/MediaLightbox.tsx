@@ -1,18 +1,34 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import {
   absolutePathFor,
   displayUrlFor,
   readCachedFile,
 } from "../lib/attachments";
+import { voicePlayback } from "../lib/audioPlayback";
+import { formatDurationMs } from "../lib/audioWaveform";
 import type { ContactRow } from "../lib/contacts";
 import { diag } from "../lib/diag";
+import { prefersReducedMotion, useDialogExit } from "../lib/dialogExit";
 import type { LightboxItem } from "../lib/lightbox";
 import {
   findDirectConversation,
   nextLightboxIndex,
   prevLightboxIndex,
 } from "../lib/lightbox";
+import {
+  resolveVideoPath,
+  RuntimePlayer,
+  type MediaProbeResult,
+  type RuntimePlayerState,
+} from "../lib/runtimePlayer";
 import type {
   AvatarSource,
   Conversation,
@@ -26,6 +42,8 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   CloudDownloadIcon,
+  VoicePauseIcon,
+  VoicePlayIcon,
 } from "./icons";
 import { formatBytes, syncAttachmentLabel } from "./SyncAttachmentView";
 
@@ -33,6 +51,58 @@ import { formatBytes, syncAttachmentLabel } from "./SyncAttachmentView";
 export type ForwardTarget =
   | { conversationId: string }
   | { address: string };
+
+/**
+ * A frozen snapshot of media that actually painted, for the
+ * crossfade's outgoing layer: an image or video by its URL, or a
+ * placeholder by its label + note text (buttons are not snapshotted
+ * — the outgoing layer is not interactive).
+ */
+interface RenderedMedia {
+  attachmentId: string;
+  kind: "image" | "video" | "placeholder";
+  src: string | null;
+  label: string | null;
+  note: string | null;
+}
+
+/** What the incoming layer shows — see the `viewState` derivation. */
+type ViewState =
+  | "empty"
+  | "not-downloaded"
+  | "media-failed"
+  | "external"
+  | "video-loading"
+  | "video"
+  | "runtime-loading"
+  | "runtime"
+  | "image-loading"
+  | "image";
+
+/**
+ * Revoke a blob URL after the crossfade has finished (300 ms — the
+ * outgoing layer unmounts at ~240 ms). Revoking on nav would blank
+ * the outgoing layer mid-fade; revoking late is harmless (the URL
+ * is already replaced in state).
+ */
+function retireBlobUrl(url: string): void {
+  window.setTimeout(() => URL.revokeObjectURL(url), 300);
+}
+
+/** The downloading line for a placeholder (shared by the render + the snapshot). */
+function downloadingText(
+  progress: { received: number; total: number } | undefined,
+  isConnected: boolean,
+): string {
+  if (progress !== undefined) {
+    return progress.total > 0
+      ? `Downloading… ${Math.round((progress.received / progress.total) * 100)}%`
+      : "Downloading…";
+  }
+  return isConnected
+    ? "Downloading…"
+    : "Not connected — connect to download this file.";
+}
 
 interface MediaLightboxProps {
   /** The conversation's images + videos, in message order. */
@@ -74,6 +144,14 @@ interface MediaLightboxProps {
   isConnected: boolean;
   attachmentProgress: Record<string, { received: number; total: number }>;
   failedAttachments: Set<string>;
+  /**
+   * Attachments a download attempt confirmed empty (a verified
+   * 0-byte transfer) — only these show the empty state. A size of
+   * 0 in the metadata means "unknown", not empty: imported
+   * attachments carry 0, so a size-0 file still attempts a download
+   * and shows loading until the attempt confirms it.
+   */
+  emptyAttachments: Set<string>;
   onRequestAttachment: (attachmentId: string, messageId: string) => void;
   onRetryAttachment: (attachmentId: string, messageId: string) => void;
 }
@@ -86,14 +164,33 @@ interface MediaLightboxProps {
  * prev/next arrows across the current conversation's images + videos
  * (greyed to ~50% at the first/last item).
  *
- * Videos PLAY here (`<video controls>`) — but the element mounts ONLY
- * while the lightbox is open on a video, and plays from a blob URL
- * (the cached bytes, typed by content — an MP4 plays as MP4 even
- * when the phone filed it as 3GP). Mounting a video element anywhere
- * speculative (thread, tab) froze the app twice (WebKitGTK/GStreamer
- * probing the MMS 3GP on the UI thread), so this is the one place a
- * video element exists. A video the element can't play offers Open
- * in the system viewer instead of a dead frame.
+ * Videos PLAY here — but the element mounts ONLY while the lightbox
+ * is open on a video, and plays from a blob URL (the cached bytes,
+ * typed by content — an MP4 plays as MP4 even when the phone filed
+ * it as 3GP). Mounting a video element anywhere speculative (thread,
+ * tab) froze the app twice (WebKitGTK/GStreamer probing the MMS 3GP
+ * on the UI thread), so this is the one place a video element exists.
+ *
+ * Which player a video gets is decided by `probe_media` (Rust): a
+ * native file plays in the `<video>` element; a file the webview
+ * can't decode plays in the runtime player — live-decoded frames
+ * painted into a canvas, audio through the Rust rodio player (see
+ * `src/lib/runtimePlayer.ts`). A rejected probe (or a failed runtime
+ * start) keeps the round-4 system-player state ("can't play in the
+ * app" + "Open in system player") instead of a dead frame. A runtime
+ * video crossfades like any other media: its outgoing layer is the
+ * last painted frame, snapshotted as a data URL on nav.
+ *
+ * Prev/next is a two-layer crossfade, not a remount animation: the
+ * outgoing media (frozen from the last frame that actually painted)
+ * fades out under the incoming layer, which fades in once ITS media
+ * has loaded. The round-3 keyed-remount fade snapped because the
+ * remount replayed the fade against the PREVIOUS item's URL still
+ * sitting in state, and the real src swap then happened with no
+ * animation at all. A transition driven by the load event can't
+ * snap that way — the incoming layer only becomes visible once its
+ * own pixels are ready. Placeholders (empty, downloading, failed)
+ * crossfade too; the spinner shows immediately while media loads.
  *
  * Forward is a second screen in the same card (conversations +
  * contacts, NewGroupDialog's search): picking a conversation sends
@@ -121,6 +218,7 @@ export function MediaLightbox({
   isConnected,
   attachmentProgress,
   failedAttachments,
+  emptyAttachments,
   onRequestAttachment,
   onRetryAttachment,
 }: MediaLightboxProps) {
@@ -137,10 +235,48 @@ export function MediaLightbox({
   // Video blob URL (read from the cache when the video item lands).
   const [videoSrc, setVideoSrc] = useState<string | null>(null);
   const [videoFailed, setVideoFailed] = useState(false);
+  // The probe rejected (or the runtime player failed to start) — the
+  // system-player state renders instead of a dead frame.
+  const [videoExternalOnly, setVideoExternalOnly] = useState(false);
+  // A runtime video: the probe plan + the absolute fs path the probe
+  // ran on (the player reuses it — Rust needs a real path, not a
+  // blob URL). Both null until the probe says "runtime".
+  const [runtimePlan, setRuntimePlan] = useState<MediaProbeResult | null>(
+    null,
+  );
+  const [runtimePath, setRuntimePath] = useState<string | null>(null);
+  const [runtimeState, setRuntimeState] =
+    useState<RuntimePlayerState>("idle");
+  const [runtimePosition, setRuntimePosition] = useState(0);
+  // The drag preview while scrubbing (null when not scrubbing — the
+  // bar shows the live playhead then). A runtime seek respawns
+  // ffmpeg, so dragging only moves the preview; the seek fires once
+  // on release.
+  const [scrubPosition, setScrubPosition] = useState<number | null>(null);
   const [openFailed, setOpenFailed] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const playerRef = useRef<RuntimePlayer | null>(null);
+  // True once the runtime player's first frame has painted — the
+  // view-state effect reads this (a ref, not state: the first frame
+  // lands in the same batch that flips the player to `playing`, so
+  // the effect must see it synchronously).
+  const runtimeHasFrameRef = useRef(false);
+  const scrubbingRef = useRef(false);
   const imgBlobUrlRef = useRef<string | null>(null);
   const imgFallbackTriedRef = useRef(false);
+  // Crossfade: the outgoing layer is a frozen snapshot of the last
+  // media that actually painted; the incoming layer fades in once
+  // its own media is ready.
+  const [outgoing, setOutgoing] = useState<RenderedMedia | null>(null);
+  const [outgoingFading, setOutgoingFading] = useState(false);
+  const [incomingReady, setIncomingReady] = useState(false);
+  const lastRenderedRef = useRef<RenderedMedia | null>(null);
+  const outgoingTimerRef = useRef<number | null>(null);
+
+  // Close requests play the exit animation first and only then call
+  // `onClose` (the standard dialog exit pattern).
+  const { closing, requestClose } = useDialogExit(onClose);
 
   const item = items[index];
   const attachment = item?.attachment ?? null;
@@ -149,29 +285,71 @@ export function MediaLightbox({
   const messageId = item?.messageId ?? null;
   const isVideo = attachment?.mimeType.startsWith("video/") ?? false;
   const downloaded = localPath !== null;
-  // An empty file (the phone reports its size, so this is known
-  // before any download): there is nothing to show, load, or fetch —
-  // it gets the placeholder below, never a spinner or a bare video
-  // element that never fires an error.
-  const isEmpty = attachment !== null && attachment.sizeBytes === 0;
+  // Empty ONLY when a download attempt confirmed it (a verified
+  // 0-byte transfer). A size of 0 in the metadata means "unknown" —
+  // imported attachments carry 0 — so a size-0 file still attempts
+  // a download (below) and shows loading until the attempt confirms
+  // it; treating size 0 as empty skipped the download and showed
+  // the empty state for files that were never fetched.
+  const isEmpty =
+    attachmentId !== null && emptyAttachments.has(attachmentId);
   const progress =
     attachmentId !== null ? attachmentProgress[attachmentId] : undefined;
   const failed =
     attachmentId !== null && failedAttachments.has(attachmentId);
+  const mediaFailed = isVideo ? videoFailed : imgFailed;
   const prevIndex = prevLightboxIndex(index);
   const nextIndex = nextLightboxIndex(index, items.length);
+
+  // What the incoming layer shows right now — drives the crossfade
+  // (placeholders + the spinner are ready at once; media fades in
+  // on its load event) and the frozen placeholder snapshot.
+  const viewState: ViewState = isEmpty
+    ? "empty"
+    : !downloaded
+      ? "not-downloaded"
+      : mediaFailed
+        ? "media-failed"
+        : videoExternalOnly
+          ? "external"
+          : isVideo
+            ? runtimePlan !== null
+              ? runtimeState === "loading"
+                ? "runtime-loading"
+                : "runtime"
+              : videoSrc === null
+                ? "video-loading"
+                : "video"
+            : imgSrc === null
+              ? "image-loading"
+              : "image";
+  const placeholderNote: string | null =
+    viewState === "empty"
+      ? "This file is empty — there's nothing to show."
+      : viewState === "not-downloaded"
+        ? failed
+          ? "Couldn't download — tap to retry"
+          : downloadingText(progress, isConnected)
+        : viewState === "media-failed"
+          ? isVideo
+            ? "Couldn't play this video here."
+            : "Couldn't show this photo here."
+          : viewState === "external"
+            ? "This video can't play in the app."
+            : null;
 
   // The current item's bytes, on view: the user navigated here to look
   // at it, so an undownloaded item starts downloading (unlike the
   // thread's video tiles, which wait for a tap — the lightbox IS the
-  // tap). A failed download waits for the retry button.
+  // tap). A failed download waits for the retry button. A
+  // confirmed-empty file is already in the downloader's failed set,
+  // so requesting it again is a no-op — no guard needed here.
   useEffect(() => {
     if (
       attachmentId === null ||
       messageId === null ||
       downloaded ||
       failed ||
-      isEmpty ||
       !isConnected
     ) {
       return;
@@ -182,7 +360,6 @@ export function MediaLightbox({
     messageId,
     downloaded,
     failed,
-    isEmpty,
     isConnected,
     onRequestAttachment,
   ]);
@@ -209,27 +386,57 @@ export function MediaLightbox({
     };
   }, [localPath, isVideo]);
 
-  // Revoke the image Blob-URL fallback when it is replaced or unmounted.
+  // Retire the image Blob-URL fallback when it is replaced or
+  // unmounted — retired, not revoked at once: the outgoing layer
+  // may still be showing it mid-fade.
   useEffect(() => {
     const current = imgBlobUrlRef.current;
     return () => {
-      if (current) URL.revokeObjectURL(current);
+      if (current) retireBlobUrl(current);
     };
   }, [imgSrc]);
 
-  // The video blob URL: read the cached bytes when the video item
-  // lands, revoke on nav-away/unmount. The <video> element below
-  // mounts only once this URL exists — never speculatively.
+  // The video path: probe the cached file, then play it the way the
+  // probe says — the `<video>` element for a native file (blob URL,
+  // typed by content), the runtime player for one the webview can't
+  // decode (the canvas + ffmpeg path — see the player effect below).
+  // A rejected probe (unreadable, no video stream, sidecar missing)
+  // keeps the round-4 system-player state, never a dead frame. The
+  // probe needs a real filesystem path, so the relative cache path
+  // is resolved against the app data dir first (the same
+  // `absolutePathFor` the system-viewer open uses).
   useEffect(() => {
     let cancelled = false;
     let url: string | null = null;
     setVideoFailed(false);
+    setVideoExternalOnly(false);
+    setRuntimePlan(null);
+    setRuntimePath(null);
     if (localPath === null || !isVideo) {
       setVideoSrc(null);
       return;
     }
-    readCachedFile(localPath)
-      .then((bytes) => {
+    absolutePathFor(localPath)
+      .then(async (absPath) => ({
+        absPath,
+        outcome: await resolveVideoPath(absPath),
+      }))
+      .then(async ({ absPath, outcome }) => {
+        if (cancelled) return;
+        if (outcome.path === "external") {
+          setVideoExternalOnly(true);
+          setVideoSrc(null);
+          return;
+        }
+        if (outcome.path === "runtime") {
+          setRuntimePath(absPath);
+          setRuntimePlan(outcome.plan);
+          setVideoSrc(null);
+          return;
+        }
+        // Native: the <video> element, from a blob URL typed by
+        // content (an MP4 misfiled as 3GP still plays as MP4).
+        const bytes = await readCachedFile(localPath);
         if (cancelled) return;
         url = videoBlobUrl(bytes, attachment?.mimeType ?? "video/mp4");
         setVideoSrc(url);
@@ -239,9 +446,155 @@ export function MediaLightbox({
       });
     return () => {
       cancelled = true;
-      if (url !== null) URL.revokeObjectURL(url);
+      if (url !== null) retireBlobUrl(url);
     };
   }, [localPath, isVideo, attachment?.mimeType]);
+
+  // The runtime player: created when the probe plan lands, opened on
+  // the canvas, stopped on nav-away / unmount (no orphan ffmpeg). A
+  // playing voice message stops first — one audio output at a time
+  // (the rodio player is shared, and `stop` resets the voice UI too).
+  // A failed start (or a failed respawn) flips the view to the
+  // system-player fallback, like a rejected probe.
+  useEffect(() => {
+    if (
+      runtimePlan === null ||
+      runtimePath === null ||
+      attachmentId === null
+    ) {
+      return;
+    }
+    const canvas = canvasRef.current;
+    if (canvas === null) return;
+    const player = new RuntimePlayer(attachmentId, {
+      events: {
+        onStateChange: (state) => {
+          setRuntimeState(state);
+          if (state === "error") setVideoExternalOnly(true);
+        },
+        onFirstFrame: () => {
+          // Its own pixels are ready — fade the layer in.
+          runtimeHasFrameRef.current = true;
+          setIncomingReady(true);
+        },
+        onTimeUpdate: (position) => {
+          setRuntimePosition(position);
+        },
+      },
+    });
+    playerRef.current = player;
+    voicePlayback.stop();
+    player.open(canvas, runtimePlan, runtimePath).catch(() => {
+      // The error state already flipped the view to the fallback.
+    });
+    return () => {
+      playerRef.current = null;
+      void player.stop();
+    };
+  }, [runtimePlan, runtimePath, attachmentId]);
+
+  // Navigation snapshots the last media that actually painted as the
+  // outgoing layer, then the incoming layer fades in once ITS media
+  // is ready (the view-state effect below + the load handlers).
+  // Declared BEFORE the view-state effect: on a nav both run, and
+  // the snapshot must read the OLD last-rendered, not the new one.
+  //
+  // A LAYOUT effect, not a passive one: the reset must land before
+  // the first post-nav paint. `imgSrc` / `videoSrc` still hold the
+  // PREVIOUS item's URL at nav time — if the incoming layer painted
+  // with them, the element would mount the stale media and its
+  // `onLoad` would fire before the new URL resolves, and the real
+  // src swap would then happen with no fade (the round-3 snap, all
+  // over again). Resetting before paint means the first post-nav
+  // frame shows the spinner, never stale media.
+  useLayoutEffect(() => {
+    if (outgoingTimerRef.current !== null) {
+      window.clearTimeout(outgoingTimerRef.current);
+      outgoingTimerRef.current = null;
+    }
+    // The previous item's resolved media + failure states: the URL
+    // effects below re-resolve for the new item.
+    setImgSrc(null);
+    setVideoSrc(null);
+    setVideoExternalOnly(false);
+    setImgFailed(false);
+    setVideoFailed(false);
+    setRuntimePlan(null);
+    setRuntimePath(null);
+    setRuntimeState("idle");
+    setRuntimePosition(0);
+    setScrubPosition(null);
+    runtimeHasFrameRef.current = false;
+    // The outgoing layer for a runtime video is its last painted
+    // frame: the canvas element is already detached from the DOM by
+    // now, but the player still holds it and the bitmap survives, so
+    // the data URL captures the frame the user was looking at. No
+    // frame yet (still loading) → no outgoing layer at all: a clean
+    // cut, not a black frame, and not the stale snapshot of the item
+    // before it. Runs BEFORE the snapshot read below.
+    const player = playerRef.current;
+    if (player !== null) {
+      const frame = player.snapshotFrame();
+      lastRenderedRef.current =
+        frame !== null
+          ? {
+              attachmentId: player.id,
+              kind: "image",
+              src: frame,
+              label: null,
+              note: null,
+            }
+          : null;
+    }
+    if (prefersReducedMotion()) {
+      setOutgoing(null);
+      setIncomingReady(true);
+      return;
+    }
+    const previous = lastRenderedRef.current;
+    if (previous !== null && previous.attachmentId !== attachmentId) {
+      setOutgoing(previous);
+      setOutgoingFading(false);
+      // One frame at full opacity, then fade: the class flip needs a
+      // separate paint or the transition never starts.
+      window.setTimeout(() => setOutgoingFading(true), 20);
+      outgoingTimerRef.current = window.setTimeout(() => {
+        outgoingTimerRef.current = null;
+        setOutgoing(null);
+      }, 240);
+    }
+    setIncomingReady(false);
+  }, [attachmentId]);
+
+  // The view state drives the incoming layer: placeholders and the
+  // spinner are ready at once (nothing to load); media resets to
+  // unready and fades in on its load event. Placeholder states also
+  // snapshot as the last rendered media (they painted); the spinner
+  // does not (nothing painted yet — the outgoing layer keeps
+  // showing the previous media underneath).
+  useEffect(() => {
+    if (viewState === "image" || viewState === "video") {
+      setIncomingReady(false);
+      return;
+    }
+    if (viewState === "runtime") {
+      // The first frame can land in the same batch that flips the
+      // player to `playing` (drawFrame fires onFirstFrame before the
+      // state change) — a layer whose pixels are already here stays
+      // visible instead of being hidden by this effect's reset.
+      setIncomingReady(runtimeHasFrameRef.current);
+      return;
+    }
+    setIncomingReady(true);
+    if (attachment === null || placeholderNote === null) return;
+    lastRenderedRef.current = {
+      attachmentId: attachment.id,
+      kind: "placeholder",
+      src: null,
+      label: syncAttachmentLabel(attachment),
+      note: placeholderNote,
+    };
+  }, [viewState, attachment, placeholderNote]);
 
   // Autoplay the video once its element mounts: the tap that opened
   // the lightbox was the gesture, but the blob read is async, so the
@@ -263,7 +616,7 @@ export function MediaLightbox({
           setForwardOpen(false);
           setForwardError(null);
         } else {
-          onClose();
+          requestClose();
         }
         return;
       }
@@ -273,7 +626,7 @@ export function MediaLightbox({
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [forwardOpen, prevIndex, nextIndex, onNavigate, onClose]);
+  }, [forwardOpen, prevIndex, nextIndex, onNavigate, requestClose]);
 
   const openInSystemViewer = useCallback(async () => {
     if (localPath === null) return;
@@ -305,7 +658,7 @@ export function MediaLightbox({
         type: attachment?.mimeType ?? "image/jpeg",
       });
       const url = URL.createObjectURL(blob);
-      if (imgBlobUrlRef.current) URL.revokeObjectURL(imgBlobUrlRef.current);
+      if (imgBlobUrlRef.current) retireBlobUrl(imgBlobUrlRef.current);
       imgBlobUrlRef.current = url;
       setImgSrc(url);
     } catch {
@@ -324,9 +677,9 @@ export function MediaLightbox({
         return;
       }
       onOpenConversation(result.conversationId);
-      onClose();
+      requestClose();
     },
-    [onForwardAttachment, onOpenConversation, onClose],
+    [onForwardAttachment, onOpenConversation, requestClose],
   );
 
   // Picking a target: send now when cached, or download first — the
@@ -434,17 +787,54 @@ export function MediaLightbox({
           ? "Set Relay as the default on your phone to send"
           : null;
 
-  const mediaFailed = isVideo ? videoFailed : imgFailed;
+  // The runtime controls: the play/pause toggle and the seek bar. A
+  // runtime seek respawns ffmpeg, so dragging only moves the preview
+  // (`scrubPosition`); the seek fires once, on release. Keyboard
+  // seeks are discrete taps, so they seek at once.
+  const runtimeDurationSecs = runtimePlan?.durationSecs ?? 0;
+  const runtimeDisplaySecs = scrubPosition ?? runtimePosition;
+  const runtimeFraction =
+    runtimeDurationSecs > 0
+      ? Math.min(
+          Math.max(runtimeDisplaySecs / runtimeDurationSecs, 0),
+          1,
+        )
+      : 0;
+
+  const seekFromClientX = (clientX: number, el: HTMLElement): number => {
+    const rect = el.getBoundingClientRect();
+    const fraction = Math.min(
+      Math.max((clientX - rect.left) / rect.width, 0),
+      1,
+    );
+    return fraction * runtimeDurationSecs;
+  };
+
+  const seekRuntimeByMs = (deltaMs: number) => {
+    if (runtimeDurationSecs <= 0) return;
+    const target = Math.min(
+      Math.max(runtimePosition + deltaMs / 1000, 0),
+      runtimeDurationSecs,
+    );
+    void playerRef.current?.seek(target);
+  };
+
+  const toggleRuntimePlayback = () => {
+    const player = playerRef.current;
+    if (player === null) return;
+    if (player.getState() === "playing") void player.pause();
+    else void player.resume(); // paused → resume; ended → replay from 0
+  };
 
   return (
     <div
-      className="dialog-backdrop"
+      className={`dialog-backdrop${closing ? " closing" : ""}`}
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) requestClose();
       }}
     >
       <div
-        className="dialog-card lightbox-card"
+        className={`dialog-card lightbox-card${closing ? " closing" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-label={forwardOpen ? "Forward to…" : label}
@@ -452,7 +842,7 @@ export function MediaLightbox({
         <button
           type="button"
           className="dialog-close"
-          onClick={onClose}
+          onClick={requestClose}
           aria-label="Close"
           title="Close"
         >
@@ -614,101 +1004,310 @@ export function MediaLightbox({
                   <ChevronLeftIcon size={24} />
                 </button>
               )}
-              {isEmpty ? (
-                <div className="lightbox-placeholder">
-                  <span className="sync-attachment-label">{label}</span>
-                  <span className="sync-attachment-note">
-                    This file is empty — there&apos;s nothing to show.
-                  </span>
-                </div>
-              ) : !downloaded ? (
-                <div className="lightbox-placeholder">
-                  <span className="sync-attachment-label">{label}</span>
-                  {failed ? (
-                    <>
-                      <span className="sync-attachment-note">
-                        Couldn&apos;t download — tap to retry
-                      </span>
-                      <button
-                        type="button"
-                        className="dialog-button secondary"
-                        onClick={() =>
-                          onRetryAttachment(attachment.id, attachment.messageId)
-                        }
-                      >
-                        Retry download
-                      </button>
-                    </>
-                  ) : progress ? (
-                    <span className="sync-attachment-downloading">
-                      <span
-                        className="sync-download-spinner"
-                        aria-hidden="true"
-                      />
-                      {progress.total > 0
-                        ? `Downloading… ${Math.round((progress.received / progress.total) * 100)}%`
-                        : "Downloading…"}
-                    </span>
+              {/* Two-layer crossfade: the outgoing layer is a frozen
+                  snapshot of the last media that painted (it fades
+                  out under the incoming layer), and the incoming
+                  layer fades in once ITS media has loaded — so
+                  prev/next never snaps. The outgoing layer is not
+                  interactive (its placeholder shows no buttons). */}
+              {outgoing !== null && (
+                <div
+                  className={`lightbox-layer outgoing${outgoingFading ? " fading" : ""}`}
+                  aria-hidden="true"
+                >
+                  {outgoing.kind === "image" && outgoing.src !== null ? (
+                    <img
+                      className="lightbox-image"
+                      src={outgoing.src}
+                      draggable={false}
+                      alt=""
+                    />
+                  ) : outgoing.kind === "video" && outgoing.src !== null ? (
+                    <video
+                      className="lightbox-video"
+                      src={outgoing.src}
+                      muted
+                      playsInline
+                    />
                   ) : (
-                    <span className="sync-attachment-note">
-                      {isConnected
-                        ? "Downloading…"
-                        : "Not connected — connect to download this file."}
-                    </span>
+                    <div className="lightbox-placeholder">
+                      {outgoing.label !== null && (
+                        <span className="sync-attachment-label">
+                          {outgoing.label}
+                        </span>
+                      )}
+                      {outgoing.note !== null && (
+                        <span className="sync-attachment-note">
+                          {outgoing.note}
+                        </span>
+                      )}
+                    </div>
                   )}
                 </div>
-              ) : mediaFailed ? (
-                <div className="lightbox-placeholder">
-                  <span className="sync-attachment-label">{label}</span>
-                  <span className="sync-attachment-note">
-                    {isVideo
-                      ? "Couldn't play this video here."
-                      : "Couldn't show this photo here."}
-                  </span>
-                  <button
-                    type="button"
-                    className="dialog-button secondary"
-                    onClick={() => void openInSystemViewer()}
-                  >
-                    Open in system viewer
-                  </button>
-                  {openFailed && (
-                    <span className="sync-attachment-note lightbox-open-failed">
-                      Couldn&apos;t open — tap to retry
-                    </span>
-                  )}
-                </div>
-              ) : isVideo ? (
-                videoSrc === null ? (
-                  <span className="sync-spinner" aria-label="Loading video…" />
-                ) : (
-                  <video
-                    key={attachment.id}
-                    ref={videoRef}
-                    className="lightbox-video"
-                    src={videoSrc}
-                    controls
-                    playsInline
-                    onError={() => {
-                      // TEMP-DIAG: the element refused this video
-                      // (codec or container — message only, no bytes).
-                      diag("error", "lightbox video failed to play");
-                      setVideoFailed(true);
-                    }}
-                  />
-                )
-              ) : imgSrc === null ? (
-                <span className="sync-spinner" aria-label="Loading photo…" />
-              ) : (
-                <img
-                  key={attachment.id}
-                  className="lightbox-image"
-                  src={imgSrc}
-                  draggable={false}
-                  alt={attachment.fileName ?? "Photo"}
-                  onError={() => void handleImageError()}
-                />
               )}
+              <div
+                className={`lightbox-layer incoming${incomingReady ? " ready" : ""}`}
+              >
+                {isEmpty ? (
+                  <div className="lightbox-placeholder">
+                    <span className="sync-attachment-label">{label}</span>
+                    <span className="sync-attachment-note">
+                      This file is empty — there&apos;s nothing to show.
+                    </span>
+                  </div>
+                ) : !downloaded ? (
+                  <div className="lightbox-placeholder">
+                    <span className="sync-attachment-label">{label}</span>
+                    {failed ? (
+                      <>
+                        <span className="sync-attachment-note">
+                          Couldn&apos;t download — tap to retry
+                        </span>
+                        <button
+                          type="button"
+                          className="dialog-button secondary"
+                          onClick={() =>
+                            onRetryAttachment(
+                              attachment.id,
+                              attachment.messageId,
+                            )
+                          }
+                        >
+                          Retry download
+                        </button>
+                      </>
+                    ) : progress ? (
+                      <span className="sync-attachment-downloading">
+                        <span
+                          className="sync-download-spinner"
+                          aria-hidden="true"
+                        />
+                        {downloadingText(progress, isConnected)}
+                      </span>
+                    ) : (
+                      <span className="sync-attachment-note">
+                        {downloadingText(undefined, isConnected)}
+                      </span>
+                    )}
+                  </div>
+                ) : mediaFailed ? (
+                  <div className="lightbox-placeholder">
+                    <span className="sync-attachment-label">{label}</span>
+                    <span className="sync-attachment-note">
+                      {isVideo
+                        ? "Couldn't play this video here."
+                        : "Couldn't show this photo here."}
+                    </span>
+                    <button
+                      type="button"
+                      className="dialog-button secondary"
+                      onClick={() => void openInSystemViewer()}
+                    >
+                      Open in system viewer
+                    </button>
+                    {openFailed && (
+                      <span className="sync-attachment-note lightbox-open-failed">
+                        Couldn&apos;t open — tap to retry
+                      </span>
+                    )}
+                  </div>
+                ) : videoExternalOnly ? (
+                  <div className="lightbox-placeholder">
+                    <span className="sync-attachment-label">{label}</span>
+                    <span className="sync-attachment-note">
+                      This video can&apos;t play in the app.
+                    </span>
+                    <span className="sync-attachment-note">
+                      Your system player can open it.
+                    </span>
+                    <button
+                      type="button"
+                      className="dialog-button secondary"
+                      onClick={() => void openInSystemViewer()}
+                    >
+                      Open in system player
+                    </button>
+                    {openFailed && (
+                      <span className="sync-attachment-note lightbox-open-failed">
+                        Couldn&apos;t open — tap to retry
+                      </span>
+                    )}
+                  </div>
+                ) : isVideo ? (
+                  runtimePlan !== null ? (
+                    <div className="lightbox-runtime">
+                      <canvas
+                        key={attachment.id}
+                        ref={canvasRef}
+                        className="lightbox-canvas"
+                        aria-label={attachment.fileName ?? "Video"}
+                      />
+                      {runtimeState === "loading" && (
+                        <span
+                          className="sync-spinner lightbox-runtime-spinner"
+                          aria-label="Loading video…"
+                        />
+                      )}
+                      <div className="lightbox-runtime-controls">
+                        <button
+                          type="button"
+                          className="lightbox-runtime-toggle"
+                          disabled={
+                            runtimeState === "loading" ||
+                            runtimeState === "idle" ||
+                            runtimeState === "error"
+                          }
+                          onClick={toggleRuntimePlayback}
+                          aria-label={
+                            runtimeState === "playing"
+                              ? "Pause video"
+                              : runtimeState === "ended"
+                                ? "Replay video"
+                                : "Play video"
+                          }
+                          title={
+                            runtimeState === "playing"
+                              ? "Pause"
+                              : runtimeState === "ended"
+                                ? "Replay"
+                                : "Play"
+                          }
+                        >
+                          {runtimeState === "playing" ? (
+                            <VoicePauseIcon size={28} />
+                          ) : (
+                            <VoicePlayIcon size={28} />
+                          )}
+                        </button>
+                        <div
+                          className={`lightbox-seek${runtimeDurationSecs <= 0 ? " disabled" : ""}`}
+                          role="slider"
+                          aria-label="Video progress — drag to seek"
+                          aria-valuemin={0}
+                          aria-valuemax={Math.round(runtimeDurationSecs)}
+                          aria-valuenow={Math.round(runtimeDisplaySecs)}
+                          aria-valuetext={`${formatDurationMs(Math.round(runtimeDisplaySecs * 1000))} of ${formatDurationMs(Math.round(runtimeDurationSecs * 1000))}`}
+                          tabIndex={runtimeDurationSecs > 0 ? 0 : -1}
+                          onPointerDown={(e) => {
+                            if (runtimeDurationSecs <= 0) return;
+                            scrubbingRef.current = true;
+                            e.currentTarget.setPointerCapture(e.pointerId);
+                            setScrubPosition(
+                              seekFromClientX(e.clientX, e.currentTarget),
+                            );
+                          }}
+                          onPointerMove={(e) => {
+                            if (!scrubbingRef.current) return;
+                            setScrubPosition(
+                              seekFromClientX(e.clientX, e.currentTarget),
+                            );
+                          }}
+                          onPointerUp={(e) => {
+                            if (!scrubbingRef.current) return;
+                            scrubbingRef.current = false;
+                            setScrubPosition(null);
+                            void playerRef.current?.seek(
+                              seekFromClientX(e.clientX, e.currentTarget),
+                            );
+                          }}
+                          onPointerCancel={() => {
+                            scrubbingRef.current = false;
+                            setScrubPosition(null);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "ArrowRight") {
+                              e.preventDefault();
+                              seekRuntimeByMs(5000);
+                            } else if (e.key === "ArrowLeft") {
+                              e.preventDefault();
+                              seekRuntimeByMs(-5000);
+                            } else if (e.key === "Home") {
+                              e.preventDefault();
+                              void playerRef.current?.seek(0);
+                            } else if (e.key === "End") {
+                              e.preventDefault();
+                              void playerRef.current?.seek(
+                                runtimeDurationSecs,
+                              );
+                            }
+                          }}
+                        >
+                          <span
+                            className="lightbox-seek-fill"
+                            style={{ width: `${runtimeFraction * 100}%` }}
+                          />
+                          <span
+                            className="lightbox-seek-thumb"
+                            style={{ left: `${runtimeFraction * 100}%` }}
+                          />
+                        </div>
+                        <span className="lightbox-time">
+                          {runtimeDurationSecs > 0
+                            ? `${formatDurationMs(Math.round(runtimeDisplaySecs * 1000))} / ${formatDurationMs(Math.round(runtimeDurationSecs * 1000))}`
+                            : formatDurationMs(
+                                Math.round(runtimeDisplaySecs * 1000),
+                              )}
+                        </span>
+                      </div>
+                    </div>
+                  ) : videoSrc === null ? (
+                    <span
+                      className="sync-spinner"
+                      aria-label="Loading video…"
+                    />
+                  ) : (
+                    <video
+                      key={attachment.id}
+                      ref={videoRef}
+                      className="lightbox-video"
+                      src={videoSrc}
+                      controls
+                      playsInline
+                      onLoadedData={() => {
+                        // Its own pixels are ready — fade the layer
+                        // in and snapshot it for the next nav.
+                        setIncomingReady(true);
+                        lastRenderedRef.current = {
+                          attachmentId: attachment.id,
+                          kind: "video",
+                          src: videoSrc,
+                          label: null,
+                          note: null,
+                        };
+                      }}
+                      onError={() => {
+                        // TEMP-DIAG: the element refused this video
+                        // (codec or container — message only, no bytes).
+                        diag("error", "lightbox video failed to play");
+                        setVideoFailed(true);
+                      }}
+                    />
+                  )
+                ) : imgSrc === null ? (
+                  <span className="sync-spinner" aria-label="Loading photo…" />
+                ) : (
+                  <img
+                    key={attachment.id}
+                    className="lightbox-image"
+                    src={imgSrc}
+                    draggable={false}
+                    alt={attachment.fileName ?? "Photo"}
+                    onLoad={() => {
+                      // Its own pixels are ready — fade the layer
+                      // in and snapshot it for the next nav.
+                      setIncomingReady(true);
+                      lastRenderedRef.current = {
+                        attachmentId: attachment.id,
+                        kind: "image",
+                        src: imgSrc,
+                        label: null,
+                        note: null,
+                      };
+                    }}
+                    onError={() => void handleImageError()}
+                  />
+                )}
+              </div>
               {items.length > 1 && (
                 <button
                   type="button"

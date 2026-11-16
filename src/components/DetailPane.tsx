@@ -3,6 +3,7 @@ import { openPath } from "@tauri-apps/plugin-opener";
 import { absolutePathFor, displayUrlFor, readCachedFile } from "../lib/attachments";
 import { GROUP_ORDER, groupFor, type DateGroup } from "../lib/dateGroups";
 import { diag } from "../lib/diag";
+import { isStickerAttachment } from "../lib/stickers";
 import type { AvatarSource, Conversation, Message, SyncAttachment } from "../lib/types";
 import { isEmojiOnlyMessage } from "../lib/twemoji";
 import { getVideoThumbnail } from "../lib/videoThumbnails";
@@ -104,6 +105,16 @@ interface DetailPaneProps {
   /** Open a photo/video tile in the in-app lightbox (App-owned). */
   onOpenLightbox?: (attachmentId: string) => void;
   /**
+   * Attachments classified as stickers after download (App-owned —
+   * shared with the lightbox list, so a sticker leaves both places
+   * at once). The phone stores width/height NULL, so the metadata
+   * arms can't see incoming stickers; the set fills from the tile's
+   * on-load dimensions and the download-time PNG check.
+   */
+  stickerIds: ReadonlySet<string>;
+  /** Report a tile's photo as a sticker (512×512 PNG, no caption). */
+  onReportSticker: (attachmentId: string) => void;
+  /**
    * Save-as (App-owned hook — the same pending-save flow as the
    * lightbox's Download button, so two saves can never open two
    * dialogs at once).
@@ -172,6 +183,8 @@ export function DetailPane({
   onRequestAttachment,
   onRetryAttachment,
   onOpenLightbox,
+  stickerIds,
+  onReportSticker,
   onSave,
   savePendingId,
   saveFailedId,
@@ -363,6 +376,8 @@ export function DetailPane({
             onRequestAttachment={onRequestAttachment}
             onRetryAttachment={onRetryAttachment}
             onOpenLightbox={onOpenLightbox}
+            stickerIds={stickerIds}
+            onReportSticker={onReportSticker}
             onSave={onSave}
             savePendingId={savePendingId}
             saveFailedId={saveFailedId}
@@ -404,35 +419,12 @@ function DetailAction({
 
 type MediaTab = "photos" | "videos" | "files";
 
-type MediaItem = { attachment: SyncAttachment; date: number };
-
-/**
- * Sticker or not, by heuristic — the sync metadata carries no sticker
- * marker, and the phone doesn't distinguish stickers from photos
- * either. A sticker file name (`sticker-…`, kept when the MMS part
- * kept it), or a 512×512 PNG on a message with no text (every sticker
- * renders as a 512px PNG). An emoji-only body counts as no text — a
- * sticker whose body holds its emoji is still a sticker.
- *
- * The metadata arms miss INCOMING stickers: the phone stores
- * width/height null for every synced attachment (its send path never
- * sets them; its import paths store null), and a carrier's file name
- * is never `sticker-…`. Those are caught by the downloaded-file
- * check instead — the tile reports the rendered image's real
- * dimensions, and a 512×512 PNG lands in `stickerIds` (below). A real
- * 512×512 square PNG photo sent with no caption is hidden too —
- * rare, and accepted.
- */
-function isStickerAttachment(attachment: SyncAttachment, body: string): boolean {
-  if (attachment.fileName?.startsWith("sticker-")) return true;
-  const noText = body.trim().length === 0 || isEmojiOnlyMessage(body);
-  return (
-    attachment.mimeType === "image/png" &&
-    attachment.width === 512 &&
-    attachment.height === 512 &&
-    noText
-  );
-}
+type MediaItem = {
+  attachment: SyncAttachment;
+  date: number;
+  /** The message body is empty (or emoji-only) — the sticker check's text arm. */
+  noText: boolean;
+};
 
 /**
  * The media tab body: the tab's attachments from the conversation's
@@ -450,6 +442,8 @@ function DetailMediaContent({
   onRequestAttachment,
   onRetryAttachment,
   onOpenLightbox,
+  stickerIds,
+  onReportSticker,
   onSave,
   savePendingId,
   saveFailedId,
@@ -462,39 +456,21 @@ function DetailMediaContent({
   onRequestAttachment: (attachmentId: string, messageId: string) => void;
   onRetryAttachment: (attachmentId: string) => void;
   onOpenLightbox?: (attachmentId: string) => void;
+  stickerIds: ReadonlySet<string>;
+  onReportSticker: (attachmentId: string) => void;
   onSave: (attachment: SyncAttachment) => void;
   savePendingId: string | null;
   saveFailedId: string | null;
 }) {
-  // Sticker ids classified by DOWNLOADED dimensions (Fix 4): the
-  // tile reports its photo's real size on load, and a 512×512 PNG
-  // with no text joins this set — the metadata arms can't see
-  // incoming stickers at all. Reset per conversation (the parent
-  // keys this component by conversation id).
-  const [stickerIds, setStickerIds] = useState<ReadonlySet<string>>(new Set());
-
-  const handlePhotoDimensions = useCallback(
-    (attachmentId: string, width: number, height: number) => {
-      if (width !== 512 || height !== 512) return;
-      for (const message of messages) {
-        const att = (message.syncAttachments ?? []).find(
-          (a) => a.id === attachmentId,
-        );
-        if (!att) continue;
-        if (att.mimeType !== "image/png") return;
-        const noText =
-          message.body.trim().length === 0 || isEmojiOnlyMessage(message.body);
-        if (!noText) return;
-        setStickerIds((prev) => {
-          if (prev.has(attachmentId)) return prev;
-          const next = new Set(prev);
-          next.add(attachmentId);
-          return next;
-        });
-        return;
-      }
+  // A tile's photo classified as a sticker by its real dimensions
+  // (the tile checks PNG + 512×512 + no caption itself, so the
+  // photo never flashes visible first) — the App-owned set excludes
+  // it from this list AND the lightbox rotation at once.
+  const handleStickerFound = useCallback(
+    (attachmentId: string) => {
+      onReportSticker(attachmentId);
     },
-    [messages],
+    [onReportSticker],
   );
 
   // Save-as (Fix 10) is App-owned now (`useAttachmentSave` — one
@@ -525,7 +501,13 @@ function DetailMediaContent({
           // transfer never carried over) — hide the row entirely.
           if (attachment.sizeBytes <= 0) continue;
         }
-        collected.push({ attachment, date: message.timestamp });
+        collected.push({
+          attachment,
+          date: message.timestamp,
+          noText:
+            message.body.trim().length === 0 ||
+            isEmojiOnlyMessage(message.body),
+        });
       }
     }
     collected.sort((a, b) => b.date - a.date);
@@ -587,17 +569,18 @@ function DetailMediaContent({
             </div>
           ) : (
             <div className="detail-media-grid">
-              {groupItems.map(({ attachment }) => (
+              {groupItems.map(({ attachment, noText }) => (
                 <MediaTile
                   key={attachment.id}
                   attachment={attachment}
                   isVideo={tab === "videos"}
+                  noText={noText}
                   isConnected={isConnected}
                   progress={attachmentProgress[attachment.id]}
                   failed={failedAttachments.has(attachment.id)}
                   onRequestAttachment={onRequestAttachment}
                   onRetryAttachment={onRetryAttachment}
-                  onPhotoDimensions={handlePhotoDimensions}
+                  onStickerFound={handleStickerFound}
                   onOpenLightbox={onOpenLightbox}
                   onSave={onSave}
                   savePending={savePendingId === attachment.id}
@@ -616,10 +599,18 @@ function DetailMediaContent({
  * One photo or video tile. Photos download as soon as the tile
  * renders (like the thread) and show the image; videos wait for a
  * tap — there is no frame to show until the file is on disk, so
- * downloading one unasked would be invisible work. A downloaded
- * tile opens the in-app lightbox on tap (photos play there too —
- * videos play in it); without a lightbox (the preview) the tap
- * opens the system viewer. A failed tile retries.
+ * downloading one unasked would be invisible work. A tap opens the
+ * in-app lightbox in ANY state — the lightbox downloads first when
+ * the file isn't cached yet and shows progress there, so an
+ * undownloaded tile no longer needs a tap to download and a second
+ * tap to view; without a lightbox (the preview) the tap keeps its
+ * old behavior (open when downloaded, retry when failed, download
+ * a video on first tap).
+ *
+ * A photo stays invisible until its dimensions are known (the
+ * `onLoad` below): a 512×512 PNG with no caption is a sticker and
+ * is reported, never shown — so a sticker never flashes in the
+ * grid before the list drops it. Real photos fade in on load.
  *
  * Videos show a captured frame (videoThumbnails.ts) with the play
  * button overlaid bottom-right, per the mockup — capture runs only
@@ -638,12 +629,13 @@ function DetailMediaContent({
 function MediaTile({
   attachment,
   isVideo,
+  noText,
   isConnected,
   progress,
   failed,
   onRequestAttachment,
   onRetryAttachment,
-  onPhotoDimensions,
+  onStickerFound,
   onOpenLightbox,
   onSave,
   savePending,
@@ -651,16 +643,15 @@ function MediaTile({
 }: {
   attachment: SyncAttachment;
   isVideo: boolean;
+  /** The message body is empty (or emoji-only) — the sticker check's text arm. */
+  noText: boolean;
   isConnected: boolean;
   progress: { received: number; total: number } | undefined;
   failed: boolean;
   onRequestAttachment: (attachmentId: string, messageId: string) => void;
   onRetryAttachment: (attachmentId: string) => void;
-  onPhotoDimensions: (
-    attachmentId: string,
-    width: number,
-    height: number,
-  ) => void;
+  /** A photo classified as a sticker by its real dimensions. */
+  onStickerFound: (attachmentId: string) => void;
   onOpenLightbox?: (attachmentId: string) => void;
   onSave: (attachment: SyncAttachment) => void;
   savePending: boolean;
@@ -670,6 +661,9 @@ function MediaTile({
   const downloading = progress !== undefined;
   const localPath = attachment.localPath;
   const [src, setSrc] = useState<string | null>(null);
+  // A photo is invisible until its dimensions classify it (a real
+  // photo fades in; a sticker never becomes visible).
+  const [photoVisible, setPhotoVisible] = useState(false);
   const [thumbnail, setThumbnail] = useState<string | null>(null);
   const [openFailed, setOpenFailed] = useState(false);
   const blobUrlRef = useRef<string | null>(null);
@@ -715,6 +709,12 @@ function MediaTile({
     };
   }, [src]);
 
+  // A new URL (asset, then blob fallback) re-hides the photo until
+  // its dimensions classify it again.
+  useEffect(() => {
+    setPhotoVisible(false);
+  }, [src]);
+
   // Video thumbnail: only for a downloaded video whose tile is
   // visible (the capture itself is queued + timed out inside
   // videoThumbnails.ts, and reads the cached bytes from a blob URL —
@@ -747,13 +747,16 @@ function MediaTile({
   ]);
 
   const handleClick = async () => {
+    // The lightbox is the viewer now (photos and videos both) — it
+    // downloads first when the file isn't cached yet and shows
+    // progress there, so a tap opens it in ANY state.
+    if (onOpenLightbox) {
+      onOpenLightbox(attachment.id);
+      return;
+    }
+    // Without a lightbox (the preview): open when downloaded, retry
+    // when failed, download a video on first tap.
     if (downloaded && localPath !== null) {
-      // The lightbox is the viewer now (photos and videos both play
-      // there); without one (the preview) the system viewer opens.
-      if (onOpenLightbox) {
-        onOpenLightbox(attachment.id);
-        return;
-      }
       try {
         await openPath(await absolutePathFor(localPath));
         setOpenFailed(false);
@@ -796,11 +799,22 @@ function MediaTile({
   };
 
   // A photo's real size, once it renders — a 512×512 PNG with no
-  // text is a sticker (Fix 4; the metadata arms can't see incoming
-  // stickers, whose width/height arrive null).
+  // text is a sticker (the metadata arms can't see incoming
+  // stickers, whose width/height arrive null). Classified HERE, in
+  // the tile, so a sticker is reported before it ever becomes
+  // visible — the photo fades in only when it is NOT a sticker.
   const handleImageLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
     const img = e.currentTarget;
-    onPhotoDimensions(attachment.id, img.naturalWidth, img.naturalHeight);
+    if (
+      attachment.mimeType === "image/png" &&
+      img.naturalWidth === 512 &&
+      img.naturalHeight === 512 &&
+      noText
+    ) {
+      onStickerFound(attachment.id);
+      return;
+    }
+    setPhotoVisible(true);
   };
 
   const label = attachment.fileName ?? (isVideo ? "Video" : "Photo");
@@ -817,6 +831,7 @@ function MediaTile({
         {!isVideo && downloaded && src !== null ? (
           <img
             src={src}
+            style={{ opacity: photoVisible ? 1 : 0 }}
             onLoad={handleImageLoad}
             onError={() => void handleImageError()}
             alt=""

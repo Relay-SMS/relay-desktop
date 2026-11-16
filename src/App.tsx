@@ -18,6 +18,8 @@ import { SyncModePrompt } from "./components/SyncModePrompt";
 import { base64urlDecode, readCachedFile } from "./lib/attachments";
 import { useAttachmentSave } from "./lib/attachmentSave";
 import { prepareContactPhoto } from "./lib/contactPhoto";
+import { DIALOG_EXIT_MS, prefersReducedMotion } from "./lib/dialogExit";
+import { isDownloadedSticker } from "./lib/stickers";
 import { samePhoneNumber } from "./lib/contacts";
 import { findDirectConversation, lightboxItems } from "./lib/lightbox";
 import { MOCK_CONVERSATIONS, MOCK_MESSAGES } from "./lib/mockData";
@@ -236,6 +238,10 @@ function App() {
   // completes, the list is empty and the branded empty state shows.
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [messagesById, setMessagesById] = useState<Record<string, Message[]>>({});
+  // The messages, for the engine callbacks (mount-once closures):
+  // the download-time sticker check looks up the message body here.
+  const messagesByIdRef = useRef(messagesById);
+  messagesByIdRef.current = messagesById;
   // Nothing selected on load — the middle column shows the branded empty
   // state until the user picks a conversation.
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -287,6 +293,34 @@ function App() {
     loadJson<boolean>(SIDEBAR_STORAGE_KEY, false),
   );
   const [dialog, setDialog] = useState<DialogState | null>(null);
+  // Parent-driven dialog exit: the create dialogs (New group, New
+  // message) close on the phone's answer, not on a tap inside them —
+  // the app sets `dialogClosing` so the dialog plays its exit
+  // animation, then unmounts it after the exit instead of at once.
+  // The timeout only clears the dialog it was called for (by kind),
+  // so a dialog opened inside the exit window survives.
+  const [dialogClosing, setDialogClosing] = useState(false);
+  const dialogCloseTimerRef = useRef<number | null>(null);
+  const closeDialogWithExit = useCallback(() => {
+    const kind = dialogRef.current?.kind;
+    if (kind !== "new-group" && kind !== "new-message") {
+      setDialog(null);
+      return;
+    }
+    if (dialogCloseTimerRef.current !== null) return;
+    if (prefersReducedMotion()) {
+      setDialog(null);
+      return;
+    }
+    setDialogClosing(true);
+    dialogCloseTimerRef.current = window.setTimeout(() => {
+      dialogCloseTimerRef.current = null;
+      setDialogClosing(false);
+      setDialog((prev) => (prev?.kind === kind ? null : prev));
+    }, DIALOG_EXIT_MS);
+  }, []);
+  const closeDialogWithExitRef = useRef(closeDialogWithExit);
+  closeDialogWithExitRef.current = closeDialogWithExit;
   // New group: the phone's refusal for the in-flight create, shown
   // inside the dialog (which stays open). Cleared on close and on
   // retry, so a stale refusal never greets the next open.
@@ -421,6 +455,16 @@ function App() {
     Record<string, { received: number; total: number }>
   >({});
   const [failedAttachmentIds, setFailedAttachmentIds] = useState<string[]>([]);
+  // Attachments a download attempt confirmed empty (a verified
+  // 0-byte transfer) — the placeholders show the empty state, not a
+  // retry. Cleared by a later successful download or failure.
+  const [emptyAttachmentIds, setEmptyAttachmentIds] = useState<string[]>([]);
+  // Attachments classified as stickers after download (the phone
+  // stores width/height NULL, so the metadata arms can't see
+  // incoming stickers) — excluded from Photos AND the lightbox
+  // rotation. Fills from the download-time PNG check below and the
+  // tiles' on-load reports.
+  const [stickerIds, setStickerIds] = useState<string[]>([]);
   // Pinned message per conversation, App-owned so pin/unpin can write
   // through to the phone and revert on refusal (ThreadView renders the
   // banner from this). Synced from the phone's rows on every push —
@@ -593,9 +637,10 @@ function App() {
           return;
         }
         // The phone created (or found) the conversation — a group or
-        // a 1:1 from the New message dialog: close the dialog and
-        // open it.
-        setDialog(null);
+        // a 1:1 from the New message dialog: close the dialog (with
+        // its exit animation — the phone's answer, not a tap, is
+        // what closes it) and open it.
+        closeDialogWithExitRef.current();
         setCreateGroupError(null);
         setCreateMessageError(null);
         selectConversationRef.current(id);
@@ -818,6 +863,41 @@ function App() {
         setFailedAttachmentIds((prev) =>
           prev.filter((id) => id !== attachmentId),
         );
+        setEmptyAttachmentIds((prev) =>
+          prev.filter((id) => id !== attachmentId),
+        );
+        // Download-time sticker check: a PNG that just landed, sent
+        // with no caption, whose header says exactly 512×512 is a
+        // sticker — classify it before any tile renders it (the
+        // tile's on-load report is the backstop for files cached in
+        // an earlier session). The header parse reads no image
+        // element and decodes nothing.
+        if (localPath !== null) {
+          const owner = Object.values(messagesByIdRef.current)
+            .flat()
+            .find((m) => m.id === messageId);
+          const att = owner?.syncAttachments?.find(
+            (a) => a.id === attachmentId,
+          );
+          if (
+            owner !== undefined &&
+            att !== undefined &&
+            att.mimeType === "image/png"
+          ) {
+            const body = owner.body;
+            void readCachedFile(localPath)
+              .then((bytes) => {
+                if (isDownloadedSticker(bytes, att.mimeType, body)) {
+                  setStickerIds((prev) =>
+                    prev.includes(attachmentId)
+                      ? prev
+                      : [...prev, attachmentId],
+                  );
+                }
+              })
+              .catch(() => {});
+          }
+        }
         setAttachmentProgress((prev) => {
           if (!(attachmentId in prev)) return prev;
           const next = { ...prev };
@@ -872,7 +952,21 @@ function App() {
           delete next[attachmentId];
           return next;
         });
+        setEmptyAttachmentIds((prev) =>
+          prev.filter((id) => id !== attachmentId),
+        );
         setFailedAttachmentIds((prev) =>
+          prev.includes(attachmentId) ? prev : [...prev, attachmentId],
+        );
+      },
+      onAttachmentEmpty: (attachmentId) => {
+        setAttachmentProgress((prev) => {
+          if (!(attachmentId in prev)) return prev;
+          const next = { ...prev };
+          delete next[attachmentId];
+          return next;
+        });
+        setEmptyAttachmentIds((prev) =>
           prev.includes(attachmentId) ? prev : [...prev, attachmentId],
         );
       },
@@ -1315,6 +1409,20 @@ function App() {
     [failedAttachmentIds],
   );
 
+  const emptyAttachmentSet = useMemo(
+    () => new Set(emptyAttachmentIds),
+    [emptyAttachmentIds],
+  );
+
+  const stickerIdSet = useMemo(() => new Set(stickerIds), [stickerIds]);
+
+  // A tile's photo classified as a sticker by its real dimensions.
+  const onReportSticker = useCallback((attachmentId: string) => {
+    setStickerIds((prev) =>
+      prev.includes(attachmentId) ? prev : [...prev, attachmentId],
+    );
+  }, []);
+
   // Stable wrappers for the thread's request-on-render effect (an
   // inline closure would re-fire it on every render).
   const requestAttachment = useCallback(
@@ -1726,10 +1834,17 @@ function App() {
     onRetryAttachment: retryAttachment,
   });
 
-  // The lightbox's items: the open conversation's images + videos.
+  // The lightbox's items: the open conversation's images + videos,
+  // minus stickers (the same exclusion as the Photos tab). The open
+  // item is pinned in the list, so a sticker classification landing
+  // mid-view can't vanish the lightbox under it.
   const lightboxList = useMemo(
-    () => lightboxItems(selectedMessages),
-    [selectedMessages],
+    () =>
+      lightboxItems(selectedMessages, {
+        stickerIds: stickerIdSet,
+        pinId: lightboxAttachmentId,
+      }),
+    [selectedMessages, stickerIdSet, lightboxAttachmentId],
   );
   const lightboxIndex = lightboxList.findIndex(
     (item) => item.attachment.id === lightboxAttachmentId,
@@ -2046,7 +2161,9 @@ function App() {
     setCreateMessageError(null);
     const existing = findDirectConversation(conversations, address);
     if (existing) {
-      setDialog(null);
+      // The dialog closes with its exit animation (the open, not a
+      // tap, is what closes it).
+      closeDialogWithExit();
       selectConversation(existing.id);
       return { ok: true, opened: true };
     }
@@ -2138,14 +2255,14 @@ function App() {
           scheduledCount={scheduled.length}
           archivedCount={archivedIds.length}
           onOpenSettings={() => setView("settings")}
-          sort={sort}
-          onSortChange={setSort}
         />
       </div>
 
       <div className="left-pane">
         <ConversationList
           conversations={listView === "scheduled" ? [] : sortedConversations}
+          sort={sort}
+          onSortChange={setSort}
           listView={listView}
           selectedId={selectedId}
           query={query}
@@ -2215,6 +2332,7 @@ function App() {
             onSendMedia={sendMediaMessage}
             attachmentProgress={attachmentProgress}
             failedAttachments={failedAttachmentSet}
+            emptyAttachments={emptyAttachmentSet}
             onRequestAttachment={requestAttachment}
             onRetryAttachment={retryAttachment}
             onReact={reactToMessage}
@@ -2255,6 +2373,8 @@ function App() {
               onRequestAttachment={requestAttachment}
               onRetryAttachment={retryAttachment}
               onOpenLightbox={setLightboxAttachmentId}
+              stickerIds={stickerIdSet}
+              onReportSticker={onReportSticker}
               onSave={requestSave}
               savePendingId={pendingSaveId}
               saveFailedId={saveFailedId}
@@ -2302,6 +2422,7 @@ function App() {
           isConnected={isConnected}
           attachmentProgress={attachmentProgress}
           failedAttachments={failedAttachmentSet}
+          emptyAttachments={emptyAttachmentSet}
           onRequestAttachment={requestAttachment}
           onRetryAttachment={retryAttachment}
         />
@@ -2316,6 +2437,7 @@ function App() {
             setDialog(null);
             setCreateGroupError(null);
           }}
+          closing={dialogClosing}
         />
       )}
       {dialog?.kind === "new-message" && (
@@ -2328,6 +2450,7 @@ function App() {
             setDialog(null);
             setCreateMessageError(null);
           }}
+          closing={dialogClosing}
         />
       )}
       {dialog?.kind === "schedule" && scheduleTarget && (

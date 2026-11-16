@@ -53,6 +53,12 @@ interface SyncAttachmentViewProps {
   progress?: { received: number; total: number };
   /** True once the download failed for good (tap-to-retry). */
   failed: boolean;
+  /**
+   * True once a download attempt confirmed the file empty (a
+   * verified 0-byte transfer) — the placeholder says so, with no
+   * retry. A size of 0 in the metadata means "unknown", not empty.
+   */
+  empty: boolean;
   isConnected: boolean;
   /** Outgoing = the voice player renders white on blue. */
   isOutgoing: boolean;
@@ -70,10 +76,12 @@ interface SyncAttachmentViewProps {
  * One synced MMS attachment, by state (Slice 4 §2.6): placeholder →
  * downloading (subtle spinner + percent) → real media (an `<img>` /
  * a click-to-play video tile / the voice mini-player / file row) →
- * failed (tap-to-retry). Downloads are lazy only: the request fires
- * when the thread renders a placeholder whose bytes are missing and
- * the phone is connected. A failed download never auto-retries
- * (scrolling must not restart a download the phone already refused).
+ * failed (tap-to-retry) or confirmed-empty (the phone's file is
+ * genuinely 0 bytes — no retry, the file won't grow). Downloads are
+ * lazy only: the request fires when the thread renders a
+ * placeholder whose bytes are missing and the phone is connected.
+ * A failed download never auto-retries (scrolling must not restart
+ * a download the phone already refused).
  *
  * Display URL: `convertFileSrc` first, Blob-URL fallback on error
  * (the asset protocol's app-data scope is a device check) — images
@@ -92,6 +100,7 @@ export function SyncAttachmentView({
   messageId,
   progress,
   failed,
+  empty,
   isConnected,
   isOutgoing,
   onRequest,
@@ -107,11 +116,12 @@ export function SyncAttachmentView({
   const label = syncAttachmentLabel(attachment);
   const kind = mediaKind(attachment.mimeType);
 
-  // Request-on-render: missing bytes + connected + not failed.
+  // Request-on-render: missing bytes + connected + not failed and
+  // not confirmed-empty (an empty file won't grow on re-request).
   useEffect(() => {
-    if (localPath !== null || failed || !isConnected) return;
+    if (localPath !== null || failed || empty || !isConnected) return;
     onRequest(attachment.id, messageId);
-  }, [attachment.id, localPath, failed, isConnected, messageId, onRequest]);
+  }, [attachment.id, localPath, failed, empty, isConnected, messageId, onRequest]);
 
   // Resolve the display URL when the cached path lands (or changes).
   // Images only: video is a click-to-play tile (no <video> element,
@@ -201,6 +211,19 @@ export function SyncAttachmentView({
     : "";
 
   if (localPath === null) {
+    if (empty) {
+      return (
+        <div
+          className={`sync-attachment ${mediaPlaceholderClass}`.trimEnd()}
+          style={isVisualMedia ? { aspectRatio: mediaAspect } : undefined}
+        >
+          <span className="sync-attachment-label">{label}</span>
+          <span className="sync-attachment-note">
+            This file is empty — there&apos;s nothing to show.
+          </span>
+        </div>
+      );
+    }
     if (failed) {
       return (
         <button

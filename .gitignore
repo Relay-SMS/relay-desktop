@@ -15,6 +15,10 @@ dist-ssr
 # Rust build outputs (src-tauri/.gitignore also covers src-tauri/target)
 target/
 
+# FFmpeg sidecar binary — built from source in CI (see desktop.yml),
+# never committed; the CI step creates this directory before building
+src-tauri/binaries/
+
 # Local app data — the SQLite cache and local env never belong in the repo
 *.db
 *.db-journal

@@ -117,6 +117,89 @@ describe("lightboxItems", () => {
   });
 });
 
+describe("lightboxItems excludes stickers", () => {
+  test("a sticker- filename is excluded", () => {
+    const items = lightboxItems([
+      message("m1", [
+        { ...attachment("a1", "image/png"), fileName: "sticker-abc.png" },
+        attachment("a2", "image/jpeg"),
+      ]),
+    ]);
+    assert.deepEqual(
+      items.map((i) => i.attachment.id),
+      ["a2"],
+    );
+  });
+
+  test("a 512x512 PNG with no caption is excluded", () => {
+    const items = lightboxItems([
+      message("m1", [
+        {
+          ...attachment("a1", "image/png"),
+          width: 512,
+          height: 512,
+        },
+        attachment("a2", "image/jpeg"),
+      ]),
+    ]);
+    assert.deepEqual(
+      items.map((i) => i.attachment.id),
+      ["a2"],
+    );
+  });
+
+  test("a 512x512 PNG WITH a caption is kept", () => {
+    const captioned: Message = {
+      ...message("m1", [
+        {
+          ...attachment("a1", "image/png"),
+          width: 512,
+          height: 512,
+        },
+      ]),
+      body: "look at this",
+    };
+    const items = lightboxItems([captioned]);
+    assert.deepEqual(
+      items.map((i) => i.attachment.id),
+      ["a1"],
+    );
+  });
+
+  test("an attachment in stickerIds is excluded (classified after download)", () => {
+    // The phone stores width/height NULL, so an incoming sticker
+    // matches no metadata arm — the downloaded-file classification
+    // (stickerIds) is what catches it.
+    const items = lightboxItems(
+      [
+        message("m1", [
+          attachment("a1", "image/png"),
+          attachment("a2", "image/jpeg"),
+        ]),
+      ],
+      { stickerIds: new Set(["a1"]) },
+    );
+    assert.deepEqual(
+      items.map((i) => i.attachment.id),
+      ["a2"],
+    );
+  });
+
+  test("the pinned item stays even when it classifies as a sticker", () => {
+    // The open item must not vanish from the list mid-view when its
+    // classification lands — the pin keeps it until the lightbox
+    // navigates away.
+    const items = lightboxItems(
+      [message("m1", [attachment("a1", "image/png")])],
+      { stickerIds: new Set(["a1"]), pinId: "a1" },
+    );
+    assert.deepEqual(
+      items.map((i) => i.attachment.id),
+      ["a1"],
+    );
+  });
+});
+
 describe("clampLightboxIndex", () => {
   test("clamps below and above the list", () => {
     assert.equal(clampLightboxIndex(-3, 5), 0);

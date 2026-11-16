@@ -19,11 +19,14 @@
  * Integrity: every download is verified (size + SHA-256) before the
  * file enters the cache, and written to `<id>.part` + renamed — a
  * crash mid-write leaves a `.part` file the render path ignores.
- * Nothing unverified ever enters the cache. An empty transfer is
- * refused outright (a 0-byte file is never a playable attachment),
- * and when the metadata size is known the received byte count is
- * cross-checked against it — the final chunk's own size + digest
- * are self-consistent by construction, so they can't catch a
+ * Nothing unverified ever enters the cache. A verified empty
+ * transfer is a confirmed-empty file on the phone (its bytes are
+ * gone from the phone's store) — it reports `onEmpty` instead of
+ * failing, so the UI can say "this file is empty" rather than
+ * "couldn't download" (and no retry is attempted: an empty file
+ * won't grow). When the metadata size is known the received byte
+ * count is cross-checked against it — the final chunk's own size +
+ * digest are self-consistent by construction, so they can't catch a
  * truncated stream on the phone side.
  */
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -338,6 +341,15 @@ export interface DownloadCallbacks {
   onProgress(attachmentId: string, receivedBytes: number, totalBytes: number): void;
   /** Failed for good — the placeholder shows tap-to-retry. */
   onFailed(attachmentId: string, messageId: string): void;
+  /**
+   * A verified transfer of zero bytes: the phone's file is genuinely
+   * empty. Not a failure — the UI shows the empty state, not a
+   * retry. The id still lands in the failed set internally, so
+   * auto-requests (which fire on every render while the file is
+   * uncached) don't re-download it in a loop; a manual `retry()`
+   * still re-checks, in case the file has grown since.
+   */
+  onEmpty(attachmentId: string, messageId: string): void;
 }
 
 interface KnownDownload {
@@ -636,12 +648,19 @@ export class AttachmentDownloader {
       const digest = await sha256Hex(bytes);
       if (digest !== null && digest !== sha256) verified = false;
     }
-    // An empty transfer is never a download: the phone's file is
-    // empty (or the part's bytes are gone from its store), and a
-    // 0-byte file in the cache would render as a playable attachment
-    // that can never play. Fail it — the placeholder shows
-    // tap-to-retry — instead of caching the empty file.
-    if (verified && bytes.length === 0) verified = false;
+    // A verified empty transfer means the phone's file is genuinely
+    // empty (its bytes are gone from the phone's store) — that is a
+    // fact about the file, not a failed download, so it reports
+    // `onEmpty` (the UI shows the empty state) instead of failing
+    // and auto-retrying: an empty file won't grow on retry. The id
+    // still lands in the failed set so auto-requests don't loop
+    // re-downloading it; a manual retry still re-checks.
+    if (verified && bytes.length === 0) {
+      this.failed.add(attachmentId);
+      this.callbacks.onEmpty(attachmentId, entry.attachment.messageId);
+      this.pump();
+      return;
+    }
     // When the metadata size is known (non-zero — imported
     // attachments carry 0, "unknown"), the received count must match
     // it: the final chunk's size + digest only prove the transfer

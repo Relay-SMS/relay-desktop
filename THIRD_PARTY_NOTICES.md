@@ -40,6 +40,18 @@ licence text: https://creativecommons.org/licenses/by/4.0/legalcode
 
 Only the graphics are bundled; the Twemoji code (MIT) is not used.
 
+## FFmpeg
+
+Relay Desktop bundles a minimal build of FFmpeg (version 8.1.3) as a
+sidecar binary (`ffmpeg`), used only to decode 3GP/MMS video (H.263
+video and AMR audio) for in-app playback. The binary is invoked through
+its command-line interface; no FFmpeg code is linked into Relay.
+
+The build is configured with no GPL components and is licensed under
+the GNU Lesser General Public License v2.1 or later
+(LGPL-2.1-or-later). Source: https://ffmpeg.org — licence text:
+https://www.gnu.org/licenses/lgpl-2.1.html
+
 ## Relay's own icons
 
 The remaining icons in this app (including the Relay bubble logo, the

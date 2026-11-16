@@ -76,7 +76,7 @@ export type ListDensityOption = "comfort" | "standard" | "compact";
 /** Notification preview mode (Settings → Notifications), mirroring mobile's PreviewMode. */
 export type PreviewModeOption = "always" | "when-unlocked" | "never";
 
-/** Conversation-list sort order, picked in the sidebar's Sort section. */
+/** Conversation-list sort order, picked in the list's sort menu (the filter icon on the first section header). */
 export type SortOrder = "recent" | "unread";
 
 /** What the middle column shows: the conversation list, or a side view. */

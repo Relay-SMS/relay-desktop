@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import type { ContactRow } from "../lib/contacts";
+import { useDialogExit } from "../lib/dialogExit";
 import type { AvatarSource } from "../lib/types";
 import { Avatar } from "./Avatar";
 import { GroupAvatar } from "./GroupAvatar";
@@ -32,6 +33,7 @@ export function NewGroupDialog({
   error,
   onCreate,
   onClose,
+  closing: closingProp = false,
 }: {
   /** Every directory row, sorted by display name (one per number). */
   contacts: ContactRow[];
@@ -53,6 +55,12 @@ export function NewGroupDialog({
     customName?: string,
   ) => Promise<{ ok: true } | { ok: false; message: string }>;
   onClose: () => void;
+  /**
+   * Parent-driven exit: the app sets this when the create succeeds,
+   * so the dialog plays its exit animation before the app unmounts
+   * it (a plain conditional unmount would vanish instantly).
+   */
+  closing?: boolean;
 }) {
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
@@ -63,14 +71,21 @@ export function NewGroupDialog({
   // Back keeps the selection and the name.
   const [screen, setScreen] = useState<"pick" | "name">("pick");
 
+  // Close requests play the exit animation first and only then call
+  // `onClose` (the standard dialog exit pattern). The parent-driven
+  // `closing` prop covers the success path, where the app unmounts
+  // the dialog — either way the exit plays.
+  const { closing: internalClosing, requestClose } = useDialogExit(onClose);
+  const closing = internalClosing || closingProp;
+
   // Escape closes, like the shared Dialog.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") requestClose();
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
+  }, [requestClose]);
 
   // A refusal from the phone ends the creating state — the dialog
   // stays open with the picks intact, so the user can retry.
@@ -147,13 +162,13 @@ export function NewGroupDialog({
 
   return (
     <div
-      className="dialog-backdrop"
+      className={`dialog-backdrop${closing ? " closing" : ""}`}
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) requestClose();
       }}
     >
       <div
-        className="dialog-card new-group-card"
+        className={`dialog-card new-group-card${closing ? " closing" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-label="New group"
@@ -161,7 +176,7 @@ export function NewGroupDialog({
         <button
           type="button"
           className="dialog-close"
-          onClick={onClose}
+          onClick={requestClose}
           aria-label="Close"
         >
           ×
@@ -255,7 +270,7 @@ export function NewGroupDialog({
           <button
             type="button"
             className="dialog-button secondary"
-            onClick={onClose}
+            onClick={requestClose}
           >
             Cancel
           </button>

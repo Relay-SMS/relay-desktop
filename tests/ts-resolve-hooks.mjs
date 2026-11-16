@@ -30,13 +30,18 @@ export async function resolve(specifier, context, nextResolve) {
     return { url: stubUrl(stub), shortCircuit: true };
   }
   // The downloader's sibling imports are stubbed too — SQLite and the
-  // diagnostics sink don't exist in node. Scoped to attachments.ts so
-  // a future test importing the real `./db` from elsewhere is unaffected.
+  // diagnostics sink don't exist in node. Scoped to attachments.ts
+  // (`./db`) and attachments.ts + runtimePlayer.ts (`./diag`) so a
+  // future test importing the real `./db` from elsewhere is unaffected.
   if (
     typeof context.parentURL === "string" &&
-    context.parentURL.endsWith("/src/lib/attachments.ts")
+    (context.parentURL.endsWith("/src/lib/attachments.ts") ||
+      context.parentURL.endsWith("/src/lib/runtimePlayer.ts"))
   ) {
-    if (specifier === "./db") {
+    if (
+      specifier === "./db" &&
+      context.parentURL.endsWith("/src/lib/attachments.ts")
+    ) {
       return { url: stubUrl("./stubs/db.mjs"), shortCircuit: true };
     }
     if (specifier === "./diag") {

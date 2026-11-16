@@ -55,8 +55,10 @@ use serde::Serialize;
 
 /// Largest clip accepted (decoded bytes). Voice messages are far
 /// smaller; the cap keeps a corrupt or hostile invoke from
-/// allocating unbounded memory.
-const MAX_CLIP_BYTES: usize = 64 * 1024 * 1024;
+/// allocating unbounded memory. Shared with the runtime video
+/// player (`media.rs`), which caps its decoded audio track at the
+/// same size before handing it to `play_bytes`.
+pub(crate) const MAX_CLIP_BYTES: usize = 64 * 1024 * 1024;
 
 /// How long a command waits for the audio thread to answer a
 /// request (play / seek). Inside the frontend's 10 s play timeout,
@@ -97,8 +99,13 @@ enum AudioCommand {
 /// implements `Sync`), and shared atomics for the playhead. The
 /// rodio stream and sink live on the dedicated audio thread
 /// spawned in `new()` and never leave it.
+///
+/// Clone is cheap (everything is `Arc`) — the runtime video player
+/// (`media.rs`) clones the player to hold it across an `.await` (a
+/// Tauri async command cannot borrow `State` across an await).
+#[derive(Clone)]
 pub struct AudioPlayer {
-    tx: Mutex<Sender<AudioCommand>>,
+    tx: Arc<Mutex<Sender<AudioCommand>>>,
     /// The live clip's playhead in ms, refreshed by the audio
     /// thread (0 when nothing is playing).
     position_ms: Arc<AtomicU64>,
@@ -122,7 +129,7 @@ impl AudioPlayer {
             .name("relay-audio".to_string())
             .spawn(move || audio_thread(rx, thread_position, thread_ended));
         AudioPlayer {
-            tx: Mutex::new(tx),
+            tx: Arc::new(Mutex::new(tx)),
             position_ms,
             ended,
         }
@@ -138,6 +145,43 @@ impl AudioPlayer {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         tx.send(cmd).map_err(|_| ())
+    }
+
+    /// Play raw bytes from Rust-internal code: the runtime video
+    /// player hands ffmpeg-decoded WAV straight in — no JS round
+    /// trip, no base64. Same empty / cap / reply-timeout behavior
+    /// as `audio_play`, which is a thin wrapper over this. Returns
+    /// the decoded duration in ms (0 when the decoder could not
+    /// determine one).
+    pub(crate) fn play_bytes(&self, bytes: Vec<u8>, start_ms: u64) -> Result<u64, String> {
+        if bytes.is_empty() {
+            return Err("audio clip is empty".to_string());
+        }
+        if bytes.len() > MAX_CLIP_BYTES {
+            return Err("audio clip is too large".to_string());
+        }
+        let (reply_tx, reply_rx) = mpsc::channel::<Result<u64, String>>();
+        self.send(AudioCommand::Play {
+            bytes,
+            start_ms,
+            reply: reply_tx,
+        })
+        .map_err(|_| "the audio thread stopped".to_string())?;
+        match reply_rx.recv_timeout(REPLY_TIMEOUT) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err("the audio thread did not answer".to_string())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("the audio thread stopped".to_string())
+            }
+        }
+    }
+
+    /// Stop the live clip from Rust-internal code (same as
+    /// `audio_stop`).
+    pub(crate) fn stop(&self) {
+        let _ = self.send(AudioCommand::Stop);
     }
 }
 
@@ -306,11 +350,12 @@ pub struct AudioPosition {
 /// `start_ms`. Stops whatever is playing first. Errors when the
 /// bytes are not base64url, the clip is too large, the audio device
 /// cannot be opened, or the bytes do not decode — every failure is a
-/// plain `Err`, never a panic. The base64url / empty / size checks
-/// run here (cheap plain-data validation); the decode and playback
-/// run on the audio thread, which decodes before dropping the old
-/// sink so a bad clip leaves the current one playing. The JS side
-/// sends camelCase `dataBase64url` / `startMs`.
+/// plain `Err`, never a panic. The base64url check runs here
+/// (cheap plain-data validation); the empty / size checks run in
+/// `play_bytes`, and the decode and playback run on the audio
+/// thread, which decodes before dropping the old sink so a bad clip
+/// leaves the current one playing. The JS side sends camelCase
+/// `dataBase64url` / `startMs`.
 #[tauri::command]
 pub fn audio_play(
     data_base64url: String,
@@ -320,30 +365,8 @@ pub fn audio_play(
     let bytes = URL_SAFE_NO_PAD
         .decode(data_base64url.as_bytes())
         .map_err(|_| "audio data is not valid base64url".to_string())?;
-    if bytes.is_empty() {
-        return Err("audio clip is empty".to_string());
-    }
-    if bytes.len() > MAX_CLIP_BYTES {
-        return Err("audio clip is too large".to_string());
-    }
-    let (reply_tx, reply_rx) = mpsc::channel::<Result<u64, String>>();
-    player
-        .send(AudioCommand::Play {
-            bytes,
-            start_ms,
-            reply: reply_tx,
-        })
-        .map_err(|_| "the audio thread stopped".to_string())?;
-    match reply_rx.recv_timeout(REPLY_TIMEOUT) {
-        Ok(Ok(duration_ms)) => Ok(AudioPlayInfo { duration_ms }),
-        Ok(Err(e)) => Err(e),
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            Err("the audio thread did not answer".to_string())
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            Err("the audio thread stopped".to_string())
-        }
-    }
+    let duration_ms = player.play_bytes(bytes, start_ms)?;
+    Ok(AudioPlayInfo { duration_ms })
 }
 
 /// Pause the live clip (no-op when nothing is playing).
@@ -389,7 +412,7 @@ pub fn audio_seek(
 /// Infallible — the frontend fires it on unmount without awaiting.
 #[tauri::command]
 pub fn audio_stop(player: tauri::State<'_, AudioPlayer>) {
-    let _ = player.send(AudioCommand::Stop);
+    player.stop();
 }
 
 /// The live clip's playhead, and whether it has finished. No sink

@@ -6,6 +6,7 @@
  * it; without one, the forward creates it).
  */
 import type { Conversation, Message, SyncAttachment } from "./types";
+import { isStickerAttachment } from "./stickers";
 
 /** One lightbox entry: a synced image/video attachment + its message. */
 export interface LightboxItem {
@@ -18,8 +19,28 @@ export interface LightboxItem {
  * `image/*` and `video/*` sync attachment (GIFs included: they
  * animate natively in the lightbox's `<img>`). Audio and files are
  * not lightbox media (they keep opening in the system viewer).
+ *
+ * This is the SAME list the Photos/Videos tabs show — the lightbox
+ * opens on the tapped item and its prev/next walks this list, so a
+ * fix to the list (e.g. sticker exclusion) fixes both places.
+ *
+ * Stickers are excluded two ways: the metadata heuristic
+ * (`isStickerAttachment` — filename or synced 512x512 dimensions)
+ * and the `stickerIds` set of attachments classified after download
+ * (the phone stores width/height NULL, so the dimensions arm only
+ * fires once the downloaded file is measured). `pinId` keeps the
+ * currently open item in the list even if it classifies as a
+ * sticker mid-view — otherwise the open item would vanish from the
+ * list under the lightbox and close it.
  */
-export function lightboxItems(messages: Message[]): LightboxItem[] {
+export function lightboxItems(
+  messages: Message[],
+  options: {
+    stickerIds?: ReadonlySet<string>;
+    pinId?: string | null;
+  } = {},
+): LightboxItem[] {
+  const { stickerIds, pinId } = options;
   const items: LightboxItem[] = [];
   for (const message of messages) {
     for (const attachment of message.syncAttachments ?? []) {
@@ -27,7 +48,12 @@ export function lightboxItems(messages: Message[]): LightboxItem[] {
         attachment.mimeType.startsWith("image/") ||
         attachment.mimeType.startsWith("video/")
       ) {
-        items.push({ attachment, messageId: message.id });
+        const pinned = pinId !== null && attachment.id === pinId;
+        const sticker =
+          !pinned &&
+          (isStickerAttachment(attachment, message.body) ||
+            (stickerIds?.has(attachment.id) ?? false));
+        if (!sticker) items.push({ attachment, messageId: message.id });
       }
     }
   }

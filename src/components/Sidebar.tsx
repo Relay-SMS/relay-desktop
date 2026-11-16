@@ -1,6 +1,6 @@
 import type { MessageCategory } from "../lib/categories";
 import { CATEGORY_LABELS } from "../lib/categories";
-import type { ListView, SortOrder } from "../lib/types";
+import type { ListView } from "../lib/types";
 import {
   CardIcon,
   ChatbubbleIcon,
@@ -47,13 +47,13 @@ interface SidebarProps {
   scheduledCount?: number;
   archivedCount?: number;
   onOpenSettings: () => void;
-  sort: SortOrder;
-  onSortChange: (sort: SortOrder) => void;
 }
 
 /**
- * Left sidebar (round 3): Categories as list rows, Actions, Sort, and
- * Settings pinned at the bottom. The 3-dot button at the top is a DIRECT
+ * Left sidebar (round 3): Categories as list rows, Actions, and
+ * Settings pinned at the bottom. Sorting lives on the conversation
+ * list itself (the filter icon on the first date-group header), not
+ * here. The 3-dot button at the top is a DIRECT
  * toggle that collapses the sidebar to a narrow icon rail (and back) —
  * it is not a menu. Both the full panel and the rail are rendered and
  * cross-faded while the container width animates, so the collapse slides
@@ -80,8 +80,6 @@ export function Sidebar({
   scheduledCount,
   archivedCount,
   onOpenSettings,
-  sort,
-  onSortChange,
 }: SidebarProps) {
   return (
     <nav className="sidebar" aria-label="Sidebar">
@@ -148,14 +146,14 @@ export function Sidebar({
             onClick={onNewMessage}
           />
           <SidebarAction
-            icon={<CheckmarkIcon size={20} />}
-            label="Mark all read"
-            onClick={onMarkAllRead}
-          />
-          <SidebarAction
             icon={<NewGroupIcon size={20} />}
             label="New group"
             onClick={onNewGroup}
+          />
+          <SidebarAction
+            icon={<CheckmarkIcon size={20} />}
+            label="Mark all read"
+            onClick={onMarkAllRead}
           />
           <SidebarAction
             icon={<ScheduleIcon size={20} />}
@@ -170,20 +168,6 @@ export function Sidebar({
             count={archivedCount}
             active={listView === "archived"}
             onClick={onOpenArchived}
-          />
-        </div>
-
-        <div className="sidebar-section-title sidebar-section">Sort</div>
-        <div className="sidebar-actions">
-          <SidebarAction
-            icon={sort === "recent" ? <CheckmarkIcon size={20} /> : <span className="sidebar-check-spacer" />}
-            label="Most recent first"
-            onClick={() => onSortChange("recent")}
-          />
-          <SidebarAction
-            icon={sort === "unread" ? <CheckmarkIcon size={20} /> : <span className="sidebar-check-spacer" />}
-            label="Unread first"
-            onClick={() => onSortChange("unread")}
           />
         </div>
         </div>
@@ -242,14 +226,14 @@ export function Sidebar({
             icon={<CreateIcon size={22} />}
           />
           <RailButton
-            label="Mark all read"
-            onClick={onMarkAllRead}
-            icon={<CheckmarkIcon size={22} />}
-          />
-          <RailButton
             label="New group"
             onClick={onNewGroup}
             icon={<NewGroupIcon size={22} />}
+          />
+          <RailButton
+            label="Mark all read"
+            onClick={onMarkAllRead}
+            icon={<CheckmarkIcon size={22} />}
           />
           <RailButton
             label="Scheduled"

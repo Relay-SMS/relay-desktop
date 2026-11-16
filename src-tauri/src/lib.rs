@@ -7,6 +7,7 @@ mod diag;
 mod discovery;
 mod keys;
 mod license;
+mod media;
 mod sync;
 
 use std::sync::Arc;
@@ -635,6 +636,9 @@ pub fn run() {
             // `audio.rs`) — one clip at a time, shared by every
             // voice-message row.
             app.manage(audio::AudioPlayer::new());
+            // Runtime video playback (see `media.rs`): live decode
+            // sessions, keyed by the frontend's session id.
+            app.manage(Arc::new(media::PlayerState::new()));
             // TEMPORARY diagnostics (remove before release): Rust
             // panics go to the local diagnostics log. A missing data
             // dir just skips the hook — never a launch failure.
@@ -690,6 +694,11 @@ pub fn run() {
             audio::audio_seek,
             audio::audio_stop,
             audio::audio_position,
+            // Runtime video playback (bundled ffmpeg sidecar — see
+            // `media.rs`).
+            media::probe_media,
+            media::start_runtime,
+            media::stop_runtime,
             // TEMPORARY diagnostics (remove before release).
             diag::log_diag,
             diag::read_diagnostics,

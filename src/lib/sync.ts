@@ -265,6 +265,11 @@ export interface SyncEngineCallbacks {
   ) => void;
   /** A download failed for good — the placeholder shows tap-to-retry. */
   onAttachmentFailed: (attachmentId: string, messageId: string) => void;
+  /**
+   * A verified transfer of zero bytes: the phone's file is genuinely
+   * empty — the placeholder shows the empty state, not a retry.
+   */
+  onAttachmentEmpty: (attachmentId: string, messageId: string) => void;
   // ---- Slice 5: contacts ----
   /**
    * The contact directory changed (snapshot, live delta, avatar
@@ -883,6 +888,14 @@ export class SyncEngine {
           // TEMP-DIAG: failed for good (avatars filtered above).
           diag("warn", `download failed ${attachmentId}`);
           this.callbacks.onAttachmentFailed(attachmentId, messageId);
+        },
+        onEmpty: (attachmentId, messageId) => {
+          // An empty avatar is just an absent photo — initials, no
+          // empty state (avatars have no placeholder UI).
+          if (isAvatarId(attachmentId)) return;
+          // TEMP-DIAG: confirmed-empty file on the phone.
+          diag("info", `download empty ${attachmentId}`);
+          this.callbacks.onAttachmentEmpty(attachmentId, messageId);
         },
       },
       (attachmentId, messageId) =>
@@ -2230,8 +2243,28 @@ export class SyncEngine {
           break;
       }
     } catch (err) {
-      // A failed batch must not kill the engine: report it and let the
-      // user retry (or the reconnect resume from the stored frontiers).
+      // TEMP-DIAG: log the real failure. Before this the catch had
+      // no diag line at all, so a mid-run throw was invisible except
+      // for the dialog it flashed — the thrown value (a string for
+      // Tauri invoke rejections, which carry no Error message) was
+      // swallowed entirely.
+      diag(
+        "error",
+        `sync dispatch failed (${type}): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      // A failed batch must not kill the engine — but while a sync
+      // run is in progress, a failed mid-run frame is not a failed
+      // run: the run continues (later frames still land, and
+      // `sync_complete` still finishes it), and a failed messages
+      // batch is re-requested by gap-fill (its frontier never
+      // advanced past the durable write). Surfacing the error dialog
+      // here flashes it until `sync_complete` clears it a moment
+      // later — so mid-run, only a failure OF the completion itself
+      // is terminal and shows. Outside a run (a live push, gap-fill)
+      // the error shows as before.
+      if (this.phase === "syncing" && type !== "sync_complete") return;
       this.setUi("error", null, {
         code: "internal",
         message:

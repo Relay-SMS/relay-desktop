@@ -381,11 +381,6 @@ input {
   flex: 1;
 }
 
-.sidebar-check-spacer {
-  width: 20px;
-  flex-shrink: 0;
-}
-
 .sidebar-bottom {
   margin-top: auto;
   padding: 0 15px;
@@ -619,10 +614,34 @@ input {
 }
 
 .group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   padding: 14px 20px 6px;
   font-size: 13px;
   font-weight: 600;
   color: var(--on-surface-variant);
+}
+
+/* The list's sort control: once, at the right end of the first
+   section header (the first date group, or the Unread section).
+   A 28px circle, grey until hovered — the header's own colour, so
+   it reads as a list-level control, not an action. */
+.group-sort-button {
+  width: 28px;
+  height: 28px;
+  margin: -5px -4px -5px 0;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface-variant);
+  flex-shrink: 0;
+}
+
+.group-sort-button:hover {
+  background: var(--surface-raised);
+  color: var(--on-surface);
 }
 
 .conversation-row {
@@ -2317,6 +2336,9 @@ input {
   height: 100%;
   object-fit: cover;
   display: block;
+  /* Photos fade in once their dimensions classify them (a sticker
+     never becomes visible — see MediaTile). */
+  transition: opacity 150ms ease-out;
 }
 
 /* The shared spinner is 44px — too big for a tile or a file row. */
@@ -2614,6 +2636,31 @@ input {
 
 /* ---------- Context menu ---------- */
 
+/* The menu fades + zooms in on mount and out on close (the
+   `closing` class, via the `useDialogExit` hook) — the same
+   treatment as the dialogs, a touch faster (150 ms). */
+@keyframes menu-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes menu-out {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
 .context-menu {
   position: fixed;
   z-index: 40;
@@ -2623,10 +2670,25 @@ input {
   border-radius: 12px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
   padding: 6px;
+  animation: menu-in 150ms ease-out;
+}
+
+.context-menu.closing {
+  animation: menu-out 150ms ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .context-menu,
+  .context-menu.closing {
+    animation: none;
+  }
 }
 
 .context-menu-item {
-  display: block;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
   width: 100%;
   text-align: left;
   padding: 10px 12px;
@@ -2687,16 +2749,52 @@ input {
   animation: dialog-in 180ms ease-out;
 }
 
+/* The exit: the same fade + slight zoom, reversed (scale 1 → 0.96).
+   The dialog plays it on close (the `closing` class, via the
+   `useDialogExit` hook) and unmounts only after it finishes — so
+   popups fade out instead of vanishing. The backdrop fades with
+   the card. `forwards` holds the end state until the unmount. */
+@keyframes dialog-out {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
+.dialog-card.new-group-card.closing,
+.dialog-card.new-message-card.closing,
+.dialog-card.lightbox-card.closing,
+.sync-card.sync-mode-card.closing {
+  animation: dialog-out 180ms ease-out forwards;
+}
+
+.dialog-backdrop.closing,
+.sync-backdrop.closing {
+  opacity: 0;
+  transition: opacity 180ms ease-out;
+}
+
 /* The dialog + lightbox animations above skip entirely when the
-   system asks for reduced motion — the cards just appear. */
+   system asks for reduced motion — the cards just appear (and the
+   close hook unmounts at once, so the `closing` class never lands). */
 @media (prefers-reduced-motion: reduce) {
   .dialog-card.new-group-card,
   .dialog-card.new-message-card,
   .dialog-card.lightbox-card,
   .sync-card.sync-mode-card,
-  .lightbox-image,
-  .lightbox-video {
+  .dialog-card.new-group-card.closing,
+  .dialog-card.new-message-card.closing,
+  .dialog-card.lightbox-card.closing,
+  .sync-card.sync-mode-card.closing {
     animation: none;
+  }
+  .dialog-backdrop.closing,
+  .sync-backdrop.closing {
+    transition: none;
   }
 }
 
@@ -3202,15 +3300,46 @@ input {
   position: relative;
 }
 
-/* Media swaps (prev/next arrows) fade instead of snapping: the
-   image/video element is keyed by attachment id, so it remounts on
-   every navigation and the fade replays. */
-@keyframes lightbox-media-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
+/* Prev/next is a two-layer crossfade, driven by state + the load
+   event — NOT a remount animation. The round-3 keyed-remount fade
+   snapped: the remount replayed the fade against the PREVIOUS
+   item's URL still sitting in state, and the real src swap then
+   happened with no animation at all. Here the outgoing layer holds
+   a frozen snapshot of the last media that painted and fades out,
+   while the incoming layer fades in only once ITS media has loaded
+   (the `ready` class, set on the load event) — a transition can't
+   snap that way. The nav arrows (z-index 1) stay above both layers.
+   Placeholders crossfade too; the spinner shows immediately while
+   media loads. */
+.lightbox-layer {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: opacity 180ms ease-out;
+}
+
+.lightbox-layer.incoming {
+  opacity: 0;
+}
+
+.lightbox-layer.incoming.ready {
+  opacity: 1;
+}
+
+.lightbox-layer.outgoing {
+  opacity: 1;
+  pointer-events: none;
+}
+
+.lightbox-layer.outgoing.fading {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lightbox-layer {
+    transition: none;
   }
 }
 
@@ -3220,7 +3349,125 @@ input {
   max-height: 62vh;
   object-fit: contain;
   border-radius: 12px;
-  animation: lightbox-media-in 150ms ease-out;
+}
+
+/* A runtime video (live-decoded frames on a canvas): the canvas
+   sized like the <video> element, black behind the frame, with a
+   dark pill controls bar below it — the same dark-circle language
+   as the nav arrows. Blue appears only on the played part of the
+   seek bar (the active state). The arrows (z-index 1) and the X
+   (z-index 2) stay above this layer — nothing here takes a z-index.
+   The loading spinner centres on the canvas: the inset's bottom
+   edge stops at the controls bar (40px bar + 8px gap). */
+.lightbox-runtime {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  max-height: 100%;
+}
+
+.lightbox-canvas {
+  max-width: 100%;
+  max-height: 62vh;
+  border-radius: 12px;
+  background: #000000;
+  display: block;
+}
+
+.lightbox-runtime-spinner {
+  position: absolute;
+  inset: 0 0 48px 0;
+  margin: auto;
+}
+
+.lightbox-runtime-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.72);
+  color: #ffffff;
+}
+
+.lightbox-runtime-toggle {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffffff;
+}
+
+.lightbox-runtime-toggle:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.lightbox-runtime-toggle:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* The seek bar: a 4px track with a tall hit area (vertical padding
+   only, so the pointer math stays exact) and the played fill in
+   brand blue. Dragging moves a preview; the seek fires on release
+   (a runtime seek respawns ffmpeg — see MediaLightbox.tsx). */
+.lightbox-seek {
+  position: relative;
+  flex: 1;
+  height: 4px;
+  padding: 8px 0;
+  background: rgba(255, 255, 255, 0.3);
+  background-clip: content-box;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.lightbox-seek:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 4px;
+}
+
+.lightbox-seek.disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.lightbox-seek-fill {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--brand);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.lightbox-seek-thumb {
+  position: absolute;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+.lightbox-time {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.85);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 /* Prev/next arrows: dark circles over the media's sides, vertically

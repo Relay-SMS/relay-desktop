@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
-import type { AvatarSource, Conversation, ListView, ScheduledMessage } from "../lib/types";
-import { GROUP_ORDER, formatListTime, formatTime, groupFor, type DateGroup } from "../lib/dateGroups";
+import type { AvatarSource, Conversation, ListView, ScheduledMessage, SortOrder } from "../lib/types";
+import { formatListTime, formatTime } from "../lib/dateGroups";
 import type { MessageCategory } from "../lib/categories";
+import { sectionConversations } from "../lib/listSections";
 import { Avatar } from "./Avatar";
 import { GroupAvatar } from "./GroupAvatar";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
-import { ArchiveIcon, CloseDrawerIcon, ScheduleIcon, SearchIcon, VolumeMuteIcon } from "./icons";
+import { ArchiveIcon, CloseDrawerIcon, FilterIcon, ScheduleIcon, SearchIcon, VolumeMuteIcon } from "./icons";
 
 export interface ConversationListActions {
   onTogglePin: (id: string) => void;
@@ -22,6 +23,9 @@ export interface ConversationListActions {
 interface ConversationListProps {
   /** Conversations for the current list view, already sorted by App. */
   conversations: Conversation[];
+  /** The list sort order (App-owned, persisted) + its setter. */
+  sort: SortOrder;
+  onSortChange: (sort: SortOrder) => void;
   listView: ListView;
   selectedId: string | null;
   query: string;
@@ -70,10 +74,14 @@ interface ConversationListProps {
 /**
  * Middle column: the search pill (clean — no menu, per the round-3
  * mockups), then the conversation list grouped by date with a Pinned
- * section above Today. Right-clicking a row opens the context menu
- * (Pin, Archive, Mute, Mark unread, Select Multiple, Block, Delete —
- * no "Move to vault"). Select Multiple enters multi-select mode with
- * checkboxes and a bulk action bar.
+ * section above Today. The first section header carries the sort
+ * control (filter icon, right end) — "Most recent first" or "Unread
+ * first"; with Unread first the unread conversations come first in
+ * their own "Unread" section, then the read remainder date-grouped.
+ * Right-clicking a row opens the context menu (Pin, Archive, Mute,
+ * Mark unread, Select Multiple, Block, Delete — no "Move to vault").
+ * Select Multiple enters multi-select mode with checkboxes and a
+ * bulk action bar.
  *
  * Blocked conversations mirror mobile exactly (v1.25.3): they are
  * neither deleted nor hidden — they render at the bottom of the list
@@ -89,6 +97,8 @@ interface ConversationListProps {
  */
 export function ConversationList({
   conversations,
+  sort,
+  onSortChange,
   listView,
   selectedId,
   query,
@@ -112,6 +122,8 @@ export function ConversationList({
 }: ConversationListProps) {
   const [menu, setMenu] = useState<{ x: number; y: number; id: string } | null>(null);
   const [multiSelected, setMultiSelected] = useState<Set<string> | null>(null);
+  // The sort menu's anchor (the sort button's bottom-right corner).
+  const [sortMenu, setSortMenu] = useState<{ x: number; y: number } | null>(null);
 
   const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
   const mutedSet = useMemo(() => new Set(mutedIds), [mutedIds]);
@@ -183,26 +195,27 @@ export function ConversationList({
         : [],
     [active, listView, pinnedSet, trimmed],
   );
-  const groups = useMemo(() => {
+  // The main sections: date groups, or (with "Unread first") an
+  // "Unread" section first and the read remainder date-grouped —
+  // the sectioning lives in `sectionConversations` so the layout is
+  // unit-tested. In the conversations view the pinned rows live in
+  // their own section above; in the archived view there is no
+  // pinned section, so pinned conversations stay in their section.
+  const sections = useMemo(() => {
     if (trimmed) return null;
-    // In the conversations view the pinned rows live in their own section
-    // above; in the archived view there is no pinned section, so pinned
-    // conversations stay in their date group.
     const rest =
       listView === "conversations"
         ? active.filter((c) => !pinnedSet.has(c.id))
         : active;
-    const byGroup = new Map<DateGroup, Conversation[]>();
-    for (const conversation of rest) {
-      const group = groupFor(conversation.lastMessageAt);
-      const list = byGroup.get(group) ?? [];
-      list.push(conversation);
-      byGroup.set(group, list);
-    }
-    return GROUP_ORDER.filter((g) => (byGroup.get(g) ?? []).length > 0).map(
-      (g) => [g, byGroup.get(g) as Conversation[]] as const,
-    );
-  }, [active, pinnedSet, trimmed, listView]);
+    return sectionConversations(rest, sort);
+  }, [active, pinnedSet, trimmed, listView, sort]);
+
+  // The sort menu anchors to the sort button's bottom-right corner
+  // (the menu right-aligns to it).
+  const openSortMenu = (e: React.MouseEvent<HTMLButtonElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    setSortMenu({ x: rect.right, y: rect.bottom });
+  };
 
   const menuItems = (conversation: Conversation): ContextMenuItem[] => {
     const isPinned = pinnedSet.has(conversation.id);
@@ -473,14 +486,31 @@ export function ConversationList({
         )}
 
         {listView !== "scheduled" &&
-          (groups === null
+          (sections === null
             ? active.map((conversation) => (
                 <ConversationRow key={conversation.id} {...rowProps(conversation)} />
               ))
-            : groups.map(([group, list]) => (
-                <div key={group}>
-                  <div className="group-header">{group}</div>
-                  {list.map((conversation) => (
+            : sections.map((section, sectionIndex) => (
+                <div key={section.title}>
+                  <div className="group-header">
+                    {section.title}
+                    {/* The sort control: once, on the first main
+                        section header (the first date group, or the
+                        Unread section) — never repeated per group,
+                        and never on Pinned / BLOCKED / scheduled. */}
+                    {sectionIndex === 0 && (
+                      <button
+                        type="button"
+                        className="group-sort-button"
+                        onClick={openSortMenu}
+                        aria-label="Sort conversations"
+                        title="Sort conversations"
+                      >
+                        <FilterIcon size={19} />
+                      </button>
+                    )}
+                  </div>
+                  {section.conversations.map((conversation) => (
                     <ConversationRow key={conversation.id} {...rowProps(conversation)} />
                   ))}
                 </div>
@@ -509,6 +539,27 @@ export function ConversationList({
             />
           );
         })()}
+
+      {sortMenu !== null && (
+        <ContextMenu
+          x={sortMenu.x}
+          y={sortMenu.y}
+          alignRight
+          items={[
+            {
+              label: "Most recent first",
+              selected: sort === "recent",
+              onSelect: () => onSortChange("recent"),
+            },
+            {
+              label: "Unread first",
+              selected: sort === "unread",
+              onSelect: () => onSortChange("unread"),
+            },
+          ]}
+          onClose={() => setSortMenu(null)}
+        />
+      )}
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { ContactRow } from "../lib/contacts";
 import { directNumberFor, filterContacts } from "../lib/contactSearch";
+import { useDialogExit } from "../lib/dialogExit";
 import type { AvatarSource } from "../lib/types";
 import { Avatar } from "./Avatar";
 import { PersonIcon } from "./icons";
@@ -33,6 +34,7 @@ export function NewMessageDialog({
   error,
   onSelect,
   onClose,
+  closing: closingProp = false,
 }: {
   /** Every directory row, sorted by display name (one per number). */
   contacts: ContactRow[];
@@ -59,19 +61,33 @@ export function NewMessageDialog({
     | { ok: false; message: string }
   >;
   onClose: () => void;
+  /**
+   * Parent-driven exit: the app sets this when the conversation
+   * opens (existing 1:1, or the phone's create answer), so the
+   * dialog plays its exit animation before the app unmounts it (a
+   * plain conditional unmount would vanish instantly).
+   */
+  closing?: boolean;
 }) {
   const [query, setQuery] = useState("");
   const [creating, setCreating] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
 
+  // Close requests play the exit animation first and only then call
+  // `onClose` (the standard dialog exit pattern). The parent-driven
+  // `closing` prop covers the success path, where the app unmounts
+  // the dialog — either way the exit plays.
+  const { closing: internalClosing, requestClose } = useDialogExit(onClose);
+  const closing = internalClosing || closingProp;
+
   // Escape closes, like the shared Dialog.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") requestClose();
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
+  }, [requestClose]);
 
   // A refusal from the phone ends the opening state — the dialog
   // stays open with the search intact, so the user can retry.
@@ -119,13 +135,13 @@ export function NewMessageDialog({
 
   return (
     <div
-      className="dialog-backdrop"
+      className={`dialog-backdrop${closing ? " closing" : ""}`}
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) requestClose();
       }}
     >
       <div
-        className="dialog-card new-message-card"
+        className={`dialog-card new-message-card${closing ? " closing" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-label="New message"
@@ -133,7 +149,7 @@ export function NewMessageDialog({
         <button
           type="button"
           className="dialog-close"
-          onClick={onClose}
+          onClick={requestClose}
           aria-label="Close"
         >
           ×

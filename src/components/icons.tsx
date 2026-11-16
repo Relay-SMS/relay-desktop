@@ -579,19 +579,31 @@ export function PricetagIcon(props: IconProps) {
   );
 }
 
-/** Full file tray — file-tray-full-outline.svg, 57x57 viewBox. The
- * Archived row + the Files empty state. */
-export function FileTrayFullIcon(props: IconProps) {
+/**
+ * Full file tray — file-tray-full-outline.svg, 57x57 viewBox. The
+ * Archived row + the Files empty state.
+ *
+ * The source stroke (2) is drawn for a 57-unit box, so at the 20px
+ * sidebar size it renders ~0.7px — half the weight of every sibling
+ * icon (~1.25px) and too faint to ever read as white on hover. The
+ * sidebar passes strokeWidth 3.5 (~1.23px at 20px, matching the
+ * set); the 56px empty state keeps the default 2 (~1.96px, matching
+ * the other empty-state icons). Path data is verbatim either way.
+ */
+export function FileTrayFullIcon({
+  strokeWidth = 2,
+  ...props
+}: IconProps & { strokeWidth?: number }) {
   return (
     <Base {...props} viewBox="0 0 57 57" fill="none" stroke="currentColor">
       <path
         d="M42.75 8.90625H14.25C11.3555 8.90625 9.46289 10.4648 8.90625 13.3594L5.34375 30.2812V42.75C5.34786 44.166 5.91218 45.5228 6.91344 46.5241C7.9147 47.5253 9.27151 48.0896 10.6875 48.0938H46.3125C47.7285 48.0896 49.0853 47.5253 50.0866 46.5241C51.0878 45.5228 51.6521 44.166 51.6562 42.75V30.2812L48.0938 13.3594C47.5371 10.3535 45.5332 8.90625 42.75 8.90625Z"
-        strokeWidth="2"
+        strokeWidth={strokeWidth}
         strokeLinejoin="round"
       />
       <path
         d="M5.34375 30.2812H21.375C21.375 32.1709 22.1257 33.9832 23.4619 35.3194C24.7981 36.6556 26.6103 37.4062 28.5 37.4062C30.3897 37.4062 32.2019 36.6556 33.5381 35.3194C34.8743 33.9832 35.625 32.1709 35.625 30.2812H51.6562M16.0312 16.0312H40.9688M14.25 23.1562H42.75"
-        strokeWidth="2"
+        strokeWidth={strokeWidth}
         strokeLinecap="round"
         strokeLinejoin="round"
       />
@@ -695,6 +707,28 @@ export function ChatbubbleIcon(props: IconProps) {
   );
 }
 
+/** Two chat bubbles — chatbubbles-outline.svg, 18x18 viewBox. The All
+ * category row (full panel and rail). Path data copied verbatim; the
+ * authored #999999 strokes become `currentColor`. */
+export function ChatbubblesIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 18 18" fill="none" stroke="currentColor">
+      <path
+        d="M15.1525 11.2711C15.1174 11.1445 15.1947 10.9687 15.2686 10.8422C15.2911 10.8045 15.3158 10.7681 15.3424 10.7332C15.9739 9.79483 16.3117 8.68967 16.3127 7.55859C16.3232 4.31719 13.5881 1.6875 10.2061 1.6875C7.25644 1.6875 4.79551 3.69492 4.21895 6.35977C4.13269 6.75474 4.08908 7.15783 4.08887 7.56211C4.08887 10.807 6.71855 13.507 10.1006 13.507C10.6385 13.507 11.3627 13.3453 11.76 13.2363C12.1572 13.1273 12.551 12.9832 12.6529 12.9445C12.7574 12.9051 12.8682 12.8849 12.9799 12.8848C13.1017 12.8843 13.2225 12.9082 13.335 12.9551L15.3283 13.6617C15.372 13.6802 15.4182 13.6921 15.4654 13.6969C15.54 13.6969 15.6116 13.6672 15.6643 13.6145C15.717 13.5618 15.7467 13.4902 15.7467 13.4156C15.7442 13.3834 15.7383 13.3516 15.7291 13.3207L15.1525 11.2711Z"
+        strokeWidth="1.125"
+        strokeMiterlimit="10"
+        strokeLinecap="round"
+      />
+      <path
+        d="M2.33651 8.15625C1.87541 8.98462 1.65235 9.92436 1.692 10.8716C1.73164 11.8188 2.03245 12.7366 2.56115 13.5236C2.64236 13.6463 2.68807 13.7412 2.67401 13.8048C2.65994 13.8684 2.25459 15.9799 2.25459 15.9799C2.24484 16.0293 2.24854 16.0805 2.2653 16.128C2.28206 16.1754 2.31126 16.2176 2.34986 16.2499C2.40137 16.291 2.46542 16.3131 2.53127 16.3125C2.56646 16.3126 2.60129 16.3054 2.63358 16.2914L4.60971 15.518C4.74572 15.4643 4.89744 15.4669 5.03158 15.525C5.69744 15.7845 6.43361 15.9469 7.17014 15.9469C8.15847 15.9479 9.12946 15.6873 9.9844 15.1914"
+        strokeWidth="1.125"
+        strokeMiterlimit="10"
+        strokeLinecap="round"
+      />
+    </Base>
+  );
+}
+
 /** Document with a folded corner — document-outline.svg, 31x31
  * viewBox. The document file-row icon. */
 export function DocumentIcon(props: IconProps) {
@@ -779,5 +813,38 @@ export function PlayOverlayIcon({ size = 18, className }: IconProps) {
       <circle cx="12" cy="12" r="12" fill="#ffffff" />
       <path d="M10 8.5v7l6-3.5z" fill="#1f1f1f" />
     </svg>
+  );
+}
+
+/**
+ * Voice play disc — Kristin's own icon (`ic_play_circle.xml`), path
+ * data copied verbatim: a filled 48×48 disc with the play triangle
+ * as a HOLE (evenodd fill rule), so the bubble colour shows through
+ * as the triangle — white disc, blue triangle on outgoing bubbles.
+ */
+export function VoicePlayIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 48 48">
+      <path
+        fillRule="evenodd"
+        d="M 24.0000 0.0000 C 10.7665 0.0000 0.0000 10.7665 0.0000 24.0000 C 0.0000 37.2335 10.7665 48.0000 24.0000 48.0000 C 37.2335 48.0000 48.0000 37.2335 48.0000 24.0000 C 48.0000 10.7665 37.2335 0.0000 24.0000 0.0000 Z M 32.6273 25.0731 L 19.4215 33.0508 C 19.2322 33.1642 19.0162 33.2252 18.7956 33.2276 C 18.5749 33.2299 18.3577 33.1735 18.1659 33.0641 C 17.9743 32.9548 17.8151 32.7964 17.7049 32.6053 C 17.5946 32.4142 17.5372 32.1972 17.5385 31.9765 V 16.0235 C 17.5372 15.8028 17.5946 15.5858 17.7049 15.3947 C 17.8151 15.2036 17.9743 15.0452 18.1659 14.9359 C 18.3577 14.8265 18.5749 14.7701 18.7956 14.7724 C 19.0162 14.7748 19.2322 14.8358 19.4215 14.9492 L 32.6273 22.9269 C 32.8113 23.0390 32.9636 23.1967 33.0690 23.3846 C 33.1746 23.5726 33.2302 23.7845 33.2302 24.0000 C 33.2302 24.2155 33.1746 24.4274 33.0690 24.6154 C 32.9636 24.8033 32.8113 24.9610 32.6273 25.0731 Z"
+      />
+    </Base>
+  );
+}
+
+/**
+ * Voice pause disc — the same 48×48 disc with two pause bars as
+ * holes (evenodd), matching mobile's pause state: the 24dp Material
+ * Pause glyph centred in the 48dp disc (bars 18–22 and 26–30, 17–31).
+ */
+export function VoicePauseIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 48 48">
+      <path
+        fillRule="evenodd"
+        d="M24 0C10.7665 0 0 10.7665 0 24C0 37.2335 10.7665 48 24 48C37.2335 48 48 37.2335 48 24C48 10.7665 37.2335 0 24 0Z M18 17h4v14h-4Z M26 17h4v14h-4Z"
+      />
+    </Base>
   );
 }

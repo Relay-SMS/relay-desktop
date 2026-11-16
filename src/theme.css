@@ -34,6 +34,9 @@
   --bubble-incoming: #e9e9eb;
   --bubble-meta-incoming: #6b6b6b;
   --bubble-meta-outgoing: rgba(255, 255, 255, 0.75);
+  /* Voice-player controls on an incoming bubble (mobile's `voiceDark`
+     #353535 on light, white in dark mode where it would vanish). */
+  --voice-control-incoming: #353535;
   --danger: #e5484d;
   /* Blocked-conversation label text (mobile's blockedTextColor): the raw
      BrandBlocked orange is too low-contrast for text on light surfaces,
@@ -65,6 +68,9 @@
   --bubble-incoming: #292929;
   --bubble-meta-incoming: #9a9a9a;
   --bubble-meta-outgoing: rgba(255, 255, 255, 0.75);
+  /* Voice-player controls on an incoming bubble (mobile's `voiceDark`
+     #353535 on light, white in dark mode where it would vanish). */
+  --voice-control-incoming: #ffffff;
   --danger: #e5484d;
   --blocked-text: #ff9e64;
   color-scheme: dark;
@@ -339,6 +345,26 @@ input {
 
 .sidebar-action.active {
   background: var(--pill-blue);
+  color: #ffffff;
+}
+
+/* The row's hover/active color must reach the svg element itself, not
+   only inherit through it: in WebKitGTK, `currentColor` in an SVG
+   presentation attribute can go stale when the color changes on an
+   ancestor, so the icon stays grey while the text turns white.
+   Coloring the svg directly makes every sidebar icon follow its row
+   (categories, actions, sort, settings, rail). The rail's active
+   state is a grey pill, not blue, so its icon takes the hover color
+   like the hover state does. */
+.sidebar-category:hover svg,
+.sidebar-action:hover svg,
+.sidebar-rail-button:hover svg,
+.sidebar-rail-button.active svg {
+  color: var(--sidebar-link-hover);
+}
+
+.sidebar-category.selected svg,
+.sidebar-action.active svg {
   color: #ffffff;
 }
 
@@ -2225,6 +2251,7 @@ input {
 }
 
 .detail-media-tab:hover {
+  background: var(--surface-high);
   color: var(--sidebar-link-hover);
 }
 
@@ -3327,6 +3354,110 @@ button.sync-attachment.failed:hover {
   text-decoration: underline;
 }
 
+/* Voice messages: mobile's AudioMessageBubble as a mini-player inside
+   the thread's normal bubble — a 48px play disc, the waveform in the
+   middle, the duration at the right. The bubble itself supplies the
+   blue/grey background and the timestamp below, so the player is just
+   the row. The waveform IS the progress: played bars are full
+   opacity, the rest sit at 30% (mobile's rule). Fixed 260px width —
+   the row never grows as the clip decodes (bars only change height
+   inside their fixed 32px box), so the thread never drifts. */
+.voice-player {
+  --voice-control: var(--voice-control-incoming);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 260px;
+  max-width: 100%;
+  margin-bottom: 6px;
+  cursor: default;
+}
+
+.message-row.outgoing .voice-player {
+  --voice-control: #ffffff;
+}
+
+.voice-play-button {
+  flex: none;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--voice-control);
+  cursor: pointer;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.voice-play-button:focus-visible {
+  outline: 2px solid var(--voice-control);
+  outline-offset: 2px;
+}
+
+.voice-loading-spinner {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 2px solid rgba(128, 128, 128, 0.35);
+  border-top-color: var(--voice-control);
+  animation: sync-spin 0.9s linear infinite;
+}
+
+.voice-waveform {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  cursor: pointer;
+  /* Pointer dragging seeks; the browser must not scroll or select. */
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.voice-waveform:focus-visible {
+  outline: 2px solid var(--voice-control);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.voice-bar {
+  flex: 1 1 0;
+  min-width: 1px;
+  border-radius: 1px;
+  background: var(--voice-control);
+  opacity: 0.3;
+}
+
+.voice-bar.played {
+  opacity: 1;
+}
+
+/* Fixed-width duration (mobile's invisible-copy trick): the total
+   sizes the box, the live time draws right-aligned on top — ticking
+   and seeking never push the waveform around. */
+.voice-duration {
+  position: relative;
+  flex: none;
+  font-size: 11px;
+  line-height: 1;
+}
+
+.voice-duration-sizer {
+  visibility: hidden;
+}
+
+.voice-duration-value {
+  position: absolute;
+  inset: 0;
+  text-align: right;
+}
+
 /* OTP copy pill — mirrors mobile's OtpCodePill: a border-only, fully
    rounded pill under the text, incoming messages only. */
 .otp-pill {
@@ -3630,4 +3761,116 @@ button.sync-attachment.failed:hover {
   color: #fff;
   font-size: 14px;
   font-weight: 600;
+}
+
+/* ---------- PDF export (print view) ---------- */
+
+/* Export to PDF renders the selected conversation as a clean
+ * black-on-white transcript in a print-only root that lives OUTSIDE
+ * .app (a child of .app would vanish with it in print — see below).
+ * On screen it is display:none. window.print() opens the system
+ * print dialog; "Print to File (PDF)" saves it. Tauri docs:
+ * window.print() works on all platforms. Explicit colors, not theme
+ * vars: the print root sits outside .app[data-theme], and print is
+ * black on white whatever the app theme is. */
+.export-print {
+  display: none;
+  background: #ffffff;
+  color: #000000;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 12pt;
+  line-height: 1.45;
+}
+
+.export-print-title {
+  font-size: 18pt;
+  font-weight: 700;
+  margin: 0 0 2mm;
+}
+
+.export-print-sub {
+  font-size: 10pt;
+  color: #444444;
+  margin: 0 0 1mm;
+}
+
+.export-print-meta {
+  font-size: 10pt;
+  color: #666666;
+  margin: 0 0 6mm;
+  padding-bottom: 4mm;
+  border-bottom: 1px solid #cccccc;
+}
+
+.export-print-day {
+  font-size: 11pt;
+  font-weight: 700;
+  margin: 6mm 0 2mm;
+  break-after: avoid;
+}
+
+.export-print-message {
+  margin: 0 0 3mm;
+}
+
+.export-print-sender {
+  font-size: 10pt;
+  font-weight: 600;
+  color: #333333;
+}
+
+.export-print-time {
+  font-weight: 400;
+  color: #666666;
+}
+
+.export-print-body {
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  margin: 0;
+}
+
+.export-print-quote {
+  font-size: 11pt;
+  color: #555555;
+  font-style: italic;
+}
+
+.export-print-attachment {
+  font-size: 11pt;
+  color: #555555;
+  font-style: italic;
+}
+
+.export-print-reaction {
+  font-size: 11pt;
+  color: #555555;
+}
+
+.export-print-empty {
+  color: #666666;
+  font-style: italic;
+}
+
+@page {
+  margin: 18mm 16mm;
+}
+
+@media print {
+  /* The app shell is a fixed 100vh viewport with overflow hidden —
+     without this the transcript would clip to one page. */
+  html,
+  body,
+  #root {
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  .app {
+    display: none !important;
+  }
+
+  .export-print {
+    display: block !important;
+  }
 }

@@ -1320,6 +1320,7 @@ export function ThreadView({
                   progress={attachmentProgress[syncAttachment.id]}
                   failed={failedAttachments.has(syncAttachment.id)}
                   isConnected={isConnected}
+                  isOutgoing={message.isOutgoing}
                   onRequest={onRequestAttachment}
                   onRetry={onRetryAttachment}
                 />

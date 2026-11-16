@@ -6,6 +6,7 @@ import {
   readCachedFile,
 } from "../lib/attachments";
 import type { SyncAttachment } from "../lib/types";
+import { VoicePlayer } from "./VoicePlayer";
 
 /** Human size for a synced attachment placeholder ("412 KB", "3.2 MB"). */
 export function formatBytes(bytes: number): string {
@@ -43,21 +44,6 @@ function mediaKind(mimeType: string): "image" | "video" | "audio" | "file" {
   return "file";
 }
 
-/**
- * Audio the webview can play inline. Voice clips are AMR-NB in a 3GP
- * container (`audio/3gpp`) — no desktop browser plays AMR natively —
- * so they render as a file row with "Open" (system player) instead.
- */
-const PLAYABLE_AUDIO = new Set([
-  "audio/mpeg",
-  "audio/mp3",
-  "audio/ogg",
-  "audio/wav",
-  "audio/x-wav",
-  "audio/mp4",
-  "audio/webm",
-]);
-
 interface SyncAttachmentViewProps {
   attachment: SyncAttachment;
   messageId: string;
@@ -66,6 +52,8 @@ interface SyncAttachmentViewProps {
   /** True once the download failed for good (tap-to-retry). */
   failed: boolean;
   isConnected: boolean;
+  /** Outgoing = the voice player renders white on blue. */
+  isOutgoing: boolean;
   onRequest: (attachmentId: string, messageId: string) => void;
   onRetry: (attachmentId: string, messageId: string) => void;
 }
@@ -73,7 +61,7 @@ interface SyncAttachmentViewProps {
 /**
  * One synced MMS attachment, by state (Slice 4 §2.6): placeholder →
  * downloading (subtle spinner + percent) → real media (`<img>` /
- * `<video controls>` / `<audio controls>` / file row) → failed
+ * `<video controls>` / the voice mini-player / file row) → failed
  * (tap-to-retry). Downloads are lazy only: the request fires when the
  * thread renders a placeholder whose bytes are missing and the phone
  * is connected. A failed download never auto-retries (scrolling must
@@ -83,8 +71,9 @@ interface SyncAttachmentViewProps {
  * (the asset protocol's app-data scope is a device check). Clicking
  * a photo opens the system viewer; video plays inline via its
  * controls, with an Open affordance beside it (the controls need the
- * click). Media clicks stop propagation — the bubble's tap opens the
- * popup, and a tap on a photo must not.
+ * click). Audio never needs a display URL — the voice player reads
+ * the cached bytes itself. Media clicks stop propagation — the
+ * bubble's tap opens the popup, and a tap on a photo must not.
  */
 export function SyncAttachmentView({
   attachment,
@@ -92,6 +81,7 @@ export function SyncAttachmentView({
   progress,
   failed,
   isConnected,
+  isOutgoing,
   onRequest,
   onRetry,
 }: SyncAttachmentViewProps) {
@@ -238,6 +228,22 @@ export function SyncAttachmentView({
     );
   }
 
+  // Audio plays in the thread's own mini-player (mobile's
+  // AudioMessageBubble): the player reads the cached bytes itself,
+  // so it needs no display URL and mounts as soon as the download
+  // lands. Unplayable bytes fall back to the file row with Open
+  // (system player) inside the player.
+  if (kind === "audio") {
+    return (
+      <VoicePlayer
+        attachment={attachment}
+        label={label}
+        isOutgoing={isOutgoing}
+        onOpenInSystemViewer={openInSystemViewer}
+      />
+    );
+  }
+
   if (loadFailed || src === null) {
     if (!loadFailed && isVisualMedia) {
       // Display URL still resolving — hold the media box so the image
@@ -310,24 +316,8 @@ export function SyncAttachmentView({
       </div>
     );
   }
-  if (kind === "audio" && PLAYABLE_AUDIO.has(attachment.mimeType.toLowerCase())) {
-    return (
-      <div
-        className="sync-media-wrap"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <audio
-          className="sync-media-audio"
-          src={src}
-          controls
-          preload="metadata"
-          onError={() => void handleMediaError()}
-        />
-      </div>
-    );
-  }
-  // Voice messages (AMR) and every other file: a row with Open — the
-  // system player / app is the playback story.
+  // Every other file: a row with Open — the system app is the
+  // playback story.
   return (
     <div className="sync-attachment sync-file-row">
       <span className="sync-attachment-label">{label}</span>

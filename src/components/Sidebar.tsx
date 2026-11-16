@@ -5,6 +5,7 @@ import {
   AddContactIcon,
   CardIcon,
   ChatbubbleIcon,
+  ChatbubblesIcon,
   CheckmarkIcon,
   FileTrayFullIcon,
   MoreVertIcon,
@@ -159,7 +160,7 @@ export function Sidebar({
             onClick={onOpenScheduled}
           />
           <SidebarAction
-            icon={<FileTrayFullIcon size={20} />}
+            icon={<FileTrayFullIcon size={20} strokeWidth={3.5} />}
             label="Archived"
             count={archivedCount}
             active={listView === "archived"}
@@ -254,7 +255,7 @@ export function Sidebar({
             label="Archived"
             onClick={onOpenArchived}
             active={listView === "archived"}
-            icon={<FileTrayFullIcon size={22} />}
+            icon={<FileTrayFullIcon size={22} strokeWidth={3.5} />}
           />
         </div>
         <div className="sidebar-bottom">
@@ -334,8 +335,8 @@ function RailButton({
   );
 }
 
-/** The icon for a category row (full panel and rail): All keeps the
- * checkmark; the rest are Kristin's new outline icons. */
+/** The icon for a category row (full panel and rail): All uses the
+ * chatbubbles mark; the rest are Kristin's new outline icons. */
 function CategoryIcon({
   category,
   size,
@@ -345,7 +346,7 @@ function CategoryIcon({
 }) {
   switch (category) {
     case null:
-      return <CheckmarkIcon size={size} />;
+      return <ChatbubblesIcon size={size} />;
     case "personal":
       return <PersonIcon size={size} />;
     case "otp":

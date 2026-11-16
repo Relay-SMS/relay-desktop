@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ConversationList, type ConversationListActions } from "./components/ConversationList";
 import { ThreadView, stagedAttachment } from "./components/ThreadView";
 import { DetailPane } from "./components/DetailPane";
+import { ExportPrintView } from "./components/ExportPrintView";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar, type CategoryTabData } from "./components/Sidebar";
 import { Dialog } from "./components/Dialog";
@@ -46,7 +48,6 @@ type View = "chat" | "settings";
 type DialogState =
   | { kind: "create-contact" }
   | { kind: "new-group" }
-  | { kind: "export-pdf" }
   | { kind: "schedule"; conversationId: string }
   | { kind: "delete-conversation"; id: string }
   | { kind: "action-error"; title: string; body: string };
@@ -1091,6 +1092,52 @@ function App() {
   const selectedMessages = selectedId ? (messagesById[selectedId] ?? []) : [];
 
   /**
+   * PDF export: a snapshot of the selected conversation + its messages
+   * (oldest first), rendered into a print-only root outside .app that
+   * window.print() sends to the system print dialog — "Print to File
+   * (PDF)" saves it. Cleared on afterprint, which fires when the
+   * dialog closes; never cleared on a timeout, since removing the
+   * nodes while the dialog is open would blank the print.
+   */
+  const [exportData, setExportData] = useState<{
+    conversation: Conversation;
+    messages: Message[];
+  } | null>(null);
+
+  const startExportPdf = useCallback(() => {
+    if (!selected) return;
+    const messages = [...selectedMessages].sort(
+      (a, b) => a.timestamp - b.timestamp,
+    );
+    setExportData({ conversation: selected, messages });
+  }, [selected, selectedMessages]);
+
+  useEffect(() => {
+    if (!exportData) return;
+    let cancelled = false;
+    const clear = () => {
+      if (!cancelled) setExportData(null);
+    };
+    window.addEventListener("afterprint", clear);
+    // Two frames: the print DOM must be painted before the dialog opens.
+    const raf = requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (cancelled) return;
+        try {
+          window.print();
+        } catch {
+          clear();
+        }
+      });
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+      window.removeEventListener("afterprint", clear);
+    };
+  }, [exportData]);
+
+  /**
    * The empty state hides its "Link your phone" prompt only while the
    * phone is connected right now. A phone that was linked before but
    * is currently disconnected still needs the Link device button —
@@ -1844,7 +1891,7 @@ function App() {
                 selected &&
                 setDialog({ kind: "schedule", conversationId: selected.id })
               }
-              onExportPdf={() => setDialog({ kind: "export-pdf" })}
+              onExportPdf={startExportPdf}
               onToggleBlock={() =>
                 selected &&
                 toggleConversationFlag(blockedIds, setBlockedIds, selected.id, "blocked")
@@ -1874,13 +1921,6 @@ function App() {
             setDialog(null);
             setCreateGroupError(null);
           }}
-        />
-      )}
-      {dialog?.kind === "export-pdf" && (
-        <Dialog
-          title="Export to PDF"
-          body="PDF export arrives in a later phase — your synced messages will be ready for it."
-          onClose={() => setDialog(null)}
         />
       )}
       {dialog?.kind === "schedule" && scheduleTarget && (
@@ -1939,6 +1979,21 @@ function App() {
           layer tree, so the scrolling message list can't paint over
           it (the reason for the portal in the first place). */}
       <div id="overlay-root" />
+      {/* PDF export: the print-only transcript, portaled to the body
+          so it sits OUTSIDE .app (a child of .app would vanish with
+          it in print — theme.css hides .app in @media print). The
+          never-portal-to-body rule is about themed content losing
+          .app's custom properties; the transcript uses explicit
+          black-on-white print colors, so it needs no theme. */}
+      {exportData &&
+        createPortal(
+          <ExportPrintView
+            conversation={exportData.conversation}
+            messages={exportData.messages}
+            resolveContactName={resolveContactName}
+          />,
+          document.body,
+        )}
     </div>
   );
 }

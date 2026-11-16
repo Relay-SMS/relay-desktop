@@ -1242,28 +1242,20 @@ export function ThreadView({
                 {message.sendError}
               </div>
             )}
-            {/* The reaction chip lives OUTSIDE the bubble: media bubbles
+            {/* The reaction emoji lives OUTSIDE the bubble: media bubbles
                 (GIF / sticker / image) hide overflow to round the image
-                corners, which clipped the chip hanging 12px below the
+                corners, which clipped the emoji hanging 12px below the
                 bubble's edge. As a child of the row it keeps the same
                 spot (the row wraps the bubble) and is never clipped.
-                Chips hide while the bubble menu is open — but they stay
-                mounted, hidden with `visibility` (see `.chip-hidden`):
-                the chip hangs 12px below the bubble and the menu opens
-                6px below it, so the chip sits directly under the menu's
-                reaction row — and layering fixes have failed on this
-                device three times (z-index, then the portal, which
-                broke the menu's background instead). Unmounting them
-                instead shifted the whole conversation: the row's 14px
-                bottom margin only applies while `:has(.reaction-chip)`
-                matches, so every reacted row lost its margin when the
-                popup opened and gained it back when it closed. Hiding
-                keeps the margin and loses nothing: the menu's own
-                reaction row highlights the applied reaction. */}
+                It never hides, not even while the bubble's menu is
+                open — reactions must not disappear when a bubble is
+                tapped. (WebKitGTK may paint the tapped bubble's emoji
+                over the menu's reaction row; that is accepted — the
+                menu's own row highlights the applied reaction.) */}
             {message.reaction && (
               <button
                 type="button"
-                className={`reaction-chip${popup ? " chip-hidden" : ""}`}
+                className="reaction-chip"
                 onClick={(e) => {
                   e.stopPropagation();
                   removeReaction(message.id, message.reaction as string);

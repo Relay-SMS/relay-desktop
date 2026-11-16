@@ -32,6 +32,7 @@ import {
   writeFile,
 } from "@tauri-apps/plugin-fs";
 import { setAttachmentLocalPath } from "./db";
+import { diag, sanitizeAttachmentId } from "./diag"; // TEMP-DIAG (temporary diagnostics, remove before release)
 import { sha256Hex } from "./mediaPrep";
 import type { SyncAttachment } from "./types";
 
@@ -43,8 +44,15 @@ const MAX_CONCURRENT_DOWNLOADS = 3;
 const STALL_TIMEOUT_MS = 30_000;
 /** No `ready` / `done` within this long of the last frame fails the upload. */
 const UPLOAD_ACK_TIMEOUT_MS = 30_000;
-/** Progress callbacks are throttled to one per download per this long. */
-const PROGRESS_THROTTLE_MS = 150;
+/**
+ * Progress callbacks are throttled to one per download per this long.
+ * Every callback is an App-level state update that re-renders the whole
+ * thread (and the detail pane's media grid), so per-chunk progress on a
+ * media-heavy conversation is a render storm in WebKitGTK — the spinner
+ * UI does not need finer precision than this. The final chunk always
+ * reports (see `handleChunk`), and completion/failure always fire.
+ */
+const PROGRESS_THROTTLE_MS = 250;
 /** First try + one automatic retry (integrity mismatch or stall). */
 const MAX_DOWNLOAD_ATTEMPTS = 2;
 
@@ -551,6 +559,8 @@ export class AttachmentDownloader {
       };
       this.active.set(id, state);
       this.resetStallTimer(id, state);
+      // TEMP-DIAG: the id is sanitized — avatar ids carry a number.
+      diag("info", `download started ${sanitizeAttachmentId(id)}`);
       // A failed invoke means the session dropped between the render
       // and the send — the download becomes interrupted, and the
       // reconnect re-queues it.

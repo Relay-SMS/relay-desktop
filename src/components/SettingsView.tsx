@@ -3,6 +3,12 @@ import { toDataURL } from "qrcode";
 import { deleteHubAttachments, deleteHubAvatars } from "../lib/attachments";
 import { CATEGORY_LABELS, CATEGORY_ORDER, type MessageCategory } from "../lib/categories";
 import {
+  clearDiagnostics,
+  isDiagnosticsEnabled,
+  readDiagnostics,
+  setDiagnosticsEnabled,
+} from "../lib/diag"; // TEMP-DIAG (temporary diagnostics, remove before release)
+import {
   connectToPhone,
   disconnectFromPhone,
   getDeviceIdentity,
@@ -331,9 +337,118 @@ export function SettingsView({
             />
           </div>
         </section>
+
+        <DiagnosticsSection />
         </div>
       </div>
     </div>
+  );
+}
+
+/**
+ * TEMP-DIAG (temporary diagnostics, remove before release): a local
+ * troubleshooting log while the media-heavy freeze is being sorted
+ * out. The log lives in a file on this computer only — nothing is sent
+ * anywhere. The toggle stops the heartbeat and event logging; the
+ * section stays visible so it can be turned back on.
+ */
+function DiagnosticsSection() {
+  const [logEnabled, setLogEnabled] = useState(isDiagnosticsEnabled());
+  const [logText, setLogText] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void readDiagnostics().then((text) => {
+      if (!cancelled) {
+        setLogText(text);
+        setLoading(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const refresh = () => {
+    setLoading(true);
+    void readDiagnostics().then((text) => {
+      setLogText(text);
+      setLoading(false);
+    });
+  };
+
+  const toggle = () => {
+    const next = !logEnabled;
+    setDiagnosticsEnabled(next);
+    setLogEnabled(next);
+  };
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(logText);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // Clipboard unavailable — the log text is selectable below.
+    }
+  };
+
+  const clear = () => {
+    void clearDiagnostics().then(() => setLogText(""));
+  };
+
+  return (
+    <section className="settings-group">
+      <h3>Diagnostics</h3>
+      <div className="settings-card">
+        <SettingRow
+          title="Diagnostics log"
+          subtitle="Temporary troubleshooting log for the freeze. Stays on this computer — nothing is sent anywhere."
+          control={
+            <SwitchControl
+              checked={logEnabled}
+              label="Diagnostics log"
+              onToggle={toggle}
+            />
+          }
+        />
+        <div className="settings-row">
+          <div className="settings-row-text">
+            <span className="settings-row-subtitle">
+              {loading
+                ? "Loading…"
+                : logText.length === 0
+                  ? "No diagnostics yet."
+                  : "Newest lines are at the bottom."}
+            </span>
+          </div>
+          <span className="diag-actions">
+            <button type="button" className="link-text-button" onClick={refresh}>
+              Refresh
+            </button>
+            <button
+              type="button"
+              className="link-text-button"
+              onClick={() => void copy()}
+              disabled={logText.length === 0}
+            >
+              {copied ? "Copied" : "Copy"}
+            </button>
+            <button
+              type="button"
+              className="link-text-button link-destructive"
+              onClick={clear}
+              disabled={logText.length === 0}
+            >
+              Clear
+            </button>
+          </span>
+        </div>
+        {logText.length > 0 && <pre className="diag-log">{logText}</pre>}
+      </div>
+    </section>
   );
 }
 

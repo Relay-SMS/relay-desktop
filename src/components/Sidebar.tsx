@@ -248,6 +248,7 @@ export function Sidebar({
             onClick={onOpenScheduled}
             active={listView === "scheduled"}
             icon={<ScheduleIcon size={22} />}
+            badge={scheduledCount}
           />
           <RailButton
             label="Archived"

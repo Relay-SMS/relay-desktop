@@ -46,6 +46,7 @@ import {
   type ContactRow,
   type StaleAvatar,
 } from "./contacts";
+import { diag } from "./diag"; // TEMP-DIAG (temporary diagnostics, remove before release)
 import {
   countMessages,
   deleteContactPhones,
@@ -779,6 +780,12 @@ export class SyncEngine {
             );
             return;
           }
+          // TEMP-DIAG: attachment ids are opaque numbers (avatars are
+          // filtered above — their ids carry a phone number). A null
+          // path is a stale-path clear, not a completion — not logged.
+          if (localPath !== null) {
+            diag("info", `download complete ${attachmentId}`);
+          }
           this.callbacks.onAttachmentReady(attachmentId, messageId, localPath);
         },
         onProgress: (attachmentId, receivedBytes, totalBytes) => {
@@ -797,6 +804,8 @@ export class SyncEngine {
           // (the engine clears the failed state then — see
           // `clearStaleAvatars`).
           if (isAvatarId(attachmentId)) return;
+          // TEMP-DIAG: failed for good (avatars filtered above).
+          diag("warn", `download failed ${attachmentId}`);
           this.callbacks.onAttachmentFailed(attachmentId, messageId);
         },
       },
@@ -2174,6 +2183,8 @@ export class SyncEngine {
   }
 
   private onSyncError(payload: Record<string, unknown>): void {
+    // TEMP-DIAG: the code only — the phone's message is not logged.
+    diag("error", `sync error ${asString(payload.code, "internal")}`);
     this.setUi("error", null, {
       code: asString(payload.code, "internal"),
       message: asString(

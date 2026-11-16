@@ -4,6 +4,7 @@ import { absolutePathFor, displayUrlFor, readCachedFile } from "../lib/attachmen
 import { GROUP_ORDER, groupFor, type DateGroup } from "../lib/dateGroups";
 import type { AvatarSource, Conversation, Message, SyncAttachment } from "../lib/types";
 import { Avatar } from "./Avatar";
+import { GroupAvatar } from "./GroupAvatar";
 import {
   BlockIcon,
   CameraIcon,
@@ -20,6 +21,43 @@ import {
 } from "./icons";
 import { formatBytes } from "./SyncAttachmentView";
 
+/**
+ * True once the element is near the viewport (200px margin) — and true
+ * forever after. Media tiles and file rows stay cheap placeholders
+ * until then, so a conversation with hundreds of photos doesn't mount
+ * hundreds of images, URL resolutions, and download requests the
+ * moment the tab opens. Without an IntersectionObserver (an old
+ * webview) everything counts as near at once.
+ */
+function useNearViewport<T extends HTMLElement>(): [
+  React.RefObject<T | null>,
+  boolean,
+] {
+  const ref = useRef<T | null>(null);
+  const [near, setNear] = useState(false);
+  useEffect(() => {
+    if (near) return;
+    const el = ref.current;
+    if (!el) return;
+    if (typeof IntersectionObserver === "undefined") {
+      setNear(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          setNear(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "200px" },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [near]);
+  return [ref, near];
+}
+
 interface DetailPaneProps {
   conversation: Conversation | null;
   blocked: boolean;
@@ -35,6 +73,13 @@ interface DetailPaneProps {
   onExportPdf: () => void;
   onToggleBlock: () => void;
   onDelete: () => void;
+  /**
+   * Whether the pane is actually open (not just mounted). The wrapper
+   * hides a closed pane with CSS only (`width: 0`), so without this
+   * the media section would keep mounting tiles and downloading photos
+   * for a pane nobody can see. A closed pane renders no media work.
+   */
+  isOpen: boolean;
   /**
    * The selected conversation's messages, already in React state.
    * The media tabs derive their entries from each message's
@@ -86,6 +131,7 @@ export function DetailPane({
   onExportPdf,
   onToggleBlock,
   onDelete,
+  isOpen,
   messages,
   isConnected,
   attachmentProgress,
@@ -144,40 +190,60 @@ export function DetailPane({
     return <aside className="detail-pane detail-empty" aria-label="Details" />;
   }
 
-  // The header avatar for a 1:1 conversation (groups keep title
-  // initials). For a 1:1 the addresses list holds just the contact.
+  // The header avatar for a 1:1 conversation. Groups show the two
+  // overlapping member minis instead (like the conversation list),
+  // not one circle with title initials. For a 1:1 the addresses list
+  // holds just the contact.
   const detailAvatar =
     !conversation.isGroup && detailAddresses.length > 0
       ? (avatarFor?.(detailAddresses[0]) ?? null)
       : null;
+
+  // Groups: the first two members, like the conversation list rows.
+  const groupMembers = conversation.isGroup
+    ? conversation.participants.slice(0, 2).map((address) => ({
+        label: resolveContactName?.(address) ?? address,
+        photo: avatarFor?.(address) ?? null,
+      }))
+    : [];
 
   return (
     <aside className="detail-pane" aria-label="Details">
       <div className="detail-contact">
         {showAvatars && (
           <div className="detail-avatar-wrap" ref={photoRef}>
-            <Avatar
-              title={conversation.title}
-              size={80}
-              photoSrc={detailAvatar?.src ?? null}
-              photoPath={detailAvatar?.path ?? null}
-              photoVersion={detailAvatar?.version ?? null}
-            />
-            <button
-              type="button"
-              className="detail-photo-badge"
-              onClick={() => setPhotoNoteOpen((v) => !v)}
-              aria-label="Change contact photo"
-              aria-expanded={photoNoteOpen}
-              title="Change contact photo"
-            >
-              <CameraIcon size={16} />
-            </button>
-            {photoNoteOpen && (
-              <div className="detail-photo-note">
-                Contact photos live on the hub phone — changing one from here
-                arrives with phone sync.
-              </div>
+            {conversation.isGroup && groupMembers.length > 0 ? (
+              <GroupAvatar members={groupMembers} size={80} />
+            ) : (
+              <Avatar
+                title={conversation.title}
+                size={80}
+                photoSrc={detailAvatar?.src ?? null}
+                photoPath={detailAvatar?.path ?? null}
+                photoVersion={detailAvatar?.version ?? null}
+              />
+            )}
+            {/* The camera badge is 1:1 only: a group has no single
+                contact photo to change. */}
+            {!conversation.isGroup && (
+              <>
+                <button
+                  type="button"
+                  className="detail-photo-badge"
+                  onClick={() => setPhotoNoteOpen((v) => !v)}
+                  aria-label="Change contact photo"
+                  aria-expanded={photoNoteOpen}
+                  title="Change contact photo"
+                >
+                  <CameraIcon size={16} />
+                </button>
+                {photoNoteOpen && (
+                  <div className="detail-photo-note">
+                    Contact photos live on the hub phone — changing one from here
+                    arrives with phone sync.
+                  </div>
+                )}
+              </>
             )}
           </div>
         )}
@@ -240,42 +306,37 @@ export function DetailPane({
         </section>
       )}
 
-      <section className="detail-section">
-        <div
-          className="detail-media-tabs"
-          role="tablist"
-          aria-label="Media in this conversation"
-        >
-          {(["photos", "videos", "files"] as const).map((tab) => (
-            <button
-              key={tab}
-              type="button"
-              role="tab"
-              aria-selected={mediaTab === tab}
-              className={`detail-media-tab${mediaTab === tab ? " active" : ""}`}
-              onClick={() => setMediaTab(tab)}
-            >
-              {tab === "photos" ? "Photos" : tab === "videos" ? "Videos" : "Files"}
-            </button>
-          ))}
-        </div>
-        <DetailMediaContent
-          tab={mediaTab}
-          messages={messages}
-          isConnected={isConnected}
-          attachmentProgress={attachmentProgress}
-          failedAttachments={failedAttachments}
-          onRequestAttachment={onRequestAttachment}
-          onRetryAttachment={onRetryAttachment}
-        />
-      </section>
-
-      <section className="detail-section">
-        <h3>About this conversation</h3>
-        <p className="detail-muted">
-          Messages are sent and received through the hub phone. This device keeps a synced copy.
-        </p>
-      </section>
+      {isOpen && (
+        <section className="detail-section">
+          <div
+            className="detail-media-tabs"
+            role="tablist"
+            aria-label="Media in this conversation"
+          >
+            {(["photos", "videos", "files"] as const).map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                role="tab"
+                aria-selected={mediaTab === tab}
+                className={`detail-media-tab${mediaTab === tab ? " active" : ""}`}
+                onClick={() => setMediaTab(tab)}
+              >
+                {tab === "photos" ? "Photos" : tab === "videos" ? "Videos" : "Files"}
+              </button>
+            ))}
+          </div>
+          <DetailMediaContent
+            tab={mediaTab}
+            messages={messages}
+            isConnected={isConnected}
+            attachmentProgress={attachmentProgress}
+            failedAttachments={failedAttachments}
+            onRequestAttachment={onRequestAttachment}
+            onRetryAttachment={onRetryAttachment}
+          />
+        </section>
+      )}
     </aside>
   );
 }
@@ -291,8 +352,9 @@ function DetailAction({
   label: string;
   onClick: () => void;
   disabled?: boolean;
-  /** The primary action (Block): a full-width blue pill, per the
-   * mockup. */
+  /** The primary action (Block): it turns into the full-width blue
+   * pill on hover only — the mockup's blue was the hover state, not
+   * the default. */
   primary?: boolean;
 }) {
   return (
@@ -454,18 +516,21 @@ function MediaTile({
   const [src, setSrc] = useState<string | null>(null);
   const blobUrlRef = useRef<string | null>(null);
   const fallbackTriedRef = useRef(false);
+  // Off-screen tiles stay placeholders: no download request, no URL
+  // resolution, no image decode until the tile is near the viewport.
+  const [tileRef, nearViewport] = useNearViewport<HTMLButtonElement>();
 
   useEffect(() => {
-    if (isVideo || downloaded || !isConnected) return;
+    if (!nearViewport || isVideo || downloaded || !isConnected) return;
     onRequestAttachment(attachment.id, attachment.messageId);
-  }, [isVideo, downloaded, isConnected, attachment.id, attachment.messageId, onRequestAttachment]);
+  }, [nearViewport, isVideo, downloaded, isConnected, attachment.id, attachment.messageId, onRequestAttachment]);
 
   // Resolve the display URL when the cached path lands (or changes) —
   // the same convertFileSrc + Blob-URL fallback as SyncAttachmentView.
   useEffect(() => {
     let cancelled = false;
     fallbackTriedRef.current = false;
-    if (localPath === null) {
+    if (localPath === null || !nearViewport) {
       setSrc(null);
       return;
     }
@@ -479,7 +544,7 @@ function MediaTile({
     return () => {
       cancelled = true;
     };
-  }, [localPath]);
+  }, [localPath, nearViewport]);
 
   // Revoke the Blob-URL fallback when it is replaced or unmounted.
   useEffect(() => {
@@ -528,6 +593,7 @@ function MediaTile({
   return (
     <button
       type="button"
+      ref={tileRef}
       className="detail-media-tile"
       onClick={() => void handleClick()}
       aria-label={label}
@@ -575,6 +641,23 @@ function FileRow({
 }) {
   const downloaded = attachment.localPath !== null;
   const downloading = progress !== undefined;
+  // Off-screen rows stay empty boxes of the same height, so a Files
+  // tab with hundreds of entries doesn't mount hundreds of rows. The
+  // ref only ever sits on the placeholder: once the row is near, the
+  // observer has fired and disconnected, and the full row needs no ref.
+  const [rowRef, nearViewport] = useNearViewport<HTMLDivElement>();
+
+  // The hook above must run before this return (React rule: no early
+  // return before all hooks).
+  if (!nearViewport) {
+    return (
+      <div
+        ref={rowRef}
+        className="detail-file-row-slot"
+        aria-hidden="true"
+      />
+    );
+  }
 
   const handleClick = async () => {
     if (downloaded && attachment.localPath !== null) {

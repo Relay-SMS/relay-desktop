@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { diag } from "../lib/diag";
 
 /**
  * Catches render errors anywhere in the app and shows the error instead
@@ -18,6 +19,8 @@ export class ErrorBoundary extends Component<
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
     console.error("Relay Desktop crashed:", error, info);
+    // TEMP-DIAG (temporary diagnostics, remove before release).
+    diag("error", `render crash: ${error.message}`);
   }
 
   render(): ReactNode {

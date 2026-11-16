@@ -158,7 +158,8 @@ input {
 }
 
 .detail-wrap {
-  width: 277px;
+  /* Matches .detail-pane (315px, measured from Kristin's mockup). */
+  width: 315px;
   flex-shrink: 0;
   overflow: hidden;
   background: var(--surface);
@@ -368,8 +369,14 @@ input {
 .sidebar-rail-actions {
   display: flex;
   flex-direction: column;
+  align-items: center;
   gap: 3px;
   margin-top: 25px;
+  /* Breathing room for the tally badges: a badge overhangs its 32px
+     button by 5px on the right and 3px on top, and overflow-y: auto
+     below forces horizontal clipping too, so without this padding the
+     scroll box slices the badge's right edge off. */
+  padding: 4px 8px;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -1206,14 +1213,6 @@ input {
   right: 6px;
 }
 
-/* Hidden while the bubble menu is open, but still mounted: the row's
-   `:has(.reaction-chip)` margin must keep matching, or the whole
-   conversation shifts up when the popup opens and back down when it
-   closes. `visibility` keeps the space and drops hit-testing. */
-.reaction-chip.chip-hidden {
-  visibility: hidden;
-}
-
 /* The bubble popup (click-only, like mobile's tap) is fixed-positioned
    at the bubble's viewport rect so the scrolling list never clips it. */
 
@@ -1333,9 +1332,10 @@ input {
 .message-list-wrap {
   position: relative;
   /* z-index: 0 keeps the scroll container in its own stacking context.
-     It does NOT keep chips below the bubble popup — WebKitGTK painted
-     chips over the z-30 popup anyway (proven on device), so the chips
-     hide entirely while the popup is open instead (ThreadView). */
+     It does NOT keep the reaction emojis below the bubble popup —
+     WebKitGTK painted them over the z-30 popup anyway (proven on
+     device). They stay visible regardless: reactions must never
+     disappear when a menu opens. */
   z-index: 0;
   flex: 1;
   min-height: 0;
@@ -2040,7 +2040,10 @@ input {
 /* ---------- Detail pane ---------- */
 
 .detail-pane {
-  width: 277px;
+  /* 315px measured from Kristin's mockup: the Block pill spans
+     x 1157-1430 in the 1453px-wide image with ~23px side padding,
+     so the pane runs ~1134-1453 (visual grounding agrees at ~311). */
+  width: 315px;
   height: 100%;
   overflow-y: auto;
   padding: 25px 20px 24px;
@@ -2117,7 +2120,6 @@ input {
   flex-direction: column;
   gap: 2px;
   padding: 8px 0 16px;
-  border-bottom: 1px solid var(--outline);
 }
 
 .detail-action {
@@ -2138,15 +2140,11 @@ input {
   color: var(--sidebar-link-hover);
 }
 
-/* Block is the pane's primary action: a full-width blue pill with
-   white text, like the mockup (same #214FDF as the sidebar pills). */
-.detail-action.primary {
-  background: var(--pill-blue);
-  color: #ffffff;
-}
-
+/* Block is the pane's primary action: it turns into the full-width blue
+   pill on hover only. The mockup's blue was the hover state, not the
+   default — it must not sit highlighted at all times. */
 .detail-action.primary:hover {
-  background: var(--brand-pressed);
+  background: var(--pill-blue);
   color: #ffffff;
 }
 
@@ -2169,25 +2167,18 @@ input {
 
 .detail-section {
   padding: 16px 0;
-  border-bottom: 1px solid var(--outline);
 }
 
 .detail-section h3 {
   margin: 0 0 8px;
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.detail-muted {
-  margin: 0;
   font-size: 13px;
-  line-height: 1.5;
+  font-weight: 600;
   color: var(--on-surface-variant);
 }
 
 .detail-members {
   margin: 0;
-  padding: 0;
+  padding: 0 0 5px;
   list-style: none;
   display: flex;
   flex-direction: column;
@@ -2318,6 +2309,15 @@ input {
   background: var(--surface-high);
   border-radius: 16px;
   text-align: left;
+}
+
+/* Off-screen file rows render as empty boxes of the same height
+   (11px + 24px icon + 11px) until they scroll near the viewport, so
+   the list keeps its scroll height without mounting every row. */
+.detail-file-row-slot {
+  height: 46px;
+  background: var(--surface-high);
+  border-radius: 16px;
 }
 
 .detail-file-icon {
@@ -3198,6 +3198,35 @@ button.sync-attachment.failed:hover {
 
 .link-text-button:hover {
   color: var(--brand-pressed);
+}
+
+.link-text-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* TEMP-DIAG (temporary diagnostics, remove before release): the log
+   viewer in Settings. The log is a scrollable monospace block inside
+   the card; the buttons sit in a row like the Re-sync confirm. */
+.diag-actions {
+  display: flex;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.diag-log {
+  margin: 4px 0 0;
+  padding: 12px;
+  max-height: 240px;
+  overflow: auto;
+  background: var(--surface-high);
+  border-radius: 12px;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--on-surface-variant);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 /* Destructive text button (the armed Re-sync confirm). */

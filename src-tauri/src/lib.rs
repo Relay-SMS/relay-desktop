@@ -1,5 +1,6 @@
 mod channel;
 mod db;
+mod diag;
 mod discovery;
 mod keys;
 mod license;
@@ -502,6 +503,12 @@ pub fn run() {
         )
         .setup(|app| {
             app.manage(Arc::new(ChannelManager::new(app.handle().clone())));
+            // TEMPORARY diagnostics (remove before release): Rust
+            // panics go to the local diagnostics log. A missing data
+            // dir just skips the hook — never a launch failure.
+            if let Ok(data_dir) = app.path().app_data_dir() {
+                diag::install_panic_hook(data_dir);
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -525,7 +532,11 @@ pub fn run() {
             conversation_action,
             set_reaction,
             set_pinned_message,
-            list_linked_devices
+            list_linked_devices,
+            // TEMPORARY diagnostics (remove before release).
+            diag::log_diag,
+            diag::read_diagnostics,
+            diag::clear_diagnostics
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

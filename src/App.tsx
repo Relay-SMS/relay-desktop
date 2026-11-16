@@ -23,6 +23,7 @@ import {
   type ConnectionStatus,
 } from "./lib/link";
 import { SyncEngine, type SyncUiState } from "./lib/sync";
+import { diag } from "./lib/diag"; // TEMP-DIAG (temporary diagnostics, remove before release)
 import { loadJson, loadStringArray, saveJson } from "./lib/prefs";
 import type {
   Conversation,
@@ -671,10 +672,20 @@ function App() {
         // Patch the attachment's path in place (same shape as
         // `onMessageUpdated`). `localPath: null` clears a stale path
         // so the placeholder re-renders and the download starts.
+        // Only the conversation holding the message is rebuilt: the
+        // old code mapped every conversation's list on every completed
+        // download, a full-store map per file on a media-heavy thread.
+        // A message that isn't in React state (a conversation never
+        // opened this session) leaves the state untouched entirely —
+        // no re-render at all.
         setMessagesById((prev) => {
-          const next: Record<string, Message[]> = {};
-          for (const [id, list] of Object.entries(prev)) {
-            next[id] = list.map((m) =>
+          const ownerId = Object.keys(prev).find((id) =>
+            (prev[id] ?? []).some((m) => m.id === messageId),
+          );
+          if (ownerId === undefined) return prev;
+          return {
+            ...prev,
+            [ownerId]: (prev[ownerId] ?? []).map((m) =>
               m.id === messageId
                 ? {
                     ...m,
@@ -683,9 +694,8 @@ function App() {
                     ),
                   }
                 : m,
-            );
-          }
-          return next;
+            ),
+          };
         });
       },
       onAttachmentProgress: (attachmentId, received, total) =>
@@ -872,6 +882,14 @@ function App() {
       });
     onConnectionState((status) => {
       if (!cancelled) setConnection(status);
+      // TEMP-DIAG: connection transitions in the diagnostics log
+      // (state only; the failure reason is our own generic wording).
+      diag(
+        "info",
+        status.state === "failed" && status.error
+          ? `connection failed: ${status.error}`
+          : `connection ${status.state}`,
+      );
     })
       .then((fn) => {
         unlisten = fn;
@@ -1126,6 +1144,8 @@ function App() {
 
   const selectConversation = (id: string) => {
     setSelectedId(id);
+    // TEMP-DIAG: id only, never the title or any message text.
+    diag("info", `conversation selected ${id}`);
     setView("chat");
     // Opening a thread marks it read on the phone (Slice 3 write-back),
     // once the unread count is backed up for a revert. The local clear
@@ -1739,6 +1759,7 @@ function App() {
               blocked={selected ? blockedIds.includes(selected.id) : false}
               showAvatars={showAvatars}
               scheduleDisabled={sendDisabledReason !== null}
+              isOpen={detailOpen}
               avatarFor={avatarFor}
               onRequestAvatar={requestAvatar}
               resolveContactName={resolveContactName}

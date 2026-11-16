@@ -626,6 +626,14 @@ function optimisticAttachment(item: PreparedStaged): MessageAttachment {
 
 const GAP_FILL_LIMIT = 200;
 
+/**
+ * A group create that gets no answer in 20 s fails the dialog instead
+ * of hanging forever (the phone answers in well under a second when
+ * the round-trip works — a missing answer means the reply was lost,
+ * not that the phone is slow).
+ */
+const CREATE_TIMEOUT_MS = 20_000;
+
 export class SyncEngine {
   private readonly callbacks: SyncEngineCallbacks;
   private unlisten: (() => void) | null = null;
@@ -757,6 +765,14 @@ export class SyncEngine {
     string,
     { conversationId: string; body: string; sendAt: number }
   >();
+
+  // New group — one create in flight at most (the dialog disables
+  // Create while one runs). The timer is the hang guard: the phone
+  // answers `conversation_created` or an `action_result` refusal, and
+  // a generic `error` frame also fails it — if none arrives in time,
+  // the dialog fails instead of hanging forever.
+  private createTimeout: ReturnType<typeof setTimeout> | null = null;
+  private createPending = false;
   /**
    * Schedules the phone confirmed (`message_scheduled`), by client
    * key — waiting for the fired message (`message_new` carrying the
@@ -873,6 +889,7 @@ export class SyncEngine {
 
   dispose(): void {
     this.disposed = true;
+    this.clearCreateTimeout();
     this.unlisten?.();
     this.unlisten = null;
   }
@@ -939,6 +956,14 @@ export class SyncEngine {
       this.downloader.handleDisconnect();
       this.uploader.failAllPending();
       this.failPendingSends();
+      // A group create's answer dies with the socket too — fail the
+      // dialog now instead of leaving it on "Creating…" until the
+      // timeout (the phone may still have created the group; the
+      // next attempt opens the existing one, no duplicate).
+      this.failPendingCreate(
+        "disconnected",
+        "Couldn't reach your phone — the group wasn't created.",
+      );
       if (wasSyncing) this.setUi("idle", null, null);
       else if (hadStatus) this.setUi(this.phase, this.progress, this.error);
       return;
@@ -1163,7 +1188,41 @@ export class SyncEngine {
             : "Couldn't reach your phone.",
       };
     }
+    // The frame left — the answer arrives later, or never. The timer
+    // is the hang guard: without it a lost reply leaves the dialog on
+    // "Creating…" forever.
+    this.createPending = true;
+    // TEMP-DIAG: the create frame left (member count only).
+    diag("info", `create sent (${addresses.length} members)`);
+    this.createTimeout = setTimeout(() => {
+      this.createTimeout = null;
+      this.createPending = false;
+      // TEMP-DIAG: no answer in time.
+      diag("error", "create timed out (no answer from phone)");
+      this.callbacks.onConversationCreateFailed({
+        code: "timeout",
+        message: "Couldn't reach your phone — the group wasn't created.",
+      });
+    }, CREATE_TIMEOUT_MS);
     return { ok: true };
+  }
+
+  /** Clear the create timer (an answer arrived, or the engine went away). */
+  private clearCreateTimeout(): void {
+    if (this.createTimeout !== null) {
+      clearTimeout(this.createTimeout);
+      this.createTimeout = null;
+    }
+    this.createPending = false;
+  }
+
+  /** Fail the in-flight create, if any (disconnect, generic error). */
+  private failPendingCreate(code: string, message: string): void {
+    if (!this.createPending) return;
+    this.clearCreateTimeout();
+    // TEMP-DIAG: the create failed (code only).
+    diag("error", `create failed (${code})`);
+    this.callbacks.onConversationCreateFailed({ code, message });
   }
 
   // -------------------------------------------------------------------------
@@ -1953,6 +2012,13 @@ export class SyncEngine {
         case "attachment_upload_error":
           this.onUploadError(payload);
           break;
+        case "error":
+          // The phone's generic error frame (Rust forwards it) — an
+          // older phone answers `create_conversation` with "unknown
+          // message type". Fails an in-flight create; anything else
+          // ignores it (it is not a sync error — the sync UI stays).
+          this.onHubError(payload);
+          break;
         default:
           // Unknown future type: ignore.
           break;
@@ -2266,6 +2332,9 @@ export class SyncEngine {
     if (!isRecord(payload.conversation)) return;
     const conversation = mapWireConversation(payload.conversation, this.directory);
     if (!conversation) return;
+    this.clearCreateTimeout();
+    // TEMP-DIAG: the group arrived (id only).
+    diag("info", `create answered (${conversation.id})`);
     await upsertConversations([conversation]);
     this.isGroupById.set(conversation.id, conversation.isGroup);
     this.callbacks.onConversations(await listConversations());
@@ -2282,6 +2351,23 @@ export class SyncEngine {
         "Your phone couldn't sync messages right now.",
       ),
     });
+  }
+
+  /**
+   * The phone's generic `error` frame — not a sync error (see
+   * `onSyncError`): the only in-flight request it can answer is a
+   * group create, so it fails that and nothing else. The message is
+   * a protocol string ("unknown message type: …", "sync
+   * unavailable") — safe to show in the dialog.
+   */
+  private onHubError(payload: Record<string, unknown>): void {
+    this.failPendingCreate(
+      "hub_error",
+      asString(
+        payload.message,
+        "Couldn't reach your phone — the group wasn't created.",
+      ),
+    );
   }
 
   /**
@@ -2753,6 +2839,12 @@ export class SyncEngine {
     // frame carries the result.
     if (action === "create_conversation") {
       if (asBool(payload.ok)) return;
+      this.clearCreateTimeout();
+      // TEMP-DIAG: the phone refused the create (code only).
+      diag(
+        "error",
+        `create refused (${asString(payload.code, "internal")})`,
+      );
       this.callbacks.onConversationCreateFailed({
         code: asString(payload.code, "internal"),
         message: asString(

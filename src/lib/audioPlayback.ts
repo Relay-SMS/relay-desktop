@@ -24,6 +24,7 @@
  */
 import { decodeAmr, extractAmrFrom3gp } from "./amr";
 import { computePeaks } from "./audioWaveform";
+import { diag } from "./diag";
 
 export type ClipStatus = "idle" | "loading" | "ready" | "error";
 
@@ -44,12 +45,20 @@ export interface ClipSnapshot {
 export type ClipLoader = () => Promise<{
   bytes: Uint8Array;
   mimeType: string;
+  /**
+   * The phone's duration for the clip, when the sync metadata has
+   * one — authoritative for the displayed total (see the padding in
+   * `decodeUncached`).
+   */
+  durationMs?: number;
 }>;
 
 interface DecodedClip {
   buffer: AudioBuffer;
   peaks: number[];
   durationMs: number;
+  /** Peak |sample| of the decoded PCM — the silence diagnostic. */
+  peak: number;
 }
 
 const TICK_MS = 200; // mobile's VoicePlaybackController.TICK_MS (5 Hz)
@@ -138,7 +147,7 @@ class VoicePlaybackController {
   }
 
   private async decodeUncached(load: ClipLoader): Promise<DecodedClip> {
-    const { bytes, mimeType } = await load();
+    const { bytes, mimeType, durationMs: metadataMs } = await load();
     const ctx = this.ensureCtx();
     const mime = mimeType.toLowerCase();
     let buffer: AudioBuffer;
@@ -163,11 +172,73 @@ class VoicePlaybackController {
     if (buffer.duration <= 0 || buffer.length === 0) {
       throw new Error("audio has no samples");
     }
+    // The phone's duration is authoritative for the total: when the
+    // decode comes up short (frames lost in extraction — usually
+    // trailing silence), pad the tail with silence up to it, so the
+    // displayed total, the progress, and the seek all agree. Only
+    // for a small gap (≤ 10 s): a bigger one means the metadata is
+    // wrong for this file, and padding minutes of silence would be
+    // a lie. The peaks come from the padded buffer, so the missing
+    // tail draws flat — honest about where the audio ends.
+    const decodedMs = Math.round(buffer.duration * 1000);
+    if (
+      metadataMs !== undefined &&
+      metadataMs > decodedMs &&
+      metadataMs - decodedMs <= 10_000
+    ) {
+      buffer = this.padBufferTo(ctx, buffer, metadataMs);
+    }
+    const channel0 = buffer.getChannelData(0);
+    let peak = 0;
+    for (let i = 0; i < channel0.length; i++) {
+      const a = Math.abs(channel0[i]);
+      if (a > peak) peak = a;
+    }
     return {
       buffer,
-      peaks: computePeaks(buffer.getChannelData(0)),
+      peaks: computePeaks(channel0),
       durationMs: Math.round(buffer.duration * 1000),
+      peak,
     };
+  }
+
+  /** A copy of `buffer` padded with silence to `targetMs` (no-op when long enough). */
+  private padBufferTo(
+    ctx: AudioContext,
+    buffer: AudioBuffer,
+    targetMs: number,
+  ): AudioBuffer {
+    const targetSamples = Math.round(
+      (targetMs / 1000) * buffer.sampleRate,
+    );
+    if (targetSamples <= buffer.length) return buffer;
+    const out = ctx.createBuffer(
+      buffer.numberOfChannels,
+      targetSamples,
+      buffer.sampleRate,
+    );
+    for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+      out.copyToChannel(buffer.getChannelData(ch), ch);
+    }
+    return out;
+  }
+
+  /**
+   * Unlock audio on the tap itself: WebKitGTK's autoplay policy
+   * needs `resume()` synchronously inside the user gesture. Called
+   * after an await (the decode), the gesture token is gone and the
+   * context stays suspended — the source still runs, the progress
+   * still moves, but nothing sounds. Every gesture entry point
+   * (play, seek) calls this first; `start()` keeps its own resume
+   * as a backstop.
+   */
+  private unlockAudio(): void {
+    const ctx = this.ensureCtx();
+    if (ctx.state === "suspended") {
+      ctx.resume().catch(() => {
+        // The start() backstop retries; its diag shows the failure.
+      });
+    }
   }
 
   // ---- actions ----
@@ -185,6 +256,11 @@ class VoicePlaybackController {
         });
       },
       (e: unknown) => {
+        // TEMP-DIAG: the decode failed (message only, no bytes).
+        diag(
+          "error",
+          `voice decode failed: ${e instanceof Error ? e.message : "unknown"}`,
+        );
         this.setSnapshot(id, {
           status: "error",
           error: e instanceof Error ? e.message : "couldn't play this clip",
@@ -195,6 +271,9 @@ class VoicePlaybackController {
 
   /** Play / pause the clip (the play button). */
   toggle = (id: string, load: ClipLoader): void => {
+    // Gesture entry point: unlock audio synchronously, before any
+    // await (see `unlockAudio`).
+    this.unlockAudio();
     if (id === this.activeId && this.source !== null) {
       this.pauseActive();
       return;
@@ -213,6 +292,9 @@ class VoicePlaybackController {
    * the decode lands (mobile's stashed pending seek).
    */
   seekToFraction = (id: string, load: ClipLoader, fraction: number): void => {
+    // Gesture entry point: unlock audio synchronously, before any
+    // await (see `unlockAudio`).
+    this.unlockAudio();
     const clip = this.decoded.get(id);
     if (clip) {
       const offsetSec = Math.min(
@@ -299,11 +381,22 @@ class VoicePlaybackController {
     if (ctx.state === "suspended") {
       try {
         await ctx.resume();
-      } catch {
-        // Resume failed (not a user gesture?) — starting may still
-        // work; if not, the source just never sounds.
+      } catch (e: unknown) {
+        // TEMP-DIAG: the backstop resume failed — the clip will
+        // play silently (context suspended).
+        diag(
+          "error",
+          `audio resume failed: ${e instanceof Error ? e.message : "unknown"}`,
+        );
       }
     }
+    // TEMP-DIAG: play start — the context state + the decoded peak
+    // tell a silent-playback report which layer failed (suspended
+    // context, silent decode, or the machine's audio backend).
+    diag(
+      "info",
+      `play ${id} ctx=${ctx.state} peak=${clip.peak.toFixed(3)} dur=${clip.durationMs}`,
+    );
     this.stopSource();
     this.activeId = id;
     const source = ctx.createBufferSource();

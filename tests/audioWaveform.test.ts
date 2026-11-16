@@ -126,6 +126,224 @@ describe("extractAmrFrom3gp", () => {
     bytes[bytes.length - 13 * 5] = 0x3c;
     assert.equal(extractAmrFrom3gp(bytes), null);
   });
+
+  test("a second mdat box is read too (fragmented file)", () => {
+    // Two mdat boxes, 100 + 50 frames, no moov: the old extractor
+    // read only the first and silently lost the second's second.
+    const frames = (n: number) => {
+      const out = new Uint8Array(n * 13);
+      for (let i = 0; i < n; i++) out[i * 13] = 0x04;
+      return out;
+    };
+    const box = (type: string, payload: Uint8Array) => {
+      const out = new Uint8Array(8 + payload.length);
+      const size = out.length;
+      out[0] = (size >> 24) & 0xff;
+      out[1] = (size >> 16) & 0xff;
+      out[2] = (size >> 8) & 0xff;
+      out[3] = size & 0xff;
+      out.set(
+        [...type].map((c) => c.charCodeAt(0)),
+        4,
+      );
+      out.set(payload, 8);
+      return out;
+    };
+    const ftyp = new Uint8Array([
+      0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x33, 0x67, 0x70, 0x34, 0, 0, 0, 0,
+      0x33, 0x67, 0x70, 0x34, 0x33, 0x67, 0x70, 0x36,
+    ]);
+    const file = new Uint8Array(
+      ftyp.length + (8 + 100 * 13) + (8 + 50 * 13),
+    );
+    file.set(ftyp, 0);
+    file.set(box("mdat", frames(100)), ftyp.length);
+    file.set(box("mdat", frames(50)), ftyp.length + 8 + 100 * 13);
+    const raw = extractAmrFrom3gp(file);
+    assert.ok(raw !== null);
+    assert.equal(raw.length, 6 + 150 * 13);
+  });
+
+  test("a derailed second mdat still yields the first box's frames", () => {
+    const good = make3gp(10);
+    // Append a second mdat whose frames derail (a 0x3c header).
+    const bad = new Uint8Array(8 + 13);
+    bad[0] = 0; bad[1] = 0; bad[2] = 0; bad[3] = 21;
+    bad.set([0x6d, 0x64, 0x61, 0x74], 4);
+    bad[8] = 0x3c;
+    const file = new Uint8Array(good.length + bad.length);
+    file.set(good, 0);
+    file.set(bad, good.length);
+    const raw = extractAmrFrom3gp(file);
+    assert.ok(raw !== null);
+    assert.equal(raw.length, 6 + 10 * 13);
+  });
+});
+
+describe("extractAmrFrom3gp via the sample table", () => {
+  /** Build a box: [size u32][type][payload]. */
+  function box(type: string, payload: Uint8Array): Uint8Array {
+    const out = new Uint8Array(8 + payload.length);
+    const size = out.length;
+    out[0] = (size >> 24) & 0xff;
+    out[1] = (size >> 16) & 0xff;
+    out[2] = (size >> 8) & 0xff;
+    out[3] = size & 0xff;
+    out.set(
+      [...type].map((c) => c.charCodeAt(0)),
+      4,
+    );
+    out.set(payload, 8);
+    return out;
+  }
+
+  function u32(n: number): Uint8Array {
+    return new Uint8Array([
+      (n >> 24) & 0xff,
+      (n >> 16) & 0xff,
+      (n >> 8) & 0xff,
+      n & 0xff,
+    ]);
+  }
+
+  function concat(parts: Uint8Array[]): Uint8Array {
+    const out = new Uint8Array(
+      parts.reduce((s, p) => s + p.length, 0),
+    );
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  }
+
+  const FTYP = new Uint8Array([
+    0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x33, 0x67, 0x70, 0x34, 0, 0, 0, 0,
+    0x33, 0x67, 0x70, 0x34, 0x33, 0x67, 0x70, 0x36,
+  ]);
+
+  function amrFrames(n: number, mode = 0, size = 13): Uint8Array {
+    const out = new Uint8Array(n * size);
+    for (let i = 0; i < n; i++) out[i * size] = (mode << 3) | 0x04;
+    return out;
+  }
+
+  /**
+   * A real-structure 3GP: ftyp + moov (one `soun` trak, stsd samr /
+   * sawb, stsz / stsc / stco) + one mdat per chunk. `chunks` gives
+   * the frame count per chunk; `junk` appends trailing bytes to the
+   * last mdat (the sample table still wins — the walk would derail).
+   */
+  function make3gpWithMoov(
+    chunks: number[],
+    opts: { wideband?: boolean; junk?: number } = {},
+  ): Uint8Array {
+    const frameSize = opts.wideband ? 18 : 13;
+    const format = opts.wideband ? "sawb" : "samr";
+    const total = chunks.reduce((s, n) => s + n, 0);
+    // Sizes first: the moov comes before the mdat boxes, so the
+    // chunk offsets depend on the moov's own length — build it
+    // twice (offsets are stable: the moov length doesn't depend on
+    // the offset values).
+    const buildMoov = (offsets: number[]): Uint8Array => {
+      const stsdEntry = concat([
+        u32(36),
+        new Uint8Array([...format].map((c) => c.charCodeAt(0))),
+        new Uint8Array(28),
+      ]);
+      const stsd = box(
+        "stsd",
+        concat([new Uint8Array(4), u32(1), stsdEntry]),
+      );
+      const stts = box(
+        "stts",
+        concat([new Uint8Array(4), u32(1), u32(total), u32(160)]),
+      );
+      const stscEntries = chunks.map((n, i) =>
+        concat([u32(i + 1), u32(n), u32(1)]),
+      );
+      const stsc = box(
+        "stsc",
+        concat([new Uint8Array(4), u32(chunks.length), ...stscEntries]),
+      );
+      const stsz = box(
+        "stsz",
+        concat([new Uint8Array(4), u32(frameSize), u32(total)]),
+      );
+      const stco = box(
+        "stco",
+        concat([new Uint8Array(4), u32(offsets.length), ...offsets.map(u32)]),
+      );
+      const stbl = box("stbl", concat([stsd, stts, stsc, stsz, stco]));
+      const hdlr = box(
+        "hdlr",
+        concat([
+          new Uint8Array(4),
+          new Uint8Array(4),
+          new Uint8Array([0x73, 0x6f, 0x75, 0x6e]), // "soun"
+          new Uint8Array(13),
+        ]),
+      );
+      const mdhd = box(
+        "mdhd",
+        concat([
+          new Uint8Array(12),
+          u32(8000),
+          u32(total * 160),
+          new Uint8Array(4),
+        ]),
+      );
+      const minf = box("minf", stbl);
+      const mdia = box("mdia", concat([mdhd, hdlr, minf]));
+      const trak = box("trak", mdia);
+      return box("moov", trak);
+    };
+    const probe = buildMoov(chunks.map(() => 0));
+    // Chunk payload offsets: ftyp + moov + each mdat header.
+    const offsets: number[] = [];
+    let pos = FTYP.length + probe.length + 8;
+    for (const n of chunks) {
+      offsets.push(pos);
+      pos += n * frameSize + 8;
+    }
+    const moov = buildMoov(offsets);
+    const mdats = chunks.map((n, i) => {
+      const payload = amrFrames(n, 0, frameSize);
+      const junk =
+        opts.junk && i === chunks.length - 1
+          ? new Uint8Array(opts.junk).fill(0xff)
+          : new Uint8Array(0);
+      return box("mdat", concat([payload, junk]));
+    });
+    return concat([FTYP, moov, ...mdats]);
+  }
+
+  test("reads every sample from the table (one chunk)", () => {
+    const raw = extractAmrFrom3gp(make3gpWithMoov([150]));
+    assert.ok(raw !== null);
+    assert.equal(raw.length, 6 + 150 * 13);
+    assert.equal(String.fromCharCode(...raw.slice(0, 6)), "#!AMR\n");
+  });
+
+  test("reads samples split across two chunks", () => {
+    const raw = extractAmrFrom3gp(make3gpWithMoov([100, 50]));
+    assert.ok(raw !== null);
+    assert.equal(raw.length, 6 + 150 * 13);
+  });
+
+  test("trailing junk in mdat does not lose frames (table wins)", () => {
+    const raw = extractAmrFrom3gp(make3gpWithMoov([100], { junk: 7 }));
+    assert.ok(raw !== null);
+    assert.equal(raw.length, 6 + 100 * 13);
+  });
+
+  test("a sawb track extracts with the wideband magic", () => {
+    const raw = extractAmrFrom3gp(make3gpWithMoov([50], { wideband: true }));
+    assert.ok(raw !== null);
+    assert.equal(raw.length, 9 + 50 * 18);
+    assert.equal(String.fromCharCode(...raw.slice(0, 9)), "#!AMR-WB\n");
+  });
 });
 
 describe("decodeAmr (WASM)", () => {

@@ -503,6 +503,43 @@ fn list_linked_devices() -> Vec<LinkedDevice> {
     sync::list_linked_devices()
 }
 
+/// Save-as for the media tabs: copy a cached attachment (or avatar)
+/// to a path the user chose in the save dialog. A dedicated command
+/// (not the fs plugin) so the destination can be anywhere the user
+/// picks — the fs plugin is scoped to $APPDATA and cannot write
+/// outside it. The SOURCE is validated hard: a relative path under
+/// `attachments/` or `avatars/`, no `..`, no absolute path — the
+/// frontend only ever passes back a `localPath` it got from the
+/// cache, but the check costs nothing.
+#[tauri::command]
+fn save_cached_file(app: tauri::AppHandle, source: String, dest: String) -> Result<(), String> {
+    use std::path::Component;
+    let rel = std::path::Path::new(&source);
+    if rel.is_absolute() {
+        return Err("source must be a relative cache path".to_string());
+    }
+    if rel
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("source must not contain ..".to_string());
+    }
+    let first_ok = matches!(
+        rel.components().next(),
+        Some(Component::Normal(name)) if name == "attachments" || name == "avatars"
+    );
+    if !first_ok {
+        return Err("source must be under attachments/ or avatars/".to_string());
+    }
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("cannot find app data dir: {e}"))?;
+    let src = data_dir.join(rel);
+    std::fs::copy(&src, &dest).map_err(|e| format!("could not save the file: {e}"))?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // License gate (stub): currently always passes. When enforcement
@@ -526,6 +563,8 @@ pub fn run() {
         // $APPDATA/attachments/** and $APPDATA/avatars/** (Slice 5
         // contact photos) in capabilities/default.json.
         .plugin(tauri_plugin_fs::init())
+        // Media tabs — the save-as dialog (native OS picker).
+        .plugin(tauri_plugin_dialog::init())
         .plugin(
             tauri_plugin_sql::Builder::new()
                 .add_migrations("sqlite:relay.db", db::migrations())
@@ -564,6 +603,7 @@ pub fn run() {
             set_pinned_message,
             create_conversation,
             list_linked_devices,
+            save_cached_file,
             // TEMPORARY diagnostics (remove before release).
             diag::log_diag,
             diag::read_diagnostics,

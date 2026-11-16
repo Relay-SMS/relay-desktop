@@ -94,6 +94,11 @@ const SYNC_MESSAGE_TYPES: &[&str] = &[
     "contact_updated",
     "contact_deleted",
     "contacts_error",
+    // New group: the phone's answer to `create_conversation` — the
+    // created (or existing) conversation. Without this the frame is
+    // silently dropped and the dialog hangs forever (the frontend
+    // has the case; Rust never forwarded it).
+    "conversation_created",
 ];
 
 /// The live WebSocket to the hub (TLS stream over TCP).
@@ -596,6 +601,12 @@ async fn run_session(
                                             .and_then(serde_json::Value::as_str)
                                             .unwrap_or("unknown error")
                                     );
+                                    // Forwarded too: the frontend fails an
+                                    // in-flight create on it (an older phone
+                                    // answers `create_conversation` with
+                                    // "unknown message type" — without this
+                                    // the dialog hangs in silence).
+                                    let _ = app.emit("sync-message", &value);
                                 }
                                 // Sync traffic (Slice 2): forward the raw
                                 // JSON to the frontend engine verbatim.

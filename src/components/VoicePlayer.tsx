@@ -60,8 +60,9 @@ export function VoicePlayer({
     return {
       bytes: await readCachedFile(localPath),
       mimeType: attachment.mimeType,
+      durationMs: attachment.durationMs ?? undefined,
     };
-  }, [localPath, attachment.mimeType]);
+  }, [localPath, attachment.mimeType, attachment.durationMs]);
 
   // Decode on mount (background); stop playback on unmount.
   useEffect(() => {
@@ -73,10 +74,15 @@ export function VoicePlayer({
 
   const draggingRef = useRef(false);
 
+  // The total is the phone's duration when the sync metadata has
+  // one — authoritative (the phone plays the same file); the decoded
+  // duration is the fallback. The controller pads the decoded audio
+  // to the metadata duration, so the progress and the seek stay
+  // consistent with this total.
   const totalMs =
-    snapshot.durationMs > 0
-      ? snapshot.durationMs
-      : (attachment.durationMs ?? 0);
+    (attachment.durationMs ?? 0) > 0
+      ? (attachment.durationMs as number)
+      : snapshot.durationMs;
   const progressFraction =
     totalMs > 0 ? snapshot.positionMs / totalMs : 0;
   // Mobile shows the live time only while playing; paused, finished

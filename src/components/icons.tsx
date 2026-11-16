@@ -221,13 +221,21 @@ export function RelayLogo({ size = 96, className }: IconProps) {
  * (MIT) — see THIRD_PARTY_NOTICES.md; the rest are Kristin's own.
  */
 
-/** Checkmark — checkmark.svg, 21x21 viewBox. */
-export function CheckmarkIcon(props: IconProps) {
+/**
+ * Checkmark — checkmark.svg, 21x21 viewBox. The default stroke
+ * (1.3125) renders ~0.9px at the 14px selection-circle size, which
+ * anti-aliases pale on the brand disc — the circle passes 2 (~1.3px,
+ * matching the other icons' weight) so the check reads white.
+ */
+export function CheckmarkIcon({
+  strokeWidth = 1.3125,
+  ...props
+}: IconProps & { strokeWidth?: number }) {
   return (
     <Base {...props} viewBox="0 0 21 21" fill="none" stroke="currentColor">
       <path
         d="M17.0625 5.25L7.875 15.75L3.9375 11.8125"
-        strokeWidth="1.3125"
+        strokeWidth={strokeWidth}
         strokeLinecap="round"
         strokeLinejoin="round"
       />

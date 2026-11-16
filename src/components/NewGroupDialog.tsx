@@ -6,19 +6,20 @@ import { GroupAvatar } from "./GroupAvatar";
 import { CheckmarkIcon } from "./icons";
 
 /**
- * New Group popup, mirroring the phone's compose flow (pick members,
- * then name, then create): a search field, the picked members as
- * removable chips above the list, one row per contact number with a
- * selection circle, an optional group name, and Create. The thread is
- * created immediately — no message needed — and a blank name leaves
- * the group unnamed (it shows member names).
+ * New Group popup, mirroring the phone's compose flow — TWO screens,
+ * like mobile: (1) search contacts + select, with the picked members
+ * as removable chips above the list; (2) name the group (optional)
+ * + the member list, each with an X to remove them. One row per
+ * contact number with a selection circle; Create needs at least TWO
+ * members (this is a group flow; the wire accepts one, the UI does
+ * not). The thread is created immediately — no message needed — and
+ * a blank name leaves the group unnamed (it shows member names).
  *
- * Create needs at least TWO members (this is a group flow; the wire
- * accepts one, the UI does not). While the create is in flight the
- * button shows "Creating…" and the picker is disabled; a failure —
- * the phone unreachable, or the phone refusing — shows the message
- * here and the dialog stays open, so the picks survive a retry. On
- * success the app closes the dialog and opens the group.
+ * While the create is in flight the button shows "Creating…" and the
+ * picker is disabled; a failure — the phone unreachable, or the
+ * phone refusing — shows the message here and the dialog stays open,
+ * so the picks survive a retry. On success the app closes the dialog
+ * and opens the group.
  *
  * Own dialog shell (not the shared Dialog): its confirm button always
  * closes, and this dialog must stay open on failure. Same classes
@@ -58,6 +59,9 @@ export function NewGroupDialog({
   const [groupName, setGroupName] = useState("");
   const [creating, setCreating] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  // Two screens, like mobile: pick members, then name the group.
+  // Back keeps the selection and the name.
+  const [screen, setScreen] = useState<"pick" | "name">("pick");
 
   // Escape closes, like the shared Dialog.
   useEffect(() => {
@@ -117,6 +121,7 @@ export function NewGroupDialog({
   };
 
   const canCreate = selected.length >= 2 && !creating;
+  const canContinue = selected.length >= 2 && !creating;
   const displayedError = error ?? localError;
 
   const handleCreate = async () => {
@@ -151,6 +156,8 @@ export function NewGroupDialog({
         aria-label="New group"
       >
         <h2 className="dialog-title">New group</h2>
+        {screen === "pick" ? (
+          <>
         <input
           className="new-group-search"
           type="search"
@@ -226,13 +233,33 @@ export function NewGroupDialog({
                     className={`selection-circle${isSelected ? " selected" : ""}`}
                     aria-hidden="true"
                   >
-                    {isSelected && <CheckmarkIcon size={14} />}
+                    {isSelected && <CheckmarkIcon size={14} strokeWidth={2} />}
                   </span>
                 </button>
               );
             })
           )}
         </div>
+        <div className="dialog-actions">
+          <button
+            type="button"
+            className="dialog-button secondary"
+            onClick={onClose}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="dialog-button primary"
+            disabled={!canContinue}
+            onClick={() => setScreen("name")}
+          >
+            Continue
+          </button>
+        </div>
+          </>
+        ) : (
+          <>
         <div className="new-group-name-row">
           {selected.length >= 2 && (
             <GroupAvatar
@@ -253,6 +280,40 @@ export function NewGroupDialog({
             disabled={creating}
           />
         </div>
+        <div className="new-group-members" role="list" aria-label="Members">
+          {selected.map((number) => {
+            const contact = byNumber.get(number);
+            const label =
+              contact !== undefined && contact.displayName !== ""
+                ? contact.displayName
+                : number;
+            const photo = avatarFor(number);
+            return (
+              <div className="new-group-member-row" key={number} role="listitem">
+                <Avatar
+                  title={label}
+                  size={40}
+                  photoSrc={photo?.src ?? null}
+                  photoPath={photo?.path ?? null}
+                  photoVersion={photo?.version ?? null}
+                />
+                <span className="new-group-row-text">
+                  <span className="new-group-row-name">{label}</span>
+                  <span className="new-group-row-number">{number}</span>
+                </span>
+                <button
+                  type="button"
+                  className="new-group-member-remove"
+                  aria-label={`Remove ${label}`}
+                  disabled={creating}
+                  onClick={() => toggle(number)}
+                >
+                  ×
+                </button>
+              </div>
+            );
+          })}
+        </div>
         {displayedError !== null && (
           <p className="new-group-error" role="alert">
             {displayedError}
@@ -262,9 +323,10 @@ export function NewGroupDialog({
           <button
             type="button"
             className="dialog-button secondary"
-            onClick={onClose}
+            disabled={creating}
+            onClick={() => setScreen("pick")}
           >
-            Cancel
+            Back
           </button>
           <button
             type="button"
@@ -275,6 +337,8 @@ export function NewGroupDialog({
             {creating ? "Creating…" : "Create"}
           </button>
         </div>
+          </>
+        )}
       </div>
     </div>
   );

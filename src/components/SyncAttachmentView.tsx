@@ -5,7 +5,9 @@ import {
   displayUrlFor,
   readCachedFile,
 } from "../lib/attachments";
+import { diag } from "../lib/diag";
 import type { SyncAttachment } from "../lib/types";
+import { PlayOverlayIcon } from "./icons";
 import { VoicePlayer } from "./VoicePlayer";
 
 /** Human size for a synced attachment placeholder ("412 KB", "3.2 MB"). */
@@ -60,20 +62,23 @@ interface SyncAttachmentViewProps {
 
 /**
  * One synced MMS attachment, by state (Slice 4 §2.6): placeholder →
- * downloading (subtle spinner + percent) → real media (`<img>` /
- * `<video controls>` / the voice mini-player / file row) → failed
- * (tap-to-retry). Downloads are lazy only: the request fires when the
- * thread renders a placeholder whose bytes are missing and the phone
- * is connected. A failed download never auto-retries (scrolling must
- * not restart a download the phone already refused).
+ * downloading (subtle spinner + percent) → real media (an `<img>` /
+ * a click-to-play video tile / the voice mini-player / file row) →
+ * failed (tap-to-retry). Downloads are lazy only: the request fires
+ * when the thread renders a placeholder whose bytes are missing and
+ * the phone is connected. A failed download never auto-retries
+ * (scrolling must not restart a download the phone already refused).
  *
  * Display URL: `convertFileSrc` first, Blob-URL fallback on error
- * (the asset protocol's app-data scope is a device check). Clicking
- * a photo opens the system viewer; video plays inline via its
- * controls, with an Open affordance beside it (the controls need the
- * click). Audio never needs a display URL — the voice player reads
- * the cached bytes itself. Media clicks stop propagation — the
- * bubble's tap opens the popup, and a tap on a photo must not.
+ * (the asset protocol's app-data scope is a device check) — images
+ * only. Clicking a photo opens the system viewer; a video renders
+ * a dark tile with a play button and opens the system viewer on
+ * tap — NO `<video>` element mounts in the thread (mounting one
+ * froze the thread at the same spot every time: WebKitGTK/GStreamer
+ * probing the MMS 3GP on the UI thread). Audio never needs a
+ * display URL — the voice player reads the cached bytes itself.
+ * Media clicks stop propagation — the bubble's tap opens the popup,
+ * and a tap on a photo must not.
  */
 export function SyncAttachmentView({
   attachment,
@@ -88,8 +93,12 @@ export function SyncAttachmentView({
   const localPath = attachment.localPath;
   const [src, setSrc] = useState<string | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
+  const [openFailed, setOpenFailed] = useState(false);
   const blobUrlRef = useRef<string | null>(null);
   const fallbackTriedRef = useRef(false);
+
+  const label = syncAttachmentLabel(attachment);
+  const kind = mediaKind(attachment.mimeType);
 
   // Request-on-render: missing bytes + connected + not failed.
   useEffect(() => {
@@ -98,11 +107,13 @@ export function SyncAttachmentView({
   }, [attachment.id, localPath, failed, isConnected, messageId, onRequest]);
 
   // Resolve the display URL when the cached path lands (or changes).
+  // Images only: video is a click-to-play tile (no <video> element,
+  // no display URL) and audio reads the cached bytes itself.
   useEffect(() => {
     let cancelled = false;
     fallbackTriedRef.current = false;
     setLoadFailed(false);
-    if (localPath === null) {
+    if (localPath === null || kind !== "image") {
       setSrc(null);
       return;
     }
@@ -116,7 +127,7 @@ export function SyncAttachmentView({
     return () => {
       cancelled = true;
     };
-  }, [localPath]);
+  }, [localPath, kind]);
 
   // Revoke the Blob-URL fallback when it is replaced or unmounted.
   useEffect(() => {
@@ -154,13 +165,15 @@ export function SyncAttachmentView({
     if (localPath === null) return;
     try {
       await openPath(await absolutePathFor(localPath));
-    } catch {
-      // No viewer, or the file vanished — nothing to show.
+      setOpenFailed(false);
+    } catch (e: unknown) {
+      // TEMP-DIAG: the viewer refused the file (message only — the
+      // path itself carries the hub id). The video tile shows a
+      // retry state; images/files keep their old silent behavior.
+      diag("error", `media open failed: ${e instanceof Error ? e.message : "unknown"}`);
+      setOpenFailed(true);
     }
   };
-
-  const label = syncAttachmentLabel(attachment);
-  const kind = mediaKind(attachment.mimeType);
 
   // Reserve the final media box from the first paint: the placeholder,
   // the resolving row and the image/video all occupy the same box, so
@@ -244,6 +257,39 @@ export function SyncAttachmentView({
     );
   }
 
+  // Video is click-to-play (Fix 8) — before the display-URL check,
+  // because a video has no display URL at all. NO <video> element
+  // mounts until she taps: mounting one froze the thread at the
+  // same spot every time (WebKitGTK/GStreamer probing the MMS 3GP
+  // on the UI thread). Tap opens the system viewer — the safer
+  // playback story for a codec the webview may not handle — and the
+  // whole tile is the target, like the Videos tab. No thumbnail
+  // here: capture must never run during thread scroll.
+  if (kind === "video") {
+    return (
+      <button
+        type="button"
+        className="sync-video-tile"
+        style={{ aspectRatio: mediaAspect }}
+        onClick={(e) => {
+          e.stopPropagation();
+          void openInSystemViewer();
+        }}
+        aria-label={label}
+        title={openFailed ? "Couldn't open — tap to retry" : label}
+      >
+        <span className="detail-media-play">
+          <PlayOverlayIcon size={18} />
+        </span>
+        {openFailed && (
+          <span className="sync-video-open-failed">
+            Couldn&apos;t open — tap to retry
+          </span>
+        )}
+      </button>
+    );
+  }
+
   if (loadFailed || src === null) {
     if (!loadFailed && isVisualMedia) {
       // Display URL still resolving — hold the media box so the image
@@ -290,30 +336,6 @@ export function SyncAttachmentView({
         onError={() => void handleMediaError()}
         style={{ aspectRatio: mediaAspect }}
       />
-    );
-  }
-  if (kind === "video") {
-    return (
-      <div
-        className="sync-media-wrap"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <video
-          className="sync-media-video"
-          src={src}
-          controls
-          preload="metadata"
-          onError={() => void handleMediaError()}
-          style={{ aspectRatio: mediaAspect }}
-        />
-        <button
-          type="button"
-          className="sync-file-open"
-          onClick={() => void openInSystemViewer()}
-        >
-          Open in viewer
-        </button>
-      </div>
     );
   }
   // Every other file: a row with Open — the system app is the

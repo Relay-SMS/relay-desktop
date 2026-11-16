@@ -1,8 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { downloadDir, join } from "@tauri-apps/api/path";
+import { save } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { absolutePathFor, displayUrlFor, readCachedFile } from "../lib/attachments";
 import { GROUP_ORDER, groupFor, type DateGroup } from "../lib/dateGroups";
+import { diag } from "../lib/diag";
 import type { AvatarSource, Conversation, Message, SyncAttachment } from "../lib/types";
+import { isEmojiOnlyMessage } from "../lib/twemoji";
+import { getVideoThumbnail } from "../lib/videoThumbnails";
 import { Avatar } from "./Avatar";
 import { GroupAvatar } from "./GroupAvatar";
 import {
@@ -328,6 +334,7 @@ export function DetailPane({
             ))}
           </div>
           <DetailMediaContent
+            key={conversation?.id ?? "none"}
             tab={mediaTab}
             messages={messages}
             isConnected={isConnected}
@@ -380,16 +387,26 @@ type MediaItem = { attachment: SyncAttachment; date: number };
  * marker, and the phone doesn't distinguish stickers from photos
  * either. A sticker file name (`sticker-…`, kept when the MMS part
  * kept it), or a 512×512 PNG on a message with no text (every sticker
- * renders as a 512px PNG). A real 512×512 square PNG photo sent with
- * no caption is hidden too — rare, and accepted.
+ * renders as a 512px PNG). An emoji-only body counts as no text — a
+ * sticker whose body holds its emoji is still a sticker.
+ *
+ * The metadata arms miss INCOMING stickers: the phone stores
+ * width/height null for every synced attachment (its send path never
+ * sets them; its import paths store null), and a carrier's file name
+ * is never `sticker-…`. Those are caught by the downloaded-file
+ * check instead — the tile reports the rendered image's real
+ * dimensions, and a 512×512 PNG lands in `stickerIds` (below). A real
+ * 512×512 square PNG photo sent with no caption is hidden too —
+ * rare, and accepted.
  */
 function isStickerAttachment(attachment: SyncAttachment, body: string): boolean {
   if (attachment.fileName?.startsWith("sticker-")) return true;
+  const noText = body.trim().length === 0 || isEmojiOnlyMessage(body);
   return (
     attachment.mimeType === "image/png" &&
     attachment.width === 512 &&
     attachment.height === 512 &&
-    body.trim().length === 0
+    noText
   );
 }
 
@@ -417,6 +434,114 @@ function DetailMediaContent({
   onRequestAttachment: (attachmentId: string, messageId: string) => void;
   onRetryAttachment: (attachmentId: string) => void;
 }) {
+  // Sticker ids classified by DOWNLOADED dimensions (Fix 4): the
+  // tile reports its photo's real size on load, and a 512×512 PNG
+  // with no text joins this set — the metadata arms can't see
+  // incoming stickers at all. Reset per conversation (the parent
+  // keys this component by conversation id).
+  const [stickerIds, setStickerIds] = useState<ReadonlySet<string>>(new Set());
+
+  const handlePhotoDimensions = useCallback(
+    (attachmentId: string, width: number, height: number) => {
+      if (width !== 512 || height !== 512) return;
+      for (const message of messages) {
+        const att = (message.syncAttachments ?? []).find(
+          (a) => a.id === attachmentId,
+        );
+        if (!att) continue;
+        if (att.mimeType !== "image/png") return;
+        const noText =
+          message.body.trim().length === 0 || isEmojiOnlyMessage(message.body);
+        if (!noText) return;
+        setStickerIds((prev) => {
+          if (prev.has(attachmentId)) return prev;
+          const next = new Set(prev);
+          next.add(attachmentId);
+          return next;
+        });
+        return;
+      }
+    },
+    [messages],
+  );
+
+  // Save-as (Fix 10): the attachment id waiting on its download
+  // before the save dialog opens, and the id whose save failed.
+  const [pendingSaveId, setPendingSaveId] = useState<string | null>(null);
+  const [saveFailedId, setSaveFailedId] = useState<string | null>(null);
+
+  // The dialog + copy for a file that IS cached: native save dialog
+  // (original file name, starting in Downloads), then the Rust
+  // command copies the cache file to the chosen path. Cancel = the
+  // dialog returns null and nothing happens.
+  const runSaveCopy = useCallback(async (attachment: SyncAttachment) => {
+    if (attachment.localPath === null) return;
+    setSaveFailedId(null);
+    const fileName = attachment.fileName ?? `relay-${attachment.id}`;
+    let defaultPath = fileName;
+    try {
+      defaultPath = await join(await downloadDir(), fileName);
+    } catch {
+      // No Downloads dir known — the dialog picks its own start.
+    }
+    let dest: string | null;
+    try {
+      dest = await save({ defaultPath, title: "Save a copy" });
+    } catch (e: unknown) {
+      // TEMP-DIAG: the dialog itself failed (message only, no paths).
+      diag("error", `save dialog failed: ${e instanceof Error ? e.message : "unknown"}`);
+      setSaveFailedId(attachment.id);
+      return;
+    }
+    if (dest === null) return;
+    try {
+      await invoke("save_cached_file", { source: attachment.localPath, dest });
+    } catch (e: unknown) {
+      // TEMP-DIAG: the copy failed (message only, no paths).
+      diag("error", `save copy failed: ${e instanceof Error ? e.message : "unknown"}`);
+      setSaveFailedId(attachment.id);
+    }
+  }, []);
+
+  const requestSave = useCallback(
+    (attachment: SyncAttachment) => {
+      if (attachment.localPath !== null) {
+        void runSaveCopy(attachment);
+        return;
+      }
+      setPendingSaveId(attachment.id);
+      if (failedAttachments.has(attachment.id)) {
+        onRetryAttachment(attachment.id);
+      } else {
+        onRequestAttachment(attachment.id, attachment.messageId);
+      }
+    },
+    [failedAttachments, onRequestAttachment, onRetryAttachment, runSaveCopy],
+  );
+
+  // A save waiting on a download: the bytes landed — open the dialog.
+  // (Or the download failed — the tile/row shows its retry state.)
+  useEffect(() => {
+    if (pendingSaveId === null) return;
+    for (const message of messages) {
+      const att = (message.syncAttachments ?? []).find(
+        (a) => a.id === pendingSaveId,
+      );
+      if (!att) continue;
+      if (failedAttachments.has(att.id)) {
+        setPendingSaveId(null);
+        return;
+      }
+      if (att.localPath !== null) {
+        setPendingSaveId(null);
+        void runSaveCopy(att);
+      }
+      return;
+    }
+    // The attachment vanished (conversation switched) — drop it.
+    setPendingSaveId(null);
+  }, [messages, pendingSaveId, failedAttachments, runSaveCopy]);
+
   const items = useMemo(() => {
     const collected: MediaItem[] = [];
     for (const message of messages) {
@@ -427,9 +552,12 @@ function DetailMediaContent({
           if (!isPhoto) continue;
           // Photos only: GIFs and stickers live in the thread, not
           // here. GIFs are exact (image/gif); stickers are the
-          // heuristic above.
+          // heuristic above, plus the downloaded-file dimensions
+          // (stickerIds — the metadata arms can't see incoming
+          // stickers at all).
           if (attachment.mimeType === "image/gif") continue;
           if (isStickerAttachment(attachment, message.body)) continue;
+          if (stickerIds.has(attachment.id)) continue;
         }
         if (tab === "videos" && !isVideo) continue;
         if (tab === "files") {
@@ -443,7 +571,7 @@ function DetailMediaContent({
     }
     collected.sort((a, b) => b.date - a.date);
     return collected;
-  }, [messages, tab]);
+  }, [messages, tab, stickerIds]);
 
   const groups = useMemo(() => {
     const byGroup = new Map<DateGroup, MediaItem[]>();
@@ -492,6 +620,9 @@ function DetailMediaContent({
                   failed={failedAttachments.has(attachment.id)}
                   onRequestAttachment={onRequestAttachment}
                   onRetryAttachment={onRetryAttachment}
+                  onSave={requestSave}
+                  savePending={pendingSaveId === attachment.id}
+                  saveFailed={saveFailedId === attachment.id}
                 />
               ))}
             </div>
@@ -507,6 +638,10 @@ function DetailMediaContent({
                   failed={failedAttachments.has(attachment.id)}
                   onRequestAttachment={onRequestAttachment}
                   onRetryAttachment={onRetryAttachment}
+                  onPhotoDimensions={handlePhotoDimensions}
+                  onSave={requestSave}
+                  savePending={pendingSaveId === attachment.id}
+                  saveFailed={saveFailedId === attachment.id}
                 />
               ))}
             </div>
@@ -523,6 +658,17 @@ function DetailMediaContent({
  * tap — there is no frame to show until the file is on disk, so
  * downloading one unasked would be invisible work. A downloaded
  * tile opens the system viewer on tap; a failed one retries.
+ *
+ * Videos show a captured frame (videoThumbnails.ts) with the play
+ * button overlaid — capture runs only for downloaded videos whose
+ * tile is visible, one at a time, with a timeout; on any failure
+ * the tile stays the plain dark tile + play button.
+ *
+ * The tile is a wrapper div (tile button + download icon-button
+ * overlaid top-right) — nested buttons are invalid HTML, so the
+ * download action can't live inside the tile button. Tap-to-view
+ * stays on the tile; the download button is the save-as action
+ * (Fix 10): it downloads first when the file isn't cached yet.
  */
 function MediaTile({
   attachment,
@@ -532,6 +678,10 @@ function MediaTile({
   failed,
   onRequestAttachment,
   onRetryAttachment,
+  onPhotoDimensions,
+  onSave,
+  savePending,
+  saveFailed,
 }: {
   attachment: SyncAttachment;
   isVideo: boolean;
@@ -540,16 +690,26 @@ function MediaTile({
   failed: boolean;
   onRequestAttachment: (attachmentId: string, messageId: string) => void;
   onRetryAttachment: (attachmentId: string) => void;
+  onPhotoDimensions: (
+    attachmentId: string,
+    width: number,
+    height: number,
+  ) => void;
+  onSave: (attachment: SyncAttachment) => void;
+  savePending: boolean;
+  saveFailed: boolean;
 }) {
   const downloaded = attachment.localPath !== null;
   const downloading = progress !== undefined;
   const localPath = attachment.localPath;
   const [src, setSrc] = useState<string | null>(null);
+  const [thumbnail, setThumbnail] = useState<string | null>(null);
+  const [openFailed, setOpenFailed] = useState(false);
   const blobUrlRef = useRef<string | null>(null);
   const fallbackTriedRef = useRef(false);
   // Off-screen tiles stay placeholders: no download request, no URL
   // resolution, no image decode until the tile is near the viewport.
-  const [tileRef, nearViewport] = useNearViewport<HTMLButtonElement>();
+  const [tileRef, nearViewport] = useNearViewport<HTMLDivElement>();
 
   useEffect(() => {
     if (!nearViewport || isVideo || downloaded || !isConnected) return;
@@ -585,9 +745,32 @@ function MediaTile({
     };
   }, [src]);
 
+  // Video thumbnail: only for a downloaded video whose tile is
+  // visible (the capture itself is queued + timed out inside
+  // videoThumbnails.ts). Null = capture failed — plain tile.
+  useEffect(() => {
+    if (!isVideo || !downloaded || src === null || !nearViewport) return;
+    let cancelled = false;
+    void getVideoThumbnail(attachment.id, src).then((thumb) => {
+      if (!cancelled) setThumbnail(thumb);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isVideo, downloaded, src, nearViewport, attachment.id]);
+
   const handleClick = async () => {
     if (downloaded && localPath !== null) {
-      await openPath(await absolutePathFor(localPath));
+      try {
+        await openPath(await absolutePathFor(localPath));
+        setOpenFailed(false);
+      } catch (e: unknown) {
+        // TEMP-DIAG: the viewer refused the file (message only — the
+        // path itself carries the hub id). The tile shows a retry
+        // state instead of silently doing nothing.
+        diag("error", `media open failed: ${e instanceof Error ? e.message : "unknown"}`);
+        setOpenFailed(true);
+      }
       return;
     }
     if (failed) {
@@ -619,43 +802,93 @@ function MediaTile({
     }
   };
 
+  // A photo's real size, once it renders — a 512×512 PNG with no
+  // text is a sticker (Fix 4; the metadata arms can't see incoming
+  // stickers, whose width/height arrive null).
+  const handleImageLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
+    const img = e.currentTarget;
+    onPhotoDimensions(attachment.id, img.naturalWidth, img.naturalHeight);
+  };
+
   const label = attachment.fileName ?? (isVideo ? "Video" : "Photo");
 
   return (
-    <button
-      type="button"
-      ref={tileRef}
-      className="detail-media-tile"
-      onClick={() => void handleClick()}
-      aria-label={label}
-      title={label}
-    >
-      {!isVideo && downloaded && src !== null ? (
-        <img
-          src={src}
-          onError={() => void handleImageError()}
-          alt=""
-        />
-      ) : downloading ? (
-        <span className="sync-spinner" aria-label="Downloading…" />
-      ) : failed ? (
-        <CloudDownloadIcon size={28} />
-      ) : !isVideo ? (
-        <ImagesIcon size={28} />
-      ) : null}
-      {isVideo && !downloading && !failed && (
-        <span className="detail-media-play">
-          <PlayOverlayIcon size={18} />
-        </span>
-      )}
-    </button>
+    <div ref={tileRef} className="detail-media-tile-wrap">
+      <button
+        type="button"
+        className={`detail-media-tile${openFailed ? " open-failed" : ""}`}
+        onClick={() => void handleClick()}
+        aria-label={label}
+        title={openFailed ? "Couldn't open — tap to retry" : label}
+      >
+        {!isVideo && downloaded && src !== null ? (
+          <img
+            src={src}
+            onLoad={handleImageLoad}
+            onError={() => void handleImageError()}
+            alt=""
+          />
+        ) : downloading ? (
+          <span className="sync-spinner" aria-label="Downloading…" />
+        ) : failed ? (
+          <CloudDownloadIcon size={28} />
+        ) : !isVideo ? (
+          <ImagesIcon size={28} />
+        ) : null}
+        {isVideo && !downloading && !failed && (
+          <>
+            {thumbnail !== null && (
+              <>
+                <img src={thumbnail} alt="" className="detail-media-thumb" />
+                <span className="detail-media-thumb-dim" aria-hidden="true" />
+              </>
+            )}
+            <span className="detail-media-play">
+              {openFailed ? (
+                <CloudDownloadIcon size={18} />
+              ) : (
+                <PlayOverlayIcon size={18} />
+              )}
+            </span>
+          </>
+        )}
+      </button>
+      <button
+        type="button"
+        className={`detail-media-download${saveFailed ? " save-failed" : ""}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          onSave(attachment);
+        }}
+        aria-label={`Download ${label}`}
+        title={
+          saveFailed
+            ? "Couldn't save — tap to retry"
+            : savePending
+              ? "Downloading…"
+              : "Download"
+        }
+      >
+        {savePending ? (
+          <span className="sync-spinner small" aria-label="Downloading…" />
+        ) : (
+          <CloudDownloadIcon size={16} />
+        )}
+      </button>
+    </div>
   );
 }
 
 /**
- * One file row: type icon, name + human size, and a download button
- * on the right that becomes Open once the file is on disk. The whole
- * row is the tap target — download, retry, or open.
+ * One file row: type icon, name + human size, and "Open" on the
+ * right once the file is on disk. The whole row is the tap target —
+ * download, retry, or open.
+ *
+ * The row is a wrapper div (row button + save-as icon-button) —
+ * nested buttons are invalid HTML, so the save action can't live
+ * inside the row button. Row tap keeps its behavior (download, then
+ * open in the system viewer); the icon button is the save-as action
+ * (Fix 10): it downloads first when the file isn't cached yet.
  */
 function FileRow({
   attachment,
@@ -663,22 +896,29 @@ function FileRow({
   failed,
   onRequestAttachment,
   onRetryAttachment,
+  onSave,
+  savePending,
+  saveFailed,
 }: {
   attachment: SyncAttachment;
   progress: { received: number; total: number } | undefined;
   failed: boolean;
   onRequestAttachment: (attachmentId: string, messageId: string) => void;
   onRetryAttachment: (attachmentId: string) => void;
+  onSave: (attachment: SyncAttachment) => void;
+  savePending: boolean;
+  saveFailed: boolean;
 }) {
   const downloaded = attachment.localPath !== null;
   const downloading = progress !== undefined;
+  const [openFailed, setOpenFailed] = useState(false);
   // Off-screen rows stay empty boxes of the same height, so a Files
   // tab with hundreds of entries doesn't mount hundreds of rows. The
   // ref only ever sits on the placeholder: once the row is near, the
   // observer has fired and disconnected, and the full row needs no ref.
   const [rowRef, nearViewport] = useNearViewport<HTMLDivElement>();
 
-  // The hook above must run before this return (React rule: no early
+  // The hooks above must run before this return (React rule: no early
   // return before all hooks).
   if (!nearViewport) {
     return (
@@ -692,7 +932,16 @@ function FileRow({
 
   const handleClick = async () => {
     if (downloaded && attachment.localPath !== null) {
-      await openPath(await absolutePathFor(attachment.localPath));
+      try {
+        await openPath(await absolutePathFor(attachment.localPath));
+        setOpenFailed(false);
+      } catch (e: unknown) {
+        // TEMP-DIAG: the viewer refused the file (message only — the
+        // path itself carries the hub id). The row shows a retry
+        // note instead of silently doing nothing.
+        diag("error", `file open failed: ${e instanceof Error ? e.message : "unknown"}`);
+        setOpenFailed(true);
+      }
       return;
     }
     if (failed) {
@@ -726,42 +975,64 @@ function FileRow({
   const showSize = !isAudio || (attachment.durationMs ?? 0) > 0;
 
   return (
-    <button
-      type="button"
-      className="detail-file-row"
-      onClick={() => void handleClick()}
-    >
-      <span className="detail-file-icon">
-        {isVcf ? (
-          <PersonCircleIcon size={24} />
-        ) : isDoc ? (
-          <DocumentIcon size={24} />
-        ) : isAudio ? (
-          <MicIcon size={24} />
-        ) : (
-          <ImagesIcon size={24} />
-        )}
-      </span>
-      <span className="detail-file-text">
-        <span className="detail-file-name">
-          {audioLabel ?? attachment.fileName ?? "File"}
+    <div className="detail-file-row-wrap">
+      <button
+        type="button"
+        className="detail-file-row"
+        onClick={() => void handleClick()}
+      >
+        <span className="detail-file-icon">
+          {isVcf ? (
+            <PersonCircleIcon size={24} />
+          ) : isDoc ? (
+            <DocumentIcon size={24} />
+          ) : isAudio ? (
+            <MicIcon size={24} />
+          ) : (
+            <ImagesIcon size={24} />
+          )}
         </span>
-        {showSize && (
-          <span className="detail-file-size">{formatBytes(attachment.sizeBytes)}</span>
-        )}
-      </span>
-      <span className="detail-file-action">
-        {downloading ? (
-          <span className="sync-spinner" aria-label="Downloading…" />
-        ) : downloaded && !isAudio ? (
-          <span className="detail-file-open">Open</span>
+        <span className="detail-file-text">
+          <span className="detail-file-name">
+            {audioLabel ?? attachment.fileName ?? "File"}
+          </span>
+          {showSize && (
+            <span className="detail-file-size">{formatBytes(attachment.sizeBytes)}</span>
+          )}
+          {openFailed && (
+            <span className="detail-file-error">Couldn't open — tap to retry</span>
+          )}
+        </span>
+        <span className="detail-file-action">
+          {downloading ? (
+            <span className="sync-spinner" aria-label="Downloading…" />
+          ) : downloaded && !isAudio ? (
+            <span className="detail-file-open">Open</span>
+          ) : null}
+        </span>
+      </button>
+      <button
+        type="button"
+        className={`detail-file-save${saveFailed ? " save-failed" : ""}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          onSave(attachment);
+        }}
+        aria-label={`Download ${attachment.fileName ?? "file"}`}
+        title={
+          saveFailed
+            ? "Couldn't save — tap to retry"
+            : savePending
+              ? "Downloading…"
+              : "Download"
+        }
+      >
+        {savePending ? (
+          <span className="sync-spinner small" aria-label="Downloading…" />
         ) : (
-          // Audio rows keep the download icon even once downloaded —
-          // tapping the row still opens it in the system player; only
-          // the button's look changes, not the behavior.
           <CloudDownloadIcon size={20} />
         )}
-      </span>
-    </button>
+      </button>
+    </div>
   );
 }

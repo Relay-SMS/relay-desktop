@@ -6,7 +6,11 @@
   "permissions": [
     "core:default",
     "opener:default",
-    "opener:allow-open-path",
+    "dialog:allow-save",
+    {
+      "identifier": "opener:allow-open-path",
+      "allow": [{ "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }]
+    },
     {
       "identifier": "http:default",
       "allow": [{ "url": "https://**" }, { "url": "http://**" }]

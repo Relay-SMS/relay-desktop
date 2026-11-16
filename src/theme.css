@@ -611,7 +611,8 @@ input {
   margin: 0 15px;
   padding: 10px;
   text-align: left;
-  border-radius: 10px;
+  /* Hover/active rounding matches the Files rows (16px). */
+  border-radius: 16px;
 }
 
 /* List density (Settings → Appearance): row padding variants.
@@ -2279,8 +2280,9 @@ input {
 
 /* One media tile: same rounded box whether it holds a photo, a video
    placeholder, or a download state, so the grid never shifts as media
-   loads. Photos cover the tile; videos stay a plain tile with a play
-   button (no frame extraction on the desktop). */
+   loads. Photos cover the tile; videos show a captured frame (dimmed
+   slightly so the play button reads) or, when no frame could be
+   captured, the plain tile with a play button. */
 .detail-media-tile {
   position: relative;
   aspect-ratio: 11 / 10;
@@ -2320,6 +2322,58 @@ input {
   bottom: 8px;
   display: flex;
   filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.4));
+}
+
+/* The tile's wrapper (the grid item now): the tile button fills it,
+   and the download button overlays the top-right corner. Nested
+   buttons are invalid HTML, so the download action can't live
+   inside the tile button. */
+.detail-media-tile-wrap {
+  position: relative;
+}
+
+.detail-media-tile-wrap .detail-media-tile {
+  width: 100%;
+}
+
+/* Save-as (Fix 10): a small round button over the tile's top-right
+   corner — the play button keeps the bottom-right. */
+.detail-media-download {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.45);
+  color: #ffffff;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.4));
+}
+
+.detail-media-download:hover {
+  background: rgba(0, 0, 0, 0.65);
+}
+
+.detail-media-download.save-failed {
+  background: var(--danger);
+}
+
+/* The captured video frame, dimmed so the play button reads well. */
+.detail-media-thumb-dim {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.25);
+  pointer-events: none;
+}
+
+/* A failed open: the tile keeps its content but gains a danger
+   outline, and the play button becomes the retry icon. */
+.detail-media-tile.open-failed {
+  outline: 2px solid var(--danger);
+  outline-offset: -2px;
 }
 
 .detail-media-files {
@@ -2385,6 +2439,48 @@ input {
   font-size: 13px;
   font-weight: 500;
   color: var(--sidebar-link-hover);
+}
+
+/* The row's wrapper: the row button fills it and the save-as button
+   sits to its right. Nested buttons are invalid HTML, so the save
+   action can't live inside the row button. */
+.detail-file-row-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.detail-file-row-wrap .detail-file-row {
+  width: auto;
+  flex: 1;
+  min-width: 0;
+}
+
+/* Save-as (Fix 10): the row's download icon, now a real button. */
+.detail-file-save {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--on-surface-variant);
+}
+
+.detail-file-save:hover {
+  background: var(--surface-high);
+  color: var(--on-surface);
+}
+
+.detail-file-save.save-failed {
+  color: var(--danger);
+}
+
+/* A failed open: a visible note under the size line. */
+.detail-file-error {
+  font-size: 12px;
+  color: var(--danger);
 }
 
 /* Empty tab: the tab's icon in the mockup's mid grey + the same two
@@ -2780,6 +2876,42 @@ input {
   text-overflow: ellipsis;
 }
 
+/* Screen 2 — the member list: same rows as the picker, but rows,
+   not buttons (only the X removes). Scrolls like the picker list. */
+.new-group-members {
+  overflow-y: auto;
+  min-height: 0;
+  margin: 0 -8px 16px;
+  padding: 0 8px;
+}
+
+.new-group-member-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 8px;
+  border-radius: 10px;
+}
+
+.new-group-member-remove {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  font-size: 18px;
+  line-height: 1;
+  color: var(--on-surface-variant);
+  flex-shrink: 0;
+}
+
+.new-group-member-remove:hover {
+  background: var(--surface-raised);
+  color: var(--on-surface);
+}
+
 /* The phone's selection circle: a 24px ring when unselected, a
    brand disc with a white check when selected. */
 .selection-circle {
@@ -3135,6 +3267,13 @@ input {
   animation: sync-spin 0.9s linear infinite;
 }
 
+/* The 16px spinner for the tile/row save buttons. */
+.sync-spinner.small {
+  width: 16px;
+  height: 16px;
+  border-width: 2px;
+}
+
 @keyframes sync-spin {
   to {
     transform: rotate(360deg);
@@ -3290,7 +3429,7 @@ button.sync-attachment.failed:hover {
 /* Media placeholder reserves the final image/video box (aspect-ratio
    from the synced metadata, 4:3 fallback), so the placeholder → media
    swap grows nothing and the thread never drifts up while media loads.
-   Same 240px width and 320px cap as .bubble-image / .sync-media-video,
+   Same 240px width and 320px cap as .bubble-image / .sync-video-tile,
    no bottom margin (the image has none), label centered in the box. */
 .sync-attachment.sync-media-placeholder {
   width: 240px;
@@ -3307,22 +3446,39 @@ button.sync-attachment.failed:hover {
   cursor: pointer;
 }
 
-/* Video / audio: the player plus its Open affordance, stacked. */
-.sync-media-wrap {
+/* Video in the thread: a click-to-play tile (Fix 8) — NO <video>
+   element mounts here (mounting one froze the thread at the same
+   spot every time: WebKitGTK/GStreamer probing the MMS 3GP on the
+   UI thread). Tap opens the system viewer. Same 240px width and
+   320px cap as .bubble-image; the play button sits bottom-right
+   like the Videos tab. */
+.sync-video-tile {
+  position: relative;
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-  margin-bottom: 6px;
-}
-
-.sync-media-video {
-  display: block;
+  align-items: center;
+  justify-content: center;
   width: 240px;
   max-width: 100%;
   max-height: 320px;
   border-radius: 12px;
-  background: #000;
+  background: var(--surface-high);
+  overflow: hidden;
+  padding: 0;
+}
+
+.sync-video-tile .detail-media-play {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  display: flex;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.4));
+}
+
+.sync-video-open-failed {
+  font-size: 12px;
+  color: var(--danger);
+  padding: 0 12px;
+  text-align: center;
 }
 
 .sync-media-audio {

@@ -26,6 +26,10 @@ tauri-plugin-sql = { version = "2", features = ["sqlite"] }
 # network, no telemetry). Scoped to $APPDATA/attachments/** in
 # capabilities/default.json.
 tauri-plugin-fs = "2"
+# Media tabs — the save-as dialog (native OS picker). The copy itself
+# is a dedicated Rust command (save_cached_file), not the fs plugin,
+# so the destination can be anywhere the user picks.
+tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Slice 1 — LAN discovery, pairing keys, encrypted channel. All local

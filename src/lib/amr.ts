@@ -36,80 +36,294 @@ export async function decodeAmr(bytes: Uint8Array): Promise<DecodedPcm> {
 // decoder skips), 12–14 are silence/no-data (1 byte), 15 is unused.
 const NB_FRAME_SIZES = [13, 14, 16, 18, 20, 21, 27, 32, 6, 6, 6, 6, 1, 1, 1, 1];
 
-/**
- * Pull the raw AMR frames out of a 3GP container. A voice-only 3GP
- * holds one audio track whose `mdat` box is AMR frames back to back
- * — the same octet-aligned framing as a raw `.amr` file, minus the
- * magic (3GPP TS 26.244 §5.3). The walk validates every frame header
- * against the NB size table, so a non-AMR `mdat` (or a multi-track
- * file, where samples interleave) fails cleanly instead of decoding
- * garbage.
- *
- * Returns the frames with the `#!AMR\n` magic prepended, ready for
- * `decodeAmr` — or null when there is no usable AMR track.
- */
-export function extractAmrFrom3gp(bytes: Uint8Array): Uint8Array | null {
-  // Top-level boxes: [size: u32][type: 4 ascii][payload...]. A size of
-  // 1 means a 64-bit largesize follows; a size of 0 means "to EOF".
-  let off = 0;
-  let mdat: { start: number; end: number } | null = null;
-  while (off + 8 <= bytes.length) {
-    const type = String.fromCharCode(
-      bytes[off + 4],
-      bytes[off + 5],
-      bytes[off + 6],
-      bytes[off + 7],
-    );
-    let size =
-      (bytes[off] << 24) |
+// AMR-WB frame sizes (RFC 4867 §5.4). Modes 0–8 are speech, 9 is
+// comfort noise, 10–13 are no-data, 14 is speech-lost, 15 is no-data.
+const WB_FRAME_SIZES = [18, 24, 33, 37, 41, 47, 51, 59, 61, 6, 1, 1, 1, 1, 1, 1];
+
+const AMR_NB_MAGIC = [0x23, 0x21, 0x41, 0x4d, 0x52, 0x0a]; // "#!AMR\n"
+const AMR_WB_MAGIC = [0x23, 0x21, 0x41, 0x4d, 0x52, 0x2d, 0x57, 0x42, 0x0a]; // "#!AMR-WB\n"
+
+interface Box {
+  type: string;
+  /** Payload start (after the size + type header). */
+  start: number;
+  /** Payload end (box end). */
+  end: number;
+}
+
+function readU32(bytes: Uint8Array, off: number): number {
+  return (
+    ((bytes[off] << 24) |
       (bytes[off + 1] << 16) |
       (bytes[off + 2] << 8) |
-      bytes[off + 3];
+      bytes[off + 3]) >>>
+    0
+  );
+}
+
+function boxType(bytes: Uint8Array, off: number): string {
+  return String.fromCharCode(
+    bytes[off + 4],
+    bytes[off + 5],
+    bytes[off + 6],
+    bytes[off + 7],
+  );
+}
+
+/**
+ * Parse the boxes in `[start, end)` — top level, or the children of a
+ * container box. Returns null on any malformed box (a truncated or
+ * over-long size): the caller treats that as "not a 3GP I can read"
+ * rather than guessing at partial data.
+ */
+function parseBoxes(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+): Box[] | null {
+  const boxes: Box[] = [];
+  let off = start;
+  while (off + 8 <= end) {
+    const type = boxType(bytes, off);
+    let size = readU32(bytes, off);
     let header = 8;
     if (size === 1) {
-      if (off + 16 > bytes.length) return null;
-      // 64-bit largesize — voice files are small; anything past 2^31
-      // is not a voice clip.
-      const hi =
-        (bytes[off + 8] << 24) |
-        (bytes[off + 9] << 16) |
-        (bytes[off + 10] << 8) |
-        bytes[off + 11];
-      if (hi !== 0) return null;
-      size =
-        (bytes[off + 12] << 24) |
-        (bytes[off + 13] << 16) |
-        (bytes[off + 14] << 8) |
-        bytes[off + 15];
+      if (off + 16 > end) return null;
+      const hi = readU32(bytes, off + 8);
+      if (hi !== 0) return null; // past 2^31 — not a voice clip
+      size = readU32(bytes, off + 12);
       header = 16;
     } else if (size === 0) {
-      size = bytes.length - off;
+      size = end - off;
     }
-    if (size < header || off + size > bytes.length) return null;
-    if (type === "mdat") {
-      mdat = { start: off + header, end: off + size };
-      break;
-    }
+    if (size < header || off + size > end) return null;
+    boxes.push({ type, start: off + header, end: off + size });
     off += size;
   }
-  if (!mdat || mdat.end - mdat.start < 1) return null;
+  return boxes;
+}
 
-  // Walk the frames: each header byte carries the frame type in bits
-  // 3–6, which fixes the frame's length. The walk must consume the
-  // box exactly — a stray byte means this is not a plain AMR track.
-  let pos = mdat.start;
+/**
+ * Walk AMR frames over `[start, end)`: each header byte carries the
+ * frame type in bits 3–6, which fixes the frame's length. Returns
+ * the frame count when the range is consumed exactly, or -1 on any
+ * failure (a stray byte, a truncated frame) — the caller treats that
+ * as "not a plain AMR track" instead of decoding garbage.
+ */
+function walkFrames(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  sizes: readonly number[],
+): number {
+  let pos = start;
   let frames = 0;
-  while (pos < mdat.end) {
+  while (pos < end) {
     const mode = (bytes[pos] >> 3) & 0x0f;
-    const frameSize = NB_FRAME_SIZES[mode];
-    if (frameSize <= 0 || pos + frameSize > mdat.end) return null;
+    const frameSize = sizes[mode];
+    if (frameSize <= 0 || pos + frameSize > end) return -1;
     pos += frameSize;
     frames++;
   }
-  if (frames === 0) return null;
+  return frames;
+}
 
-  const out = new Uint8Array(6 + (mdat.end - mdat.start));
-  out.set([0x23, 0x21, 0x41, 0x4d, 0x52, 0x0a]); // "#!AMR\n"
-  out.set(bytes.subarray(mdat.start, mdat.end), 6);
+function withMagic(magic: number[], frames: Uint8Array): Uint8Array {
+  const out = new Uint8Array(magic.length + frames.length);
+  out.set(magic, 0);
+  out.set(frames, magic.length);
   return out;
+}
+
+/**
+ * The sample-table path: read the audio track's samples from the
+ * `moov` box (stbl: stsd format, stsz sizes, stsc chunk map, stco
+ * chunk offsets) and concatenate them in order. This is the
+ * container's own account of where the audio lives, so it survives
+ * fragmented files (several `mdat` boxes), trailing junk in `mdat`,
+ * and multi-track files — all cases the blind `mdat` walk gets
+ * wrong. Returns null when there is no usable AMR audio track.
+ */
+function extractViaSampleTable(
+  bytes: Uint8Array,
+  top: Box[],
+): Uint8Array | null {
+  const moov = top.find((b) => b.type === "moov");
+  if (!moov) return null;
+  const moovChildren = parseBoxes(bytes, moov.start, moov.end);
+  if (!moovChildren) return null;
+  for (const trak of moovChildren.filter((b) => b.type === "trak")) {
+    const found = extractFromTrak(bytes, trak);
+    if (found) return found;
+  }
+  return null;
+}
+
+function extractFromTrak(
+  bytes: Uint8Array,
+  trak: Box,
+): Uint8Array | null {
+  const trakChildren = parseBoxes(bytes, trak.start, trak.end);
+  const mdia = trakChildren?.find((b) => b.type === "mdia");
+  if (!mdia) return null;
+  const mdiaChildren = parseBoxes(bytes, mdia.start, mdia.end);
+  const hdlr = mdiaChildren?.find((b) => b.type === "hdlr");
+  // The handler type sits 8 bytes into the hdlr payload — `soun`
+  // for audio. A video track never carries AMR.
+  if (
+    !hdlr ||
+    hdlr.end - hdlr.start < 12 ||
+    boxType(bytes, hdlr.start + 4) !== "soun"
+  ) {
+    return null;
+  }
+  const minf = mdiaChildren?.find((b) => b.type === "minf");
+  const stbl = minf
+    ? parseBoxes(bytes, minf.start, minf.end)?.find((b) => b.type === "stbl")
+    : undefined;
+  if (!stbl) return null;
+  const stblChildren = parseBoxes(bytes, stbl.start, stbl.end);
+  if (!stblChildren) return null;
+
+  // Sample entry format: the first stsd entry's 4CC — `samr`
+  // (AMR-NB) or `sawb` (AMR-WB). Anything else is not AMR.
+  const stsd = stblChildren.find((b) => b.type === "stsd");
+  if (!stsd || stsd.end - stsd.start < 16) return null;
+  const entryCount = readU32(bytes, stsd.start + 4);
+  if (entryCount < 1) return null;
+  const entrySize = readU32(bytes, stsd.start + 8);
+  if (entrySize < 8 || stsd.start + 8 + entrySize > stsd.end) return null;
+  const format = boxType(bytes, stsd.start + 8);
+  const isWb = format === "sawb";
+  if (!isWb && format !== "samr") return null;
+  const sizes = isWb ? WB_FRAME_SIZES : NB_FRAME_SIZES;
+
+  // Sample sizes (stsz): a nonzero sample_size means every sample
+  // is that size; otherwise the per-sample table follows.
+  const stsz = stblChildren.find((b) => b.type === "stsz");
+  if (!stsz || stsz.end - stsz.start < 12) return null;
+  const uniformSize = readU32(bytes, stsz.start + 4);
+  const sampleCount = readU32(bytes, stsz.start + 8);
+  if (sampleCount === 0 || sampleCount > 1_000_000) return null;
+  const sampleSizes: number[] = [];
+  if (uniformSize !== 0) {
+    for (let i = 0; i < sampleCount; i++) sampleSizes.push(uniformSize);
+  } else {
+    if (stsz.start + 12 + sampleCount * 4 > stsz.end) return null;
+    for (let i = 0; i < sampleCount; i++) {
+      sampleSizes.push(readU32(bytes, stsz.start + 12 + i * 4));
+    }
+  }
+
+  // Chunk offsets (stco, or co64 for 64-bit offsets).
+  const stco = stblChildren.find(
+    (b) => b.type === "stco" || b.type === "co64",
+  );
+  if (!stco || stco.end - stco.start < 8) return null;
+  const chunkCount = readU32(bytes, stco.start + 4);
+  if (chunkCount === 0) return null;
+  const entryBytes = stco.type === "co64" ? 8 : 4;
+  if (stco.start + 8 + chunkCount * entryBytes > stco.end) return null;
+  const chunkOffsets: number[] = [];
+  for (let i = 0; i < chunkCount; i++) {
+    if (stco.type === "co64") {
+      const hi = readU32(bytes, stco.start + 8 + i * 8);
+      if (hi !== 0) return null;
+      chunkOffsets.push(readU32(bytes, stco.start + 12 + i * 8));
+    } else {
+      chunkOffsets.push(readU32(bytes, stco.start + 8 + i * 4));
+    }
+  }
+
+  // Sample-to-chunk map (stsc): entries of (first_chunk [1-based],
+  // samples_per_chunk, sample_description_index). The last entry
+  // runs to the final chunk.
+  const stsc = stblChildren.find((b) => b.type === "stsc");
+  if (!stsc || stsc.end - stsc.start < 8) return null;
+  const stscCount = readU32(bytes, stsc.start + 4);
+  if (stscCount === 0 || stsc.start + 8 + stscCount * 12 > stsc.end) {
+    return null;
+  }
+  const samplesPerChunk: number[] = new Array(chunkCount).fill(0);
+  for (let e = 0; e < stscCount; e++) {
+    const first = readU32(bytes, stsc.start + 8 + e * 12) - 1;
+    const per = readU32(bytes, stsc.start + 12 + e * 12);
+    const nextFirst =
+      e + 1 < stscCount
+        ? readU32(bytes, stsc.start + 8 + (e + 1) * 12) - 1
+        : chunkCount;
+    if (first < 0 || first >= chunkCount || nextFirst <= first) return null;
+    for (let c = first; c < nextFirst; c++) samplesPerChunk[c] = per;
+  }
+
+  // Walk the chunks in order, slicing each sample out by size.
+  // Every sample must walk as exact AMR frames — one bad sample
+  // means the table is not a plain AMR track, and the whole path
+  // bails to the mdat walk rather than returning partial audio.
+  const parts: Uint8Array[] = [];
+  let totalBytes = 0;
+  let sampleIdx = 0;
+  for (let c = 0; c < chunkCount; c++) {
+    let pos = chunkOffsets[c];
+    for (let s = 0; s < samplesPerChunk[c]; s++) {
+      if (sampleIdx >= sampleCount) return null;
+      const size = sampleSizes[sampleIdx];
+      if (size <= 0 || pos + size > bytes.length) return null;
+      if (walkFrames(bytes, pos, pos + size, sizes) <= 0) return null;
+      parts.push(bytes.subarray(pos, pos + size));
+      totalBytes += size;
+      pos += size;
+      sampleIdx++;
+    }
+  }
+  if (sampleIdx !== sampleCount || totalBytes === 0) return null;
+  const frames = new Uint8Array(totalBytes);
+  let off = 0;
+  for (const part of parts) {
+    frames.set(part, off);
+    off += part.length;
+  }
+  return withMagic(isWb ? AMR_WB_MAGIC : AMR_NB_MAGIC, frames);
+}
+
+/**
+ * Pull the raw AMR frames out of a 3GP container. A voice-only 3GP
+ * holds one audio track whose samples are AMR frames back to back —
+ * the same octet-aligned framing as a raw `.amr` file, minus the
+ * magic (3GPP TS 26.244 §5.3).
+ *
+ * Two paths, in order: the sample table (`moov` → audio trak →
+ * stbl), which is the container's own account of the samples and
+ * survives fragmented files and trailing junk; then the plain `mdat`
+ * walk over EVERY `mdat` box (an older extractor read only the
+ * first, silently dropping a later fragment's frames — about a
+ * second of audio on a 3 s clip). Each box must walk as exact AMR
+ * frames; a box that doesn't is skipped, and a file with no usable
+ * frames returns null.
+ *
+ * Returns the frames with the magic prepended, ready for
+ * `decodeAmr` — or null when there is no usable AMR track.
+ */
+export function extractAmrFrom3gp(bytes: Uint8Array): Uint8Array | null {
+  const top = parseBoxes(bytes, 0, bytes.length);
+  if (!top) return null;
+  const viaTable = extractViaSampleTable(bytes, top);
+  if (viaTable) return viaTable;
+
+  const parts: Uint8Array[] = [];
+  let totalBytes = 0;
+  for (const mdat of top.filter((b) => b.type === "mdat")) {
+    if (mdat.end - mdat.start < 1) continue;
+    if (walkFrames(bytes, mdat.start, mdat.end, NB_FRAME_SIZES) <= 0) continue;
+    parts.push(bytes.subarray(mdat.start, mdat.end));
+    totalBytes += mdat.end - mdat.start;
+  }
+  if (totalBytes === 0) return null;
+  const frames = new Uint8Array(totalBytes);
+  let off = 0;
+  for (const part of parts) {
+    frames.set(part, off);
+    off += part.length;
+  }
+  return withMagic(AMR_NB_MAGIC, frames);
 }

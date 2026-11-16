@@ -19,7 +19,7 @@
         "minHeight": 600
       }
     ],
-    "enableGtkAppId": true,
+    "enableGTKAppId": true,
     "security": {
       "csp": null
     }

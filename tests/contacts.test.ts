@@ -15,6 +15,7 @@ import {
   ContactDirectory,
   nanpSuffix,
   normalizePhone,
+  samePhoneNumber,
   type ContactRow,
 } from "../src/lib/contacts.ts";
 
@@ -405,5 +406,158 @@ describe("ContactDirectory delete + prune + load + clear", () => {
     dir.clear();
     assert.equal(dir.size, 0);
     assert.equal(dir.lookup("5551234567"), null);
+  });
+});
+
+describe("samePhoneNumber", () => {
+  test("+1 vs no-+1 is the same person, both directions", () => {
+    assert.equal(samePhoneNumber("+15551234567", "5551234567"), true);
+    assert.equal(samePhoneNumber("5551234567", "+15551234567"), true);
+  });
+
+  test("formatting is ignored", () => {
+    assert.equal(samePhoneNumber("+1 (555) 123-4567", "5551234567"), true);
+  });
+
+  test("different numbers are not the same", () => {
+    assert.equal(samePhoneNumber("+15551234567", "+15557654321"), false);
+  });
+
+  test("international numbers match exactly only", () => {
+    assert.equal(samePhoneNumber("+442071234567", "+442071234567"), true);
+    assert.equal(samePhoneNumber("+442071234567", "442071234567"), false);
+  });
+});
+
+describe("ContactDirectory local avatar override (round 3, item 9)", () => {
+  const LOCAL = "avatars/hub/abc.local.jpg";
+  const PHONE = "avatars/hub/abc.jpg";
+
+  test("setLocalAvatar reports a photo at the baseline version", () => {
+    const dir = new ContactDirectory();
+    dir.load([row("+15551234567", "Marie")]);
+    dir.setLocalAvatar("+15551234567", LOCAL, null);
+    const entry = dir.get("+15551234567");
+    assert.equal(entry?.hasPhoto, true);
+    assert.equal(entry?.photoUpdatedAt, null);
+    assert.equal(entry?.avatarLocalPath, LOCAL);
+    assert.equal(dir.hasLocalAvatar("+15551234567"), true);
+  });
+
+  test("setLocalAvatar is a no-op for an unknown number", () => {
+    const dir = new ContactDirectory();
+    dir.setLocalAvatar("+15559999999", LOCAL, null);
+    assert.equal(dir.hasLocalAvatar("+15559999999"), false);
+  });
+
+  test("a re-sync with the same version keeps the local photo — even with has_photo false", () => {
+    const dir = new ContactDirectory();
+    dir.load([row("+15551234567", "Marie")]);
+    dir.setLocalAvatar("+15551234567", LOCAL, null);
+    // The phone hasn't applied the photo yet (or refused it): the
+    // snapshot still says no photo. The local choice must stand.
+    const stale = dir.upsertRows([row("+15551234567", "Marie")]);
+    assert.deepEqual(stale, []);
+    assert.equal(dir.get("+15551234567")?.avatarLocalPath, LOCAL);
+    assert.equal(dir.get("+15551234567")?.hasPhoto, true);
+    assert.equal(dir.hasLocalAvatar("+15551234567"), true);
+  });
+
+  test("a re-sync with the same version keeps the local photo over a phone photo", () => {
+    const dir = new ContactDirectory();
+    dir.load([
+      row("+15551234567", "Marie", {
+        hasPhoto: true,
+        photoUpdatedAt: 100,
+        avatarLocalPath: PHONE,
+      }),
+    ]);
+    dir.setLocalAvatar("+15551234567", LOCAL, 100);
+    const stale = dir.upsertRows([
+      row("+15551234567", "Marie", {
+        hasPhoto: true,
+        photoUpdatedAt: 100,
+      }),
+    ]);
+    assert.deepEqual(stale, []);
+    assert.equal(dir.get("+15551234567")?.avatarLocalPath, LOCAL);
+  });
+
+  test("a moved phone version replaces the local photo and stales the file", () => {
+    const dir = new ContactDirectory();
+    dir.load([row("+15551234567", "Marie")]);
+    dir.setLocalAvatar("+15551234567", LOCAL, null);
+    // The phone wrote the photo: the version moved, so the phone
+    // wins — the local file goes stale and the entry takes the wire
+    // row, so the phone's photo downloads next.
+    const stale = dir.upsertRows([
+      row("+15551234567", "Marie", {
+        hasPhoto: true,
+        photoUpdatedAt: 200,
+      }),
+    ]);
+    assert.deepEqual(stale, [{ number: "+15551234567", path: LOCAL }]);
+    assert.equal(dir.get("+15551234567")?.avatarLocalPath, null);
+    assert.equal(dir.get("+15551234567")?.hasPhoto, true);
+    assert.equal(dir.get("+15551234567")?.photoUpdatedAt, 200);
+    assert.equal(dir.hasLocalAvatar("+15551234567"), false);
+  });
+
+  test("a photo removed on the phone replaces the local photo too", () => {
+    const dir = new ContactDirectory();
+    dir.load([
+      row("+15551234567", "Marie", {
+        hasPhoto: true,
+        photoUpdatedAt: 100,
+        avatarLocalPath: PHONE,
+      }),
+    ]);
+    dir.setLocalAvatar("+15551234567", LOCAL, 100);
+    const stale = dir.upsertRows([
+      row("+15551234567", "Marie", { hasPhoto: false }),
+    ]);
+    assert.deepEqual(stale, [{ number: "+15551234567", path: LOCAL }]);
+    assert.equal(dir.get("+15551234567")?.hasPhoto, false);
+    assert.equal(dir.hasLocalAvatar("+15551234567"), false);
+  });
+
+  test("the display name still updates while the local photo stands", () => {
+    const dir = new ContactDirectory();
+    dir.load([row("+15551234567", "Marie")]);
+    dir.setLocalAvatar("+15551234567", LOCAL, null);
+    dir.upsertRows([row("+15551234567", "Marie Smith")]);
+    assert.equal(dir.get("+15551234567")?.displayName, "Marie Smith");
+    assert.equal(dir.get("+15551234567")?.avatarLocalPath, LOCAL);
+  });
+
+  test("load restores a persisted override (restart)", () => {
+    const dir = new ContactDirectory();
+    dir.load([
+      row("+15551234567", "Marie", {
+        avatarLocalPath: LOCAL,
+        localAvatar: true,
+        localAvatarBaseline: null,
+      }),
+    ]);
+    assert.equal(dir.get("+15551234567")?.hasPhoto, true);
+    assert.equal(dir.get("+15551234567")?.avatarLocalPath, LOCAL);
+    assert.equal(dir.hasLocalAvatar("+15551234567"), true);
+    // And the restored override still obeys the version rule.
+    const stale = dir.upsertRows([
+      row("+15551234567", "Marie", {
+        hasPhoto: true,
+        photoUpdatedAt: 300,
+      }),
+    ]);
+    assert.deepEqual(stale, [{ number: "+15551234567", path: LOCAL }]);
+  });
+
+  test("a delete drops the override with the number", () => {
+    const dir = new ContactDirectory();
+    dir.load([row("+15551234567", "Marie")]);
+    dir.setLocalAvatar("+15551234567", LOCAL, null);
+    const stale = dir.deleteNumbers(["+15551234567"]);
+    assert.deepEqual(stale, [{ number: "+15551234567", path: LOCAL }]);
+    assert.equal(dir.hasLocalAvatar("+15551234567"), false);
   });
 });

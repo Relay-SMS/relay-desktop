@@ -106,6 +106,8 @@ interface ContactPhoneRow {
   has_photo: number;
   photo_updated_at: number | null;
   avatar_local_path: string | null;
+  local_avatar: number | null;
+  local_avatar_baseline: number | null;
 }
 
 function parseAddresses(json: string): string[] {
@@ -716,6 +718,12 @@ export async function listContactPhones(): Promise<
     hasPhoto: row.has_photo === 1,
     photoUpdatedAt: row.photo_updated_at,
     avatarLocalPath: row.avatar_local_path,
+    // A persisted local override (a photo picked here — the
+    // directory restores it in `load`, so the picked photo survives
+    // a restart). `local_avatar` is 0/1, NULL on rows written before
+    // migration 4 (treated as no override).
+    localAvatar: row.local_avatar === 1,
+    localAvatarBaseline: row.local_avatar_baseline,
   }));
 }
 
@@ -725,6 +733,8 @@ const CONTACT_PHONE_COLUMNS = [
   "has_photo",
   "photo_updated_at",
   "avatar_local_path",
+  "local_avatar",
+  "local_avatar_baseline",
 ];
 
 /**
@@ -733,6 +743,12 @@ const CONTACT_PHONE_COLUMNS = [
  * is downloaded, later snapshot refreshes keep the stored path — the
  * engine clears it explicitly (via `setContactAvatarPath`) when the
  * photo version changes. Same COALESCE shape as `upsertAttachments`.
+ * The local-override columns (`local_avatar`,
+ * `local_avatar_baseline`) are preserved the same way: wire rows
+ * never carry them (the phone knows nothing of a photo picked here),
+ * so a snapshot upsert passes NULL and the stored override stands —
+ * the engine clears it explicitly (via `clearLocalAvatar`) when the
+ * phone's photo version moves and replaces the local choice.
  */
 export async function upsertContactPhones(
   rows: (ContactEntry & { number: string })[],
@@ -743,7 +759,11 @@ export async function upsertContactPhones(
     .map((c) =>
       c === "avatar_local_path"
         ? "avatar_local_path = COALESCE(excluded.avatar_local_path, contact_phones.avatar_local_path)"
-        : `${c} = excluded.${c}`,
+        : c === "local_avatar"
+          ? "local_avatar = COALESCE(excluded.local_avatar, contact_phones.local_avatar)"
+          : c === "local_avatar_baseline"
+            ? "local_avatar_baseline = COALESCE(excluded.local_avatar_baseline, contact_phones.local_avatar_baseline)"
+            : `${c} = excluded.${c}`,
     )
     .join(", ");
   for (let i = 0; i < rows.length; i += 100) {
@@ -756,6 +776,10 @@ export async function upsertContactPhones(
         row.hasPhoto ? 1 : 0,
         row.photoUpdatedAt,
         row.avatarLocalPath,
+        // Wire rows carry no override: NULL preserves the stored
+        // columns (see the COALESCE above).
+        row.localAvatar === undefined ? null : row.localAvatar ? 1 : 0,
+        row.localAvatarBaseline ?? null,
       );
     }
     await db.execute(
@@ -812,5 +836,31 @@ export async function setContactAvatarPath(
   await db.execute(
     "UPDATE contact_phones SET avatar_local_path = $1 WHERE number = $2",
     [localPath, number],
+  );
+}
+
+/**
+ * Record a locally picked photo for one number: the override flag +
+ * the phone's `photo_updated_at` at pick time (the baseline later
+ * snapshot upserts compare against). The avatar path itself is set
+ * separately, via `setContactAvatarPath`.
+ */
+export async function setLocalAvatar(
+  number: string,
+  baseline: number | null,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    "UPDATE contact_phones SET local_avatar = 1, local_avatar_baseline = $1 WHERE number = $2",
+    [baseline, number],
+  );
+}
+
+/** Clear a locally picked photo's override flag (the phone's photo replaced it). */
+export async function clearLocalAvatar(number: string): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    "UPDATE contact_phones SET local_avatar = 0, local_avatar_baseline = NULL WHERE number = $1",
+    [number],
   );
 }

@@ -48,6 +48,13 @@ base64 = "0.22"
 urlencoding = "2"
 getrandom = "0.3"
 futures-util = { version = "0.3", features = ["sink"] }
+# Voice playback — a native rodio player bypassing the webview's media
+# pipeline entirely (both webview paths failed on device: Web Audio
+# could not start a device, the <audio> element froze the app at
+# play()). cpal drives the OS device, symphonia decodes (the default
+# features cover flac/mp3/mp4/vorbis/wav). Local playback only — no
+# network, no telemetry. Linux CI needs libasound2-dev (cpal/ALSA).
+rodio = "0.21"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

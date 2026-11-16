@@ -127,6 +127,21 @@ interface DetailPaneProps {
    * resolves at render time, so a rename shows immediately.
    */
   resolveContactName?: (address: string) => string | null;
+  /**
+   * Change the 1:1 contact's photo (round 3, item 9): the camera
+   * badge calls this with the contact's address — App opens the
+   * file picker, crops the pick to a square, applies it locally at
+   * once, and sends it to the phone. Absent outside the desktop app
+   * (the preview has no directory).
+   */
+  onSetContactPhoto?: (address: string) => void;
+  /**
+   * The last contact-photo failure for THIS conversation's contact
+   * (a phone refusal, a dropped frame, or a bad pick) — shown under
+   * the name. Null when there is none, or when the failure belongs
+   * to another conversation.
+   */
+  contactPhotoError?: string | null;
 }
 
 /**
@@ -134,9 +149,11 @@ interface DetailPaneProps {
  * action rows (Schedule / Export to PDF / Block / Delete), then Media and
  * About sections separated by hairlines — per the round-3 mockups.
  *
- * The camera badge is UI-only for now: contact photos live on the hub
- * phone, so changing one from here needs phone sync. Clicking it says so
- * instead of being a dead button.
+ * The camera badge (1:1 only) changes the contact's photo: it opens
+ * a file picker, the pick is auto-cropped to a centered square and
+ * applied locally at once, and the phone round-trip saves it on the
+ * phone too. A phone refusal keeps the local choice and shows the
+ * reason under the name (`contactPhotoError`).
  */
 export function DetailPane({
   conversation,
@@ -161,10 +178,10 @@ export function DetailPane({
   avatarFor,
   onRequestAvatar,
   resolveContactName,
+  onSetContactPhoto,
+  contactPhotoError,
 }: DetailPaneProps) {
-  const [photoNoteOpen, setPhotoNoteOpen] = useState(false);
   const [mediaTab, setMediaTab] = useState<MediaTab>("photos");
-  const photoRef = useRef<HTMLDivElement>(null);
 
   // The addresses whose photos this pane shows: the 1:1 contact, or
   // every group member. Null-safe: this runs before the early return
@@ -196,24 +213,6 @@ export function DetailPane({
     // whenever either changes.
   }, [detailAddressesKey, detailAvatarPathsKey, onRequestAvatar]);
 
-  useEffect(() => {
-    if (!photoNoteOpen) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (photoRef.current && !photoRef.current.contains(e.target as Node)) {
-        setPhotoNoteOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPhotoNoteOpen(false);
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [photoNoteOpen]);
-
   if (!conversation) {
     return <aside className="detail-pane detail-empty" aria-label="Details" />;
   }
@@ -239,7 +238,7 @@ export function DetailPane({
     <aside className="detail-pane" aria-label="Details">
       <div className="detail-contact">
         {showAvatars && (
-          <div className="detail-avatar-wrap" ref={photoRef}>
+          <div className="detail-avatar-wrap">
             {conversation.isGroup && groupMembers.length > 0 ? (
               <GroupAvatar members={groupMembers} size={80} />
             ) : (
@@ -252,27 +251,22 @@ export function DetailPane({
               />
             )}
             {/* The camera badge is 1:1 only: a group has no single
-                contact photo to change. */}
-            {!conversation.isGroup && (
-              <>
+                contact photo to change. It needs an address (an
+                unknown sender has none) and a handler (the preview
+                has no directory). */}
+            {!conversation.isGroup &&
+              detailAddresses.length > 0 &&
+              onSetContactPhoto && (
                 <button
                   type="button"
                   className="detail-photo-badge"
-                  onClick={() => setPhotoNoteOpen((v) => !v)}
+                  onClick={() => onSetContactPhoto(detailAddresses[0])}
                   aria-label="Change contact photo"
-                  aria-expanded={photoNoteOpen}
                   title="Change contact photo"
                 >
                   <CameraIcon size={16} />
                 </button>
-                {photoNoteOpen && (
-                  <div className="detail-photo-note">
-                    Contact photos live on the hub phone — changing one from here
-                    arrives with phone sync.
-                  </div>
-                )}
-              </>
-            )}
+              )}
           </div>
         )}
         <div className="detail-name">{conversation.title}</div>
@@ -281,6 +275,11 @@ export function DetailPane({
             ? `${conversation.participants.length} members`
             : (conversation.phoneNumber ?? "Phone number syncs with the hub phone")}
         </div>
+        {contactPhotoError && (
+          <div className="detail-photo-error" role="alert">
+            {contactPhotoError}
+          </div>
+        )}
       </div>
 
       <div className="detail-actions">
@@ -626,7 +625,9 @@ function DetailMediaContent({
  * button overlaid bottom-right, per the mockup — capture runs only
  * for downloaded videos whose tile is visible, one at a time, from
  * a blob URL, with a timeout; on any failure the tile stays the
- * plain dark tile + play button.
+ * plain dark tile + play button. 3GP/3GPP never captures at all
+ * (its probe freezes the app — the tile is the plain placeholder
+ * by decision, not by failure).
  *
  * The tile is a wrapper div (tile button + download icon-button
  * overlaid top-right) — nested buttons are invalid HTML, so the
@@ -718,7 +719,9 @@ function MediaTile({
   // visible (the capture itself is queued + timed out inside
   // videoThumbnails.ts, and reads the cached bytes from a blob URL —
   // never the asset URL, which froze this tab on a 3GP). Null =
-  // capture failed — plain tile.
+  // capture failed — plain tile. 3GP/3GPP returns null by policy
+  // inside getVideoThumbnail (no read, no probe), so this effect
+  // stays as-is for it — the tile is the placeholder by decision.
   useEffect(() => {
     if (!isVideo || !downloaded || localPath === null || !nearViewport) {
       return;

@@ -19,7 +19,12 @@
  * Integrity: every download is verified (size + SHA-256) before the
  * file enters the cache, and written to `<id>.part` + renamed — a
  * crash mid-write leaves a `.part` file the render path ignores.
- * Nothing unverified ever enters the cache.
+ * Nothing unverified ever enters the cache. An empty transfer is
+ * refused outright (a 0-byte file is never a playable attachment),
+ * and when the metadata size is known the received byte count is
+ * cross-checked against it — the final chunk's own size + digest
+ * are self-consistent by construction, so they can't catch a
+ * truncated stream on the phone side.
  */
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { appDataDir, BaseDirectory, join } from "@tauri-apps/api/path";
@@ -182,12 +187,32 @@ export async function avatarRelativePath(
   normalizedNumber: string,
   extension: string,
 ): Promise<string> {
+  const name = await avatarFileName(normalizedNumber);
+  return `avatars/${hubId}/${name}.${extension}`;
+}
+
+/**
+ * The relative cache path for a LOCALLY picked avatar (the detail
+ * pane's camera badge): `avatars/<hub>/<hash>.local.jpg`. A different
+ * name from the synced photo on purpose — a phone-photo download
+ * already in flight when the user picks must not overwrite the local
+ * choice (both would land at the same path), and the stale-clear
+ * deletes exactly this file when the phone's photo replaces it.
+ */
+export async function localAvatarRelativePath(
+  hubId: string,
+  normalizedNumber: string,
+): Promise<string> {
+  const name = await avatarFileName(normalizedNumber);
+  return `avatars/${hubId}/${name}.local.jpg`;
+}
+
+/** The hash (or sanitized-number fallback) every avatar file name hangs off. */
+async function avatarFileName(normalizedNumber: string): Promise<string> {
   const digest = await sha256Hex(
     new TextEncoder().encode(normalizedNumber),
   );
-  const name =
-    digest ?? (normalizedNumber.replace(/[^0-9]/g, "") || "unknown");
-  return `avatars/${hubId}/${name}.${extension}`;
+  return digest ?? (normalizedNumber.replace(/[^0-9]/g, "") || "unknown");
 }
 
 /** True when the cached avatar file exists with a non-zero size. */
@@ -236,14 +261,21 @@ export async function displayUrlFor(relativePath: string): Promise<string> {
   return convertFileSrc(await absolutePathFor(relativePath));
 }
 
-/** True when the cached file exists with exactly the expected size. */
+/**
+ * True when the cached file is usable. An expected size of 0 means
+ * "unknown" — imported attachments carry no size (the system store
+ * exposes none), so any non-empty file counts and a 0-byte file is
+ * stale, never cached: a 0-byte file is not a playable attachment,
+ * and treating it as cached would strand the placeholder on an empty
+ * file forever. A known size must match exactly.
+ */
 export async function cachedFileOk(
   relativePath: string,
   expectedSize: number,
 ): Promise<boolean> {
   try {
     const info = await stat(relativePath, { baseDir: BaseDirectory.AppData });
-    return info.size === expectedSize;
+    return expectedSize === 0 ? info.size > 0 : info.size === expectedSize;
   } catch {
     return false;
   }
@@ -396,8 +428,12 @@ export class AttachmentDownloader {
           : await cachedFileOk(attachment.localPath, attachment.sizeBytes);
         if (cached) return;
         // Stale path: clear it (React re-renders the placeholder /
-        // initials) and fall through to the download. Avatars skip
-        // the attachments-table write — there is no row for them.
+        // initials) and fall through to the download. The stale file
+        // itself is deleted too — a 0-byte or wrong-size file must
+        // not linger on disk masquerading as a download if the
+        // re-download then fails. Avatars skip the attachments-table
+        // write — there is no row for them.
+        await deleteAttachmentFile(attachment.localPath);
         if (!isAvatarId(id)) {
           await setAttachmentLocalPath(id, null).catch(() => {});
         }
@@ -599,6 +635,24 @@ export class AttachmentDownloader {
     if (verified && sha256 !== undefined) {
       const digest = await sha256Hex(bytes);
       if (digest !== null && digest !== sha256) verified = false;
+    }
+    // An empty transfer is never a download: the phone's file is
+    // empty (or the part's bytes are gone from its store), and a
+    // 0-byte file in the cache would render as a playable attachment
+    // that can never play. Fail it — the placeholder shows
+    // tap-to-retry — instead of caching the empty file.
+    if (verified && bytes.length === 0) verified = false;
+    // When the metadata size is known (non-zero — imported
+    // attachments carry 0, "unknown"), the received count must match
+    // it: the final chunk's size + digest only prove the transfer
+    // wasn't corrupted in flight, not that the phone sent the whole
+    // file — a truncated stream is self-consistent too.
+    if (
+      verified &&
+      entry.attachment.sizeBytes > 0 &&
+      bytes.length !== entry.attachment.sizeBytes
+    ) {
+      verified = false;
     }
     if (!verified) {
       this.retryOrFail(attachmentId);

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { invoke } from "@tauri-apps/api/core";
+import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { ConversationList, type ConversationListActions } from "./components/ConversationList";
 import { ThreadView, stagedAttachment } from "./components/ThreadView";
 import { DetailPane } from "./components/DetailPane";
@@ -9,11 +11,14 @@ import { SettingsView } from "./components/SettingsView";
 import { Sidebar, type CategoryTabData } from "./components/Sidebar";
 import { Dialog } from "./components/Dialog";
 import { NewGroupDialog } from "./components/NewGroupDialog";
+import { NewMessageDialog } from "./components/NewMessageDialog";
 import { ScheduleDialog } from "./components/ScheduleDialog";
 import { SyncDialog } from "./components/SyncDialog";
 import { SyncModePrompt } from "./components/SyncModePrompt";
-import { readCachedFile } from "./lib/attachments";
+import { base64urlDecode, readCachedFile } from "./lib/attachments";
 import { useAttachmentSave } from "./lib/attachmentSave";
+import { prepareContactPhoto } from "./lib/contactPhoto";
+import { samePhoneNumber } from "./lib/contacts";
 import { findDirectConversation, lightboxItems } from "./lib/lightbox";
 import { MOCK_CONVERSATIONS, MOCK_MESSAGES } from "./lib/mockData";
 import { CATEGORY_ORDER, classifyConversation, type MessageCategory } from "./lib/categories";
@@ -51,8 +56,8 @@ import type {
 type View = "chat" | "settings";
 
 type DialogState =
-  | { kind: "create-contact" }
   | { kind: "new-group" }
+  | { kind: "new-message" }
   | { kind: "schedule"; conversationId: string }
   | { kind: "delete-conversation"; id: string }
   | { kind: "action-error"; title: string; body: string };
@@ -204,6 +209,22 @@ function loadPinned(): Record<string, PinnedEntry> {
   return {};
 }
 
+/**
+ * The engine's create-failure defaults are worded for a group
+ * ("the group wasn't created") — for a 1:1 create those two exact
+ * strings are reworded to the conversation. The phone's own refusal
+ * text passes through untouched.
+ */
+function messageCreateError(message: string): string {
+  if (message === "Couldn't reach your phone — the group wasn't created.") {
+    return "Couldn't reach your phone — the conversation wasn't created.";
+  }
+  if (message === "Your phone couldn't create the group.") {
+    return "Your phone couldn't create the conversation.";
+  }
+  return message;
+}
+
 function App() {
   const [theme, setTheme] = useState<ThemePreference>(loadTheme);
   const [systemDark, setSystemDark] = useState(systemPrefersDark);
@@ -272,6 +293,24 @@ function App() {
   const [createGroupError, setCreateGroupError] = useState<string | null>(
     null,
   );
+  // New message: the same refusal slot for the 1:1 create (see
+  // `messageCreateError` — the engine's defaults are worded for a
+  // group, so they are reworded on the way in).
+  const [createMessageError, setCreateMessageError] = useState<string | null>(
+    null,
+  );
+  /**
+   * The last contact-photo failure, by address (round 3, item 9): a
+   * phone refusal, a dropped frame, or a bad pick. The detail pane
+   * shows it under the name when the selected conversation's address
+   * matches; the local choice stays applied either way. Cleared for
+   * an address when the phone saves its photo, or when the user
+   * picks again for it.
+   */
+  const [contactPhotoError, setContactPhotoError] = useState<{
+    address: string;
+    message: string;
+  } | null>(null);
   const [scheduled, setScheduled] = useState<ScheduledMessage[]>(() => {
     const stored = loadJson<unknown>(SCHEDULED_STORAGE_KEY, []);
     if (!Array.isArray(stored)) return [];
@@ -553,10 +592,12 @@ function App() {
           })();
           return;
         }
-        // The phone created (or found) the group: close the dialog
-        // and open it.
+        // The phone created (or found) the conversation — a group or
+        // a 1:1 from the New message dialog: close the dialog and
+        // open it.
         setDialog(null);
         setCreateGroupError(null);
+        setCreateMessageError(null);
         selectConversationRef.current(id);
       },
       onConversationCreateFailed: (info) => {
@@ -570,8 +611,24 @@ function App() {
           return;
         }
         // A refusal for a dialog the user already closed is noise.
-        if (dialogRef.current?.kind !== "new-group") return;
-        setCreateGroupError(info.message);
+        if (dialogRef.current?.kind === "new-group") {
+          setCreateGroupError(info.message);
+        } else if (dialogRef.current?.kind === "new-message") {
+          setCreateMessageError(messageCreateError(info.message));
+        }
+      },
+      // Round 3, item 9 — the phone answered a `set_contact_photo`:
+      // a refusal shows under the contact's name in the detail pane
+      // (the local choice stays applied); a save clears it.
+      onContactPhotoFailed: (info) => {
+        setContactPhotoError({ address: info.address, message: info.message });
+      },
+      onContactPhotoSaved: (address) => {
+        setContactPhotoError((prev) =>
+          prev !== null && samePhoneNumber(prev.address, address)
+            ? null
+            : prev,
+        );
       },
       onMessageNew: (message) => {
         setMessagesById((prev) => {
@@ -1158,6 +1215,22 @@ function App() {
 
   const selected = conversations.find((c) => c.id === selectedId) ?? null;
   const selectedMessages = selectedId ? (messagesById[selectedId] ?? []) : [];
+  // The contact-photo failure for the SELECTED 1:1 conversation (the
+  // detail pane shows it under the name): the stored error's address
+  // and the conversation's address can differ in form (+1 or not),
+  // so the match is the normalized / NANP-suffix comparison, not a
+  // string equality. A failure for another conversation shows
+  // nothing here — it reappears when that conversation is selected.
+  const selectedContactAddress =
+    selected !== null && !selected.isGroup
+      ? (selected.phoneNumber ?? selected.addresses?.[0])
+      : undefined;
+  const contactPhotoErrorForSelected =
+    contactPhotoError !== null &&
+    selectedContactAddress !== undefined &&
+    samePhoneNumber(selectedContactAddress, contactPhotoError.address)
+      ? contactPhotoError.message
+      : null;
 
   /**
    * PDF export: a snapshot of the selected conversation + its messages
@@ -1272,6 +1345,75 @@ function App() {
   }, []);
   const retryContacts = useCallback(() => {
     void engineRef.current?.requestContacts();
+  }, []);
+
+  /**
+   * Change a 1:1 contact's photo (round 3, item 9 — the detail
+   * pane's camera badge): native file picker (images only), the
+   * picked file read back through Rust (the fs plugin is scoped to
+   * $APPDATA and cannot read a user-picked path), auto-cropped to a
+   * centered 512 px square, then applied locally at once and sent to
+   * the phone by the engine. Cancel = the dialog returns null and
+   * nothing happens. A non-image pick, an unreadable file, or a
+   * failed crop shows in the detail pane under the name (never a
+   * crash); the phone's own refusal arrives later via the engine
+   * callback and shows the same way.
+   */
+  const handleSetContactPhoto = useCallback((address: string) => {
+    void (async () => {
+      setContactPhotoError((prev) =>
+        prev !== null && samePhoneNumber(prev.address, address) ? null : prev,
+      );
+      let picked: string | string[] | null;
+      try {
+        picked = await openFileDialog({
+          multiple: false,
+          filters: [
+            {
+              name: "Images",
+              extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp"],
+            },
+          ],
+        });
+      } catch {
+        setContactPhotoError({
+          address,
+          message: "Couldn't open the file picker — try again.",
+        });
+        return;
+      }
+      if (picked === null) return;
+      const path = Array.isArray(picked) ? picked[0] : picked;
+      if (path === undefined) return;
+      let photoBase64url: string;
+      try {
+        photoBase64url = await invoke<string>("read_picked_photo", { path });
+      } catch {
+        // TEMP-DIAG: the read failed (message only, no paths).
+        diag("error", "contact photo read failed");
+        setContactPhotoError({
+          address,
+          message: "Couldn't read that file — try another image.",
+        });
+        return;
+      }
+      let bytes: Uint8Array;
+      try {
+        bytes = base64urlDecode(photoBase64url);
+      } catch {
+        setContactPhotoError({
+          address,
+          message: "Couldn't read that file — try another image.",
+        });
+        return;
+      }
+      const prepared = await prepareContactPhoto(new Blob([bytes as BlobPart]));
+      if (!prepared.ok) {
+        setContactPhotoError({ address, message: prepared.message });
+        return;
+      }
+      await engineRef.current?.setContactPhoto(address, prepared.bytes);
+    })();
   }, []);
 
   // Mirror mobile: with "Show categories" off, filtering is off too and
@@ -1882,6 +2024,52 @@ function App() {
   };
 
   /**
+   * Open a 1:1 from the New Message dialog: an existing one opens at
+   * once (no wire call, no duplicate — the same lookup the forward
+   * picker uses); otherwise the engine sends `create_conversation`
+   * with the single address and the phone answers asynchronously —
+   * success opens it via `onConversationCreated`, a refusal (or the
+   * 20 s timeout) shows in the dialog via
+   * `onConversationCreateFailed`. The phone's findOrCreate semantics
+   * cover the race (a 1:1 created on the phone meanwhile just
+   * opens). Like `createGroup`, this only reports whether the frame
+   * LEFT when there is no existing conversation. The existing check
+   * runs first so the browser preview (mock data, no engine) can
+   * still open a thread.
+   */
+  const openDirectMessage = async (
+    address: string,
+  ): Promise<
+    | { ok: true; opened: boolean }
+    | { ok: false; message: string }
+  > => {
+    setCreateMessageError(null);
+    const existing = findDirectConversation(conversations, address);
+    if (existing) {
+      setDialog(null);
+      selectConversation(existing.id);
+      return { ok: true, opened: true };
+    }
+    if (!isTauri()) {
+      return {
+        ok: false,
+        message: "Starting a conversation needs the desktop app.",
+      };
+    }
+    const result = await engineRef.current?.createConversation([address]);
+    if (!result || !result.ok) {
+      return {
+        ok: false,
+        message:
+          result && !result.ok && result.message !== "not connected"
+            ? result.message
+            : "Couldn't reach your phone — the conversation wasn't created.",
+      };
+    }
+    return { ok: true, opened: false };
+  };
+
+  /**
    * Cancel a scheduled message: the engine sends `cancel_scheduled`
    * to the phone, and the entry disappears only when the
    * `schedule_cancelled` ack arrives. Offline, refuse like a send —
@@ -1943,7 +2131,7 @@ function App() {
           onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
           listView={listView}
           onMarkAllRead={markAllRead}
-          onCreateContact={() => setDialog({ kind: "create-contact" })}
+          onNewMessage={() => setDialog({ kind: "new-message" })}
           onNewGroup={() => setDialog({ kind: "new-group" })}
           onOpenScheduled={() => setListView("scheduled")}
           onOpenArchived={() => setListView("archived")}
@@ -2058,6 +2246,8 @@ function App() {
               avatarFor={avatarFor}
               onRequestAvatar={requestAvatar}
               resolveContactName={resolveContactName}
+              onSetContactPhoto={handleSetContactPhoto}
+              contactPhotoError={contactPhotoErrorForSelected}
               messages={selectedMessages}
               isConnected={isConnected}
               attachmentProgress={attachmentProgress}
@@ -2116,13 +2306,6 @@ function App() {
           onRetryAttachment={retryAttachment}
         />
       )}
-      {dialog?.kind === "create-contact" && (
-        <Dialog
-          title="Create contact"
-          body="Adding contacts from the desktop arrives in a later update — for now, add contacts on your phone and they will sync to this computer."
-          onClose={() => setDialog(null)}
-        />
-      )}
       {dialog?.kind === "new-group" && (
         <NewGroupDialog
           contacts={engineRef.current?.listContacts() ?? []}
@@ -2132,6 +2315,18 @@ function App() {
           onClose={() => {
             setDialog(null);
             setCreateGroupError(null);
+          }}
+        />
+      )}
+      {dialog?.kind === "new-message" && (
+        <NewMessageDialog
+          contacts={engineRef.current?.listContacts() ?? []}
+          avatarFor={avatarFor}
+          error={createMessageError}
+          onSelect={openDirectMessage}
+          onClose={() => {
+            setDialog(null);
+            setCreateMessageError(null);
           }}
         />
       )}
@@ -2178,7 +2373,6 @@ function App() {
       )}
       {syncUi.phase === "prompting" && (
         <SyncModePrompt
-          hubName={connection.hub_name}
           onChoose={(mode) => void engineRef.current?.chooseMode(mode)}
         />
       )}

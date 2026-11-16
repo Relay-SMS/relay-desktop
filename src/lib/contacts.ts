@@ -79,6 +79,23 @@ export function nanpSuffix(normalized: string): string | null {
 }
 
 /**
+ * True when two addresses are the same number: exact match after
+ * normalization, or the same 10-digit NANP suffix (the same fallback
+ * `ContactDirectory.lookup` uses — `+15551234567` and `5551234567`
+ * are the same person). Used where two sides name a number in
+ * different forms (the phone echoes the normalized number in a
+ * reply; the conversation carries the raw address).
+ */
+export function samePhoneNumber(a: string, b: string): boolean {
+  const na = normalizePhone(a);
+  const nb = normalizePhone(b);
+  if (na === nb) return true;
+  const sa = nanpSuffix(na);
+  const sb = nanpSuffix(nb);
+  return sa !== null && sa === sb;
+}
+
+/**
  * The in-memory contact directory: normalized number → entry, plus a
  * 10-digit-suffix index for the NANP fallback. The suffix index is
  * rebuilt on every mutation (contacts number in the hundreds — the
@@ -106,6 +123,22 @@ export class ContactDirectory {
   load(rows: ContactRow[]): void {
     this.entries.clear();
     for (const row of rows) {
+      // A persisted local override (a photo picked here — see
+      // `setLocalAvatar`) restores as it stood: the directory
+      // reports a photo at the baseline version, so the avatar
+      // renders from the local file after a restart, and the next
+      // snapshot compares against the baseline, not the wire row.
+      if (row.localAvatar) {
+        this.entries.set(row.number, {
+          displayName: row.displayName,
+          hasPhoto: true,
+          photoUpdatedAt: row.localAvatarBaseline ?? null,
+          avatarLocalPath: row.avatarLocalPath,
+          localAvatar: true,
+          localAvatarBaseline: row.localAvatarBaseline ?? null,
+        });
+        continue;
+      }
       this.entries.set(row.number, {
         displayName: row.displayName,
         hasPhoto: row.hasPhoto,
@@ -123,11 +156,53 @@ export class ContactDirectory {
    * changed (`photo_updated_at` differs — any contact edit bumps it,
    * so a name edit also re-downloads the photo) or went away
    * (`has_photo` flipped false). A brand-new number has no path.
+   *
+   * A locally picked photo (see `setLocalAvatar`) is NOT clobbered
+   * by a re-sync: while the wire's `photo_updated_at` still equals
+   * the override's baseline, the local path stands — even when the
+   * wire still says `has_photo: false` (the phone hasn't applied the
+   * photo yet, or refused it). The moment the wire version moves
+   * from the baseline — the phone wrote a photo, the user changed
+   * it on the phone, or it was removed — the phone wins: the local
+   * file is returned as stale and the entry takes the wire row, so
+   * the phone's photo downloads next.
    */
   upsertRows(rows: ContactRow[]): StaleAvatar[] {
     const stale: StaleAvatar[] = [];
     for (const row of rows) {
       const old = this.entries.get(row.number);
+      if (old !== undefined && old.localAvatar) {
+        const baseline = old.localAvatarBaseline ?? null;
+        if (row.photoUpdatedAt !== baseline) {
+          // The phone's photo moved — the override is over. The
+          // local file goes stale (the engine deletes it) and the
+          // entry takes the wire row, so the phone's photo
+          // downloads next. The name still updates either way.
+          if (old.avatarLocalPath !== null) {
+            stale.push({ number: row.number, path: old.avatarLocalPath });
+          }
+          this.entries.set(row.number, {
+            displayName: row.displayName,
+            hasPhoto: row.hasPhoto,
+            photoUpdatedAt: row.photoUpdatedAt,
+            avatarLocalPath: null,
+          });
+        } else {
+          // Same version — the local choice stands. The display
+          // name still updates from the wire row; the photo fields
+          // stay the override's (a wire `has_photo: false` must
+          // not hide the picked photo).
+          this.entries.set(row.number, {
+            displayName: row.displayName,
+            hasPhoto: true,
+            photoUpdatedAt: baseline,
+            avatarLocalPath: old.avatarLocalPath,
+            localAvatar: true,
+            localAvatarBaseline: baseline,
+          });
+        }
+        continue;
+      }
       let avatarLocalPath: string | null = null;
       if (old !== undefined) {
         if (
@@ -155,6 +230,35 @@ export class ContactDirectory {
   setAvatarPath(number: string, path: string | null): void {
     const entry = this.entries.get(number);
     if (entry !== undefined) entry.avatarLocalPath = path;
+  }
+
+  /**
+   * A photo the user picked here for `number` (the detail pane's
+   * camera badge): the local file at `path` becomes the avatar
+   * immediately, and `baseline` — the phone's `photo_updated_at`
+   * at pick time (null when the contact had no photo) — is what
+   * later upserts compare against (see `upsertRows`). The entry
+   * reports a photo at the baseline version, so `avatarFor` renders
+   * the local file and the downloader's cache check finds it. No-op
+   * when the number isn't in the directory (there is no contact to
+   * attach the photo to — the engine refuses before calling this).
+   * Picking twice keeps the ORIGINAL baseline: the stored
+   * `photoUpdatedAt` already is the baseline while an override
+   * stands, so the caller passes the entry's version, unchanged.
+   */
+  setLocalAvatar(number: string, path: string, baseline: number | null): void {
+    const entry = this.entries.get(number);
+    if (entry === undefined) return;
+    entry.avatarLocalPath = path;
+    entry.hasPhoto = true;
+    entry.photoUpdatedAt = baseline;
+    entry.localAvatar = true;
+    entry.localAvatarBaseline = baseline;
+  }
+
+  /** True when a locally picked photo stands for `number`. */
+  hasLocalAvatar(number: string): boolean {
+    return this.entries.get(number)?.localAvatar === true;
   }
 
   /** Delete numbers (a `contact_deleted` delta, or removed phones). */

@@ -395,6 +395,29 @@ export async function createConversation(
 }
 
 /**
+ * Ask the hub to set one contact's photo (round 3, item 9): the
+ * desktop picked a photo for a contact (the detail pane's camera
+ * badge) and sends the prepared 512 px JPEG to the phone, which
+ * writes it to the contact's PHOTO row. `address` is the normalized
+ * number, exactly as it appears in the CONTACT payload; `photoBase64url`
+ * is the JPEG bytes as base64url (the protocol's byte alphabet, like
+ * the chunk frames). The phone answers with `action_result`
+ * (`action: "set_contact_photo"`, `address` echoed, `ok` + `code` /
+ * `message` on refusal — no contact for the number, or the phone
+ * lacks the contacts-write permission). The desktop applies the photo
+ * locally first, so a refusal keeps the local choice and only shows
+ * the reason. Rejects with "not connected" when no session is live.
+ * CamelCase key: `photoBase64url`.
+ */
+export async function setContactPhoto(
+  address: string,
+  photoBase64url: string,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("set_contact_photo", { address, photoBase64url });
+}
+
+/**
  * Ask the hub to pin a message in its thread, or unpin it (Slice 3,
  * second tier). `messageId: null` unpins — null is sent explicitly, so
  * the phone can tell "unpin" from "no message given". Rejects with

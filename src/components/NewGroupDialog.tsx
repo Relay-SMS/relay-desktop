@@ -113,6 +113,9 @@ export function NewGroupDialog({
   const selectedSet = useMemo(() => new Set(selected), [selected]);
 
   const toggle = (number: string) => {
+    // Adding from a search clears the search box, so the next name
+    // can be typed straight away (removing leaves it alone).
+    if (!selectedSet.has(number)) setQuery("");
     setSelected((prev) =>
       prev.includes(number)
         ? prev.filter((n) => n !== number)

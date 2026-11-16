@@ -149,6 +149,11 @@ export function MediaLightbox({
   const messageId = item?.messageId ?? null;
   const isVideo = attachment?.mimeType.startsWith("video/") ?? false;
   const downloaded = localPath !== null;
+  // An empty file (the phone reports its size, so this is known
+  // before any download): there is nothing to show, load, or fetch —
+  // it gets the placeholder below, never a spinner or a bare video
+  // element that never fires an error.
+  const isEmpty = attachment !== null && attachment.sizeBytes === 0;
   const progress =
     attachmentId !== null ? attachmentProgress[attachmentId] : undefined;
   const failed =
@@ -166,6 +171,7 @@ export function MediaLightbox({
       messageId === null ||
       downloaded ||
       failed ||
+      isEmpty ||
       !isConnected
     ) {
       return;
@@ -176,6 +182,7 @@ export function MediaLightbox({
     messageId,
     downloaded,
     failed,
+    isEmpty,
     isConnected,
     onRequestAttachment,
   ]);
@@ -607,7 +614,14 @@ export function MediaLightbox({
                   <ChevronLeftIcon size={24} />
                 </button>
               )}
-              {!downloaded ? (
+              {isEmpty ? (
+                <div className="lightbox-placeholder">
+                  <span className="sync-attachment-label">{label}</span>
+                  <span className="sync-attachment-note">
+                    This file is empty — there&apos;s nothing to show.
+                  </span>
+                </div>
+              ) : !downloaded ? (
                 <div className="lightbox-placeholder">
                   <span className="sync-attachment-label">{label}</span>
                   {failed ? (
@@ -712,6 +726,9 @@ export function MediaLightbox({
             <div className="lightbox-caption">
               <span className="lightbox-caption-name">
                 {attachment.fileName ?? label}
+              </span>
+              <span className="lightbox-caption-sep" aria-hidden="true">
+                ·
               </span>
               <span className="lightbox-caption-size">
                 {formatBytes(attachment.sizeBytes)}

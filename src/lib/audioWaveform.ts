@@ -53,12 +53,11 @@ export function formatDurationMs(ms: number): string {
 
 /**
  * Encode mono float PCM (-1..1) as a 16-bit PCM WAV file — the voice
- * player's AMR path: the WASM decoder yields PCM, and the `<audio>`
- * element (the playback engine since the Web Audio device failure —
- * see `audioPlayback.ts`) needs a file it can play, so the PCM is
- * wrapped in a minimal WAV header (44 bytes, no extra chunks) and
- * served as a blob URL. Samples clamp to [-1, 1]; an empty clip
- * encodes to a header-only file (0 samples, still a valid WAV).
+ * player's AMR path: the WASM decoder yields PCM, and the native Rust
+ * player (rodio, see `audioPlayback.ts`) needs bytes it can decode,
+ * so the PCM is wrapped in a minimal WAV header (44 bytes, no extra
+ * chunks) and sent to Rust as base64url. Samples clamp to [-1, 1]; an
+ * empty clip encodes to a header-only file (0 samples, still a valid WAV).
  */
 export function encodeWavPcm(
   pcm: Float32Array,

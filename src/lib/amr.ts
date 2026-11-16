@@ -3,9 +3,10 @@
  * (`audio/amr`, raw) or AMR-NB inside a 3GP container (`audio/3gpp`)
  * — the webview plays neither natively, so they decode through the
  * opencore-amr WASM in `@audio/amr-decode` (Apache-2.0, local only,
- * no network, no telemetry) and play as a WAV blob in the `<audio>`
- * element (see `audioPlayback.ts` — the Web Audio engine could not
- * start an audio device on the AppImage at all).
+ * no network, no telemetry) and play as WAV bytes in the native Rust
+ * player (see `audioPlayback.ts` — both webview audio paths failed
+ * on device: Web Audio could not start a device, and the `<audio>`
+ * element froze the app at `play()`).
  *
  * The package's whole-file `decode()` auto-detects AMR-NB vs AMR-WB
  * from the magic header and returns `{ channelData, sampleRate }`.

@@ -16,7 +16,11 @@ import {
   nextLightboxIndex,
   prevLightboxIndex,
 } from "../src/lib/lightbox.ts";
-import { sniffVideoMimeType } from "../src/lib/videoMime.ts";
+import {
+  is3gpMimeType,
+  isThumbnailableVideoMime,
+  sniffVideoMimeType,
+} from "../src/lib/videoMime.ts";
 import type {
   Conversation,
   Message,
@@ -251,6 +255,46 @@ describe("sniffVideoMimeType", () => {
     assert.equal(
       sniffVideoMimeType(ftyp("zzzz"), "video/3gpp"),
       "video/3gpp",
+    );
+  });
+});
+
+describe("thumbnail MIME gates (videoThumbnails.ts)", () => {
+  test("3GP/3GPP is never thumbnailable, by either spelling", () => {
+    for (const mime of ["video/3gpp", "video/3gpp2", "VIDEO/3GPP"]) {
+      assert.equal(isThumbnailableVideoMime(mime), false, mime);
+      assert.equal(is3gpMimeType(mime), true, mime);
+    }
+  });
+
+  test("MP4 and WebM stay thumbnailable", () => {
+    for (const mime of ["video/mp4", "video/webm", "Video/MP4"]) {
+      assert.equal(isThumbnailableVideoMime(mime), true, mime);
+      assert.equal(is3gpMimeType(mime), false, mime);
+    }
+  });
+
+  test("anything else is out by caution (unknown probe risk)", () => {
+    for (const mime of [
+      "video/quicktime",
+      "video/x-msvideo",
+      "video/x-matroska",
+      "application/octet-stream",
+      "",
+    ]) {
+      assert.equal(isThumbnailableVideoMime(mime), false, mime);
+    }
+  });
+
+  test("parameters and whitespace don't smuggle 3GP past the gate", () => {
+    assert.equal(
+      isThumbnailableVideoMime("video/3gpp; codecs=avc1"),
+      false,
+    );
+    assert.equal(is3gpMimeType(" video/3gpp2 ; codecs=mp4v"), true);
+    assert.equal(
+      isThumbnailableVideoMime("video/mp4; codecs=avc1"),
+      true,
     );
   });
 });

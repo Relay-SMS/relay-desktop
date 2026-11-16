@@ -7,7 +7,7 @@
  *   node --test tests/audioWaveform.test.ts
  *
  * The controller (`audioPlayback.ts`) and the component
- * (`VoicePlayer.tsx`) need the `<audio>` element + React and are
+ * (`VoicePlayer.tsx`) need the Tauri bridge + React and are
  * device-verified, not covered here.
  */
 import { describe, test } from "node:test";

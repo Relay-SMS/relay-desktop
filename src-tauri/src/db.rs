@@ -124,5 +124,22 @@ pub fn migrations() -> Vec<Migration> {
         ",
             kind: MigrationKind::Up,
         },
+        // Round 3, item 9 — the contact-avatar picker: a photo the
+        // user picks here (the detail pane's camera badge) is a local
+        // override that must survive re-syncs AND restarts. The flag
+        // says a local photo stands; the baseline is the phone's
+        // `photo_updated_at` at pick time (NULL when the contact had
+        // no photo) — the directory keeps the local photo while the
+        // phone's version still equals the baseline, and the phone's
+        // photo replaces it the moment the version moves.
+        Migration {
+            version: 4,
+            description: "round 3 item 9: local contact-photo override columns",
+            sql: "
+            ALTER TABLE contact_phones ADD COLUMN local_avatar INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE contact_phones ADD COLUMN local_avatar_baseline INTEGER;
+        ",
+            kind: MigrationKind::Up,
+        },
     ]
 }

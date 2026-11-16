@@ -261,12 +261,27 @@ export interface SyncState {
  * file is current only while the stored version still matches it.
  * `avatarLocalPath` is the cached photo's relative path under the app
  * data dir (`avatars/<hub_id>/<hash>.<ext>`), null until downloaded.
+ *
+ * `localAvatar` / `localAvatarBaseline` are desktop-local, never on
+ * the wire: a photo the user picked here (the detail pane's camera
+ * badge) while the phone's photo still stands. `localAvatarBaseline`
+ * is the phone's `photo_updated_at` at pick time (null when the
+ * contact had no photo): the directory keeps the local photo across
+ * re-syncs while the phone's version still equals the baseline, and
+ * the phone's photo replaces it the moment the version moves — the
+ * phone is the source of truth. While an override stands, the
+ * directory reports `hasPhoto: true` with `photoUpdatedAt` equal to
+ * the baseline, so the avatar renders from the local file.
  */
 export interface ContactEntry {
   displayName: string;
   hasPhoto: boolean;
   photoUpdatedAt: number | null;
   avatarLocalPath: string | null;
+  /** A locally picked photo stands for this contact (see above). */
+  localAvatar?: boolean;
+  /** The phone's `photo_updated_at` at pick time (see above). */
+  localAvatarBaseline?: number | null;
 }
 
 /**
@@ -349,6 +364,22 @@ export interface ActionRevertInfo {
  * (or the engine's own `not_connected`).
  */
 export interface ConversationCreateFailureInfo {
+  code: string;
+  message: string;
+}
+
+/**
+ * The phone refused a `set_contact_photo` request (`action_result`
+ * with `action: "set_contact_photo"`, `ok: false`) — or the frame
+ * never left (invoke failure / no contact for the number). The local
+ * choice STAYS applied: the desktop keeps showing the picked photo
+ * and the detail pane shows `message` under the name. `message` is
+ * the full display sentence (the phone's reason is already folded
+ * into it); `code` is the wire code (or the engine's own
+ * `not_connected` / `unknown_contact`).
+ */
+export interface ContactPhotoFailureInfo {
+  address: string;
   code: string;
   message: string;
 }

@@ -1,3 +1,4 @@
+mod audio;
 mod channel;
 mod db;
 #[cfg(target_os = "linux")]
@@ -505,6 +506,35 @@ fn list_linked_devices() -> Vec<LinkedDevice> {
     sync::list_linked_devices()
 }
 
+/// Ask the hub to set one contact's photo (round 3, item 9): the
+/// desktop picked a photo for a contact (the detail pane's camera
+/// badge) and sends the prepared 512 px JPEG to the phone, which
+/// writes it to the contact's PHOTO row. `address` is the normalized
+/// number, exactly as it appears in the CONTACT payload;
+/// `photo_base64url` is the JPEG bytes as base64url (the protocol's
+/// byte alphabet, like the chunk frames). The photo rides in one
+/// frame — a 512 px JPEG is small (tens of KB), so the Slice 4
+/// chunking is not needed. The phone answers with `action_result`
+/// (`action: "set_contact_photo"`, `address` echoed). Errors with
+/// "not connected" when no session is live. The JS side sends
+/// camelCase `photoBase64url`.
+#[tauri::command]
+async fn set_contact_photo(
+    address: String,
+    photo_base64url: String,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "set_contact_photo",
+        "address": address,
+        "photo_base64url": photo_base64url,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode set contact photo request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
 /// Save-as for the media tabs: copy a cached attachment (or avatar)
 /// to a path the user chose in the save dialog. A dedicated command
 /// (not the fs plugin) so the destination can be anywhere the user
@@ -540,6 +570,25 @@ fn save_cached_file(app: tauri::AppHandle, source: String, dest: String) -> Resu
     let src = data_dir.join(rel);
     std::fs::copy(&src, &dest).map_err(|e| format!("could not save the file: {e}"))?;
     Ok(())
+}
+
+/// Read a photo the user picked in the open dialog (round 3, item 9 —
+/// the contact-avatar picker): returns the file's bytes as base64url
+/// for the frontend's canvas crop. A dedicated command (not the fs
+/// plugin) so the source can be anywhere the user picks — the fs
+/// plugin is scoped to $APPDATA and cannot read outside it. The path
+/// comes from the OS picker, so reading it is user-authorized by
+/// construction; the 25 MB cap keeps an absurd pick (a raw photo
+/// library file) from ballooning the webview. The frontend decodes
+/// the bytes and rejects non-images with a visible message.
+#[tauri::command]
+fn read_picked_photo(path: String) -> Result<String, String> {
+    use base64::Engine as _;
+    let bytes = std::fs::read(&path).map_err(|e| format!("could not read the file: {e}"))?;
+    if bytes.len() > 25 * 1024 * 1024 {
+        return Err("that file is too big to use as a photo".to_string());
+    }
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -582,6 +631,10 @@ pub fn run() {
         )
         .setup(|app| {
             app.manage(Arc::new(ChannelManager::new(app.handle().clone())));
+            // Voice playback: the one native rodio player (see
+            // `audio.rs`) — one clip at a time, shared by every
+            // voice-message row.
+            app.manage(audio::AudioPlayer::new());
             // TEMPORARY diagnostics (remove before release): Rust
             // panics go to the local diagnostics log. A missing data
             // dir just skips the hook — never a launch failure.
@@ -626,8 +679,17 @@ pub fn run() {
             set_reaction,
             set_pinned_message,
             create_conversation,
+            set_contact_photo,
             list_linked_devices,
             save_cached_file,
+            read_picked_photo,
+            // Voice playback (native rodio player — see `audio.rs`).
+            audio::audio_play,
+            audio::audio_pause,
+            audio::audio_resume,
+            audio::audio_seek,
+            audio::audio_stop,
+            audio::audio_position,
             // TEMPORARY diagnostics (remove before release).
             diag::log_diag,
             diag::read_diagnostics,

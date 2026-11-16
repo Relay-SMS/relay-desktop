@@ -16,26 +16,33 @@
  *   tile + play button, never a spinner forever and never a block.
  * Thumbnails are cached per attachment id (generated once).
  *
- * The probe reads the cached bytes and plays them from a BLOB URL,
- * never the `asset://` URL: opening the Videos tab on a conversation
- * with an MMS 3GP froze the app with the probe on the asset URL
- * (2026-11-16, conversation 7 — the log stops at the avatar download
- * and nothing runs until the force-quit relaunch), the same
- * synchronous GStreamer hang as the thread video freeze. A blob URL
- * keeps the probe on the webview's own in-memory source instead of
- * the Tauri custom scheme; the bytes are read once per capture and
- * the URL is revoked when the capture finishes.
- *
- * Honest limit: the timeout guards ASYNC stalls (events that never
- * fire). A synchronous GStreamer hang inside the video element
- * would still block until it clears — if the Videos tab still
- * freezes on a 3GP with blob URLs, the next step is disabling
- * capture for 3GP/3GPP (keep MP4/WebM), not a longer timeout.
+ * 3GP/3GPP IS NEVER PROBED (standing decision, round 3): opening
+ * the Videos tab on a conversation with a 3GP video froze the app
+ * with the probe on the asset URL (2026-11-16, conversation 7),
+ * and froze it again with the probe on a blob URL (round 2's fix
+ * failed on device — the log stops at the tile render and nothing
+ * runs until the force-quit relaunch). The timeout guards async
+ * stalls only; the freeze is a synchronous hang inside the media
+ * stack, so no timeout can save it. A 3GP tile renders the plain
+ * placeholder + play button and never attempts a probe — by sync
+ * MIME and, after the read, by content sniff alike (a 3GP misfiled
+ * as MP4 is still 3GP bytes). MP4 and WebM keep capturing.
  * Thread tiles do NOT capture at all (capture must never run during
  * thread scroll).
+ *
+ * The probe reads the cached bytes and plays them from a BLOB URL,
+ * never the `asset://` URL. A 0-byte file (or an unreadable one —
+ * a tile whose file was never cached) resolves null without ever
+ * creating a video element: there is no frame in an empty file,
+ * and an empty blob URL is a probe with nothing to probe.
  */
 import { readCachedFile } from "./attachments";
-import { videoBlobUrl } from "./videoMime";
+import {
+  is3gpMimeType,
+  isThumbnailableVideoMime,
+  sniffVideoMimeType,
+  videoBlobUrl,
+} from "./videoMime";
 
 const THUMBNAIL_TIMEOUT_MS = 5000;
 /** Longest thumbnail side — the tab tiles are ~90px wide. */
@@ -54,6 +61,10 @@ let queue: Promise<void> = Promise.resolve();
  * falls back to the plain dark tile). Cached per attachment id. The
  * probe reads the cached file and plays it from a blob URL (see the
  * module doc — never the asset URL).
+ *
+ * 3GP/3GPP (and anything outside MP4/WebM) never reaches the queue:
+ * null is cached and returned without reading a byte or creating a
+ * video element — a placeholder tile beats a freeze.
  */
 export function getVideoThumbnail(
   attachmentId: string,
@@ -62,6 +73,10 @@ export function getVideoThumbnail(
 ): Promise<string | null> {
   const cached = cache.get(attachmentId);
   if (cached !== undefined) return Promise.resolve(cached);
+  if (!isThumbnailableVideoMime(mimeType)) {
+    cache.set(attachmentId, null);
+    return Promise.resolve(null);
+  }
   const inflight = pending.get(attachmentId);
   if (inflight) return inflight;
   const job = queue.then(() => captureFrame(localPath, mimeType));
@@ -81,7 +96,10 @@ export function getVideoThumbnail(
 /**
  * One capture: read the cached bytes, probe them from a blob URL
  * (metadata → seek to an early frame → draw → JPEG), revoke the URL.
- * Any failure — including an unreadable file — resolves null.
+ * Any failure — including an unreadable file — resolves null. A
+ * 0-byte file resolves null before any video element exists, and
+ * bytes that sniff as 3GP resolve null even when the sync metadata
+ * filed them as MP4 (the freeze is about the bytes, not the label).
  */
 async function captureFrame(
   localPath: string,
@@ -93,6 +111,8 @@ async function captureFrame(
   } catch {
     return null;
   }
+  if (bytes.length === 0) return null;
+  if (is3gpMimeType(sniffVideoMimeType(bytes, mimeType))) return null;
   const src = videoBlobUrl(bytes, mimeType);
   try {
     return await probeVideo(src);

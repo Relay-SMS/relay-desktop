@@ -69,3 +69,32 @@ export function videoBlobUrl(bytes: Uint8Array, mimeType: string): string {
   });
   return URL.createObjectURL(blob);
 }
+
+/** The MIME type with any `; codecs=…` parameters stripped, lowercased. */
+function baseMimeType(mimeType: string): string {
+  return mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+}
+
+/**
+ * True for the 3GP family (`video/3gpp`, `video/3gpp2`) — the
+ * container whose probe freezes the Videos tab (see
+ * `videoThumbnails.ts`): never capture a frame from it, by content
+ * sniff or by sync metadata alike.
+ */
+export function is3gpMimeType(mimeType: string): boolean {
+  const base = baseMimeType(mimeType);
+  return base === "video/3gpp" || base === "video/3gpp2";
+}
+
+/**
+ * True when a video MAY have a thumbnail captured from it: MP4 and
+ * WebM only. 3GP is out by decision (its probe freezes the app —
+ * the tile stays the plain placeholder + play button instead), and
+ * anything else is out by caution (an unknown container is an
+ * unknown probe risk in the webview's media stack). The lightbox
+ * still PLAYS every type — this gate is capture-only.
+ */
+export function isThumbnailableVideoMime(mimeType: string): boolean {
+  const base = baseMimeType(mimeType);
+  return base === "video/mp4" || base === "video/webm";
+}

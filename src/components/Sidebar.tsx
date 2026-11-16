@@ -2,11 +2,11 @@ import type { MessageCategory } from "../lib/categories";
 import { CATEGORY_LABELS } from "../lib/categories";
 import type { ListView, SortOrder } from "../lib/types";
 import {
-  AddContactIcon,
   CardIcon,
   ChatbubbleIcon,
   ChatbubblesIcon,
   CheckmarkIcon,
+  CreateIcon,
   FileTrayFullIcon,
   MoreVertIcon,
   NewGroupIcon,
@@ -38,7 +38,7 @@ interface SidebarProps {
   onToggleCollapse: () => void;
   listView: ListView;
   onMarkAllRead: () => void;
-  onCreateContact: () => void;
+  onNewMessage: () => void;
   onNewGroup: () => void;
   onOpenScheduled: () => void;
   onOpenArchived: () => void;
@@ -73,7 +73,7 @@ export function Sidebar({
   onToggleCollapse,
   listView,
   onMarkAllRead,
-  onCreateContact,
+  onNewMessage,
   onNewGroup,
   onOpenScheduled,
   onOpenArchived,
@@ -143,16 +143,14 @@ export function Sidebar({
         <div className="sidebar-section-title sidebar-section">Actions</div>
         <div className="sidebar-actions">
           <SidebarAction
+            icon={<CreateIcon size={20} />}
+            label="New message"
+            onClick={onNewMessage}
+          />
+          <SidebarAction
             icon={<CheckmarkIcon size={20} />}
             label="Mark all read"
             onClick={onMarkAllRead}
-          />
-          {/* The person+plus mark reads larger than the other actions at
-              the same size, so it renders 2px smaller in both states. */}
-          <SidebarAction
-            icon={<AddContactIcon size={18} />}
-            label="Create contact"
-            onClick={onCreateContact}
           />
           <SidebarAction
             icon={<NewGroupIcon size={20} />}
@@ -239,14 +237,14 @@ export function Sidebar({
             </div>
           )}
           <RailButton
+            label="New message"
+            onClick={onNewMessage}
+            icon={<CreateIcon size={22} />}
+          />
+          <RailButton
             label="Mark all read"
             onClick={onMarkAllRead}
             icon={<CheckmarkIcon size={22} />}
-          />
-          <RailButton
-            label="Create contact"
-            onClick={onCreateContact}
-            icon={<AddContactIcon size={20} />}
           />
           <RailButton
             label="New group"

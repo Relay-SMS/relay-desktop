@@ -130,6 +130,20 @@ from it get `unknown_device`.
   answers with `attachment_chunk` frames, id `avatar:<number>`, or one
   `attachment_error`). Errors with `"not connected"` when no session is
   live.
+- `set_contact_photo(address, photo_base64url) -> ()` (round 3, item
+  9) — enqueue a `set_contact_photo` (a photo the user picked for a
+  contact, as a 512 px JPEG in one frame — small enough that the Slice
+  4 chunking is not needed; the phone answers with `action_result`,
+  `action: "set_contact_photo"`, the address echoed). Errors with
+  `"not connected"` when no session is live. The JS side sends
+  camelCase `photoBase64url`.
+- `read_picked_photo(path) -> String` (round 3, item 9) — read a file
+  the user picked in the open dialog and return its bytes as
+  base64url, for the frontend's canvas crop. A dedicated command (not
+  the fs plugin) so the source can be anywhere the user picks — the
+  fs plugin is scoped to $APPDATA. The path comes from the OS picker,
+  so reading it is user-authorized by construction; a 25 MB cap keeps
+  an absurd pick from ballooning the webview.
 - `send_message(conversation_id, body, client_message_id,
   reply_to_message_id?) -> ()` (Slice 3) — enqueue a `send_message`
   (a text send in an existing conversation). `client_message_id` is the
@@ -703,6 +717,8 @@ what a stranger is).
 |---|---|---|
 | Client → server | `contacts_request` | `{"type":"contacts_request"}` (full snapshot on demand — repair / retry; a normal sync carries the snapshot inside `sync_request`) |
 | Client → server | `avatar_request` | `{"type":"avatar_request","address":"+15551234567"}` (one contact photo, by normalized number) |
+| Client → server | `set_contact_photo` | `{"type":"set_contact_photo","address":"+15551234567","photo_base64url":"/9j/4AAQ…"}` (round 3, item 9 — a photo picked here for a contact, as a 512 px JPEG in one frame; the phone writes it to the contact's PHOTO row) |
+| Server → client | `action_result` (`set_contact_photo`) | `{"type":"action_result","action":"set_contact_photo","address":"+15551234567","ok":false,"code":"unknown_contact","message":"…"}` (round 3, item 9 — the ack for a photo set; `address` is echoed so the reply attributes to exactly one in-flight pick; codes: `unknown_contact`, `hub_no_contacts_write`, `photo_too_large`, `invalid_request`, `internal`) |
 | Server → client | `contacts` | `{"type":"contacts","contacts":[CONTACT],"has_more":false}` (batches of 100, display-name order; streamed after `sync_started`, before conversations) |
 | Server → client | `contact_updated` | `{"type":"contact_updated","contact":CONTACT,"removed_phones":["+15550001111"]}` (one contact changed or added — live delta; `removed_phones` only when the contact lost numbers) |
 | Server → client | `contact_deleted` | `{"type":"contact_deleted","phones":["+15551234567"]}` (one contact deleted — live delta; the phones are its last-known numbers) |
@@ -757,6 +773,20 @@ so cached names render on an offline launch and render-time lookups
 never hit the SQL bridge per row; SQLite is the durable cache, the Map
 is the live view. A `contactsVersion` counter in React state re-renders
 the name/avatar surfaces when the directory changes.
+
+Schema v4 (round 3, item 9 — the contact-avatar picker) adds the
+local-override columns to `contact_phones`: `local_avatar INTEGER NOT
+NULL DEFAULT 0` and `local_avatar_baseline INTEGER`. A photo the user
+picks here is a local override: it applies at once (the file lands at
+`avatars/<hub>/<hash>.local.jpg` — a different name from the synced
+photo, so an in-flight phone download can't overwrite the pick), and
+it survives re-syncs AND restarts while the phone's `photo_updated_at`
+still equals the baseline recorded at pick time. The moment the
+phone's version moves — the phone wrote the photo, the user changed it
+on the phone, or it was removed — the phone wins: the local file is
+deleted and the phone's photo downloads next. A phone refusal keeps
+the local choice and only shows the reason under the name in the
+detail pane. There is no remove/reset option in this round.
 
 - Snapshot: the phone streams the whole list in batches of 100, right
   after `sync_started` and before the conversation snapshot, in both

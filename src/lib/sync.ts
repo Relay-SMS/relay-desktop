@@ -34,10 +34,12 @@ import {
   AttachmentUploader,
   UploadError,
   avatarNumber,
+  base64urlEncode,
   cacheRelativePath,
   deleteAttachmentFile,
   displayUrlFor,
   isAvatarId,
+  localAvatarRelativePath,
   writeVerifiedFile,
 } from "./attachments";
 import {
@@ -49,6 +51,7 @@ import {
 import { diag } from "./diag"; // TEMP-DIAG (temporary diagnostics, remove before release)
 import {
   countMessages,
+  clearLocalAvatar,
   deleteContactPhones,
   deleteConversation,
   getMessageById,
@@ -64,6 +67,7 @@ import {
   setAttachmentLocalPath,
   setContactAvatarPath,
   setConversationFrontier,
+  setLocalAvatar,
   updateMessageFields,
   upsertContactPhones,
   upsertConversations,
@@ -84,6 +88,7 @@ import {
   requestMessages,
   scheduleMessage as invokeScheduleMessage,
   sendMessage,
+  setContactPhoto as invokeSetContactPhoto,
   setPinnedMessage as invokeSetPinnedMessage,
   setReaction as invokeSetReaction,
   startSync,
@@ -106,6 +111,7 @@ import { stickerSvgUrl } from "./twemoji";
 import type {
   ActionRevertInfo,
   AvatarSource,
+  ContactPhotoFailureInfo,
   Conversation,
   ConversationCreateFailureInfo,
   Message,
@@ -267,6 +273,20 @@ export interface SyncEngineCallbacks {
    * `resolveContactName` / `avatarFor` on each render.
    */
   onContactsChanged: () => void;
+  /**
+   * The phone refused a `set_contact_photo` (or the frame never
+   * left): the detail pane shows the reason under the name. The
+   * local choice STAYS applied — the failure only explains why the
+   * phone doesn't have the photo yet.
+   */
+  onContactPhotoFailed: (info: ContactPhotoFailureInfo) => void;
+  /**
+   * The phone saved a `set_contact_photo`: clear any earlier failure
+   * shown for that address. Nothing else to do — the phone's photo
+   * sync brings the same image back, and the local choice and the
+   * synced photo are the same bytes.
+   */
+  onContactPhotoSaved: (address: string) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -663,6 +683,31 @@ export class SyncEngine {
   private avatarUrls = new Map<string, string>();
   /** Avatar URL resolutions in flight (dedupes the async resolve). */
   private avatarUrlPending = new Set<string>();
+  /**
+   * Avatar requests that arrived before the engine could serve them
+   * (no hub yet, or the number not in the directory — the list rows
+   * mount from the cache while still disconnected, so their
+   * mount-time requests always land here). Flushed when the hub
+   * (re)connects and when the contact snapshot completes, so a
+   * request is never silently dropped for the whole session (round
+   * 3: the list's avatars never loaded because nothing ever
+   * re-asked). Bounded by the distinct addresses the UI asks for;
+   * entries leave when they resolve, or at the snapshot-final flush
+   * when the complete directory still can't resolve them (a later
+   * live delta re-requests directly — see `onContactUpdated`).
+   */
+  private pendingAvatarRequests = new Set<string>();
+  /**
+   * Contact numbers with a `set_contact_photo` in flight (the phone
+   * hasn't answered yet). The `action_result` carries the address,
+   * so the reply attributes to exactly one entry — a refusal fails
+   * that contact's pick, never another's. Cleared on disconnect
+   * (the reply dies with the socket) and on hub change (a different
+   * address book). The local choice is NOT undone when an entry
+   * clears without an answer — it stays until the phone's photo
+   * version moves (see `setLocalAvatar`).
+   */
+  private pendingContactPhotos = new Set<string>();
 
   // Current sync run.
   private runMode: SyncMode = "full";
@@ -947,6 +992,12 @@ export class SyncEngine {
       // message went out before the drop).
       this.markReadInFlight.clear();
       this.markAllReadInFlight = false;
+      // A `set_contact_photo` answer dies with the socket too — the
+      // reply will never arrive, so the in-flight entry clears. The
+      // local choice is NOT undone: it stays until the phone's photo
+      // version moves, and the next snapshot converges either way
+      // (the phone applied it, or it didn't).
+      this.pendingContactPhotos.clear();
       // A fetch-on-open walk dies with the socket too — its replies
       // will never arrive, so the next open must be allowed to retry
       // (completed fetches stay valid: the cache survived the drop).
@@ -991,6 +1042,7 @@ export class SyncEngine {
       this.directory.clear();
       this.avatarUrls.clear();
       this.avatarUrlPending.clear();
+      this.pendingContactPhotos.clear();
       this.snapshotContactNumbers = new Set();
       this.contactsAvailable = true;
       this.contactsError = null;
@@ -1022,6 +1074,10 @@ export class SyncEngine {
         this.syncState.globalLastMessageId,
       );
     }
+    // The hub is back: re-ask avatar requests that arrived while it
+    // was gone (the list mounts disconnected — see `requestAvatar`).
+    // Non-final: the snapshot that follows settles what stays unknown.
+    void this.flushPendingAvatars(false);
     // Same hub, reconnected: re-send schedules still awaiting their
     // ack — the phone dedups on the client key, so a schedule it
     // already stored is acked again, never doubled.
@@ -1645,19 +1701,169 @@ export class SyncEngine {
    * request-on-render). No-op when not connected, unknown,
    * photo-less, or already current — the download manager dedupes and
    * checks the cache before anything goes on the wire, so a render
-   * pass over a long list is safe.
+   * pass over a long list is safe. A request that arrives before the
+   * engine can serve it (no hub yet, or the number not in the
+   * directory — the list mounts from the cache while still
+   * disconnected) is REMEMBERED, not dropped: `flushPendingAvatars`
+   * re-asks it when the hub connects and when the contact snapshot
+   * completes. The row effects never re-fire on their own (their deps
+   * don't change when the hub connects), so without this the list's
+   * avatars would never load in a session (round 3).
    */
   async requestAvatar(address: string): Promise<void> {
-    if (!this.hubId) return;
+    await this.requestAvatarInner(address, false);
+  }
+
+  /**
+   * Re-ask every remembered avatar request (see `requestAvatar`).
+   * `final` (the snapshot-final flush, against the complete
+   * directory) drops addresses the directory still can't resolve
+   * and resolved contacts that still have no photo — a later live
+   * delta re-requests directly (see `onContactUpdated`), so nothing
+   * is lost. A non-final flush (a (re)connect, before the snapshot)
+   * keeps unresolvable addresses pending for the snapshot to settle.
+   * A flush is also a fresh start for a refused avatar: the failed
+   * state clears first, so this flush can actually re-ask — once per
+   * connect/snapshot, never per render.
+   */
+  private async flushPendingAvatars(final: boolean): Promise<void> {
+    if (this.pendingAvatarRequests.size === 0) return;
+    for (const address of [...this.pendingAvatarRequests]) {
+      const number = this.directory.lookupNumber(address);
+      if (number !== null) {
+        this.downloader.clearFailed(`${AVATAR_ID_PREFIX}${number}`);
+      }
+      await this.requestAvatarInner(address, final);
+    }
+  }
+
+  /** The `requestAvatar` core: resolve, then ask the downloader. */
+  private async requestAvatarInner(
+    address: string,
+    final: boolean,
+  ): Promise<void> {
+    if (!this.hubId) {
+      this.pendingAvatarRequests.add(address);
+      return;
+    }
     const number = this.directory.lookupNumber(address);
-    if (number === null) return;
+    if (number === null) {
+      if (final) this.pendingAvatarRequests.delete(address);
+      else this.pendingAvatarRequests.add(address);
+      return;
+    }
     const entry = this.directory.get(number);
-    if (entry === null || !entry.hasPhoto) return;
+    if (entry === null || !entry.hasPhoto) {
+      if (final) this.pendingAvatarRequests.delete(address);
+      else this.pendingAvatarRequests.add(address);
+      return;
+    }
+    this.pendingAvatarRequests.delete(address);
     await this.downloader.requestAvatar(
       this.hubId,
       number,
       entry.avatarLocalPath,
     );
+  }
+
+  /**
+   * Set one contact's photo from a photo picked here (the detail
+   * pane's camera badge): `photoBytes` is the prepared 512 px JPEG
+   * (`prepareContactPhoto`). The photo applies LOCALLY first —
+   * written to the avatar cache as the contact's local override and
+   * shown everywhere at once (detail pane, list, thread header all
+   * read the live directory) — and then goes to the phone in one
+   * `set_contact_photo` frame, which writes it to the contact. The
+   * phone's reply arrives later via `action_result`: success clears
+   * any earlier failure for the address, and the phone's photo sync
+   * brings the same image back (the version moves, the override
+   * clears, no visible change); a refusal keeps the local choice
+   * and shows the reason (`onContactPhotoFailed`).
+   *
+   * Refuses (via the same callback, no local apply) when the address
+   * isn't a known contact — there is nothing to attach the photo to
+   * — and when the local write fails. A failed invoke (not
+   * connected) still keeps the local choice: the phone simply never
+   * got the photo, and the user can pick again once reconnected.
+   */
+  async setContactPhoto(
+    address: string,
+    photoBytes: Uint8Array,
+  ): Promise<void> {
+    const number = this.directory.lookupNumber(address);
+    if (number === null) {
+      this.callbacks.onContactPhotoFailed({
+        address,
+        code: "unknown_contact",
+        message:
+          "This number isn't in your contacts on the phone, so there's no contact photo to change.",
+      });
+      return;
+    }
+    const entry = this.directory.get(number);
+    if (entry === null) {
+      this.callbacks.onContactPhotoFailed({
+        address,
+        code: "unknown_contact",
+        message:
+          "This number isn't in your contacts on the phone, so there's no contact photo to change.",
+      });
+      return;
+    }
+    // The baseline is the phone's photo version at pick time — the
+    // stored version already IS the baseline while an override
+    // stands, so picking twice keeps the original one.
+    const baseline = entry.photoUpdatedAt;
+    const hubId = this.hubId;
+    if (hubId === null) {
+      // No hub yet (never connected this session): the local cache
+      // path hangs off the hub id, so there is nowhere to write the
+      // photo — and no phone to send it to. The picker stays usable
+      // once a hub is known.
+      this.callbacks.onContactPhotoFailed({
+        address,
+        code: "not_connected",
+        message:
+          "Your phone isn't connected right now — connect it first, then pick the photo again.",
+      });
+      return;
+    }
+    let localPath: string;
+    try {
+      localPath = await localAvatarRelativePath(hubId, number);
+      await writeVerifiedFile(localPath, photoBytes);
+    } catch {
+      this.callbacks.onContactPhotoFailed({
+        address,
+        code: "internal",
+        message: "Couldn't save the photo on this computer — try again.",
+      });
+      return;
+    }
+    // Local first: the override + the cached file + the display URL,
+    // then one re-render everywhere.
+    this.directory.setLocalAvatar(number, localPath, baseline);
+    await setContactAvatarPath(number, localPath).catch(() => {});
+    await setLocalAvatar(number, baseline).catch(() => {});
+    await this.resolveAvatarUrl(number, localPath);
+    this.notifyContactsChanged();
+    // Then the phone round-trip. A failed invoke (the socket dropped
+    // between the pick and the send) keeps the local choice — the
+    // failure only explains why the phone doesn't have it yet.
+    this.pendingContactPhotos.add(number);
+    try {
+      await invokeSetContactPhoto(number, base64urlEncode(photoBytes));
+    } catch (err) {
+      this.pendingContactPhotos.delete(number);
+      this.callbacks.onContactPhotoFailed({
+        address,
+        code: "not_connected",
+        message:
+          err instanceof Error && err.message !== "not connected"
+            ? `Couldn't save the photo on the phone — ${err.message}`
+            : "Couldn't save the photo on the phone — your phone isn't connected right now.",
+      });
+    }
   }
 
   /**
@@ -2423,6 +2629,11 @@ export class SyncEngine {
       this.setUi(this.phase, this.progress, this.error);
       await this.refreshIsContact();
       this.notifyContactsChanged();
+      // The directory is complete now: re-ask the avatar requests
+      // that arrived before it was (the list mounts disconnected —
+      // see `requestAvatar`). Final: what still can't resolve is
+      // genuinely not a contact.
+      void this.flushPendingAvatars(true);
     }
   }
 
@@ -2456,6 +2667,14 @@ export class SyncEngine {
     this.setUi(this.phase, this.progress, this.error);
     await this.refreshIsContact();
     this.notifyContactsChanged();
+    // A live delta can hand a mounted row a photo it didn't have (a
+    // new contact, or a contact that just gained one): the row's
+    // request effect never re-fires (its deps didn't change), so ask
+    // here directly — the downloader cache-checks first, so an
+    // already-cached photo costs one stat, not a transfer.
+    for (const row of rows) {
+      if (row.hasPhoto) void this.requestAvatar(row.number);
+    }
   }
 
   /** One contact deleted (live delta): its rows and avatar files go. */
@@ -2494,11 +2713,18 @@ export class SyncEngine {
    * (`null`: the file was gone when the manager checked). Persists
    * the path to `contact_phones`, resolves the display URL, and
    * tells React the directory changed so the photo renders.
+   *
+   * A download that lands while a LOCALLY picked photo stands for
+   * the number is ignored: the pick is newer than the download (it
+   * started before the pick), and the local file lives at a
+   * different path — letting the download's path win would silently
+   * swap the picked photo back to the phone's.
    */
   private async onAvatarReady(
     number: string,
     localPath: string | null,
   ): Promise<void> {
+    if (this.directory.hasLocalAvatar(number)) return;
     this.directory.setAvatarPath(number, localPath);
     await setContactAvatarPath(number, localPath).catch(() => {});
     if (localPath === null) {
@@ -2515,12 +2741,17 @@ export class SyncEngine {
    * contact was deleted or pruned): the file, the stored path, and
    * the display URL all go, and a refused avatar gets a fresh start
    * (the next render re-requests it). Counts only — never a name or
-   * a number in a log line.
+   * a number in a log line. A stale avatar also ends any local
+   * override for the number: staleness means the phone's photo state
+   * moved, which is exactly what replaces a local choice — the
+   * override flag clears with the path, in the directory (the
+   * upsert already rebuilt the entry) and in SQLite.
    */
   private async clearStaleAvatars(stale: StaleAvatar[]): Promise<void> {
     for (const { number, path } of stale) {
       await deleteAttachmentFile(path).catch(() => {});
       await setContactAvatarPath(number, null).catch(() => {});
+      await clearLocalAvatar(number).catch(() => {});
       this.avatarUrls.delete(number);
       this.downloader.clearFailed(`${AVATAR_ID_PREFIX}${number}`);
     }
@@ -2851,6 +3082,38 @@ export class SyncEngine {
           payload.message,
           "Your phone couldn't create the group.",
         ),
+      });
+      return;
+    }
+    // `set_contact_photo` is NOT a write-back action either — it
+    // carries an address, not a conversation, and made no optimistic
+    // change to revert: the local choice STAYS applied on a refusal
+    // (the detail pane only shows the reason). The reply echoes the
+    // address, so it attributes to exactly one in-flight pick. `ok:
+    // true` clears any earlier failure for the address; the phone's
+    // photo sync brings the same image back next.
+    if (action === "set_contact_photo") {
+      const address = asString(payload.address, "");
+      if (address !== "") {
+        const number = this.directory.lookupNumber(address) ?? address;
+        this.pendingContactPhotos.delete(number);
+      }
+      if (asBool(payload.ok)) {
+        if (address !== "") this.callbacks.onContactPhotoSaved(address);
+        return;
+      }
+      // TEMP-DIAG: the phone refused the photo (code only).
+      diag(
+        "error",
+        `contact photo refused (${asString(payload.code, "internal")})`,
+      );
+      this.callbacks.onContactPhotoFailed({
+        address,
+        code: asString(payload.code, "internal"),
+        message: `Couldn't save the photo on the phone — ${asString(
+          payload.message,
+          "your phone couldn't save it.",
+        )}`,
       });
       return;
     }

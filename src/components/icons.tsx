@@ -268,6 +268,33 @@ export function AddContactIcon(props: IconProps) {
   );
 }
 
+/** Pencil + square — create-outline.svg, 19x19 viewBox. The New
+ * message action. Path data copied verbatim; the authored #999999
+ * stroke (the square) and fill (the pencil) both become
+ * `currentColor`, so the icon follows hover/active white like its
+ * siblings. The pencil path sets its own fill + stroke="none" —
+ * without the stroke override the Base's stroke would outline the
+ * filled pencil too. The 1.1875 stroke renders at 1.25px at the
+ * sidebar's 20px, the same weight as the neighbouring New group
+ * and Mark-all-read icons, so no viewBox or stroke adjustment. */
+export function CreateIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 19 19" fill="none" stroke="currentColor">
+      <path
+        d="M14.25 8.3125V15.1406C14.25 15.3356 14.2116 15.5286 14.137 15.7087C14.0624 15.8888 13.9531 16.0524 13.8152 16.1902C13.6774 16.3281 13.5138 16.4374 13.3337 16.512C13.1536 16.5866 12.9606 16.625 12.7656 16.625H3.85938C3.46569 16.625 3.08814 16.4686 2.80976 16.1902C2.53139 15.9119 2.375 15.5343 2.375 15.1406V6.23438C2.375 5.84069 2.53139 5.46314 2.80976 5.18476C3.08814 4.90639 3.46569 4.75 3.85938 4.75H10.0745"
+        strokeWidth="1.1875"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M17.0681 1.97609C17.0139 1.9165 16.9482 1.86853 16.8749 1.83508C16.8016 1.80162 16.7223 1.78337 16.6417 1.78142C16.5612 1.77948 16.4811 1.79389 16.4063 1.82377C16.3315 1.85366 16.2635 1.8984 16.2065 1.9553L15.7474 2.41212C15.6918 2.46779 15.6605 2.54327 15.6605 2.62197C15.6605 2.70068 15.6918 2.77616 15.7474 2.83183L16.1682 3.25191C16.1958 3.27962 16.2286 3.30161 16.2647 3.31662C16.3008 3.33162 16.3395 3.33935 16.3786 3.33935C16.4177 3.33935 16.4565 3.33162 16.4926 3.31662C16.5287 3.30161 16.5615 3.27962 16.589 3.25191L17.0366 2.80659C17.263 2.5806 17.2841 2.21247 17.0681 1.97609ZM14.8193 3.33985L8.12032 10.027C8.0797 10.0674 8.05018 10.1176 8.0346 10.1728L7.72473 11.0957C7.71731 11.1208 7.71678 11.1473 7.72321 11.1727C7.72964 11.198 7.74278 11.2211 7.76125 11.2395C7.77972 11.258 7.80283 11.2712 7.82815 11.2776C7.85346 11.284 7.88004 11.2835 7.90508 11.2761L8.82725 10.9662C8.88242 10.9506 8.93264 10.9211 8.97309 10.8805L15.6602 4.18075C15.7221 4.11822 15.7568 4.03381 15.7568 3.94585C15.7568 3.85789 15.7221 3.77348 15.6602 3.71095L15.291 3.33985C15.2284 3.27742 15.1435 3.24237 15.0551 3.24237C14.9667 3.24237 14.8819 3.27742 14.8193 3.33985Z"
+        fill="currentColor"
+        stroke="none"
+      />
+    </Base>
+  );
+}
+
 /** Two people — new-group.svg, 20x20 viewBox. */
 export function NewGroupIcon(props: IconProps) {
   return (

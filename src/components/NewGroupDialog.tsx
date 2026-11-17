@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { ContactRow } from "../lib/contacts";
 import { useDialogExit } from "../lib/dialogExit";
+import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import type { AvatarSource } from "../lib/types";
 import { Avatar } from "./Avatar";
 import { GroupAvatar } from "./GroupAvatar";
@@ -201,7 +202,7 @@ export function NewGroupDialog({
               const label =
                 contact !== undefined && contact.displayName !== ""
                   ? contact.displayName
-                  : number;
+                  : formatPhoneNumberForDisplay(number);
               return (
                 <span className="new-group-chip" key={number}>
                   {label}
@@ -230,6 +231,12 @@ export function NewGroupDialog({
             filtered.map((contact) => {
               const isSelected = selectedSet.has(contact.number);
               const photo = avatarFor(contact.number);
+              // An unnamed contact's row is the formatted number
+              // alone (no second line — it would repeat the name);
+              // a named contact keeps name + formatted number.
+              const formattedNumber = formatPhoneNumberForDisplay(
+                contact.number,
+              );
               return (
                 <button
                   key={contact.number}
@@ -249,11 +256,13 @@ export function NewGroupDialog({
                   />
                   <span className="new-group-row-text">
                     <span className="new-group-row-name">
-                      {contact.displayName || contact.number}
+                      {contact.displayName || formattedNumber}
                     </span>
-                    <span className="new-group-row-number">
-                      {contact.number}
-                    </span>
+                    {contact.displayName !== "" && (
+                      <span className="new-group-row-number">
+                        {formattedNumber}
+                      </span>
+                    )}
                   </span>
                   <span
                     className={`selection-circle${isSelected ? " selected" : ""}`}
@@ -290,7 +299,9 @@ export function NewGroupDialog({
           {selected.length >= 2 && (
             <GroupAvatar
               members={selected.slice(0, 2).map((number) => ({
-                label: byNumber.get(number)?.displayName || number,
+                label:
+                  byNumber.get(number)?.displayName ||
+                  formatPhoneNumberForDisplay(number),
                 photo: avatarFor(number),
               }))}
               size={40}
@@ -309,10 +320,13 @@ export function NewGroupDialog({
         <div className="new-group-members" role="list" aria-label="Members">
           {selected.map((number) => {
             const contact = byNumber.get(number);
+            const hasName =
+              contact !== undefined && contact.displayName !== "";
+            const formattedNumber = formatPhoneNumberForDisplay(number);
             const label =
               contact !== undefined && contact.displayName !== ""
                 ? contact.displayName
-                : number;
+                : formattedNumber;
             const photo = avatarFor(number);
             return (
               <div className="new-group-member-row" key={number} role="listitem">
@@ -325,7 +339,11 @@ export function NewGroupDialog({
                 />
                 <span className="new-group-row-text">
                   <span className="new-group-row-name">{label}</span>
-                  <span className="new-group-row-number">{number}</span>
+                  {hasName && (
+                    <span className="new-group-row-number">
+                      {formattedNumber}
+                    </span>
+                  )}
                 </span>
                 <button
                   type="button"

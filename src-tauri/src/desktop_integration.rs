@@ -15,6 +15,13 @@
 // moved AppImage self-heals: the next launch rewrites Exec to the new
 // location.
 //
+// Tauri emits a second desktop id on Linux — `Relay Desktop.desktop`
+// (from productName) — so a hidden alias entry under that name is
+// installed alongside the real one (same Exec/Icon, NoDisplay=true):
+// anything resolving the app by Tauri's id (the taskbar badge
+// included) finds an entry. Best-effort and unverified on a real
+// desktop; see TAURI_DESKTOP_ID.
+//
 // Everything here is std-only and failure-proof by construction: the
 // public entry point returns `()` and every step swallows its errors.
 // Never add an unwrap/expect/panic path to this file.
@@ -26,6 +33,18 @@ use std::process::Command;
 /// The desktop id: the `.desktop` file name, the icon name, and the GTK
 /// app id (see `enableGtkAppId` in tauri.conf.json) are all this.
 const DESKTOP_ID: &str = "com.relay.desktop";
+
+/// The desktop id Tauri itself emits on Linux: `productName`
+/// ("Relay Desktop", see tauri.conf.json) with `.desktop` appended.
+/// The app installs `com.relay.desktop.desktop` instead, so anything
+/// looking the entry up by Tauri's id finds nothing — including the
+/// taskbar badge, which would not attach even on Ubuntu Dock/Plasma.
+/// The alias entry (`install_desktop_file`) closes that gap.
+///
+/// BEST-EFFORT, UNVERIFIED: whether the badge actually attaches via
+/// this alias is untested on a real desktop. If it does not, a manual
+/// LauncherEntry fallback is a later round — not built here.
+const TAURI_DESKTOP_ID: &str = "Relay Desktop";
 
 /// Opt-out: `RELAY_NO_DESKTOP_INTEGRATION=1` (or true/yes) skips everything.
 const OPT_OUT_VAR: &str = "RELAY_NO_DESKTOP_INTEGRATION";
@@ -100,8 +119,10 @@ fn data_home() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".local").join("share"))
 }
 
-/// Install (or refresh) the `.desktop` entry. Returns whether the entry
-/// itself changed (the cache refresh only runs on a change).
+/// Install (or refresh) the `.desktop` entry, plus the
+/// `Relay Desktop.desktop` alias (see `TAURI_DESKTOP_ID`). Returns
+/// whether either entry changed (the cache refresh only runs on a
+/// change).
 ///
 /// The user's own edits are never clobbered: a hidden baseline file
 /// holds exactly what we last wrote, and an entry that matches neither
@@ -111,8 +132,31 @@ fn install_desktop_file(appimage: &str, appdir: Option<&Path>, data_home: &Path)
     if fs::create_dir_all(&apps_dir).is_err() {
         return false;
     }
-    let target = apps_dir.join(format!("{DESKTOP_ID}.desktop"));
-    let baseline = apps_dir.join(format!(".{DESKTOP_ID}.generated"));
+    let main_changed = install_entry(
+        &apps_dir,
+        &format!("{DESKTOP_ID}.desktop"),
+        &format!(".{DESKTOP_ID}.generated"),
+        &desktop_content(appimage, appdir),
+    );
+    let alias_changed = install_entry(
+        &apps_dir,
+        &format!("{TAURI_DESKTOP_ID}.desktop"),
+        &format!(".{TAURI_DESKTOP_ID}.generated"),
+        &alias_desktop_content(appimage),
+    );
+    main_changed || alias_changed
+}
+
+/// Install (or refresh) one entry file, guarded by its hidden
+/// baseline. Returns whether the entry changed.
+fn install_entry(
+    apps_dir: &Path,
+    file_name: &str,
+    baseline_name: &str,
+    new_content: &str,
+) -> bool {
+    let target = apps_dir.join(file_name);
+    let baseline = apps_dir.join(baseline_name);
 
     // Never follow a symlink at either path: a link could point
     // anywhere, and writing through it would clobber that file.
@@ -120,7 +164,6 @@ fn install_desktop_file(appimage: &str, appdir: Option<&Path>, data_home: &Path)
         return false;
     }
 
-    let new_content = desktop_content(appimage, appdir);
     let existing = fs::read_to_string(&target).ok();
     let baseline_content = fs::read_to_string(&baseline).ok();
 
@@ -128,7 +171,7 @@ fn install_desktop_file(appimage: &str, appdir: Option<&Path>, data_home: &Path)
         Some(current) if current == new_content => {
             // Already current; make sure the baseline agrees so a
             // later edit is still detectable.
-            if baseline_content.as_deref() != Some(new_content.as_str()) {
+            if baseline_content.as_deref() != Some(new_content) {
                 let _ = write_atomically(&baseline, new_content.as_bytes());
             }
             false
@@ -136,14 +179,14 @@ fn install_desktop_file(appimage: &str, appdir: Option<&Path>, data_home: &Path)
         Some(current) => match baseline_content {
             // Ours, but stale (moved AppImage, new version): refresh it.
             Some(baseline_text) if baseline_text == current => {
-                write_desktop_entry(&target, &baseline, &new_content)
+                write_desktop_entry(&target, &baseline, new_content)
             }
             // Either the user edited it, or someone else created it
             // (no baseline to say it was ours): leave it alone.
             _ => false,
         },
         // No entry yet: write it.
-        None => write_desktop_entry(&target, &baseline, &new_content),
+        None => write_desktop_entry(&target, &baseline, new_content),
     }
 }
 
@@ -287,6 +330,17 @@ fn rewrite_desktop_file(bundled: &str, exec: &str) -> Option<String> {
 fn generated_desktop_file(exec: &str) -> String {
     format!(
         "[Desktop Entry]\nType=Application\nName=Relay Desktop\n{exec}\nIcon={DESKTOP_ID}\nCategories=Network;InstantMessaging;\nTerminal=false\nStartupWMClass={DESKTOP_ID}\n"
+    )
+}
+
+/// The alias entry for Tauri's desktop id: same launch lines as the
+/// real entry, but `NoDisplay=true` so it never appears in menus —
+/// it exists only so a lookup by `Relay Desktop.desktop` finds
+/// something. Always generated, never the bundled file: the alias
+/// must not inherit menu-visible fields from the bundle.
+fn alias_desktop_content(appimage: &str) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Relay Desktop\nExec=\"{appimage}\" %F\nIcon={DESKTOP_ID}\nNoDisplay=true\nTerminal=false\nStartupWMClass={DESKTOP_ID}\n"
     )
 }
 

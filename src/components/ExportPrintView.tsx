@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import { formatTime } from "../lib/dateGroups";
+import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import type { Conversation, Message, SyncAttachment } from "../lib/types";
 import { formatBytes, syncAttachmentLabel } from "./SyncAttachmentView";
 
@@ -83,18 +84,32 @@ export function ExportPrintView({
       return (
         message.senderName ??
         (message.address
-          ? (resolveContactName?.(message.address) ?? message.address)
+          ? (resolveContactName?.(message.address) ??
+            formatPhoneNumberForDisplay(message.address))
           : conversation.title)
       );
     }
     return conversation.title;
   };
 
+  // The header's second line: the member list for a group (names,
+  // formatted numbers for unnamed members); the formatted number
+  // for a NAMED 1:1. An unnamed 1:1 has no second line — the title
+  // IS the number already.
   const sub = conversation.isGroup
     ? `${conversation.participants.length} members: ${conversation.participants
-        .map((address) => resolveContactName?.(address) ?? address)
+        .map(
+          (address) =>
+            resolveContactName?.(address) ??
+            formatPhoneNumberForDisplay(address),
+        )
         .join(", ")}`
-    : (conversation.phoneNumber ?? "");
+    : (conversation.displayName ?? "") !== "" ||
+        (conversation.customName ?? "") !== ""
+      ? conversation.phoneNumber !== undefined
+        ? formatPhoneNumberForDisplay(conversation.phoneNumber)
+        : ""
+      : "";
 
   return (
     <div className="export-print" aria-hidden="true">

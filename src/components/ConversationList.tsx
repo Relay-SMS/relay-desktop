@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { AvatarSource, Conversation, ListView, ScheduledMessage, SortOrder } from "../lib/types";
 import { formatListTime, formatTime } from "../lib/dateGroups";
+import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import type { MessageCategory } from "../lib/categories";
 import { sectionConversations } from "../lib/listSections";
 import { Avatar } from "./Avatar";
@@ -506,7 +507,7 @@ export function ConversationList({
                         aria-label="Sort conversations"
                         title="Sort conversations"
                       >
-                        <FilterIcon size={19} />
+                        <FilterIcon size={16} />
                       </button>
                     )}
                   </div>
@@ -648,7 +649,9 @@ function ConversationRow({
         conversation.isGroup && memberAddresses.length > 0 ? (
           <GroupAvatar
             members={memberAddresses.map((memberAddress) => ({
-              label: resolveContactName?.(memberAddress) ?? memberAddress,
+              label:
+                resolveContactName?.(memberAddress) ??
+                formatPhoneNumberForDisplay(memberAddress),
               photo: avatarFor?.(memberAddress) ?? null,
             }))}
           />

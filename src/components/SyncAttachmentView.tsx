@@ -1,11 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import {
   absolutePathFor,
+  blobDisplayUrlFor,
+  cachedDisplayUrl,
   displayUrlFor,
   readCachedFile,
 } from "../lib/attachments";
 import { diag } from "../lib/diag";
+import { pngDimensions, stickerVerdictBySize } from "../lib/stickers";
 import type { SyncAttachment } from "../lib/types";
 import { PlayOverlayIcon } from "./icons";
 import { VoicePlayer } from "./VoicePlayer";
@@ -70,6 +73,14 @@ interface SyncAttachmentViewProps {
    * back to the system viewer there.
    */
   onOpenLightbox?: (attachmentId: string) => void;
+  /** The message body is empty (or emoji-only) — the sticker check's text arm. */
+  noText?: boolean;
+  /**
+   * Report an attachment as a sticker (classified by its rendered
+   * dimensions + the PNG alpha check). Absent outside the desktop
+   * app (the preview has no sticker set) — no reporting there.
+   */
+  onReportSticker?: (attachmentId: string) => void;
 }
 
 /**
@@ -106,11 +117,17 @@ export function SyncAttachmentView({
   onRequest,
   onRetry,
   onOpenLightbox,
+  noText = false,
+  onReportSticker,
 }: SyncAttachmentViewProps) {
   const localPath = attachment.localPath;
-  const [src, setSrc] = useState<string | null>(null);
+  // The display URL, from the cache when a previous mount resolved
+  // it — leaving a conversation and coming back remounts with the
+  // URL already in hand (no null-src flash, no re-resolve).
+  const [src, setSrc] = useState<string | null>(() =>
+    localPath !== null ? cachedDisplayUrl(localPath) : null,
+  );
   const [loadFailed, setLoadFailed] = useState(false);
-  const blobUrlRef = useRef<string | null>(null);
   const fallbackTriedRef = useRef(false);
 
   const label = syncAttachmentLabel(attachment);
@@ -146,35 +163,54 @@ export function SyncAttachmentView({
     };
   }, [localPath, kind]);
 
-  // Revoke the Blob-URL fallback when it is replaced or unmounted.
-  useEffect(() => {
-    const current = blobUrlRef.current;
-    return () => {
-      if (current) URL.revokeObjectURL(current);
-    };
-  }, [src]);
-
   // The asset URL didn't serve (scope behavior is a device check):
-  // read the bytes back and render a Blob URL instead. When that
-  // fails too (an undecodable format, e.g. HEIC), fall back to the
-  // file row — the system viewer may still open it.
-  const handleMediaError = async () => {
+  // the cached Blob-URL fallback instead (owned by the display-URL
+  // cache — shared with the tiles and the lightbox, revoked only
+  // on eviction). When that fails too (an undecodable format, e.g.
+  // HEIC), fall back to the file row — the system viewer may still
+  // open it.
+  const handleMediaError = useCallback(async () => {
     if (fallbackTriedRef.current || localPath === null) {
       setLoadFailed(true);
       return;
     }
     fallbackTriedRef.current = true;
     try {
-      const bytes = await readCachedFile(localPath);
-      const blob = new Blob([bytes as BlobPart], {
-        type: attachment.mimeType,
-      });
-      const url = URL.createObjectURL(blob);
-      if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
-      blobUrlRef.current = url;
-      setSrc(url);
+      setSrc(await blobDisplayUrlFor(localPath, attachment.mimeType));
     } catch {
       setLoadFailed(true);
+    }
+  }, [localPath, attachment.mimeType]);
+
+  // A photo's real size, once it renders — a square PNG with no
+  // text is a sticker (the metadata arms can't see incoming
+  // stickers, whose width/height arrive null). Reported here so a
+  // sticker the thread renders is classified even when the Photos
+  // tab never opens: 512×512 outright, any other square size when
+  // the file carries an alpha channel (photos are RGB). The thread
+  // keeps showing it — the report only takes it out of the Photos
+  // tab and the lightbox list.
+  const handleImageLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
+    if (!onReportSticker) return;
+    const img = e.currentTarget;
+    const verdict = stickerVerdictBySize(
+      attachment.mimeType,
+      img.naturalWidth,
+      img.naturalHeight,
+      noText,
+    );
+    if (verdict === "sticker") {
+      onReportSticker(attachment.id);
+      return;
+    }
+    if (verdict === "maybe" && localPath !== null) {
+      void readCachedFile(localPath)
+        .then((bytes) => {
+          if (pngDimensions(bytes)?.hasAlpha) {
+            onReportSticker(attachment.id);
+          }
+        })
+        .catch(() => {});
     }
   };
 
@@ -362,6 +398,7 @@ export function SyncAttachmentView({
           if (onOpenLightbox) onOpenLightbox(attachment.id);
           else void openInSystemViewer();
         }}
+        onLoad={handleImageLoad}
         onError={() => void handleMediaError()}
         style={{ aspectRatio: mediaAspect }}
       />

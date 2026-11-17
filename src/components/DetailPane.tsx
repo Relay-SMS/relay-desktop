@@ -1,9 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
-import { absolutePathFor, displayUrlFor, readCachedFile } from "../lib/attachments";
+import {
+  absolutePathFor,
+  blobDisplayUrlFor,
+  cachedDisplayUrl,
+  displayUrlFor,
+  readCachedFile,
+} from "../lib/attachments";
 import { GROUP_ORDER, groupFor, type DateGroup } from "../lib/dateGroups";
 import { diag } from "../lib/diag";
-import { isStickerAttachment } from "../lib/stickers";
+import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
+import {
+  isStickerAttachment,
+  pngDimensions,
+  stickerVerdictBySize,
+} from "../lib/stickers";
 import type { AvatarSource, Conversation, Message, SyncAttachment } from "../lib/types";
 import { isEmojiOnlyMessage } from "../lib/twemoji";
 import { getVideoThumbnail } from "../lib/videoThumbnails";
@@ -242,10 +253,20 @@ export function DetailPane({
   // Groups: the first two members, like the conversation list rows.
   const groupMembers = conversation.isGroup
     ? conversation.participants.slice(0, 2).map((address) => ({
-        label: resolveContactName?.(address) ?? address,
+        label:
+          resolveContactName?.(address) ??
+          formatPhoneNumberForDisplay(address),
         photo: avatarFor?.(address) ?? null,
       }))
     : [];
+
+  // A 1:1 conversation HAS a name when the phone sent one (contact
+  // name or custom name) — then the header shows name + formatted
+  // number. Without one the title IS the phone's formatted number,
+  // so there is no second line at all (mobile does the same).
+  const hasContactName =
+    (conversation.displayName ?? "") !== "" ||
+    (conversation.customName ?? "") !== "";
 
   return (
     <aside className="detail-pane" aria-label="Details">
@@ -283,11 +304,17 @@ export function DetailPane({
           </div>
         )}
         <div className="detail-name">{conversation.title}</div>
-        <div className="detail-sub">
-          {conversation.isGroup
-            ? `${conversation.participants.length} members`
-            : (conversation.phoneNumber ?? "Phone number syncs with the hub phone")}
-        </div>
+        {conversation.isGroup ? (
+          <div className="detail-sub">
+            {`${conversation.participants.length} members`}
+          </div>
+        ) : hasContactName ? (
+          <div className="detail-sub">
+            {conversation.phoneNumber !== undefined
+              ? formatPhoneNumberForDisplay(conversation.phoneNumber)
+              : "Phone number syncs with the hub phone"}
+          </div>
+        ) : null}
         {contactPhotoError && (
           <div className="detail-photo-error" role="alert">
             {contactPhotoError}
@@ -325,7 +352,9 @@ export function DetailPane({
           <h3>Members</h3>
           <ul className="detail-members">
             {conversation.participants.map((address) => {
-              const name = resolveContactName?.(address) ?? address;
+              const name =
+                resolveContactName?.(address) ??
+                formatPhoneNumberForDisplay(address);
               const memberAvatar = avatarFor?.(address) ?? null;
               return (
                 <li key={address} className="detail-member">
@@ -614,11 +643,11 @@ function DetailMediaContent({
  *
  * Videos show a captured frame (videoThumbnails.ts) with the play
  * button overlaid bottom-right, per the mockup — capture runs only
- * for downloaded videos whose tile is visible, one at a time, from
- * a blob URL, with a timeout; on any failure the tile stays the
- * plain dark tile + play button. 3GP/3GPP never captures at all
- * (its probe freezes the app — the tile is the plain placeholder
- * by decision, not by failure).
+ * for downloaded videos whose tile is visible, one at a time, with
+ * a timeout; on any failure the tile stays the plain dark tile +
+ * play button. MP4/WebM capture in the webview (blob URL); 3GP and
+ * anything else capture via the ffmpeg sidecar (its webview probe
+ * froze the app — the sidecar decodes out of process instead).
  *
  * The tile is a wrapper div (tile button + download icon-button
  * overlaid top-right) — nested buttons are invalid HTML, so the
@@ -660,14 +689,24 @@ function MediaTile({
   const downloaded = attachment.localPath !== null;
   const downloading = progress !== undefined;
   const localPath = attachment.localPath;
-  const [src, setSrc] = useState<string | null>(null);
+  // The display URL, from the cache when a previous mount resolved
+  // it — a tab switch or a revisit remounts with the URL already
+  // in hand (no null-src flash, no re-resolve). A first mount
+  // starts null and resolves in the effect below.
+  const [src, setSrc] = useState<string | null>(() =>
+    localPath !== null && !isVideo ? cachedDisplayUrl(localPath) : null,
+  );
   // A photo is invisible until its dimensions classify it (a real
   // photo fades in; a sticker never becomes visible).
   const [photoVisible, setPhotoVisible] = useState(false);
   const [thumbnail, setThumbnail] = useState<string | null>(null);
   const [openFailed, setOpenFailed] = useState(false);
-  const blobUrlRef = useRef<string | null>(null);
   const fallbackTriedRef = useRef(false);
+  // True once the current src's image has fired onLoad — the stall
+  // timer (below) must not fire the fallback for an image that
+  // already loaded (a square PNG awaiting its sticker verdict
+  // stays invisible while its bytes are checked).
+  const loadedRef = useRef(false);
   // Off-screen tiles stay placeholders: no download request, no URL
   // resolution, no image decode until the tile is near the viewport.
   const [tileRef, nearViewport] = useNearViewport<HTMLDivElement>();
@@ -681,12 +720,20 @@ function MediaTile({
   // the same convertFileSrc + Blob-URL fallback as SyncAttachmentView.
   // Photos only: videos show a captured frame (below) and never need
   // a display URL — and the thumbnail probe reads the cached bytes
-  // itself, so a video tile touches no asset URL at all.
+  // itself, so a video tile touches no asset URL at all. The URL is
+  // memoized per path, so a remount re-resolves at once; while the
+  // tile is off-screen the effect keeps a CACHED url (a remount —
+  // no placeholder flash) and a first mount stays null until the
+  // observer fires, so off-screen tiles still load lazily.
   useEffect(() => {
     let cancelled = false;
     fallbackTriedRef.current = false;
-    if (localPath === null || !nearViewport || isVideo) {
+    if (localPath === null || isVideo) {
       setSrc(null);
+      return;
+    }
+    if (!nearViewport) {
+      setSrc(cachedDisplayUrl(localPath));
       return;
     }
     displayUrlFor(localPath)
@@ -701,27 +748,20 @@ function MediaTile({
     };
   }, [localPath, nearViewport, isVideo]);
 
-  // Revoke the Blob-URL fallback when it is replaced or unmounted.
-  useEffect(() => {
-    const current = blobUrlRef.current;
-    return () => {
-      if (current) URL.revokeObjectURL(current);
-    };
-  }, [src]);
-
   // A new URL (asset, then blob fallback) re-hides the photo until
   // its dimensions classify it again.
   useEffect(() => {
+    loadedRef.current = false;
     setPhotoVisible(false);
   }, [src]);
 
   // Video thumbnail: only for a downloaded video whose tile is
   // visible (the capture itself is queued + timed out inside
-  // videoThumbnails.ts, and reads the cached bytes from a blob URL —
-  // never the asset URL, which froze this tab on a 3GP). Null =
-  // capture failed — plain tile. 3GP/3GPP returns null by policy
-  // inside getVideoThumbnail (no read, no probe), so this effect
-  // stays as-is for it — the tile is the placeholder by decision.
+  // videoThumbnails.ts). MP4/WebM probe the cached bytes from a
+  // blob URL — never the asset URL, which froze this tab on a
+  // 3GP; 3GP/3GPP and anything else go to the ffmpeg sidecar
+  // instead (out of process, never the webview probe). Null =
+  // capture failed — plain tile.
   useEffect(() => {
     if (!isVideo || !downloaded || localPath === null || !nearViewport) {
       return;
@@ -779,39 +819,68 @@ function MediaTile({
   };
 
   // The asset URL didn't serve (scope behavior is a device check):
-  // read the bytes back and render a Blob URL instead.
-  const handleImageError = async () => {
+  // the cached Blob-URL fallback instead (owned by the display-URL
+  // cache — shared with the thread and the lightbox, revoked only
+  // on eviction, never on unmount).
+  const handleImageError = useCallback(async () => {
     if (fallbackTriedRef.current || localPath === null) return;
     fallbackTriedRef.current = true;
     try {
-      const bytes = await readCachedFile(localPath);
-      const blob = new Blob([bytes as BlobPart], {
-        type: attachment.mimeType,
-      });
-      const url = URL.createObjectURL(blob);
-      if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
-      blobUrlRef.current = url;
-      setSrc(url);
+      setSrc(await blobDisplayUrlFor(localPath, attachment.mimeType));
     } catch {
       // Undecodable here — the tile keeps its placeholder; the system
       // viewer may still open it on tap.
     }
-  };
+  }, [localPath, attachment.mimeType]);
 
-  // A photo's real size, once it renders — a 512×512 PNG with no
+  // An asset URL can HANG (neither load nor error) when a tab switch
+  // remounts a burst of tiles at once — the tile would sit dark
+  // forever with no error to fall back on. After 5s with no load
+  // event, take the Blob-URL fallback anyway (the same path as
+  // onError). A tile that loaded clears the timer (photoVisible, or
+  // loadedRef for a square PNG awaiting its sticker verdict).
+  useEffect(() => {
+    if (src === null || isVideo || photoVisible) return;
+    const timer = window.setTimeout(() => {
+      if (!loadedRef.current) void handleImageError();
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [src, isVideo, photoVisible, handleImageError]);
+
+  // A photo's real size, once it renders — a square PNG with no
   // text is a sticker (the metadata arms can't see incoming
   // stickers, whose width/height arrive null). Classified HERE, in
   // the tile, so a sticker is reported before it ever becomes
   // visible — the photo fades in only when it is NOT a sticker.
+  // 512×512 reports at once; any other square size needs the
+  // file's alpha channel (photos are RGB — see `stickerVerdictBySize`).
   const handleImageLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
     const img = e.currentTarget;
-    if (
-      attachment.mimeType === "image/png" &&
-      img.naturalWidth === 512 &&
-      img.naturalHeight === 512 &&
-      noText
-    ) {
+    loadedRef.current = true;
+    const verdict = stickerVerdictBySize(
+      attachment.mimeType,
+      img.naturalWidth,
+      img.naturalHeight,
+      noText,
+    );
+    if (verdict === "sticker") {
       onStickerFound(attachment.id);
+      return;
+    }
+    if (verdict === "maybe" && localPath !== null) {
+      // The photo stays invisible until the byte check decides, so
+      // a sticker never flashes in the grid.
+      void readCachedFile(localPath)
+        .then((bytes) => {
+          if (pngDimensions(bytes)?.hasAlpha) {
+            onStickerFound(attachment.id);
+          } else {
+            setPhotoVisible(true);
+          }
+        })
+        .catch(() => {
+          setPhotoVisible(true);
+        });
       return;
     }
     setPhotoVisible(true);

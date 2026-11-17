@@ -107,6 +107,7 @@ import {
   preparePhoto,
   utf8ByteLength,
 } from "./mediaPrep";
+import { formatPhoneNumberForDisplay } from "./phoneFormat";
 import { stickerSvgUrl } from "./twemoji";
 import type {
   ActionRevertInfo,
@@ -496,13 +497,19 @@ function mapWireMessage(
     // Group senders resolve to contact names at MAP time (the resolved
     // name is what gets stored in `relay.db` and React state, so a
     // message rendered from cache already carries its name); an
-    // unknown sender keeps the raw address. 1:1 senders get no name
-    // line (the thread header already says who it is). A rename does
-    // not rewrite already-stored sender names until those messages
-    // re-sync — the participants lists resolve at render time instead,
-    // so they pick a rename up immediately.
+    // unknown sender keeps the FORMATTED address (the phone's NANP
+    // format — a raw "+1267…" under a bubble is the unformatted
+    // number showing). 1:1 senders get no name line (the thread
+    // header already says who it is). A rename does not rewrite
+    // already-stored sender names until those messages re-sync —
+    // the participants lists resolve at render time instead, so
+    // they pick a rename up immediately.
     ...(incoming && isGroup && address !== ""
-      ? { senderName: directory.lookup(address)?.displayName ?? address }
+      ? {
+          senderName:
+            directory.lookup(address)?.displayName ??
+            formatPhoneNumberForDisplay(address),
+        }
       : {}),
     address,
     type: asString(value.type, "sms") === "mms" ? "mms" : "sms",
@@ -3354,7 +3361,10 @@ export class SyncEngine {
         message.replyTo = {
           sender: quoted.isOutgoing
             ? "You"
-            : (quoted.senderName ?? quoted.address ?? ""),
+            : (quoted.senderName ??
+              (quoted.address !== undefined
+                ? formatPhoneNumberForDisplay(quoted.address)
+                : "")),
           body:
             quoted.body.trim().length > 0
               ? quoted.body

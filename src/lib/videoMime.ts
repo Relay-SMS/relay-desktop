@@ -87,12 +87,14 @@ export function is3gpMimeType(mimeType: string): boolean {
 }
 
 /**
- * True when a video MAY have a thumbnail captured from it: MP4 and
- * WebM only. 3GP is out by decision (its probe freezes the app —
- * the tile stays the plain placeholder + play button instead), and
- * anything else is out by caution (an unknown container is an
- * unknown probe risk in the webview's media stack). The lightbox
- * still PLAYS every type — this gate is capture-only.
+ * True when a video MAY have a thumbnail captured from it by the
+ * NATIVE probe (`<video>` + canvas — see `videoThumbnails.ts`):
+ * MP4 and WebM only. 3GP is out by decision (its probe freezes
+ * the app — those tiles get their frame from the ffmpeg sidecar
+ * instead), and anything else is out by caution (an unknown
+ * container is an unknown probe risk in the webview's media
+ * stack — the sidecar covers those too). The lightbox still
+ * PLAYS every type — this gate is capture-route-only.
  */
 export function isThumbnailableVideoMime(mimeType: string): boolean {
   const base = baseMimeType(mimeType);

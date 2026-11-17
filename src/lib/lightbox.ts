@@ -7,11 +7,14 @@
  */
 import type { Conversation, Message, SyncAttachment } from "./types";
 import { isStickerAttachment } from "./stickers";
+import { isEmojiOnlyMessage } from "./twemoji";
 
 /** One lightbox entry: a synced image/video attachment + its message. */
 export interface LightboxItem {
   attachment: SyncAttachment;
   messageId: string;
+  /** The message body is empty (or emoji-only) — the sticker check's text arm. */
+  noText: boolean;
 }
 
 /**
@@ -43,6 +46,8 @@ export function lightboxItems(
   const { stickerIds, pinId } = options;
   const items: LightboxItem[] = [];
   for (const message of messages) {
+    const noText =
+      message.body.trim() === "" || isEmojiOnlyMessage(message.body);
     for (const attachment of message.syncAttachments ?? []) {
       if (
         attachment.mimeType.startsWith("image/") ||
@@ -53,7 +58,8 @@ export function lightboxItems(
           !pinned &&
           (isStickerAttachment(attachment, message.body) ||
             (stickerIds?.has(attachment.id) ?? false));
-        if (!sticker) items.push({ attachment, messageId: message.id });
+        if (!sticker)
+          items.push({ attachment, messageId: message.id, noText });
       }
     }
   }
@@ -64,6 +70,42 @@ export function lightboxItems(
 export function clampLightboxIndex(index: number, count: number): number {
   if (count <= 0) return 0;
   return Math.min(Math.max(index, 0), count - 1);
+}
+
+/**
+ * The CSS size for a runtime video's canvas, from the probe's video
+ * dimensions. A canvas's CSS box defaults to its backing-store size
+ * (a 176×144 clip renders at 176×144 px), and max-width/max-height
+ * only constrain — so the box is sized UP to fill the stage like
+ * the `<video>` element: as wide as the stage allows, never taller
+ * than the stage minus the controls bar (40px bar + 8px gap — the
+ * same 48px the spinner inset uses in theme.css), aspect ratio
+ * preserved. The stage height is the `--lightbox-stage-height`
+ * custom property on the card, so the canvas and the stage can
+ * never disagree (a short viewport caps both together). Upscaling
+ * a tiny source looks soft — inherent to the source resolution,
+ * not a bug; nothing here sharpens it. Invalid dimensions return
+ * no style (the CSS fallback sizes the canvas instead).
+ */
+export function runtimeCanvasStyle(
+  videoWidth: number,
+  videoHeight: number,
+): { width: string; aspectRatio: string } | Record<string, never> {
+  if (
+    !Number.isFinite(videoWidth) ||
+    !Number.isFinite(videoHeight) ||
+    videoWidth <= 0 ||
+    videoHeight <= 0
+  ) {
+    return {};
+  }
+  // Four decimals keep the calc tidy (176/144 → 1.2222); the rounding
+  // error is a fraction of a pixel at any stage size.
+  const ratio = Math.round((videoWidth / videoHeight) * 10000) / 10000;
+  return {
+    width: `min(100%, calc((var(--lightbox-stage-height) - 48px) * ${ratio}))`,
+    aspectRatio: `${videoWidth} / ${videoHeight}`,
+  };
 }
 
 /** The previous index, or null at the first item (arrow disabled). */

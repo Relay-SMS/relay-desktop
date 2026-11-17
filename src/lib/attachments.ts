@@ -257,11 +257,128 @@ export async function absolutePathFor(relativePath: string): Promise<string> {
  * Display URL for a cached file: the `asset://` URL the webview loads
  * natively. Whether the asset protocol serves app-data files under the
  * fs-plugin scope on all three platforms is a device check — every
- * media element carries a Blob-URL fallback (`readCachedFile`) for
+ * media element carries a Blob-URL fallback (`blobDisplayUrlFor`) for
  * when it doesn't.
+ *
+ * Memoized per path (see the display-URL cache below): the async
+ * work (app-data dir + join) runs once per path per session, and a
+ * repeat call resolves at once — a remount reuses the URL instead
+ * of re-resolving it.
  */
 export async function displayUrlFor(relativePath: string): Promise<string> {
-  return convertFileSrc(await absolutePathFor(relativePath));
+  const cached = displayUrlByPath.get(relativePath);
+  if (cached !== undefined) {
+    touchBlobUrl(relativePath);
+    return cached;
+  }
+  const pending = displayUrlPending.get(relativePath);
+  if (pending !== undefined) return pending;
+  const resolving = (async () => {
+    try {
+      const url = convertFileSrc(await absolutePathFor(relativePath));
+      displayUrlByPath.set(relativePath, url);
+      return url;
+    } finally {
+      // A rejection clears too — a later mount retries instead of
+      // reusing the same failed promise forever.
+      displayUrlPending.delete(relativePath);
+    }
+  })();
+  displayUrlPending.set(relativePath, resolving);
+  return resolving;
+}
+
+// ---------------------------------------------------------------------------
+// Display-URL cache
+// ---------------------------------------------------------------------------
+
+/**
+ * Display URLs cached OUTSIDE component state, keyed by cache path —
+ * so leaving a conversation (or switching a media tab) and coming
+ * back does not reload every photo. Every media element used to hold
+ * its `src` in local state, resolved in a mount effect, with the
+ * blob fallback revoked on unmount: each revisit started at null
+ * (placeholder flash), re-resolved async, and — on the blob path —
+ * re-read the whole file from disk and minted a new blob URL.
+ *
+ * Two stores, one key:
+ * - `displayUrlByPath`: the resolved display URL per path — the
+ *   asset URL, or the blob fallback once the asset URL has failed
+ *   for that path (an asset failure is per-path and stable, so a
+ *   remount goes straight to the blob URL instead of failing again).
+ *   Asset URLs are plain strings; they are never evicted.
+ * - `displayBlobUrls`: the blob-fallback URLs, insertion-ordered
+ *   for LRU eviction — the link-preview image cache's pattern
+ *   (`linkPreview.ts`): at the bound the eldest entry is revoked
+ *   and dropped (from BOTH maps, so a later mount re-resolves).
+ *   Blob URLs are revoked ONLY on eviction, never on unmount.
+ */
+const MAX_DISPLAY_BLOB_ENTRIES = 64;
+const displayUrlByPath = new Map<string, string>();
+const displayUrlPending = new Map<string, Promise<string>>();
+const displayBlobUrls = new Map<string, string>();
+/** In-flight blob fallbacks, so concurrent mounts share one file read. */
+const displayBlobPending = new Map<string, Promise<string>>();
+
+/** The cached display URL for a path, if one is already known (sync — a remount's first paint). */
+export function cachedDisplayUrl(relativePath: string): string | null {
+  const url = displayUrlByPath.get(relativePath);
+  if (url === undefined) return null;
+  touchBlobUrl(relativePath);
+  return url;
+}
+
+/** Refresh a blob entry's LRU position (a no-op for asset URLs). */
+function touchBlobUrl(relativePath: string): void {
+  const blob = displayBlobUrls.get(relativePath);
+  if (blob === undefined) return;
+  displayBlobUrls.delete(relativePath);
+  displayBlobUrls.set(relativePath, blob);
+}
+
+/**
+ * The Blob-URL fallback for a path whose asset URL didn't serve:
+ * the cached bytes as a blob URL, minted once per path and reused
+ * by every mount (thread, tile, lightbox) until evicted. Records
+ * the blob URL as the path's display URL, so later mounts — and
+ * `displayUrlFor` — go straight to it instead of retrying the
+ * asset URL. Rejects when the file can't be read (the caller shows
+ * its failed state then).
+ */
+export async function blobDisplayUrlFor(
+  relativePath: string,
+  mimeType: string,
+): Promise<string> {
+  const cached = displayBlobUrls.get(relativePath);
+  if (cached !== undefined) {
+    touchBlobUrl(relativePath);
+    return cached;
+  }
+  const pending = displayBlobPending.get(relativePath);
+  if (pending !== undefined) return pending;
+  const resolving = (async () => {
+    try {
+      const bytes = await readCachedFile(relativePath);
+      const url = URL.createObjectURL(
+        new Blob([bytes as BlobPart], { type: mimeType }),
+      );
+      if (displayBlobUrls.size >= MAX_DISPLAY_BLOB_ENTRIES) {
+        const eldest = displayBlobUrls.keys().next().value;
+        if (eldest !== undefined) {
+          URL.revokeObjectURL(displayBlobUrls.get(eldest) as string);
+          displayBlobUrls.delete(eldest);
+          displayUrlByPath.delete(eldest);
+        }
+      }
+      displayBlobUrls.set(relativePath, url);
+      displayUrlByPath.set(relativePath, url);
+      return url;
+    } finally {
+      displayBlobPending.delete(relativePath);
+    }
+  })();
+  displayBlobPending.set(relativePath, resolving);
+  return resolving;
 }
 
 /**

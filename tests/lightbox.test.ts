@@ -15,6 +15,7 @@ import {
   lightboxItems,
   nextLightboxIndex,
   prevLightboxIndex,
+  runtimeCanvasStyle,
 } from "../src/lib/lightbox.ts";
 import {
   is3gpMimeType,
@@ -379,5 +380,63 @@ describe("thumbnail MIME gates (videoThumbnails.ts)", () => {
       isThumbnailableVideoMime("video/mp4; codecs=avc1"),
       true,
     );
+  });
+});
+
+describe("lightboxItems noText", () => {
+  test("an item carries whether its message has no text", () => {
+    const items = lightboxItems([
+      message("m1", [attachment("a1", "image/jpeg")]),
+      {
+        ...message("m2", [attachment("a2", "image/jpeg")]),
+        body: "look at this",
+      },
+      {
+        ...message("m3", [attachment("a3", "image/jpeg")]),
+        body: "😀",
+      },
+    ]);
+    assert.deepEqual(
+      items.map((i) => [i.attachment.id, i.noText]),
+      [
+        ["a1", true],
+        ["a2", false],
+        ["a3", true],
+      ],
+    );
+  });
+});
+
+describe("runtimeCanvasStyle", () => {
+  test("a 176x144 clip scales to the stage height, aspect preserved", () => {
+    assert.deepEqual(runtimeCanvasStyle(176, 144), {
+      width:
+        "min(100%, calc((var(--lightbox-stage-height) - 48px) * 1.2222))",
+      aspectRatio: "176 / 144",
+    });
+  });
+
+  test("a landscape clip takes the height budget times its ratio", () => {
+    assert.deepEqual(runtimeCanvasStyle(1920, 1080), {
+      width:
+        "min(100%, calc((var(--lightbox-stage-height) - 48px) * 1.7778))",
+      aspectRatio: "1920 / 1080",
+    });
+  });
+
+  test("a portrait clip stays narrow", () => {
+    assert.deepEqual(runtimeCanvasStyle(144, 176), {
+      width:
+        "min(100%, calc((var(--lightbox-stage-height) - 48px) * 0.8182))",
+      aspectRatio: "144 / 176",
+    });
+  });
+
+  test("invalid dimensions return no style", () => {
+    assert.deepEqual(runtimeCanvasStyle(0, 144), {});
+    assert.deepEqual(runtimeCanvasStyle(176, 0), {});
+    assert.deepEqual(runtimeCanvasStyle(-176, 144), {});
+    assert.deepEqual(runtimeCanvasStyle(Number.NaN, 144), {});
+    assert.deepEqual(runtimeCanvasStyle(176, Number.POSITIVE_INFINITY), {});
   });
 });

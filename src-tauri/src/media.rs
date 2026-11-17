@@ -44,6 +44,15 @@
 // needed: when the process dies the pipe's read end closes and
 // ffmpeg exits on the broken pipe within one frame interval.
 //
+// Thumbnails: `extract_video_thumbnail` decodes ONE frame to JPEG
+// for containers the webview must never probe (3GP — its probe
+// froze the app — and anything outside MP4/WebM). The frontend
+// keeps its native blob-capture path for MP4/WebM and calls this
+// command for the rest (and as a fallback when the native probe
+// fails). Same sidecar, same no-PATH rule; the whole command is
+// bounded by a deadline and every failure is a plain `Err` the tile
+// turns into its placeholder.
+//
 // TEMP-DIAG lines (see `diag.rs` — local-only, removed before
 // release) mark probe results, a missing sidecar, and start
 // failures, so device issues are diagnosable from the log.
@@ -54,8 +63,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::Manager;
@@ -81,6 +93,28 @@ const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// that has no audio samples in it (no audio stream, or `-ss` past
 /// the end of the track).
 const WAV_HEADER_BYTES: usize = 44;
+
+/// Longest side of an extracted thumbnail frame — the tiles are
+/// ~90px wide, and the frontend's native capture caps at the same
+/// width. Small sources are scaled UP to this (a 176px frame
+/// upscaled is soft, but the tile downscales it again — the
+/// payload stays small either way).
+const THUMBNAIL_MAX_DIM: u32 = 320;
+
+/// Largest JPEG accepted from the sidecar — a 320px frame is a few
+/// tens of KB; anything past this is a corrupt decode, not a tile.
+const MAX_THUMBNAIL_BYTES: usize = 512 * 1024;
+
+/// Whole-command budget for thumbnail extraction, all attempts
+/// included. The frontend races the invoke at 15 s, so this stays
+/// below it — the Rust error should arrive before the frontend
+/// gives up.
+const THUMBNAIL_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Seek targets for the frame, in order: an early frame (the
+/// opening frame of a phone clip is usually black), then the first
+/// frame for a clip shorter than the first seek.
+const THUMBNAIL_SEEKS: [f64; 2] = [0.1, 0.0];
 
 /// Which playback path `probe_media` chose for a file.
 #[derive(Serialize)]
@@ -443,6 +477,170 @@ pub fn probe_media(app: tauri::AppHandle, path: String) -> Result<MediaPlan, Str
         duration_secs: info.duration_secs,
         has_audio: info.audio_codec.is_some(),
     })
+}
+
+/// A JPEG starts with the SOI marker (FF D8) and ends with EOI
+/// (FF D9); anything shorter than 128 bytes is not a real frame.
+fn is_jpeg(bytes: &[u8]) -> bool {
+    bytes.len() > 128
+        && bytes[0] == 0xFF
+        && bytes[1] == 0xD8
+        && bytes[bytes.len() - 2] == 0xFF
+        && bytes[bytes.len() - 1] == 0xD9
+}
+
+/// One thumbnail attempt: seek to `at_secs`, decode a single frame
+/// to JPEG on stdout. `scaled` adds the `scale` filter (keeps the
+/// payload small); the minimal sidecar build may not include the
+/// filter, so the caller retries unscaled when the scaled attempt
+/// produces no valid JPEG. Returns `Some(jpeg)` only for bytes
+/// that look like a JPEG. A spawn failure, a timeout (bounded by
+/// `deadline`), a read error, or invalid output is `None` — never
+/// an error, so the caller can try the next attempt. The child is
+/// always reaped: killed on timeout, waited on otherwise, so no
+/// ffmpeg lingers after an attempt.
+fn extract_frame_attempt(
+    ffmpeg: &Path,
+    path: &str,
+    at_secs: f64,
+    scaled: bool,
+    deadline: Instant,
+) -> Option<Vec<u8>> {
+    let at_arg = format!("{at_secs:.3}");
+    let scale_arg = format!("scale={THUMBNAIL_MAX_DIM}:-2");
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
+        "-v",
+        "error",
+        "-nostdin",
+        "-ss",
+        at_arg.as_str(),
+        "-i",
+        path,
+        "-map",
+        "0:v:0",
+        "-frames:v",
+        "1",
+    ]);
+    if scaled {
+        cmd.args(["-vf", scale_arg.as_str()]);
+    }
+    cmd.args(["-f", "mjpeg", "pipe:1"]);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    };
+    // Read on a thread: the main thread must stay free to enforce
+    // the deadline (a corrupt file can stall the decode). The read
+    // is capped like `decode_audio_track`'s — one byte past the cap
+    // is the over-cap signal, and the child is killed + reaped
+    // below either way, so stopping early never leaves it blocked
+    // on a full pipe.
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::Builder::new()
+        .name("relay-thumbnail-read".to_string())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let result = stdout
+                .take((MAX_THUMBNAIL_BYTES + 1) as u64)
+                .read_to_end(&mut buf);
+            let _ = tx.send(result.map(|_| buf));
+        });
+    if reader.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(Ok(bytes)) => {
+            // Kill BEFORE wait: an over-cap read stops early and
+            // can leave the child blocked on a full pipe — wait()
+            // alone would hang forever. In the normal case ffmpeg
+            // has already exited and the kill is a harmless
+            // ignored error (same order as `decode_audio_track`).
+            let _ = child.kill();
+            let _ = child.wait();
+            if bytes.len() > MAX_THUMBNAIL_BYTES {
+                return None;
+            }
+            if is_jpeg(&bytes) {
+                Some(bytes)
+            } else {
+                None
+            }
+        }
+        // Timeout, a read error, or the reader thread dying: kill
+        // the child so no ffmpeg lingers, reap it, no frame. The
+        // reader unblocks on the closed pipe and exits on its own
+        // (its send just fails — the receiver is gone).
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            None
+        }
+    }
+}
+
+/// Extract one thumbnail frame from a cached video via the bundled
+/// ffmpeg sidecar, for containers the webview must never probe
+/// (3GP — its probe froze the app — and anything outside MP4/WebM).
+/// Returns the frame as base64 JPEG (the frontend builds the
+/// `data:` URL). The frontend's native blob-capture path keeps
+/// serving MP4/WebM and calls this for the rest — and as a
+/// fallback when the native probe fails (a missing system codec
+/// looks exactly like a corrupt file from the frontend).
+///
+/// Attempts, in order: scaled at 0.1 s, scaled at 0 s, unscaled at
+/// 0.1 s, unscaled at 0 s — all inside one 10 s deadline, so the
+/// worst case is still a fast `Err` the tile turns into its
+/// placeholder. No video stream, an unreadable file, or a missing
+/// sidecar is `Err`, never a panic.
+#[tauri::command]
+pub fn extract_video_thumbnail(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<String, String> {
+    if !Path::new(&path).is_file() {
+        return Err("that file is not there any more".to_string());
+    }
+    let Some(ffmpeg) = sidecar(&app, SIDECAR_NAME) else {
+        diag(&app, "thumbnail: ffmpeg sidecar missing");
+        return Err("the video player is missing from this install".to_string());
+    };
+    let deadline = Instant::now() + THUMBNAIL_DEADLINE;
+    for scaled in [true, false] {
+        for at_secs in THUMBNAIL_SEEKS {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if let Some(jpeg) =
+                extract_frame_attempt(&ffmpeg, &path, at_secs, scaled, deadline)
+            {
+                return Ok(STANDARD.encode(jpeg));
+            }
+        }
+    }
+    let file_name = Path::new(&path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file")
+        .to_string();
+    diag(
+        &app,
+        &format!("thumbnail: no frame extracted from {file_name}"),
+    );
+    Err("could not capture a frame from this video".to_string())
 }
 
 /// The outcome of decoding a clip's audio track.

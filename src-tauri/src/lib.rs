@@ -1,4 +1,7 @@
 mod audio;
+mod badge;
+#[cfg(target_os = "windows")]
+mod badge_icons_data;
 mod channel;
 mod db;
 #[cfg(target_os = "linux")]
@@ -625,6 +628,9 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         // Media tabs — the save-as dialog (native OS picker).
         .plugin(tauri_plugin_dialog::init())
+        // System notifications (new-message toasts; the click handler
+        // lives in the frontend).
+        .plugin(tauri_plugin_notification::init())
         .plugin(
             tauri_plugin_sql::Builder::new()
                 .add_migrations("sqlite:relay.db", db::migrations())
@@ -699,10 +705,13 @@ pub fn run() {
             media::probe_media,
             media::start_runtime,
             media::stop_runtime,
+            media::extract_video_thumbnail,
             // TEMPORARY diagnostics (remove before release).
             diag::log_diag,
             diag::read_diagnostics,
-            diag::clear_diagnostics
+            diag::clear_diagnostics,
+            // App-icon unread badge (see `badge.rs`).
+            badge::set_badge_count
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

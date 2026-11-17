@@ -44,7 +44,7 @@ Only the graphics are bundled; the Twemoji code (MIT) is not used.
 
 Relay Desktop bundles a minimal build of FFmpeg (version 8.1.3) as a
 sidecar binary (`ffmpeg`), used only to decode 3GP/MMS video (H.263
-video and AMR audio) for in-app playback. The binary is invoked through
+video and AMR audio) for in-app playback and video thumbnails. The binary is invoked through
 its command-line interface; no FFmpeg code is linked into Relay.
 
 The build is configured with no GPL components and is licensed under

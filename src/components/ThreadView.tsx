@@ -11,6 +11,7 @@ import type {
 } from "../lib/types";
 import { formatTime } from "../lib/dateGroups";
 import { detectOtpCode } from "../lib/categories";
+import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import { isEmojiOnlyMessage, stickerSvgUrl } from "../lib/twemoji";
 import { loadJson, saveJson } from "../lib/prefs";
 import type { KlipyGif } from "../lib/klipy";
@@ -99,6 +100,8 @@ interface ThreadViewProps {
   onReact: (conversationId: string, messageId: string, emoji: string) => void;
   /** Open an image/video in the in-app lightbox (App-owned). */
   onOpenLightbox?: (attachmentId: string) => void;
+  /** Report a synced attachment as a sticker (App-owned). */
+  onReportSticker?: (attachmentId: string) => void;
   onDeleteMessage: (conversationId: string, messageId: string) => void;
   /** Forward is a send to another conversation (text only when linked). */
   onForward: (
@@ -294,6 +297,7 @@ export function ThreadView({
   onRetryAttachment,
   onReact,
   onOpenLightbox,
+  onReportSticker,
   onDeleteMessage,
   onForward,
   onScheduleMessage,
@@ -636,6 +640,29 @@ export function ThreadView({
     };
   }, []);
 
+  // The header's second line: the member list for a group (names,
+  // formatted numbers for unnamed members); the formatted number
+  // for a NAMED 1:1. An unnamed 1:1 has no second line — the title
+  // IS the number already. "Text messages" only when a named 1:1
+  // has no number synced yet. Null-safe: this runs before the
+  // empty-state return below, when no conversation is selected yet.
+  const threadSubtitle =
+    conversation == null
+      ? null
+      : conversation.isGroup
+        ? conversation.participants
+            .map(
+              (address) =>
+                resolveContactName?.(address) ??
+                formatPhoneNumberForDisplay(address),
+            )
+            .join(", ")
+        : (conversation.displayName ?? "") !== "" ||
+            (conversation.customName ?? "") !== ""
+          ? conversation.phoneNumber !== undefined
+            ? formatPhoneNumberForDisplay(conversation.phoneNumber)
+            : "Text messages"
+          : null;
   // Request the 1:1 contact photo on render (groups keep title
   // initials). Null-safe: this runs before the empty-state return
   // below, when no conversation is selected yet.
@@ -1240,13 +1267,9 @@ export function ThreadView({
         )}
         <div className="thread-header-text">
           <span className="thread-title">{conversation.title}</span>
-          <span className="thread-subtitle">
-            {conversation.isGroup
-              ? conversation.participants
-                  .map((address) => resolveContactName?.(address) ?? address)
-                  .join(", ")
-              : (conversation.phoneNumber ?? "Text messages")}
-          </span>
+          {threadSubtitle !== null && (
+            <span className="thread-subtitle">{threadSubtitle}</span>
+          )}
         </div>
         <div className="thread-header-actions">
           <button
@@ -1435,144 +1458,177 @@ export function ThreadView({
             id={`message-${message.id}`}
             className={`message-row${message.isOutgoing ? " outgoing" : " incoming"}${highlightedId === message.id ? " flash" : ""}${message.sendError ? " has-send-error" : ""}`}
           >
-            <div
-              className={`bubble${bigEmoji ? " big-emoji" : ""}${hasVisualMedia ? " bubble-media" : ""}${message.attachment?.kind === "sticker" ? " bubble-sticker" : ""}`}
-              onClick={(e) => handleBubbleClick(message, e.currentTarget)}
-            >
-              {message.senderName && (
-                <div className="bubble-sender">{message.senderName}</div>
-              )}
-              {message.replyTo && (
-                <div className="bubble-quote">
-                  <div className="bubble-quote-sender">{message.replyTo.sender}</div>
-                  <div className="bubble-quote-body">{message.replyTo.body}</div>
+            <div className="message-row-bubble-wrap">
+              <div
+                className={`bubble${bigEmoji ? " big-emoji" : ""}${hasVisualMedia ? " bubble-media" : ""}${message.attachment?.kind === "sticker" ? " bubble-sticker" : ""}`}
+                onClick={(e) => handleBubbleClick(message, e.currentTarget)}
+              >
+                {message.senderName && (
+                  <div className="bubble-sender">{message.senderName}</div>
+                )}
+                {message.replyTo && (
+                  <div className="bubble-quote">
+                    <div className="bubble-quote-sender">{message.replyTo.sender}</div>
+                    <div className="bubble-quote-body">{message.replyTo.body}</div>
+                  </div>
+                )}
+                {/* GIFs animate natively in the webview <img> (mobile needs
+                    a GIF decoder; the browser does not). Stickers are the
+                    bundled Twemoji SVG, vector-crisp at the 240px thread
+                    size (mobile renders the same SVG at 512px, round 16).
+                    Photos (the optimistic row of a media send, or the
+                    preview mock) render from a Blob URL the same way.
+                    `draggable={false}` (plus `-webkit-user-drag: none` in
+                    CSS): images are draggable by default, and the webview
+                    starts a drag on mousedown + a pixel of movement — which
+                    swallows the click, so tapping a GIF/sticker never
+                    opened the bubble popup and it could not be reacted to. */}
+                {message.attachment && message.attachment.kind !== "file" && (
+                  <img
+                    className={`bubble-image${message.attachment.kind === "sticker" ? " sticker" : ""}`}
+                    src={message.attachment.url}
+                    draggable={false}
+                    alt={
+                      message.attachment.title ||
+                      attachmentLabel(message.attachment)
+                    }
+                    style={
+                      (message.attachment.kind === "gif" ||
+                        message.attachment.kind === "photo") &&
+                      message.attachment.width > 0 &&
+                      message.attachment.height > 0
+                        ? {
+                            aspectRatio: `${message.attachment.width} / ${message.attachment.height}`,
+                          }
+                        : undefined
+                    }
+                  />
+                )}
+                {/* A staged file (the optimistic row of a media send, or
+                    the preview mock): a file row, not an image. */}
+                {message.attachment?.kind === "file" && (
+                  <div className="sync-attachment sync-file-row">
+                    <span className="sync-attachment-label">
+                      {message.attachment.title ?? "File"}
+                    </span>
+                  </div>
+                )}
+                {/* Synced MMS attachments: placeholder → downloading →
+                    real media, per file (Slice 4). The request fires
+                    when the thread renders a placeholder whose bytes
+                    are missing; a failed download shows tap-to-retry. */}
+                {message.syncAttachments?.map((syncAttachment) => (
+                  <SyncAttachmentView
+                    key={syncAttachment.id}
+                    attachment={syncAttachment}
+                    messageId={message.id}
+                    progress={attachmentProgress[syncAttachment.id]}
+                    failed={failedAttachments.has(syncAttachment.id)}
+                    empty={emptyAttachments.has(syncAttachment.id)}
+                    isConnected={isConnected}
+                    isOutgoing={message.isOutgoing}
+                    onRequest={onRequestAttachment}
+                    onRetry={onRetryAttachment}
+                    onOpenLightbox={onOpenLightbox}
+                    noText={
+                      message.body.trim() === "" ||
+                      isEmojiOnlyMessage(message.body)
+                    }
+                    onReportSticker={onReportSticker}
+                  />
+                ))}
+                {/* Link preview (mobile round 17): the first URL in the
+                    body gets its Open Graph card above the text. Text
+                    bubbles only — media bubbles show no card on mobile
+                    either — and skipped on FAILED messages, where the
+                    card tap would fight the tap-to-retry. */}
+                {!hasMedia && message.status !== "failed" && (
+                  <LinkPreviewCard
+                    body={message.body}
+                    onContentChange={bumpContentTick}
+                  />
+                )}
+                {showCaption && <div className="bubble-body">{message.body}</div>}
+                {/* Mobile's OTP copy pill: the code + copy icon under the
+                    text, incoming only. stopPropagation keeps the tap from
+                    opening the bubble menu (mobile's inner clickable wins
+                    the same way). Text bubbles only — a media caption
+                    carries no pill, like mobile. */}
+                {!hasMedia && otpById.get(message.id) && (
+                  <button
+                    type="button"
+                    className="otp-pill"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void copyOtp(
+                        message.id,
+                        otpById.get(message.id) as string,
+                      );
+                    }}
+                    aria-label={
+                      copiedOtpId === message.id
+                        ? "Code copied"
+                        : `Copy code ${otpById.get(message.id)}`
+                    }
+                    title="Copy code"
+                  >
+                    <span>
+                      {copiedOtpId === message.id
+                        ? "Copied"
+                        : otpById.get(message.id)}
+                    </span>
+                    <CopyIcon size={14} />
+                  </button>
+                )}
+                {/* No caption on a media message: the time overlays the
+                    image's bottom-right corner (white on a dark scrim),
+                    like mobile's media bubble. Otherwise it sits below the
+                    text as usual. The status shows on the last outgoing
+                    message — and on ANY failed one, so a failed send is
+                    visible even after newer messages arrive. */}
+                <div
+                  className={`bubble-meta${hasVisualMedia && !hasCaption ? " overlay" : ""}`}
+                >
+                  {formatTime(new Date(message.timestamp))}
+                  {message.isOutgoing &&
+                    (message.id === lastOutgoing?.id ||
+                      message.status === "failed") && (
+                      <span className="bubble-status">
+                        {" · "}
+                        {message.status === "failed" &&
+                        retryableIds.has(message.id)
+                          ? "Failed · Tap to retry"
+                          : statusLabel(message.status)}
+                      </span>
+                    )}
                 </div>
-              )}
-              {/* GIFs animate natively in the webview <img> (mobile needs
-                  a GIF decoder; the browser does not). Stickers are the
-                  bundled Twemoji SVG, vector-crisp at the 240px thread
-                  size (mobile renders the same SVG at 512px, round 16).
-                  Photos (the optimistic row of a media send, or the
-                  preview mock) render from a Blob URL the same way.
-                  `draggable={false}` (plus `-webkit-user-drag: none` in
-                  CSS): images are draggable by default, and the webview
-                  starts a drag on mousedown + a pixel of movement — which
-                  swallows the click, so tapping a GIF/sticker never
-                  opened the bubble popup and it could not be reacted to. */}
-              {message.attachment && message.attachment.kind !== "file" && (
-                <img
-                  className={`bubble-image${message.attachment.kind === "sticker" ? " sticker" : ""}`}
-                  src={message.attachment.url}
-                  draggable={false}
-                  alt={
-                    message.attachment.title ||
-                    attachmentLabel(message.attachment)
-                  }
-                  style={
-                    (message.attachment.kind === "gif" ||
-                      message.attachment.kind === "photo") &&
-                    message.attachment.width > 0 &&
-                    message.attachment.height > 0
-                      ? {
-                          aspectRatio: `${message.attachment.width} / ${message.attachment.height}`,
-                        }
-                      : undefined
-                  }
-                />
-              )}
-              {/* A staged file (the optimistic row of a media send, or
-                  the preview mock): a file row, not an image. */}
-              {message.attachment?.kind === "file" && (
-                <div className="sync-attachment sync-file-row">
-                  <span className="sync-attachment-label">
-                    {message.attachment.title ?? "File"}
-                  </span>
-                </div>
-              )}
-              {/* Synced MMS attachments: placeholder → downloading →
-                  real media, per file (Slice 4). The request fires
-                  when the thread renders a placeholder whose bytes
-                  are missing; a failed download shows tap-to-retry. */}
-              {message.syncAttachments?.map((syncAttachment) => (
-                <SyncAttachmentView
-                  key={syncAttachment.id}
-                  attachment={syncAttachment}
-                  messageId={message.id}
-                  progress={attachmentProgress[syncAttachment.id]}
-                  failed={failedAttachments.has(syncAttachment.id)}
-                  empty={emptyAttachments.has(syncAttachment.id)}
-                  isConnected={isConnected}
-                  isOutgoing={message.isOutgoing}
-                  onRequest={onRequestAttachment}
-                  onRetry={onRetryAttachment}
-                  onOpenLightbox={onOpenLightbox}
-                />
-              ))}
-              {/* Link preview (mobile round 17): the first URL in the
-                  body gets its Open Graph card above the text. Text
-                  bubbles only — media bubbles show no card on mobile
-                  either — and skipped on FAILED messages, where the
-                  card tap would fight the tap-to-retry. */}
-              {!hasMedia && message.status !== "failed" && (
-                <LinkPreviewCard
-                  body={message.body}
-                  onContentChange={bumpContentTick}
-                />
-              )}
-              {showCaption && <div className="bubble-body">{message.body}</div>}
-              {/* Mobile's OTP copy pill: the code + copy icon under the
-                  text, incoming only. stopPropagation keeps the tap from
-                  opening the bubble menu (mobile's inner clickable wins
-                  the same way). Text bubbles only — a media caption
-                  carries no pill, like mobile. */}
-              {!hasMedia && otpById.get(message.id) && (
+              </div>
+              {/* The reaction emoji lives OUTSIDE the bubble but
+                  INSIDE the bubble wrap: media bubbles (GIF /
+                  sticker / image) hide overflow to round the image
+                  corners, which clipped the emoji hanging 12px below
+                  the bubble's edge. As a child of the shrink-wrapped
+                  wrap it anchors to the bubble's INNER edge and is
+                  never clipped. It never hides, not even while the
+                  bubble's menu is open — reactions must not disappear
+                  when a bubble is tapped. (WebKitGTK may paint the
+                  tapped bubble's emoji over the menu's reaction row;
+                  that is accepted — the menu's own row highlights the
+                  applied reaction.) */}
+              {message.reaction && (
                 <button
                   type="button"
-                  className="otp-pill"
+                  className="reaction-chip"
                   onClick={(e) => {
                     e.stopPropagation();
-                    void copyOtp(
-                      message.id,
-                      otpById.get(message.id) as string,
-                    );
+                    removeReaction(message.id, message.reaction as string);
                   }}
-                  aria-label={
-                    copiedOtpId === message.id
-                      ? "Code copied"
-                      : `Copy code ${otpById.get(message.id)}`
-                  }
-                  title="Copy code"
+                  aria-label={`Remove ${message.reaction} reaction`}
+                  title="Remove reaction"
                 >
-                  <span>
-                    {copiedOtpId === message.id
-                      ? "Copied"
-                      : otpById.get(message.id)}
-                  </span>
-                  <CopyIcon size={14} />
+                  {message.reaction}
                 </button>
               )}
-              {/* No caption on a media message: the time overlays the
-                  image's bottom-right corner (white on a dark scrim),
-                  like mobile's media bubble. Otherwise it sits below the
-                  text as usual. The status shows on the last outgoing
-                  message — and on ANY failed one, so a failed send is
-                  visible even after newer messages arrive. */}
-              <div
-                className={`bubble-meta${hasVisualMedia && !hasCaption ? " overlay" : ""}`}
-              >
-                {formatTime(new Date(message.timestamp))}
-                {message.isOutgoing &&
-                  (message.id === lastOutgoing?.id ||
-                    message.status === "failed") && (
-                    <span className="bubble-status">
-                      {" · "}
-                      {message.status === "failed" &&
-                      retryableIds.has(message.id)
-                        ? "Failed · Tap to retry"
-                        : statusLabel(message.status)}
-                    </span>
-                  )}
-              </div>
             </div>
             {/* Why the send failed, inline under the bubble — the
                 hub-not-default wording matches the list banner, so the
@@ -1581,30 +1637,6 @@ export function ThreadView({
               <div className="send-error" role="alert">
                 {message.sendError}
               </div>
-            )}
-            {/* The reaction emoji lives OUTSIDE the bubble: media bubbles
-                (GIF / sticker / image) hide overflow to round the image
-                corners, which clipped the emoji hanging 12px below the
-                bubble's edge. As a child of the row it keeps the same
-                spot (the row wraps the bubble) and is never clipped.
-                It never hides, not even while the bubble's menu is
-                open — reactions must not disappear when a bubble is
-                tapped. (WebKitGTK may paint the tapped bubble's emoji
-                over the menu's reaction row; that is accepted — the
-                menu's own row highlights the applied reaction.) */}
-            {message.reaction && (
-              <button
-                type="button"
-                className="reaction-chip"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  removeReaction(message.id, message.reaction as string);
-                }}
-                aria-label={`Remove ${message.reaction} reaction`}
-                title="Remove reaction"
-              >
-                {message.reaction}
-              </button>
             )}
           </div>
           );

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { ContactRow } from "../lib/contacts";
 import { directNumberFor, filterContacts } from "../lib/contactSearch";
 import { useDialogExit } from "../lib/dialogExit";
+import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import type { AvatarSource } from "../lib/types";
 import { Avatar } from "./Avatar";
 import { PersonIcon } from "./icons";
@@ -210,6 +211,12 @@ export function NewMessageDialog({
               )}
               {filtered.map((contact) => {
                 const photo = avatarFor(contact.number);
+                // An unnamed contact's row is the formatted number
+                // alone (no second line — it would repeat the name);
+                // a named contact keeps name + formatted number.
+                const formattedNumber = formatPhoneNumberForDisplay(
+                  contact.number,
+                );
                 return (
                   <button
                     key={contact.number}
@@ -227,11 +234,13 @@ export function NewMessageDialog({
                     />
                     <span className="new-message-row-text">
                       <span className="new-message-row-name">
-                        {contact.displayName || contact.number}
+                        {contact.displayName || formattedNumber}
                       </span>
-                      <span className="new-message-row-number">
-                        {contact.number}
-                      </span>
+                      {contact.displayName !== "" && (
+                        <span className="new-message-row-number">
+                          {formattedNumber}
+                        </span>
+                      )}
                     </span>
                   </button>
                 );

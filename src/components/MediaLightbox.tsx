@@ -9,6 +9,7 @@ import {
 import { openPath } from "@tauri-apps/plugin-opener";
 import {
   absolutePathFor,
+  blobDisplayUrlFor,
   displayUrlFor,
   readCachedFile,
 } from "../lib/attachments";
@@ -16,12 +17,13 @@ import { voicePlayback } from "../lib/audioPlayback";
 import { formatDurationMs } from "../lib/audioWaveform";
 import type { ContactRow } from "../lib/contacts";
 import { diag } from "../lib/diag";
-import { prefersReducedMotion, useDialogExit } from "../lib/dialogExit";
+import { useDialogExit } from "../lib/dialogExit";
 import type { LightboxItem } from "../lib/lightbox";
 import {
   findDirectConversation,
   nextLightboxIndex,
   prevLightboxIndex,
+  runtimeCanvasStyle,
 } from "../lib/lightbox";
 import {
   resolveVideoPath,
@@ -29,6 +31,8 @@ import {
   type MediaProbeResult,
   type RuntimePlayerState,
 } from "../lib/runtimePlayer";
+import { pngDimensions, stickerVerdictBySize } from "../lib/stickers";
+import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import type {
   AvatarSource,
   Conversation,
@@ -154,6 +158,14 @@ interface MediaLightboxProps {
   emptyAttachments: Set<string>;
   onRequestAttachment: (attachmentId: string, messageId: string) => void;
   onRetryAttachment: (attachmentId: string, messageId: string) => void;
+  /**
+   * Report an attachment as a sticker (classified by its rendered
+   * dimensions + the PNG alpha check — the backstop for a sticker
+   * that reached the lightbox unclassified, e.g. via the arrows).
+   * The pin keeps the open item in view; the report keeps it out of
+   * the Photos tab and the lightbox list afterwards.
+   */
+  onReportSticker?: (attachmentId: string) => void;
 }
 
 /**
@@ -221,6 +233,7 @@ export function MediaLightbox({
   emptyAttachments,
   onRequestAttachment,
   onRetryAttachment,
+  onReportSticker,
 }: MediaLightboxProps) {
   const [forwardOpen, setForwardOpen] = useState(false);
   const [forwardQuery, setForwardQuery] = useState("");
@@ -263,7 +276,6 @@ export function MediaLightbox({
   // the effect must see it synchronously).
   const runtimeHasFrameRef = useRef(false);
   const scrubbingRef = useRef(false);
-  const imgBlobUrlRef = useRef<string | null>(null);
   const imgFallbackTriedRef = useRef(false);
   // Crossfade: the outgoing layer is a frozen snapshot of the last
   // media that actually painted; the incoming layer fades in once
@@ -273,6 +285,12 @@ export function MediaLightbox({
   const [incomingReady, setIncomingReady] = useState(false);
   const lastRenderedRef = useRef<RenderedMedia | null>(null);
   const outgoingTimerRef = useRef<number | null>(null);
+  // The two animation frames that start the outgoing fade (see the
+  // nav effect below) — cancelled on the next nav / unmount.
+  const outgoingRafRef = useRef<{ first: number | null; second: number | null }>({
+    first: null,
+    second: null,
+  });
 
   // Close requests play the exit animation first and only then call
   // `onClose` (the standard dialog exit pattern).
@@ -386,15 +404,11 @@ export function MediaLightbox({
     };
   }, [localPath, isVideo]);
 
-  // Retire the image Blob-URL fallback when it is replaced or
-  // unmounted — retired, not revoked at once: the outgoing layer
-  // may still be showing it mid-fade.
-  useEffect(() => {
-    const current = imgBlobUrlRef.current;
-    return () => {
-      if (current) retireBlobUrl(current);
-    };
-  }, [imgSrc]);
+  // The image Blob-URL fallback is owned by the display-URL cache
+  // (revoked only on eviction, never on unmount) — nothing to
+  // retire here. The video blob URL below is still per-mount and
+  // keeps its delayed retire (the outgoing layer may show it
+  // mid-fade).
 
   // The video path: probe the cached file, then play it the way the
   // probe says — the `<video>` element for a native file (blob URL,
@@ -508,10 +522,6 @@ export function MediaLightbox({
   // over again). Resetting before paint means the first post-nav
   // frame shows the spinner, never stale media.
   useLayoutEffect(() => {
-    if (outgoingTimerRef.current !== null) {
-      window.clearTimeout(outgoingTimerRef.current);
-      outgoingTimerRef.current = null;
-    }
     // The previous item's resolved media + failure states: the URL
     // effects below re-resolve for the new item.
     setImgSrc(null);
@@ -546,24 +556,41 @@ export function MediaLightbox({
             }
           : null;
     }
-    if (prefersReducedMotion()) {
-      setOutgoing(null);
-      setIncomingReady(true);
-      return;
-    }
     const previous = lastRenderedRef.current;
     if (previous !== null && previous.attachmentId !== attachmentId) {
       setOutgoing(previous);
       setOutgoingFading(false);
-      // One frame at full opacity, then fade: the class flip needs a
-      // separate paint or the transition never starts.
-      window.setTimeout(() => setOutgoingFading(true), 20);
+      // Two animation frames at full opacity, then fade: the class
+      // flip must land AFTER the layer has painted, or the
+      // transition never starts and the old image vanishes instantly
+      // (a 20ms timeout missed the paint under load — the snap).
+      // Double rAF guarantees a paint happened between mount and fade.
+      outgoingRafRef.current.first = window.requestAnimationFrame(() => {
+        outgoingRafRef.current.second = window.requestAnimationFrame(() => {
+          setOutgoingFading(true);
+        });
+      });
+      // The 280ms fade plus a buffer — removing the layer mid-fade
+      // would cut it short.
       outgoingTimerRef.current = window.setTimeout(() => {
         outgoingTimerRef.current = null;
         setOutgoing(null);
-      }, 240);
+      }, 340);
     }
     setIncomingReady(false);
+    return () => {
+      if (outgoingTimerRef.current !== null) {
+        window.clearTimeout(outgoingTimerRef.current);
+        outgoingTimerRef.current = null;
+      }
+      if (outgoingRafRef.current.first !== null) {
+        window.cancelAnimationFrame(outgoingRafRef.current.first);
+      }
+      if (outgoingRafRef.current.second !== null) {
+        window.cancelAnimationFrame(outgoingRafRef.current.second);
+      }
+      outgoingRafRef.current = { first: null, second: null };
+    };
   }, [attachmentId]);
 
   // The view state drives the incoming layer: placeholders and the
@@ -643,9 +670,11 @@ export function MediaLightbox({
     }
   }, [localPath]);
 
-  // The asset URL didn't serve: read the bytes back and render a Blob
-  // URL instead. When that fails too, the image is unshowable here —
-  // the system viewer may still open it.
+  // The asset URL didn't serve: the cached Blob-URL fallback
+  // instead (owned by the display-URL cache — shared with the
+  // thread and the tiles, revoked only on eviction). When that
+  // fails too, the image is unshowable here — the system viewer
+  // may still open it.
   const handleImageError = useCallback(async () => {
     if (imgFallbackTriedRef.current || localPath === null) {
       setImgFailed(true);
@@ -653,14 +682,12 @@ export function MediaLightbox({
     }
     imgFallbackTriedRef.current = true;
     try {
-      const bytes = await readCachedFile(localPath);
-      const blob = new Blob([bytes as BlobPart], {
-        type: attachment?.mimeType ?? "image/jpeg",
-      });
-      const url = URL.createObjectURL(blob);
-      if (imgBlobUrlRef.current) retireBlobUrl(imgBlobUrlRef.current);
-      imgBlobUrlRef.current = url;
-      setImgSrc(url);
+      setImgSrc(
+        await blobDisplayUrlFor(
+          localPath,
+          attachment?.mimeType ?? "image/jpeg",
+        ),
+      );
     } catch {
       setImgFailed(true);
     }
@@ -900,6 +927,20 @@ export function MediaLightbox({
                             "",
                         )
                       : null;
+                    // The second line under a conversation: the
+                    // member count for a group; the formatted number
+                    // for a NAMED 1:1. An unnamed 1:1 shows no second
+                    // line — its title IS the number already.
+                    const rowNumber = conversation.isGroup
+                      ? `${conversation.participants.length} members`
+                      : (conversation.displayName ?? "") !== "" ||
+                          (conversation.customName ?? "") !== ""
+                        ? conversation.phoneNumber !== undefined
+                          ? formatPhoneNumberForDisplay(
+                              conversation.phoneNumber,
+                            )
+                          : ""
+                        : "";
                     return (
                       <button
                         key={conversation.id}
@@ -923,11 +964,11 @@ export function MediaLightbox({
                           <span className="new-group-row-name">
                             {conversation.title}
                           </span>
-                          <span className="new-group-row-number">
-                            {conversation.isGroup
-                              ? `${conversation.participants.length} members`
-                              : (conversation.phoneNumber ?? "")}
-                          </span>
+                          {rowNumber !== "" && (
+                            <span className="new-group-row-number">
+                              {rowNumber}
+                            </span>
+                          )}
                         </span>
                       </button>
                     );
@@ -941,6 +982,13 @@ export function MediaLightbox({
                   </h3>
                   {filteredContacts.map((contact) => {
                     const photo = avatarFor(contact.number);
+                    // An unnamed contact's row is the formatted number
+                    // alone (no second line — it would repeat the
+                    // name); a named contact keeps name + formatted
+                    // number.
+                    const formattedNumber = formatPhoneNumberForDisplay(
+                      contact.number,
+                    );
                     return (
                       <button
                         key={contact.number}
@@ -962,11 +1010,13 @@ export function MediaLightbox({
                         )}
                         <span className="new-group-row-text">
                           <span className="new-group-row-name">
-                            {contact.displayName || contact.number}
+                            {contact.displayName || formattedNumber}
                           </span>
-                          <span className="new-group-row-number">
-                            {contact.number}
-                          </span>
+                          {contact.displayName !== "" && (
+                            <span className="new-group-row-number">
+                              {formattedNumber}
+                            </span>
+                          )}
                         </span>
                       </button>
                     );
@@ -1140,6 +1190,10 @@ export function MediaLightbox({
                         key={attachment.id}
                         ref={canvasRef}
                         className="lightbox-canvas"
+                        style={runtimeCanvasStyle(
+                          runtimePlan.width,
+                          runtimePlan.height,
+                        )}
                         aria-label={attachment.fileName ?? "Video"}
                       />
                       {runtimeState === "loading" && (
@@ -1292,7 +1346,7 @@ export function MediaLightbox({
                     src={imgSrc}
                     draggable={false}
                     alt={attachment.fileName ?? "Photo"}
-                    onLoad={() => {
+                    onLoad={(e) => {
                       // Its own pixels are ready — fade the layer
                       // in and snapshot it for the next nav.
                       setIncomingReady(true);
@@ -1303,6 +1357,33 @@ export function MediaLightbox({
                         label: null,
                         note: null,
                       };
+                      // The sticker backstop: a photo that turns out
+                      // to be a sticker (square PNG, no caption) is
+                      // reported — 512×512 outright, any other
+                      // square size when the file carries an alpha
+                      // channel (photos are RGB). The pin keeps this
+                      // view open; the report keeps the sticker out
+                      // of the Photos tab and the lightbox list after.
+                      if (onReportSticker) {
+                        const img = e.currentTarget;
+                        const verdict = stickerVerdictBySize(
+                          attachment.mimeType,
+                          img.naturalWidth,
+                          img.naturalHeight,
+                          item.noText,
+                        );
+                        if (verdict === "sticker") {
+                          onReportSticker(attachment.id);
+                        } else if (verdict === "maybe" && localPath !== null) {
+                          void readCachedFile(localPath)
+                            .then((bytes) => {
+                              if (pngDimensions(bytes)?.hasAlpha) {
+                                onReportSticker(attachment.id);
+                              }
+                            })
+                            .catch(() => {});
+                        }
+                      }
                     }}
                     onError={() => void handleImageError()}
                   />

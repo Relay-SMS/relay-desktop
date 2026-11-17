@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { ConversationList, type ConversationListActions } from "./components/ConversationList";
 import { ThreadView, stagedAttachment } from "./components/ThreadView";
@@ -19,7 +20,7 @@ import { base64urlDecode, readCachedFile } from "./lib/attachments";
 import { useAttachmentSave } from "./lib/attachmentSave";
 import { prepareContactPhoto } from "./lib/contactPhoto";
 import { DIALOG_EXIT_MS, prefersReducedMotion } from "./lib/dialogExit";
-import { isDownloadedSticker } from "./lib/stickers";
+import { isDownloadedSticker, isStickerAttachment } from "./lib/stickers";
 import { samePhoneNumber } from "./lib/contacts";
 import { findDirectConversation, lightboxItems } from "./lib/lightbox";
 import { MOCK_CONVERSATIONS, MOCK_MESSAGES } from "./lib/mockData";
@@ -37,6 +38,12 @@ import {
   type ConnectionStatus,
 } from "./lib/link";
 import { SyncEngine, type SyncUiState } from "./lib/sync";
+import {
+  listenForNotificationClicks,
+  sendMessageNotification,
+  shouldNotify,
+  syncBadgeCount,
+} from "./lib/notifications";
 import { diag } from "./lib/diag"; // TEMP-DIAG (temporary diagnostics, remove before release)
 import { loadJson, loadStringArray, saveJson } from "./lib/prefs";
 import type {
@@ -380,6 +387,21 @@ function App() {
   selectedIdRef.current = selectedId;
   const conversationsRef = useRef(conversations);
   conversationsRef.current = conversations;
+  // Same mirrors for the notification decision in `onMessageNew` (also
+  // registered once at mount): the master switch, the preview mode,
+  // the muted categories, and the mute list. The mute list — not the
+  // conversation row's `muted` flag — is the current truth: toggles
+  // update the list optimistically and the row only when the phone
+  // confirms, so a just-muted conversation would still notify if the
+  // decision read the row.
+  const notificationsEnabledRef = useRef(notificationsEnabled);
+  notificationsEnabledRef.current = notificationsEnabled;
+  const previewModeRef = useRef(previewMode);
+  previewModeRef.current = previewMode;
+  const mutedCategoriesRef = useRef(mutedCategories);
+  mutedCategoriesRef.current = mutedCategories;
+  const mutedIdsRef = useRef(mutedIds);
+  mutedIdsRef.current = mutedIds;
   // The schedule-failure callback needs to know whether the record is
   // still there (a failure for an entry the user already cancelled is
   // noise — no dialog).
@@ -708,6 +730,48 @@ function App() {
           message.conversationId === selectedIdRef.current
         ) {
           void engineRef.current?.markRead(message.conversationId);
+        }
+        // Live inbound message → desktop popup. Live frames ONLY:
+        // this callback fires solely for `message_new` frames
+        // (SyncEngine.onMessageNew in sync.ts); bulk / initial sync
+        // inserts arrive as `messages_batch` frames and reach React
+        // via `onMessages` / `onThreadMessages`, never here — so a
+        // 500-message re-sync fires no popups.
+        if (isTauri() && !message.isOutgoing) {
+          void (async () => {
+            // A live message for a conversation the list doesn't know
+            // yet (its `conversation_updated` hasn't landed) has no
+            // title, mute state, or category to decide on — skip it.
+            const conversation = conversationsRef.current.find(
+              (c) => c.id === message.conversationId,
+            );
+            if (!conversation) return;
+            const focused = await getCurrentWindow()
+              .isFocused()
+              .catch(() => false);
+            if (
+              !shouldNotify({
+                isIncoming: !message.isOutgoing,
+                notificationsEnabled: notificationsEnabledRef.current,
+                conversationMuted: mutedIdsRef.current.includes(
+                  message.conversationId,
+                ),
+                category: classifyConversation(conversation),
+                mutedCategories: mutedCategoriesRef.current,
+                windowFocused: focused,
+                conversationSelected:
+                  selectedIdRef.current === message.conversationId,
+              })
+            ) {
+              return;
+            }
+            sendMessageNotification(
+              message,
+              conversation,
+              previewModeRef.current,
+              focused,
+            );
+          })();
         }
       },
       onMessageUpdated: (conversationId, messageId, patch) =>
@@ -1119,6 +1183,41 @@ function App() {
     };
   }, []);
 
+  // Notification clicks, registered once at mount: the listener must
+  // exist while a popup is shown for its click to be reported. A click
+  // resolves to its conversation id (see `notifications.ts`), then the
+  // window is restored — unminimize, show, focus, in that order — and
+  // the conversation opens (which also marks it read).
+  useEffect(() => {
+    if (!isTauri()) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    listenForNotificationClicks((conversationId) => {
+      const win = getCurrentWindow();
+      void (async () => {
+        try {
+          await win.unminimize();
+          await win.show();
+          await win.setFocus();
+        } catch {
+          // The window may already be visible — open the thread anyway.
+        }
+        selectConversationRef.current(conversationId);
+      })();
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {
+        // No bridge — no click routing.
+      });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
@@ -1269,14 +1368,30 @@ function App() {
     return map;
   }, [conversations]);
 
+  // Total unread across everything except archived conversations —
+  // the app-icon badge total, and the sidebar's All tally.
+  const allUnread = useMemo(() => {
+    let total = 0;
+    for (const conversation of conversations) {
+      if (archivedSet.has(conversation.id)) continue;
+      total += conversation.unread;
+    }
+    return total;
+  }, [conversations, archivedSet]);
+
+  // App-icon badge: one effect on the unread total covers new
+  // messages, mark-read, and archive (0 clears the badge via null).
+  useEffect(() => {
+    if (!isTauri()) return;
+    void syncBadgeCount(allUnread);
+  }, [allUnread]);
+
   // Sidebar rows: All plus every category with at least one visible
   // conversation, each with its unread tally (shown only when > 0).
   const tabs = useMemo<CategoryTabData[]>(() => {
     const unreadByCategory = new Map<MessageCategory, number>();
-    let allUnread = 0;
     for (const conversation of conversations) {
       if (archivedSet.has(conversation.id)) continue;
-      allUnread += conversation.unread;
       const cat = categoryById.get(conversation.id);
       if (cat) {
         unreadByCategory.set(cat, (unreadByCategory.get(cat) ?? 0) + conversation.unread);
@@ -1289,7 +1404,7 @@ function App() {
       }
     }
     return list;
-  }, [conversations, categoryById, archivedSet]);
+  }, [conversations, categoryById, archivedSet, allUnread]);
 
   const sortedConversations = useMemo(() => {
     const visible =
@@ -1422,6 +1537,40 @@ function App() {
       prev.includes(attachmentId) ? prev : [...prev, attachmentId],
     );
   }, []);
+
+  /**
+   * Open the lightbox on an attachment — unless it is a sticker. A
+   * sticker floats on the thread; tapping one opens nothing (there
+   * is no photo to view). The check runs here, at the one choke
+   * point both the thread tap and the detail-pane tile tap funnel
+   * through — the lightbox's own list filter can't catch a direct
+   * tap, because the open item is pinned into the list. An
+   * UNCLASSIFIED sticker still opens (nothing has measured it yet)
+   * — the thread / tile / lightbox on-load reports classify it on
+   * sight, so the next tap is refused.
+   */
+  const openLightbox = useCallback(
+    (attachmentId: string) => {
+      const owner = Object.values(messagesByIdRef.current)
+        .flat()
+        .find((m) =>
+          m.syncAttachments?.some((a) => a.id === attachmentId),
+        );
+      const att = owner?.syncAttachments?.find(
+        (a) => a.id === attachmentId,
+      );
+      if (
+        owner !== undefined &&
+        att !== undefined &&
+        (stickerIds.includes(attachmentId) ||
+          isStickerAttachment(att, owner.body))
+      ) {
+        return;
+      }
+      setLightboxAttachmentId(attachmentId);
+    },
+    [stickerIds],
+  );
 
   // Stable wrappers for the thread's request-on-render effect (an
   // inline closure would re-fire it on every render).
@@ -2340,7 +2489,8 @@ function App() {
             onForward={forwardMessage}
             onScheduleMessage={scheduleMessage}
             onOpenConversation={selectConversation}
-            onOpenLightbox={setLightboxAttachmentId}
+            onOpenLightbox={openLightbox}
+            onReportSticker={onReportSticker}
             detailOpen={detailOpen}
             onToggleDetail={() => setDetailOpen((v) => !v)}
             onOpenSettings={() => setView("settings")}
@@ -2372,7 +2522,7 @@ function App() {
               failedAttachments={failedAttachmentSet}
               onRequestAttachment={requestAttachment}
               onRetryAttachment={retryAttachment}
-              onOpenLightbox={setLightboxAttachmentId}
+              onOpenLightbox={openLightbox}
               stickerIds={stickerIdSet}
               onReportSticker={onReportSticker}
               onSave={requestSave}
@@ -2425,6 +2575,7 @@ function App() {
           emptyAttachments={emptyAttachmentSet}
           onRequestAttachment={requestAttachment}
           onRetryAttachment={retryAttachment}
+          onReportSticker={onReportSticker}
         />
       )}
       {dialog?.kind === "new-group" && (

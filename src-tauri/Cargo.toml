@@ -30,6 +30,9 @@ tauri-plugin-fs = "2"
 # is a dedicated Rust command (save_cached_file), not the fs plugin,
 # so the destination can be anywhere the user picks.
 tauri-plugin-dialog = "2"
+# System notifications (new-message toasts). The app-icon badge is a
+# Rust command in src/badge.rs, not the plugin.
+tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Slice 1 — LAN discovery, pairing keys, encrypted channel. All local

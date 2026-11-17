@@ -29,7 +29,10 @@ import { join } from "node:path";
 import {
   AttachmentDownloader,
   base64urlEncode,
+  blobDisplayUrlFor,
+  cachedDisplayUrl,
   cacheRelativePath,
+  displayUrlFor,
 } from "../src/lib/attachments.ts";
 import type { SyncAttachment } from "../src/lib/types.ts";
 import { setFsRoot } from "./stubs/root.mjs";
@@ -394,5 +397,72 @@ describe("the cache check treats 0-byte files as stale", () => {
     } finally {
       downloader.reset();
     }
+  });
+});
+
+describe("display-URL cache", () => {
+  test("displayUrlFor memoizes per path; cachedDisplayUrl reads it back", async (t) => {
+    await freshRoot(t);
+    // A unique path per test — the cache is module-level and shared
+    // across tests in this file.
+    const path = "cache/memo-a.jpg";
+    assert.equal(cachedDisplayUrl(path), null);
+    const first = await displayUrlFor(path);
+    const second = await displayUrlFor(path);
+    assert.equal(first, second);
+    assert.equal(cachedDisplayUrl(path), first);
+    assert.ok(first.startsWith("asset://localhost/"));
+  });
+
+  test("concurrent displayUrlFor calls share one resolution", async (t) => {
+    await freshRoot(t);
+    const path = "cache/memo-b.jpg";
+    const [a, b] = await Promise.all([
+      displayUrlFor(path),
+      displayUrlFor(path),
+    ]);
+    assert.equal(a, b);
+  });
+
+  test("the blob fallback is minted once and reused", async (t) => {
+    const root = await freshRoot(t);
+    const path = "cache/blob-a.jpg";
+    await writeCacheFile(
+      root,
+      path,
+      new TextEncoder().encode("fake-jpeg-bytes"),
+    );
+    const first = await blobDisplayUrlFor(path, "image/jpeg");
+    assert.ok(first.startsWith("blob:"));
+    const second = await blobDisplayUrlFor(path, "image/jpeg");
+    assert.equal(first, second);
+    // The fallback becomes the path's display URL: a remount goes
+    // straight to the blob URL instead of retrying the asset URL.
+    assert.equal(cachedDisplayUrl(path), first);
+    assert.equal(await displayUrlFor(path), first);
+  });
+
+  test("the blob fallback rejects when the file is missing", async (t) => {
+    await freshRoot(t);
+    const path = "cache/missing.jpg";
+    await assert.rejects(blobDisplayUrlFor(path, "image/jpeg"));
+    assert.equal(cachedDisplayUrl(path), null);
+  });
+
+  test("the blob cache evicts its eldest entry at the bound", async (t) => {
+    const root = await freshRoot(t);
+    const bytes = new TextEncoder().encode("x");
+    const first = "cache/evict-0.jpg";
+    await writeCacheFile(root, first, bytes);
+    await blobDisplayUrlFor(first, "image/jpeg");
+    // Fill past the 64-entry bound with distinct paths.
+    for (let i = 1; i <= 64; i++) {
+      const path = `cache/evict-${i}.jpg`;
+      await writeCacheFile(root, path, bytes);
+      await blobDisplayUrlFor(path, "image/jpeg");
+    }
+    // The eldest entry is gone (revoked + dropped); the newest stays.
+    assert.equal(cachedDisplayUrl(first), null);
+    assert.notEqual(cachedDisplayUrl("cache/evict-64.jpg"), null);
   });
 });

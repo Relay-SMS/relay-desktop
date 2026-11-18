@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { mimeForAvatarBytes, readCachedFile } from "../lib/attachments";
+import { PersonSolidIcon } from "./icons";
 
 /** Circular avatar with initials on the brand tint, like the mobile app. */
 export function initialsFor(title: string): string {
@@ -39,6 +40,14 @@ interface AvatarProps {
    * Ignored while a photo is showing.
    */
   glyph?: ReactNode;
+  /**
+   * Unknown number (not in contacts): with no photo and no explicit
+   * glyph, the avatar shows the solid person glyph on the neutral
+   * grey instead of digit initials — like the phone (RelayAvatar
+   * renders Kristin's person.svg on `unknownGrey` for an unknown
+   * contact). A photo or an explicit glyph still wins.
+   */
+  unknown?: boolean;
 }
 
 export function Avatar({
@@ -48,6 +57,7 @@ export function Avatar({
   photoPath = null,
   photoVersion = null,
   glyph = null,
+  unknown = false,
 }: AvatarProps) {
   const [src, setSrc] = useState<string | null>(photoSrc);
   const [failed, setFailed] = useState(false);
@@ -123,9 +133,15 @@ export function Avatar({
     if (!(await loadBlob())) setFailed(true);
   };
 
+  // The unknown-number glyph shows only when nothing else does: a
+  // photo (or a photo that failed over to the Blob fallback) and an
+  // explicit glyph both win over it, like the phone's priority.
+  const showPerson =
+    unknown && glyph == null && (src === null || failed);
+
   return (
     <div
-      className="avatar"
+      className={showPerson ? "avatar avatar-unknown" : "avatar"}
       style={{ width: size, height: size, fontSize: Math.round(size * 0.36) }}
       aria-hidden="true"
     >
@@ -137,7 +153,11 @@ export function Avatar({
           onError={() => void handleError()}
         />
       ) : (
-        (glyph ?? initialsFor(title))
+        (glyph ?? (showPerson ? (
+          <PersonSolidIcon size={Math.round(size * 0.55)} />
+        ) : (
+          initialsFor(title)
+        )))
       )}
     </div>
   );

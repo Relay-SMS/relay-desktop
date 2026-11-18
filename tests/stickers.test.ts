@@ -45,6 +45,54 @@ function pngHeader(
   return bytes;
 }
 
+/** One PNG chunk: length + type + data + CRC (zero — the parser never checks it). */
+function chunk(type: string, data: number[]): Uint8Array {
+  const out = new Uint8Array(12 + data.length);
+  out[0] = (data.length >> 24) & 0xff;
+  out[1] = (data.length >> 16) & 0xff;
+  out[2] = (data.length >> 8) & 0xff;
+  out[3] = data.length & 0xff;
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  out.set(data, 8);
+  return out;
+}
+
+/**
+ * A complete minimal PNG: signature + IHDR + the given extra chunks
+ * (PLTE / tRNS / IDAT / IEND). `pngHeader` stops at the color-type
+ * byte (26 bytes); a real file carries 3 more IHDR data bytes
+ * (compression, filter, interlace) + the 4-byte CRC before the next
+ * chunk starts at offset 33.
+ */
+function pngFile(
+  width: number,
+  height: number,
+  colorType: number,
+  extra: Uint8Array[],
+): Uint8Array {
+  const parts = [pngHeader(width, height, colorType), new Uint8Array(7), ...extra];
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+
+/** The phone's 72px sticker shape: palette PNG with a tRNS chunk. */
+function paletteStickerPng(
+  width: number,
+  height: number,
+  trns: number[] | null,
+): Uint8Array {
+  const extra = [chunk("PLTE", [0xff, 0xd9, 0x00])];
+  if (trns !== null) extra.push(chunk("tRNS", trns));
+  extra.push(chunk("IDAT", []), chunk("IEND", []));
+  return pngFile(width, height, 3, extra);
+}
+
 function attachment(overrides: Partial<SyncAttachment>): SyncAttachment {
   return {
     id: "a1",
@@ -89,11 +137,95 @@ describe("pngDimensions", () => {
       colorType: 4,
       hasAlpha: true,
     });
-    // Palette (3) can carry transparency via tRNS, but the IHDR
-    // alone can't tell — it counts as no alpha.
+    // Palette (3) carries transparency via tRNS — but this buffer
+    // is header-only, so there is no tRNS to read and it counts as
+    // no alpha. (A full file with a tRNS chunk is tested below.)
     assert.deepEqual(pngDimensions(pngHeader(256, 256, 3)), {
       width: 256,
       height: 256,
+      colorType: 3,
+      hasAlpha: false,
+    });
+  });
+
+  test("a palette PNG with a transparent tRNS entry has alpha", () => {
+    // The phone's 72px sticker shape: palette + tRNS with a fully
+    // transparent entry (the bundled 1f602/1f917 PNGs carry one).
+    assert.deepEqual(pngDimensions(paletteStickerPng(72, 72, [0, 255])), {
+      width: 72,
+      height: 72,
+      colorType: 3,
+      hasAlpha: true,
+    });
+    // A partly transparent entry counts too.
+    assert.deepEqual(pngDimensions(paletteStickerPng(72, 72, [128])), {
+      width: 72,
+      height: 72,
+      colorType: 3,
+      hasAlpha: true,
+    });
+  });
+
+  test("a palette PNG with an all-opaque tRNS has no alpha", () => {
+    assert.deepEqual(pngDimensions(paletteStickerPng(72, 72, [255, 255])), {
+      width: 72,
+      height: 72,
+      colorType: 3,
+      hasAlpha: false,
+    });
+  });
+
+  test("a palette PNG without tRNS has no alpha", () => {
+    assert.deepEqual(pngDimensions(paletteStickerPng(72, 72, null)), {
+      width: 72,
+      height: 72,
+      colorType: 3,
+      hasAlpha: false,
+    });
+  });
+
+  test("an RGB PNG with a tRNS chunk has alpha", () => {
+    // Grey/RGB tRNS holds one transparent sample value — presence
+    // alone means the image has a transparent color.
+    const bytes = pngFile(256, 256, 2, [
+      chunk("tRNS", [0, 0, 0, 0, 0, 0]),
+      chunk("IDAT", []),
+      chunk("IEND", []),
+    ]);
+    assert.deepEqual(pngDimensions(bytes), {
+      width: 256,
+      height: 256,
+      colorType: 2,
+      hasAlpha: true,
+    });
+  });
+
+  test("a tRNS chunk after IDAT is ignored", () => {
+    // tRNS must precede IDAT — a late one is not a real chunk.
+    const bytes = pngFile(72, 72, 3, [
+      chunk("PLTE", [0xff, 0xd9, 0x00]),
+      chunk("IDAT", []),
+      chunk("tRNS", [0]),
+      chunk("IEND", []),
+    ]);
+    assert.deepEqual(pngDimensions(bytes), {
+      width: 72,
+      height: 72,
+      colorType: 3,
+      hasAlpha: false,
+    });
+  });
+
+  test("a truncated file still reads the IHDR", () => {
+    // The buffer ends right after the tRNS chunk header (33 bytes
+    // of signature + IHDR, 15 of PLTE chunk, 8 of tRNS length +
+    // type) — the tRNS data itself is missing, so the walk stops,
+    // the IHDR values still come back, and no alpha is claimed.
+    const full = paletteStickerPng(72, 72, [0, 255]);
+    const cut = full.slice(0, 56);
+    assert.deepEqual(pngDimensions(cut), {
+      width: 72,
+      height: 72,
       colorType: 3,
       hasAlpha: false,
     });
@@ -168,6 +300,44 @@ describe("isDownloadedSticker", () => {
       isDownloadedSticker(pngHeader(256, 256, 2), "image/png", ""),
       false,
     );
+  });
+
+  test("a 72x72 palette PNG with tRNS transparency is a sticker", () => {
+    // The days-old stickers: the phone's 72px renders are paletted
+    // with tRNS (the pre-round-16 send path, still the fallback) —
+    // square, transparent, no caption.
+    assert.equal(
+      isDownloadedSticker(paletteStickerPng(72, 72, [0, 255]), "image/png", ""),
+      true,
+    );
+  });
+
+  test("a 72x72 palette PNG without tRNS is not a sticker", () => {
+    // An opaque palette PNG: square, but nothing transparent.
+    assert.equal(
+      isDownloadedSticker(paletteStickerPng(72, 72, null), "image/png", ""),
+      false,
+    );
+  });
+
+  test("a 72x72 palette PNG with tRNS and a caption is not a sticker", () => {
+    assert.equal(
+      isDownloadedSticker(
+        paletteStickerPng(72, 72, [0, 255]),
+        "image/png",
+        "look at this",
+      ),
+      false,
+    );
+  });
+
+  test("a square RGB PNG with tRNS transparency is a sticker", () => {
+    const bytes = pngFile(256, 256, 2, [
+      chunk("tRNS", [0, 0, 0, 0, 0, 0]),
+      chunk("IDAT", []),
+      chunk("IEND", []),
+    ]);
+    assert.equal(isDownloadedSticker(bytes, "image/png", ""), true);
   });
 
   test("a non-square RGBA PNG is not a sticker", () => {

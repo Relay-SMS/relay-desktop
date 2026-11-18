@@ -18,12 +18,15 @@ import {
 import type { AvatarSource, Conversation, Message, SyncAttachment } from "../lib/types";
 import { isEmojiOnlyMessage } from "../lib/twemoji";
 import { getVideoThumbnail } from "../lib/videoThumbnails";
+import { useNearViewport } from "../lib/useNearViewport";
 import { Avatar } from "./Avatar";
+import { ChatColorsPopup } from "./ChatColorsPopup";
 import { GroupAvatar } from "./GroupAvatar";
 import {
   BlockIcon,
   CameraIcon,
   CloudDownloadIcon,
+  ColorPaletteIcon,
   DocumentIcon,
   ExportToPdfIcon,
   FileTrayFullIcon,
@@ -34,45 +37,9 @@ import {
   ScheduleIcon,
   TrashIcon,
   VideocamIcon,
+  VolumeMuteIcon,
 } from "./icons";
 import { formatBytes, syncAttachmentLabel } from "./SyncAttachmentView";
-
-/**
- * True once the element is near the viewport (200px margin) — and true
- * forever after. Media tiles and file rows stay cheap placeholders
- * until then, so a conversation with hundreds of photos doesn't mount
- * hundreds of images, URL resolutions, and download requests the
- * moment the tab opens. Without an IntersectionObserver (an old
- * webview) everything counts as near at once.
- */
-function useNearViewport<T extends HTMLElement>(): [
-  React.RefObject<T | null>,
-  boolean,
-] {
-  const ref = useRef<T | null>(null);
-  const [near, setNear] = useState(false);
-  useEffect(() => {
-    if (near) return;
-    const el = ref.current;
-    if (!el) return;
-    if (typeof IntersectionObserver === "undefined") {
-      setNear(true);
-      return;
-    }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries[0]?.isIntersecting) {
-          setNear(true);
-          observer.disconnect();
-        }
-      },
-      { rootMargin: "200px" },
-    );
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [near]);
-  return [ref, near];
-}
 
 interface DetailPaneProps {
   conversation: Conversation | null;
@@ -89,6 +56,28 @@ interface DetailPaneProps {
   onExportPdf: () => void;
   onToggleBlock: () => void;
   onDelete: () => void;
+  /** Whether this conversation is muted — the Mute row reads
+   * "Unmute" while muted. */
+  muted?: boolean;
+  /**
+   * Toggle this conversation's mute (App's mutedIds mutation, the
+   * same one the list's context menu uses). Absent outside the
+   * desktop app — the Mute row hides then, like the camera badge
+   * without its handler.
+   */
+  onToggleMute?: () => void;
+  /**
+   * The app accent (null = default Relay blue) — what the Chat
+   * colors popup's Default choice resolves to. Absent outside the
+   * desktop app (the preview has no accent); the popup falls back
+   * to default blue.
+   */
+  appAccent?: string | null;
+  /**
+   * Fired after a chat-color pick, so App re-reads the store and
+   * the thread re-colors live. Absent outside the desktop app.
+   */
+  onChatColorChange?: () => void;
   /**
    * Whether the pane is actually open (not just mounted). The wrapper
    * hides a closed pane with CSS only (`width: 0`), so without this
@@ -168,8 +157,9 @@ interface DetailPaneProps {
 
 /**
  * Right-hand detail pane: big avatar with a camera badge, name and number,
- * action rows (Schedule / Export to PDF / Block / Delete), then Media and
- * About sections separated by hairlines — per the round-3 mockups.
+ * action rows (Schedule / Export to PDF / Chat colors / Mute / Block /
+ * Delete), then Media and About sections separated by hairlines — per the
+ * round-3 mockups.
  *
  * The camera badge (1:1 only) changes the contact's photo: it opens
  * a file picker, the pick is auto-cropped to a centered square and
@@ -186,6 +176,10 @@ export function DetailPane({
   onExportPdf,
   onToggleBlock,
   onDelete,
+  muted = false,
+  onToggleMute,
+  appAccent = null,
+  onChatColorChange,
   isOpen,
   messages,
   isConnected,
@@ -206,6 +200,13 @@ export function DetailPane({
   contactPhotoError,
 }: DetailPaneProps) {
   const [mediaTab, setMediaTab] = useState<MediaTab>("photos");
+  // The Chat colors popup's anchor (the row's bottom-left corner,
+  // viewport coordinates) — null while the popup is closed. Above
+  // the early return with the other hooks.
+  const [colorsAnchor, setColorsAnchor] = useState<{
+    x: number;
+    y: number;
+  } | null>(null);
 
   // The addresses whose photos this pane shows: the 1:1 contact, or
   // every group member. Null-safe: this runs before the early return
@@ -252,12 +253,17 @@ export function DetailPane({
 
   // Groups: the first two members, like the conversation list rows.
   const groupMembers = conversation.isGroup
-    ? conversation.participants.slice(0, 2).map((address) => ({
-        label:
-          resolveContactName?.(address) ??
-          formatPhoneNumberForDisplay(address),
-        photo: avatarFor?.(address) ?? null,
-      }))
+    ? conversation.participants.slice(0, 2).map((address) => {
+        // A member with no contact name is an unknown number — the
+        // grey person glyph, like the phone's group minis. When no
+        // resolver is wired (previews), no member is unknown.
+        const name = resolveContactName?.(address);
+        return {
+          label: name ?? formatPhoneNumberForDisplay(address),
+          photo: avatarFor?.(address) ?? null,
+          unknown: resolveContactName !== undefined && name == null,
+        };
+      })
     : [];
 
   // A 1:1 conversation HAS a name when the phone sent one (contact
@@ -282,6 +288,7 @@ export function DetailPane({
                 photoSrc={detailAvatar?.src ?? null}
                 photoPath={detailAvatar?.path ?? null}
                 photoVersion={detailAvatar?.version ?? null}
+                unknown={conversation.isContact === false}
               />
             )}
             {/* The camera badge is 1:1 only: a group has no single
@@ -335,6 +342,22 @@ export function DetailPane({
           onClick={onExportPdf}
         />
         <DetailAction
+          icon={<ColorPaletteIcon size={20} />}
+          label="Chat colors"
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            setColorsAnchor({ x: rect.left, y: rect.bottom + 6 });
+          }}
+        />
+        {onToggleMute && (
+          <DetailAction
+            icon={<VolumeMuteIcon size={20} />}
+            label={muted ? "Unmute" : "Mute"}
+            onClick={onToggleMute}
+            primary={muted}
+          />
+        )}
+        <DetailAction
           icon={<BlockIcon size={20} />}
           label={blocked ? "Unblock" : "Block"}
           onClick={onToggleBlock}
@@ -352,9 +375,9 @@ export function DetailPane({
           <h3>Members</h3>
           <ul className="detail-members">
             {conversation.participants.map((address) => {
+              const contactName = resolveContactName?.(address);
               const name =
-                resolveContactName?.(address) ??
-                formatPhoneNumberForDisplay(address);
+                contactName ?? formatPhoneNumberForDisplay(address);
               const memberAvatar = avatarFor?.(address) ?? null;
               return (
                 <li key={address} className="detail-member">
@@ -365,6 +388,10 @@ export function DetailPane({
                       photoSrc={memberAvatar?.src ?? null}
                       photoPath={memberAvatar?.path ?? null}
                       photoVersion={memberAvatar?.version ?? null}
+                      unknown={
+                        resolveContactName !== undefined &&
+                        contactName == null
+                      }
                     />
                   )}
                   <span>{name}</span>
@@ -413,6 +440,23 @@ export function DetailPane({
           />
         </section>
       )}
+
+      {/* The chat-colors picker, portaled to #overlay-root by the
+          popup itself (this pane sits inside overflow-hidden
+          .detail-wrap, which would clip an inline popup). Keyed by
+          conversation so a switch remounts it with the new chat's
+          stored color. */}
+      {colorsAnchor !== null && (
+        <ChatColorsPopup
+          key={conversation.id}
+          conversationId={conversation.id}
+          appAccent={appAccent}
+          x={colorsAnchor.x}
+          y={colorsAnchor.y}
+          onSelect={() => onChatColorChange?.()}
+          onClose={() => setColorsAnchor(null)}
+        />
+      )}
     </aside>
   );
 }
@@ -426,7 +470,10 @@ function DetailAction({
 }: {
   icon: React.ReactNode;
   label: string;
-  onClick: () => void;
+  /** Receives the click event — the Chat colors row anchors its
+   * popup to the clicked button's rect. Plain `() => void` handlers
+   * still fit (fewer parameters is assignable). */
+  onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
   disabled?: boolean;
   /** The primary action (Block while the conversation IS blocked — the
    * row reads "Unblock"): blue means active, never hover. An
@@ -764,6 +811,15 @@ function MediaTile({
   // capture failed — plain tile.
   useEffect(() => {
     if (!isVideo || !downloaded || localPath === null || !nearViewport) {
+      // TEMP-DIAG: a visible video tile that can't capture yet (not
+      // downloaded) — without this line an empty log can't tell a
+      // not-downloaded tile from a capture that never ran.
+      if (isVideo && nearViewport && !downloaded) {
+        diag(
+          "info",
+          `thumbnail: ${attachment.id} visible but not downloaded — no capture`,
+        );
+      }
       return;
     }
     let cancelled = false;

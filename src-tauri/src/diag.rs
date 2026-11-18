@@ -1,12 +1,15 @@
-// TEMPORARY diagnostics — a dev aid while the media-heavy freeze is
-// being sorted out. NOT a permanent feature: remove this module, its
-// commands in `lib.rs`, `src/lib/diag.ts`, and the Diagnostics section
-// in Settings before release.
+// Error log — a permanent, user-facing troubleshooting aid (Kristin
+// decided 2026-11-17 it stays): when the app crashes or misbehaves,
+// the user copies this log from Settings → Advanced and sends it to
+// us, so real issues can be fixed from real reports. The `diag()`
+// trace call sites in the frontend (grep `TEMP-DIAG`) are dev aids
+// for the media-heavy freeze investigation — still prunable — but
+// this module, its commands, and the panic hook are permanent.
 //
 // Local-only by design (Kristin's no-tracking rule): a plain log file
 // in the app data dir, nothing leaves the machine. No network, no
 // telemetry SDK, no new dependency — std only. The frontend shows the
-// log in Settings so she can copy it herself.
+// log in Settings so the user can copy it herself.
 //
 // Never panic in here: a logging failure is silent, never a crash.
 // Every fallible step is `let _ = ...` / `if let` / `unwrap_or` — no

@@ -13,16 +13,30 @@ import { Sidebar, type CategoryTabData } from "./components/Sidebar";
 import { Dialog } from "./components/Dialog";
 import { NewGroupDialog } from "./components/NewGroupDialog";
 import { NewMessageDialog } from "./components/NewMessageDialog";
+import { CallPopup, useClosingCallPopup } from "./components/CallPopup";
+import { ContactPicker } from "./components/ContactPicker";
+import { IncomingCallPopup } from "./components/IncomingCallPopup";
 import { ScheduleDialog } from "./components/ScheduleDialog";
 import { SyncDialog } from "./components/SyncDialog";
 import { SyncModePrompt } from "./components/SyncModePrompt";
-import { base64urlDecode, readCachedFile } from "./lib/attachments";
+import "./components/ChatColors.css";
+import { deriveAccentVars, parseAccentColor } from "./lib/accent";
+import {
+  absolutePathFor,
+  base64urlDecode,
+  readCachedFile,
+} from "./lib/attachments";
 import { useAttachmentSave } from "./lib/attachmentSave";
+import { getChatColor } from "./lib/chatColors";
 import { prepareContactPhoto } from "./lib/contactPhoto";
 import { DIALOG_EXIT_MS, prefersReducedMotion } from "./lib/dialogExit";
 import { isDownloadedSticker, isStickerAttachment } from "./lib/stickers";
 import { samePhoneNumber } from "./lib/contacts";
-import { findDirectConversation, lightboxItems } from "./lib/lightbox";
+import {
+  findDirectConversation,
+  isLightboxMimeType,
+  lightboxItems,
+} from "./lib/lightbox";
 import { MOCK_CONVERSATIONS, MOCK_MESSAGES } from "./lib/mockData";
 import { CATEGORY_ORDER, classifyConversation, type MessageCategory } from "./lib/categories";
 import {
@@ -37,14 +51,28 @@ import {
   onConnectionState,
   type ConnectionStatus,
 } from "./lib/link";
-import { SyncEngine, type SyncUiState } from "./lib/sync";
 import {
+  DELTA_SYNC_DIALOG_DELAY_MS,
+  SyncEngine,
+  shouldShowSyncDialog,
+  type SyncUiState,
+} from "./lib/sync";
+import {
+  avatarFileUri,
   listenForNotificationClicks,
+  notificationAvatarAddress,
   sendMessageNotification,
   shouldNotify,
   syncBadgeCount,
 } from "./lib/notifications";
-import { diag } from "./lib/diag"; // TEMP-DIAG (temporary diagnostics, remove before release)
+import { diag } from "./lib/diag"; // Error log (local-only, see src/lib/diag.ts)
+import {
+  startOutgoingCall,
+  useCallState,
+  type CallParty,
+} from "./lib/calls";
+import { initHfp, useHfpStatus } from "./lib/hfp";
+import { formatPhoneNumberForDisplay } from "./lib/phoneFormat";
 import { loadJson, loadStringArray, saveJson } from "./lib/prefs";
 import type {
   Conversation,
@@ -67,11 +95,13 @@ type View = "chat" | "settings";
 type DialogState =
   | { kind: "new-group" }
   | { kind: "new-message" }
+  | { kind: "call-picker" }
   | { kind: "schedule"; conversationId: string }
   | { kind: "delete-conversation"; id: string }
   | { kind: "action-error"; title: string; body: string };
 
 const THEME_STORAGE_KEY = "relay.theme";
+const ACCENT_STORAGE_KEY = "relay.accent";
 const SORT_STORAGE_KEY = "relay.sort";
 const PINNED_STORAGE_KEY = "relay.pinned";
 const MUTED_STORAGE_KEY = "relay.muted";
@@ -131,6 +161,21 @@ function loadTheme(): ThemePreference {
     // Storage unavailable (private mode, etc.) — fall through to System.
   }
   return "system";
+}
+
+/**
+ * The stored accent color (`null` = default Relay blue, no overrides).
+ * Fail-soft like `loadTheme`: a missing, invalid, or unreadable value
+ * falls back to the default.
+ */
+function loadAccent(): string | null {
+  try {
+    const stored = window.localStorage.getItem(ACCENT_STORAGE_KEY);
+    return parseAccentColor(stored);
+  } catch {
+    // Storage unavailable (private mode, etc.) — fall through to default.
+  }
+  return null;
 }
 
 function systemPrefersDark(): boolean {
@@ -236,6 +281,13 @@ function messageCreateError(message: string): string {
 
 function App() {
   const [theme, setTheme] = useState<ThemePreference>(loadTheme);
+  const [accent, setAccent] = useState<string | null>(loadAccent);
+  // Per-chat accent overrides live in localStorage (chatColors.ts)
+  // and are read fresh on every render (`selectedChatColor` below)
+  // — this version counter is only the re-render trigger the detail
+  // pane bumps after a pick, so the thread re-colors live. The value
+  // itself is never read.
+  const [, setChatColorVersion] = useState(0);
   const [systemDark, setSystemDark] = useState(systemPrefersDark);
   const [view, setView] = useState<View>("chat");
   const [listView, setListView] = useState<ListView>("conversations");
@@ -300,6 +352,17 @@ function App() {
     loadJson<boolean>(SIDEBAR_STORAGE_KEY, false),
   );
   const [dialog, setDialog] = useState<DialogState | null>(null);
+  // The call snapshot (calls UI round): App subscribes once and
+  // mounts the incoming / large call popups from it. The popups
+  // also read the HFP session state: without Bluetooth the incoming
+  // popup is display-only and the large popup's mutes disable.
+  const call = useCallState();
+  const hfp = useHfpStatus();
+  // The popup sliding out after its call state left (decline /
+  // accept / hangup / remote end) — rendered below with `closing`
+  // for one 300ms slide, so a call never snaps away. The `ended` →
+  // idle window (900ms) leaves room to spare.
+  const closingCall = useClosingCallPopup(call);
   // Parent-driven dialog exit: the create dialogs (New group, New
   // message) close on the phone's answer, not on a tap inside them —
   // the app sets `dialogClosing` so the dialog plays its exit
@@ -504,6 +567,7 @@ function App() {
     isDefaultSms: null,
     contactsAvailable: true,
     contactsError: null,
+    isDelta: false,
   });
   // Slice 5: bumped whenever the contact directory changes (snapshot,
   // live delta, avatar ready) — the bump itself re-renders the app so
@@ -511,6 +575,12 @@ function App() {
   // directory. The value is never read.
   const [, setContactsVersion] = useState(0);
   const [syncErrorDismissed, setSyncErrorDismissed] = useState(false);
+  // True once a delta (reconnect) sync has run past
+  // `DELTA_SYNC_DIALOG_DELAY_MS` — the "lasts more than a moment"
+  // half of the dialog rule in `shouldShowSyncDialog`. A first sync
+  // shows at once and never waits on this; a delta with announced
+  // work (`total > 0`) shows at once too.
+  const [deltaSyncElapsed, setDeltaSyncElapsed] = useState(false);
   const engineRef = useRef<SyncEngine | null>(null);
 
   // Mount the sync engine once. It subscribes to the backend's
@@ -697,6 +767,14 @@ function App() {
             : prev,
         );
       },
+      onCallDialFailed: (info) => {
+        // The outgoing popup is already gone — just tell the user.
+        setDialog({
+          kind: "action-error",
+          title: "Couldn't place the call",
+          body: info.message,
+        });
+      },
       onMessageNew: (message) => {
         setMessagesById((prev) => {
           const thread = prev[message.conversationId] ?? [];
@@ -765,11 +843,39 @@ function App() {
             ) {
               return;
             }
+            // Notification avatars: the popup shows the sender's photo
+            // when one is cached — the contact's photo in a 1:1, the
+            // sender's in a group (see `notificationAvatarAddress`).
+            // Only Linux renders it; macOS and Windows ignore the
+            // `icon` field. A missing photo, or any failure resolving
+            // the path, just means no icon — the popup itself always
+            // shows.
+            let icon: string | undefined;
+            try {
+              const avatarAddress = notificationAvatarAddress(
+                message,
+                conversation,
+              );
+              const avatarPath =
+                avatarAddress === null
+                  ? null
+                  : (engineRef.current
+                      ?.avatarFor(avatarAddress)
+                      ?.path ?? null);
+              const absolute =
+                avatarPath === null
+                  ? null
+                  : await absolutePathFor(avatarPath);
+              icon = avatarFileUri(absolute);
+            } catch {
+              icon = undefined;
+            }
             sendMessageNotification(
               message,
               conversation,
               previewModeRef.current,
               focused,
+              icon,
             );
           })();
         }
@@ -1183,6 +1289,23 @@ function App() {
     };
   }, []);
 
+  // HFP (Bluetooth calling) once at startup: queries the session
+  // state and subscribes to the HFP events (see `hfp.ts`). Outside
+  // the desktop app there is no bridge and this is a no-op — the
+  // status just stays disconnected.
+  useEffect(() => {
+    let teardown: (() => void) | undefined;
+    let cancelled = false;
+    void initHfp().then((fn) => {
+      if (cancelled) fn();
+      else teardown = fn;
+    });
+    return () => {
+      cancelled = true;
+      teardown?.();
+    };
+  }, []);
+
   // Notification clicks, registered once at mount: the listener must
   // exist while a popup is shown for its click to be reported. A click
   // resolves to its conversation id (see `notifications.ts`), then the
@@ -1273,6 +1396,21 @@ function App() {
     if (syncUi.error) setSyncErrorDismissed(false);
   }, [syncUi.error]);
 
+  // The delta-dialog timer: while a delta sync is running, arm the
+  // "lasts more than a moment" threshold; anything else (first sync,
+  // finished, error) clears it.
+  useEffect(() => {
+    if (syncUi.phase !== "syncing" || !syncUi.isDelta) {
+      setDeltaSyncElapsed(false);
+      return;
+    }
+    const timer = window.setTimeout(
+      () => setDeltaSyncElapsed(true),
+      DELTA_SYNC_DIALOG_DELAY_MS,
+    );
+    return () => window.clearTimeout(timer);
+  }, [syncUi.phase, syncUi.isDelta]);
+
   const handleSyncRetry = () => {
     setSyncErrorDismissed(false);
     void engineRef.current?.retry();
@@ -1281,6 +1419,11 @@ function App() {
   const handleResync = () => {
     setSelectedId(null);
     void engineRef.current?.resync();
+  };
+
+  const handleForget = () => {
+    setSelectedId(null);
+    void engineRef.current?.forgetHub();
   };
 
   // Follow the OS theme live while the System choice is active.
@@ -1294,6 +1437,19 @@ function App() {
   useEffect(() => {
     saveJson(THEME_STORAGE_KEY, theme);
   }, [theme]);
+  // The accent is stored as a raw hex string, not JSON; the default
+  // accent stores nothing at all (absent = default).
+  useEffect(() => {
+    try {
+      if (accent === null) {
+        window.localStorage.removeItem(ACCENT_STORAGE_KEY);
+      } else {
+        window.localStorage.setItem(ACCENT_STORAGE_KEY, accent);
+      }
+    } catch {
+      // Storage unavailable — the accent still applies for this session.
+    }
+  }, [accent]);
   useEffect(() => {
     saveJson(SORT_STORAGE_KEY, sort);
   }, [sort]);
@@ -1424,6 +1580,12 @@ function App() {
 
   const selected = conversations.find((c) => c.id === selectedId) ?? null;
   const selectedMessages = selectedId ? (messagesById[selectedId] ?? []) : [];
+  // The selected conversation's per-chat accent override (null = no
+  // override = the app accent). Read fresh every render — the detail
+  // pane bumps `chatColorVersion` after a pick, so a change lands on
+  // the next render with no other state to keep in sync.
+  const selectedChatColor =
+    selected !== null ? getChatColor(selected.id) : null;
   // The contact-photo failure for the SELECTED 1:1 conversation (the
   // detail pane shows it under the name): the stored error's address
   // and the conversation's address can differ in form (+1 or not),
@@ -1539,9 +1701,11 @@ function App() {
   }, []);
 
   /**
-   * Open the lightbox on an attachment — unless it is a sticker. A
-   * sticker floats on the thread; tapping one opens nothing (there
-   * is no photo to view). The check runs here, at the one choke
+   * Open the lightbox on an attachment — unless it is a sticker or
+   * a GIF. A sticker floats on the thread; tapping one opens
+   * nothing (there is no photo to view). A GIF plays inline in the
+   * thread; tapping one opens nothing either (GIFs are not in the
+   * lightbox rotation). The check runs here, at the one choke
    * point both the thread tap and the detail-pane tile tap funnel
    * through — the lightbox's own list filter can't catch a direct
    * tap, because the open item is pinned into the list. An
@@ -1563,7 +1727,8 @@ function App() {
         owner !== undefined &&
         att !== undefined &&
         (stickerIds.includes(attachmentId) ||
-          isStickerAttachment(att, owner.body))
+          isStickerAttachment(att, owner.body) ||
+          !isLightboxMimeType(att.mimeType))
       ) {
         return;
       }
@@ -1984,9 +2149,9 @@ function App() {
   });
 
   // The lightbox's items: the open conversation's images + videos,
-  // minus stickers (the same exclusion as the Photos tab). The open
-  // item is pinned in the list, so a sticker classification landing
-  // mid-view can't vanish the lightbox under it.
+  // minus stickers and GIFs (the same exclusion as the Photos tab).
+  // The open item is pinned in the list, so a sticker classification
+  // landing mid-view can't vanish the lightbox under it.
   const lightboxList = useMemo(
     () =>
       lightboxItems(selectedMessages, {
@@ -2336,6 +2501,55 @@ function App() {
   };
 
   /**
+   * Start an outgoing call for a contact picked in the call picker:
+   * the existing 1:1 (if any) rides along so the popup's message
+   * button can open it at once; otherwise the button creates it
+   * when tapped. An unnamed pick (a typed number) shows the
+   * formatted number as its name. The dial itself goes through the
+   * engine (Wi-Fi first, HFP fallback); with no engine (browser
+   * preview) the popup just opens with no dial.
+   */
+  const startCallToContact = (address: string, displayName: string) => {
+    const existing = findDirectConversation(conversations, address);
+    const party: CallParty = {
+      conversationId: existing?.id ?? null,
+      displayName:
+        displayName !== ""
+          ? displayName
+          : formatPhoneNumberForDisplay(address),
+      phoneNumber: address,
+      avatar: avatarFor(address),
+    };
+    const engine = engineRef.current;
+    if (engine) void engine.dialCall(party);
+    else startOutgoingCall(party);
+  };
+
+  /**
+   * The call popup's message button: open the party's thread, or
+   * create a fresh 1:1 when there is none (the same create path as
+   * the New Message dialog — the phone's findOrCreate semantics
+   * mean no duplicate). A failed create shows here, since the
+   * dialog that would normally carry the refusal isn't open. The
+   * call popup stays up — the call goes on while messaging.
+   */
+  const openCallThread = (party: CallParty) => {
+    if (party.conversationId !== null) {
+      selectConversation(party.conversationId);
+      return;
+    }
+    void openDirectMessage(party.phoneNumber).then((result) => {
+      if (!result.ok) {
+        setDialog({
+          kind: "action-error",
+          title: "Couldn't open conversation",
+          body: result.message,
+        });
+      }
+    });
+  };
+
+  /**
    * Cancel a scheduled message: the engine sends `cancel_scheduled`
    * to the phone, and the entry disappears only when the
    * `schedule_cancelled` ack arrives. Offline, refuse like a send —
@@ -2386,6 +2600,11 @@ function App() {
       data-theme={dark ? "dark" : "light"}
       data-text-scale={textScale}
       data-density={density}
+      style={
+        accent !== null
+          ? (deriveAccentVars(accent) as React.CSSProperties)
+          : undefined
+      }
     >
       <div className={`sidebar-wrap${sidebarCollapsed ? " collapsed" : ""}`}>
         <Sidebar
@@ -2399,6 +2618,7 @@ function App() {
           onMarkAllRead={markAllRead}
           onNewMessage={() => setDialog({ kind: "new-message" })}
           onNewGroup={() => setDialog({ kind: "new-group" })}
+          onStartCall={() => setDialog({ kind: "call-picker" })}
           onOpenScheduled={() => setListView("scheduled")}
           onOpenArchived={() => setListView("archived")}
           scheduledCount={scheduled.length}
@@ -2441,6 +2661,8 @@ function App() {
         <SettingsView
           theme={theme}
           onThemeChange={setTheme}
+          accent={accent}
+          onAccentChange={setAccent}
           amoled={amoled}
           onAmoledChange={setAmoled}
           textScale={textScale}
@@ -2467,10 +2689,26 @@ function App() {
           contactsError={syncUi.contactsError}
           onRetryContacts={retryContacts}
           onResync={handleResync}
+          onForget={handleForget}
           onBack={() => setView("chat")}
         />
       ) : (
         <>
+          {/* Per-chat accent: the override's variables cascade into
+              the thread only (own bubbles etc.) — the list and
+              detail pane keep the app accent. Mirrors how .app
+              applies deriveAccentVars(accent) above; the wrapper is
+              layout-neutral (.thread-accent-wrap replicates
+              .thread-pane's flex-item role) and always rendered, so
+              picking a color never remounts ThreadView. */}
+          <div
+            className="thread-accent-wrap"
+            style={
+              selectedChatColor !== null
+                ? (deriveAccentVars(selectedChatColor) as React.CSSProperties)
+                : undefined
+            }
+          >
           <ThreadView
             conversation={selected}
             messages={selectedMessages}
@@ -2503,11 +2741,24 @@ function App() {
             avatarFor={avatarFor}
             onRequestAvatar={requestAvatar}
             resolveContactName={resolveContactName}
+            onCall={(party) => {
+              const engine = engineRef.current;
+              if (engine) void engine.dialCall(party);
+              else startOutgoingCall(party);
+            }}
           />
+          </div>
           <div className={`detail-wrap${detailOpen && selected ? "" : " closed"}`}>
             <DetailPane
               conversation={selected}
               blocked={selected ? blockedIds.includes(selected.id) : false}
+              muted={selected ? mutedIds.includes(selected.id) : false}
+              onToggleMute={() =>
+                selected &&
+                toggleConversationFlag(mutedIds, setMutedIds, selected.id, "muted")
+              }
+              appAccent={accent}
+              onChatColorChange={() => setChatColorVersion((v) => v + 1)}
               showAvatars={showAvatars}
               scheduleDisabled={sendDisabledReason !== null}
               isOpen={detailOpen}
@@ -2604,6 +2855,14 @@ function App() {
           closing={dialogClosing}
         />
       )}
+      {dialog?.kind === "call-picker" && (
+        <ContactPicker
+          contacts={engineRef.current?.listContacts() ?? []}
+          avatarFor={avatarFor}
+          onPick={startCallToContact}
+          onClose={() => setDialog(null)}
+        />
+      )}
       {dialog?.kind === "schedule" && scheduleTarget && (
         <ScheduleDialog
           conversationTitle={scheduleTarget.title}
@@ -2630,12 +2889,13 @@ function App() {
           onClose={() => setDialog(null)}
         />
       )}
-      {syncUi.phase === "syncing" && syncUi.progress && (
-        <SyncDialog
-          imported={syncUi.progress.imported}
-          total={syncUi.progress.total}
-        />
-      )}
+      {shouldShowSyncDialog(syncUi, deltaSyncElapsed) &&
+        syncUi.progress && (
+          <SyncDialog
+            imported={syncUi.progress.imported}
+            total={syncUi.progress.total}
+          />
+        )}
       {syncUi.phase === "error" && syncUi.error && !syncErrorDismissed && (
         <SyncDialog
           imported={0}
@@ -2648,6 +2908,46 @@ function App() {
       {syncUi.phase === "prompting" && (
         <SyncModePrompt
           onChoose={(mode) => void engineRef.current?.chooseMode(mode)}
+        />
+      )}
+      {/* Call popups (calls UI round, live triggers in the
+          live-audio round): the small incoming popup and the large
+          outgoing/active one. Each portals itself to #overlay-root
+          below. `ended` renders no live popup — the store
+          auto-resets to idle shortly after — but the leaving popup
+          stays mounted for one exit slide (`closingCall`), so a
+          call slides up out of view instead of snapping away.
+          Mounted at the App root (not inside the chat branch) so a
+          call shows even while Settings is open. Both popups read
+          the HFP session state: without Bluetooth the incoming
+          popup is display-only and the large popup's mutes
+          disable. */}
+      {call.state === "incoming" && call.party !== null && (
+        <IncomingCallPopup snapshot={call} hfpConnected={hfp.connected} />
+      )}
+      {(call.state === "outgoing" || call.state === "active") &&
+        call.party !== null && (
+          <CallPopup
+            snapshot={call}
+            hfpConnected={hfp.connected}
+            echoCancelled={hfp.aec}
+            onMessage={openCallThread}
+          />
+        )}
+      {closingCall !== null && closingCall.kind === "incoming" && (
+        <IncomingCallPopup
+          snapshot={closingCall.snapshot}
+          hfpConnected={hfp.connected}
+          closing
+        />
+      )}
+      {closingCall !== null && closingCall.kind === "active" && (
+        <CallPopup
+          snapshot={closingCall.snapshot}
+          hfpConnected={hfp.connected}
+          echoCancelled={hfp.aec}
+          onMessage={openCallThread}
+          closing
         />
       )}
       {/* Overlay root for portaled popups (the bubble menu). It must

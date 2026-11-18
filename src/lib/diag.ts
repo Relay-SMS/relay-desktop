@@ -1,20 +1,29 @@
 /**
- * TEMPORARY diagnostics — a dev aid while the media-heavy freeze is
- * being sorted out. NOT a permanent feature: remove this module, its
- * call sites (grep `TEMP-DIAG`), the `diag` Rust module + commands,
- * and the Diagnostics section in Settings before release.
+ * Error log — a permanent, user-facing troubleshooting aid (Kristin
+ * decided 2026-11-17 it stays): when the app crashes or misbehaves,
+ * the user copies this log from Settings → Advanced and sends it to
+ * us, so real issues can be fixed from real reports.
  *
  * Local-only by design (Kristin's no-tracking rule): lines go to a
  * plain log file in the app data dir via the `log_diag` Rust command.
- * No network, no telemetry SDK, nothing leaves the machine — she views
- * and copies the log in Settings herself.
+ * No network, no telemetry SDK, nothing leaves the machine — the user
+ * views and copies the log in Settings herself.
+ *
+ * What lands here: uncaught JS errors and unhandled rejections
+ * (message + top stack frames), React render crashes, Rust panics,
+ * a 30 s heartbeat, and a warning when the previous session ended
+ * without a clean shutdown. The `diag()` call sites scattered
+ * through the code (grep `TEMP-DIAG`) are dev trace lines for the
+ * media-heavy freeze investigation — still prunable, but the log
+ * itself and the error capture are permanent.
  *
  * Privacy: NEVER log message text, phone numbers, or contact names.
  * Ids only (conversation / message / attachment ids are opaque
  * numbers), counts only, error codes only. Avatar download ids carry a
  * phone number — `sanitizeAttachmentId` strips them before any log
- * call. A freeze leaves no crash to report, so the heartbeat is the
- * signal: a gap in the 30 s beats is when the UI thread stopped.
+ * call. Stack frames are file paths + function names only. A freeze
+ * leaves no crash to report, so the heartbeat is the signal: a gap in
+ * the 30 s beats is when the UI thread stopped.
  */
 import { invoke } from "@tauri-apps/api/core";
 import { isTauri } from "./link";
@@ -31,6 +40,13 @@ const HEARTBEAT_MS = 30_000;
 const PREVIOUS_RUN_GAP_MS = 5 * 60_000;
 /** Longest error text kept in one log line. */
 const MAX_ERROR_CHARS = 200;
+/** Stack frames kept per error (the top frames name the crash site). */
+const MAX_STACK_FRAMES = 3;
+/** Longest single stack frame kept. */
+const MAX_FRAME_CHARS = 90;
+/** Longest formatted error kept in one log line (the Rust side caps
+ * messages at 500 chars, so the cut lands the same either way). */
+const MAX_ERROR_LOG_CHARS = 500;
 
 let enabled = loadJson<boolean>(DIAG_ENABLED_KEY, true);
 let initialized = false;
@@ -84,17 +100,16 @@ export function initDiagnostics(): void {
   if (!isTauri()) return;
   diag("info", "app started");
   window.addEventListener("error", (event) => {
-    diag(
-      "error",
-      `window error: ${shorten(event.message)} at ${event.filename}:${event.lineno}`,
-    );
+    // `event.error` carries the stack when the throw was an Error;
+    // otherwise fall back to the message + location.
+    const detail =
+      event.error instanceof Error
+        ? formatErrorForLog(event.error)
+        : `${shorten(event.message)} at ${event.filename}:${event.lineno}`;
+    diag("error", `window error: ${detail}`);
   });
   window.addEventListener("unhandledrejection", (event) => {
-    const reason =
-      event.reason instanceof Error
-        ? event.reason.message
-        : String(event.reason);
-    diag("error", `unhandled rejection: ${shorten(reason)}`);
+    diag("error", `unhandled rejection: ${formatErrorForLog(event.reason)}`);
   });
   // A clean close leaves a marker, so the next start can tell a
   // force-quit (or freeze) from a normal quit. Fire-and-forget — the
@@ -168,9 +183,28 @@ export async function clearDiagnostics(): Promise<void> {
   }
 }
 
-function shorten(text: string): string {
+/**
+ * One-line error text for the log: the message plus the top stack
+ * frames (the frames name the crash site — a bare message rarely
+ * does). Non-Errors log as their string form. Stack frames are file
+ * paths + function names only, never message content. Pure — covered
+ * by tests/diag.test.ts.
+ */
+export function formatErrorForLog(value: unknown): string {
+  if (!(value instanceof Error)) return shorten(String(value));
+  const frames = (value.stack ?? "")
+    .split("\n")
+    .slice(1) // The first stack line repeats "Name: message".
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .slice(0, MAX_STACK_FRAMES)
+    .map((line) => shorten(line, MAX_FRAME_CHARS));
+  return shorten([shorten(value.message), ...frames].join(" | "), MAX_ERROR_LOG_CHARS);
+}
+
+function shorten(text: string, maxChars: number = MAX_ERROR_CHARS): string {
   const oneLine = text.replace(/[\r\n]+/g, " ");
-  return oneLine.length > MAX_ERROR_CHARS
-    ? `${oneLine.slice(0, MAX_ERROR_CHARS)}…`
+  return oneLine.length > maxChars
+    ? `${oneLine.slice(0, maxChars)}…`
     : oneLine;
 }

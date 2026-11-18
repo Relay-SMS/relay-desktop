@@ -1,0 +1,183 @@
+/**
+ * node:test for the accent-color logic in `src/lib/accent.ts`
+ * (pure logic — the Settings UI and the `.app` override wiring
+ * live elsewhere and are device-verified). Run with plain node
+ * (no test framework in package.json):
+ *
+ *   node --test tests/accent.test.ts
+ */
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  ACCENT_PRESETS,
+  DEFAULT_ACCENT,
+  ON_LIGHT_ACCENT,
+  deriveAccentVars,
+  parseAccentColor,
+} from "../src/lib/accent.ts";
+
+const HEX_PATTERN = /^#[0-9A-F]{6}$/;
+
+/** Every channel of an `#RRGGBB` color, as numbers. */
+function channels(hex: string): [number, number, number] {
+  return [
+    parseInt(hex.slice(1, 3), 16),
+    parseInt(hex.slice(3, 5), 16),
+    parseInt(hex.slice(5, 7), 16),
+  ];
+}
+
+describe("ACCENT_PRESETS", () => {
+  test("starts with the default accent and holds 6–8 presets", () => {
+    assert.equal(ACCENT_PRESETS[0], DEFAULT_ACCENT);
+    assert.ok(ACCENT_PRESETS.length >= 6);
+    assert.ok(ACCENT_PRESETS.length <= 8);
+  });
+
+  test("every preset is an uppercase #RRGGBB color", () => {
+    for (const preset of ACCENT_PRESETS) {
+      assert.match(preset, HEX_PATTERN, preset);
+    }
+  });
+
+  test("no preset is near-white or near-black", () => {
+    for (const preset of ACCENT_PRESETS) {
+      const [r, g, b] = channels(preset);
+      const brightest = Math.max(r, g, b);
+      const darkest = Math.min(r, g, b);
+      // Mid-tone: neither washed out (all channels high) nor
+      // vanishingly dark (all channels low).
+      assert.ok(brightest >= 100, `${preset} is too dark`);
+      assert.ok(darkest <= 200, `${preset} is too light`);
+    }
+  });
+});
+
+describe("parseAccentColor", () => {
+  test("accepts uppercase #RRGGBB unchanged", () => {
+    assert.equal(parseAccentColor("#1E4FD8"), "#1E4FD8");
+  });
+
+  test("accepts lowercase #RRGGBB and normalizes to uppercase", () => {
+    assert.equal(parseAccentColor("#1e4fd8"), "#1E4FD8");
+  });
+
+  test("accepts mixed-case #RRGGBB", () => {
+    assert.equal(parseAccentColor("#aBcDeF"), "#ABCDEF");
+  });
+
+  test("expands #RGB by doubling each digit", () => {
+    assert.equal(parseAccentColor("#18f"), "#1188FF");
+    assert.equal(parseAccentColor("#ABC"), "#AABBCC");
+  });
+
+  test("rejects null and undefined", () => {
+    assert.equal(parseAccentColor(null), null);
+    assert.equal(parseAccentColor(undefined), null);
+  });
+
+  test("rejects non-strings", () => {
+    assert.equal(parseAccentColor(123456), null);
+    assert.equal(parseAccentColor({}), null);
+    assert.equal(parseAccentColor(true), null);
+  });
+
+  test("rejects an empty string and a missing #", () => {
+    assert.equal(parseAccentColor(""), null);
+    assert.equal(parseAccentColor("1E4FD8"), null);
+  });
+
+  test("rejects the wrong length", () => {
+    assert.equal(parseAccentColor("#12"), null);
+    assert.equal(parseAccentColor("#1234"), null);
+    assert.equal(parseAccentColor("#12345"), null);
+    assert.equal(parseAccentColor("#1234567"), null);
+  });
+
+  test("rejects non-hex characters", () => {
+    assert.equal(parseAccentColor("#GGGGGG"), null);
+    assert.equal(parseAccentColor("#12 456"), null);
+    assert.equal(parseAccentColor("#ZZZ"), null);
+  });
+});
+
+describe("deriveAccentVars", () => {
+  test("default blue: sane values, pressed darker, tint light", () => {
+    const vars = deriveAccentVars(DEFAULT_ACCENT);
+    assert.equal(vars["--brand"], DEFAULT_ACCENT);
+    assert.equal(vars["--pill-blue"], DEFAULT_ACCENT);
+    const [br, bg, bb] = channels(vars["--brand"]);
+    const [pr, pg, pb] = channels(vars["--brand-pressed"]);
+    assert.ok(pr < br && pg < bg && pb < bb, "pressed must be darker");
+    const [tr, tg, tb] = channels(vars["--brand-tint"]);
+    assert.ok(tr > 200 && tg > 200 && tb > 200, "tint must be light");
+    assert.equal(vars["--on-brand"], "#FFFFFF");
+    assert.equal(vars["--on-brand-tint"], "#001C40");
+  });
+
+  test("dark accent: on-brand is white", () => {
+    const vars = deriveAccentVars("#1E1B4B");
+    assert.equal(vars["--brand"], "#1E1B4B");
+    assert.equal(vars["--on-brand"], "#FFFFFF");
+  });
+
+  test("light accent: on-brand is the dark color", () => {
+    const vars = deriveAccentVars("#F5D90A");
+    assert.equal(vars["--brand"], "#F5D90A");
+    assert.equal(vars["--on-brand"], ON_LIGHT_ACCENT);
+  });
+
+  test("luminance boundary: colors either side choose differently", () => {
+    // #757575 (luminance 0.178) sits just below the 0.179
+    // threshold; #767676 (0.181) sits just above it.
+    assert.equal(deriveAccentVars("#757575")["--on-brand"], "#FFFFFF");
+    assert.equal(
+      deriveAccentVars("#767676")["--on-brand"],
+      ON_LIGHT_ACCENT,
+    );
+  });
+
+  test("every preset derives readable on-brand text", () => {
+    for (const preset of ACCENT_PRESETS) {
+      const vars = deriveAccentVars(preset);
+      assert.ok(
+        vars["--on-brand"] === "#FFFFFF" ||
+          vars["--on-brand"] === ON_LIGHT_ACCENT,
+        `${preset} picked an unexpected on-brand color`,
+      );
+    }
+  });
+
+  test("all values are uppercase #RRGGBB and pill follows brand", () => {
+    for (const accent of [...ACCENT_PRESETS, "#F5D90A", "#1E1B4B"]) {
+      const vars = deriveAccentVars(accent);
+      for (const [name, value] of Object.entries(vars)) {
+        assert.match(value, HEX_PATTERN, `${accent} ${name}`);
+      }
+      assert.equal(vars["--pill-blue"], vars["--brand"]);
+    }
+  });
+
+  test("returns exactly the six brand variables", () => {
+    const keys = Object.keys(deriveAccentVars(DEFAULT_ACCENT)).sort();
+    assert.deepEqual(keys, [
+      "--brand",
+      "--brand-pressed",
+      "--brand-tint",
+      "--on-brand",
+      "--on-brand-tint",
+      "--pill-blue",
+    ]);
+  });
+
+  test("an invalid accent falls back to the default derivation", () => {
+    assert.deepEqual(
+      deriveAccentVars("not a color"),
+      deriveAccentVars(DEFAULT_ACCENT),
+    );
+    assert.deepEqual(
+      deriveAccentVars("#12"),
+      deriveAccentVars(DEFAULT_ACCENT),
+    );
+  });
+});

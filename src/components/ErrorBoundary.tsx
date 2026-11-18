@@ -1,11 +1,13 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
-import { diag } from "../lib/diag";
+import { diag, formatErrorForLog } from "../lib/diag";
 
 /**
  * Catches render errors anywhere in the app and shows the error instead
  * of a white screen, with a Reload button. A white screen with no
- * message cannot be diagnosed; this one names the failure, so the next
- * report of a crash comes with the actual error attached.
+ * message cannot be diagnosed; this one names the failure, and the
+ * error (message + top stack frames) goes to the local error log in
+ * Settings → Advanced, so the next report of a crash comes with the
+ * actual error attached.
  */
 export class ErrorBoundary extends Component<
   { children: ReactNode },
@@ -19,8 +21,7 @@ export class ErrorBoundary extends Component<
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
     console.error("Relay Desktop crashed:", error, info);
-    // TEMP-DIAG (temporary diagnostics, remove before release).
-    diag("error", `render crash: ${error.message}`);
+    diag("error", `render crash: ${formatErrorForLog(error)}`);
   }
 
   render(): ReactNode {

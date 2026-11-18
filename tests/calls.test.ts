@@ -1,0 +1,523 @@
+/**
+ * node:test for the call state machine in `src/lib/calls.ts` (pure
+ * reducer + status text + the module store). The popups render from
+ * this and are device-verified. Run with plain node (no test
+ * framework in package.json):
+ *
+ *   node --test --import ./tests/register-hooks.mjs tests/calls.test.ts
+ */
+import { afterEach, describe, test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  INITIAL_CALL_SNAPSHOT,
+  acceptCall,
+  callReducer,
+  callStatusText,
+  callStore,
+  closingPopupKind,
+  connectCall,
+  declineCall,
+  hangupCall,
+  remoteEndCall,
+  resetCall,
+  startIncomingCall,
+  startOutgoingCall,
+  toggleCallMic,
+  toggleCallSpeaker,
+  type CallParty,
+  type CallSnapshot,
+} from "../src/lib/calls.ts";
+
+const MAYA: CallParty = {
+  conversationId: "conv-maya",
+  displayName: "Maya Chen",
+  phoneNumber: "5550142343",
+  avatar: null,
+};
+
+const JORDAN: CallParty = {
+  conversationId: null,
+  displayName: "Jordan Lee",
+  phoneNumber: "+442079460958",
+  avatar: null,
+};
+
+/** One reducer step from the initial snapshot. */
+function step(state: CallSnapshot, action: Parameters<typeof callReducer>[1]) {
+  return callReducer(state, action);
+}
+
+describe("callReducer", () => {
+  test("starts idle with no party and no mutes", () => {
+    assert.equal(INITIAL_CALL_SNAPSHOT.state, "idle");
+    assert.equal(INITIAL_CALL_SNAPSHOT.party, null);
+    assert.equal(INITIAL_CALL_SNAPSHOT.direction, null);
+    assert.equal(INITIAL_CALL_SNAPSHOT.micMuted, false);
+    assert.equal(INITIAL_CALL_SNAPSHOT.speakerMuted, false);
+  });
+
+  test("incoming from idle sets the party", () => {
+    const next = step(INITIAL_CALL_SNAPSHOT, {
+      type: "incoming",
+      party: MAYA,
+    });
+    assert.equal(next.state, "incoming");
+    assert.equal(next.party, MAYA);
+    assert.equal(next.micMuted, false);
+    assert.equal(next.speakerMuted, false);
+  });
+
+  test("outgoing from idle sets the party", () => {
+    const next = step(INITIAL_CALL_SNAPSHOT, {
+      type: "outgoing",
+      party: MAYA,
+    });
+    assert.equal(next.state, "outgoing");
+    assert.equal(next.party, MAYA);
+  });
+
+  test("a new call while one is live is dropped (no call waiting)", () => {
+    const active = step(
+      step(INITIAL_CALL_SNAPSHOT, { type: "incoming", party: MAYA }),
+      { type: "accept" },
+    );
+    assert.equal(active.state, "active");
+    assert.equal(
+      step(active, { type: "incoming", party: JORDAN }),
+      active,
+    );
+    assert.equal(
+      step(active, { type: "outgoing", party: JORDAN }),
+      active,
+    );
+    const incoming = step(INITIAL_CALL_SNAPSHOT, {
+      type: "incoming",
+      party: MAYA,
+    });
+    assert.equal(
+      step(incoming, { type: "outgoing", party: JORDAN }),
+      incoming,
+    );
+  });
+
+  test("a new call from ended is allowed (before the auto-reset)", () => {
+    const ended = step(
+      step(INITIAL_CALL_SNAPSHOT, { type: "outgoing", party: MAYA }),
+      { type: "hangup" },
+    );
+    assert.equal(ended.state, "ended");
+    const next = step(ended, { type: "incoming", party: JORDAN });
+    assert.equal(next.state, "incoming");
+    assert.equal(next.party, JORDAN);
+  });
+
+  test("accept moves incoming to active and keeps the party", () => {
+    const incoming = step(INITIAL_CALL_SNAPSHOT, {
+      type: "incoming",
+      party: MAYA,
+    });
+    const next = step(incoming, { type: "accept" });
+    assert.equal(next.state, "active");
+    assert.equal(next.party, MAYA);
+  });
+
+  test("accept outside incoming is a no-op", () => {
+    assert.equal(step(INITIAL_CALL_SNAPSHOT, { type: "accept" }),
+      INITIAL_CALL_SNAPSHOT);
+    const outgoing = step(INITIAL_CALL_SNAPSHOT, {
+      type: "outgoing",
+      party: MAYA,
+    });
+    assert.equal(step(outgoing, { type: "accept" }), outgoing);
+  });
+
+  test("connected moves incoming or outgoing to active", () => {
+    const incoming = step(INITIAL_CALL_SNAPSHOT, {
+      type: "incoming",
+      party: MAYA,
+    });
+    const fromIncoming = step(incoming, { type: "connected" });
+    assert.equal(fromIncoming.state, "active");
+    assert.equal(fromIncoming.party, MAYA);
+    const outgoing = step(INITIAL_CALL_SNAPSHOT, {
+      type: "outgoing",
+      party: MAYA,
+    });
+    assert.equal(step(outgoing, { type: "connected" }).state, "active");
+  });
+
+  test("connected outside a live call is a no-op (duplicate-safe)", () => {
+    assert.equal(step(INITIAL_CALL_SNAPSHOT, { type: "connected" }),
+      INITIAL_CALL_SNAPSHOT);
+    // Already active: the second confirmation (Wi-Fi + HFP agree)
+    // changes nothing — same reference, no re-render.
+    const active = step(
+      step(INITIAL_CALL_SNAPSHOT, { type: "incoming", party: MAYA }),
+      { type: "accept" },
+    );
+    assert.equal(step(active, { type: "connected" }), active);
+    const ended = step(active, { type: "hangup" });
+    assert.equal(step(ended, { type: "connected" }), ended);
+  });
+
+  test("remote-end ends a call from any live state", () => {
+    const incoming = step(INITIAL_CALL_SNAPSHOT, {
+      type: "incoming",
+      party: MAYA,
+    });
+    assert.equal(step(incoming, { type: "remote-end" }).state, "ended");
+    const outgoing = step(INITIAL_CALL_SNAPSHOT, {
+      type: "outgoing",
+      party: MAYA,
+    });
+    assert.equal(step(outgoing, { type: "remote-end" }).state, "ended");
+    const active = step(incoming, { type: "accept" });
+    assert.equal(step(active, { type: "remote-end" }).state, "ended");
+  });
+
+  test("remote-end outside a live call is a no-op (duplicate-safe)", () => {
+    assert.equal(step(INITIAL_CALL_SNAPSHOT, { type: "remote-end" }),
+      INITIAL_CALL_SNAPSHOT);
+    const ended = step(
+      step(INITIAL_CALL_SNAPSHOT, { type: "outgoing", party: MAYA }),
+      { type: "hangup" },
+    );
+    assert.equal(step(ended, { type: "remote-end" }), ended);
+  });
+
+  test("decline moves incoming to ended", () => {
+    const incoming = step(INITIAL_CALL_SNAPSHOT, {
+      type: "incoming",
+      party: MAYA,
+    });
+    const next = step(incoming, { type: "decline" });
+    assert.equal(next.state, "ended");
+    assert.equal(next.party, MAYA);
+  });
+
+  test("decline outside incoming is a no-op", () => {
+    assert.equal(step(INITIAL_CALL_SNAPSHOT, { type: "decline" }),
+      INITIAL_CALL_SNAPSHOT);
+    const outgoing = step(INITIAL_CALL_SNAPSHOT, {
+      type: "outgoing",
+      party: MAYA,
+    });
+    assert.equal(step(outgoing, { type: "decline" }), outgoing);
+  });
+
+  test("hangup ends an outgoing or active call", () => {
+    const outgoing = step(INITIAL_CALL_SNAPSHOT, {
+      type: "outgoing",
+      party: MAYA,
+    });
+    assert.equal(step(outgoing, { type: "hangup" }).state, "ended");
+    const active = step(
+      step(INITIAL_CALL_SNAPSHOT, { type: "incoming", party: MAYA }),
+      { type: "accept" },
+    );
+    assert.equal(step(active, { type: "hangup" }).state, "ended");
+  });
+
+  test("hangup from idle or incoming is a no-op", () => {
+    assert.equal(step(INITIAL_CALL_SNAPSHOT, { type: "hangup" }),
+      INITIAL_CALL_SNAPSHOT);
+    const incoming = step(INITIAL_CALL_SNAPSHOT, {
+      type: "incoming",
+      party: MAYA,
+    });
+    assert.equal(step(incoming, { type: "hangup" }), incoming);
+  });
+
+  test("toggle-mic flips only while outgoing or active", () => {
+    const outgoing = step(INITIAL_CALL_SNAPSHOT, {
+      type: "outgoing",
+      party: MAYA,
+    });
+    assert.equal(step(outgoing, { type: "toggle-mic" }).micMuted, true);
+    const active = step(
+      step(INITIAL_CALL_SNAPSHOT, { type: "incoming", party: MAYA }),
+      { type: "accept" },
+    );
+    const muted = step(active, { type: "toggle-mic" });
+    assert.equal(muted.micMuted, true);
+    assert.equal(step(muted, { type: "toggle-mic" }).micMuted, false);
+    assert.equal(step(INITIAL_CALL_SNAPSHOT, { type: "toggle-mic" }),
+      INITIAL_CALL_SNAPSHOT);
+    const incoming = step(INITIAL_CALL_SNAPSHOT, {
+      type: "incoming",
+      party: MAYA,
+    });
+    assert.equal(step(incoming, { type: "toggle-mic" }), incoming);
+  });
+
+  test("toggle-speaker flips only while outgoing or active", () => {
+    const active = step(
+      step(INITIAL_CALL_SNAPSHOT, { type: "incoming", party: MAYA }),
+      { type: "accept" },
+    );
+    assert.equal(
+      step(active, { type: "toggle-speaker" }).speakerMuted,
+      true,
+    );
+    assert.equal(
+      step(INITIAL_CALL_SNAPSHOT, { type: "toggle-speaker" }),
+      INITIAL_CALL_SNAPSHOT,
+    );
+  });
+
+  test("reset returns ended to idle and clears party and mutes", () => {
+    const muted = step(
+      step(
+        step(INITIAL_CALL_SNAPSHOT, { type: "incoming", party: MAYA }),
+        { type: "accept" },
+      ),
+      { type: "toggle-mic" },
+    );
+    const ended = step(muted, { type: "hangup" });
+    assert.equal(ended.micMuted, true);
+    const next = step(ended, { type: "reset" });
+    assert.equal(next, INITIAL_CALL_SNAPSHOT);
+    assert.equal(next.state, "idle");
+    assert.equal(next.party, null);
+    assert.equal(next.micMuted, false);
+  });
+
+  test("reset outside ended is a no-op", () => {
+    assert.equal(step(INITIAL_CALL_SNAPSHOT, { type: "reset" }),
+      INITIAL_CALL_SNAPSHOT);
+    const active = step(
+      step(INITIAL_CALL_SNAPSHOT, { type: "incoming", party: MAYA }),
+      { type: "accept" },
+    );
+    assert.equal(step(active, { type: "reset" }), active);
+  });
+
+  test("a new call starts unmuted even after a muted one", () => {
+    const ended = step(
+      step(
+        step(
+          step(INITIAL_CALL_SNAPSHOT, { type: "incoming", party: MAYA }),
+          { type: "accept" },
+        ),
+        { type: "toggle-mic" },
+      ),
+      { type: "hangup" },
+    );
+    const next = step(ended, { type: "outgoing", party: JORDAN });
+    assert.equal(next.micMuted, false);
+    assert.equal(next.speakerMuted, false);
+  });
+});
+
+describe("callStatusText", () => {
+  test("idle has no status line", () => {
+    assert.equal(callStatusText(INITIAL_CALL_SNAPSHOT), "");
+  });
+
+  test("incoming shows 'Incoming call'", () => {
+    const incoming = step(INITIAL_CALL_SNAPSHOT, {
+      type: "incoming",
+      party: MAYA,
+    });
+    assert.equal(callStatusText(incoming), "Incoming call");
+  });
+
+  test("outgoing shows 'Calling' with the formatted number", () => {
+    const outgoing = step(INITIAL_CALL_SNAPSHOT, {
+      type: "outgoing",
+      party: MAYA,
+    });
+    assert.equal(callStatusText(outgoing), "Calling • (555) 014-2343");
+  });
+
+  test("active shows 'Connected' with the same number", () => {
+    const active = step(
+      step(INITIAL_CALL_SNAPSHOT, { type: "incoming", party: MAYA }),
+      { type: "accept" },
+    );
+    assert.equal(callStatusText(active), "Connected • (555) 014-2343");
+  });
+
+  test("a non-NANP number shows as typed", () => {
+    const outgoing = step(INITIAL_CALL_SNAPSHOT, {
+      type: "outgoing",
+      party: JORDAN,
+    });
+    assert.equal(callStatusText(outgoing), "Calling • +442079460958");
+  });
+
+  test("ended shows 'Call ended'", () => {
+    const ended = step(
+      step(INITIAL_CALL_SNAPSHOT, { type: "outgoing", party: MAYA }),
+      { type: "hangup" },
+    );
+    assert.equal(callStatusText(ended), "Call ended");
+  });
+});
+
+describe("closingPopupKind", () => {
+  test("the incoming popup slides out on accept and on decline", () => {
+    assert.equal(closingPopupKind("incoming", "active"), "incoming");
+    assert.equal(closingPopupKind("incoming", "ended"), "incoming");
+    assert.equal(closingPopupKind("incoming", "idle"), "incoming");
+  });
+
+  test("the large popup slides out when its call ends", () => {
+    assert.equal(closingPopupKind("outgoing", "ended"), "active");
+    assert.equal(closingPopupKind("active", "ended"), "active");
+    assert.equal(closingPopupKind("active", "idle"), "active");
+  });
+
+  test("outgoing connecting to active closes nothing", () => {
+    assert.equal(closingPopupKind("outgoing", "active"), null);
+  });
+
+  test("same-state repeats and idle transitions close nothing", () => {
+    assert.equal(closingPopupKind("incoming", "incoming"), null);
+    assert.equal(closingPopupKind("active", "active"), null);
+    assert.equal(closingPopupKind("idle", "incoming"), null);
+    assert.equal(closingPopupKind("idle", "outgoing"), null);
+    assert.equal(closingPopupKind("ended", "idle"), null);
+    assert.equal(closingPopupKind("ended", "incoming"), null);
+  });
+});
+
+describe("callStore", () => {
+  // Every test leaves the shared store idle: decline covers
+  // incoming, hangup covers outgoing/active, reset covers ended.
+  afterEach(() => {
+    declineCall();
+    hangupCall();
+    resetCall();
+    assert.equal(callStore.getSnapshot().state, "idle");
+  });
+
+  test("starts idle", () => {
+    assert.equal(callStore.getSnapshot().state, "idle");
+    assert.equal(callStore.getSnapshot().party, null);
+  });
+
+  test("startOutgoingCall updates the snapshot and notifies", () => {
+    let notified = 0;
+    const unsubscribe = callStore.subscribe(() => {
+      notified++;
+    });
+    try {
+      startOutgoingCall(MAYA);
+      const snapshot = callStore.getSnapshot();
+      assert.equal(snapshot.state, "outgoing");
+      assert.equal(snapshot.party, MAYA);
+      assert.equal(notified, 1);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  test("a no-op dispatch does not notify", () => {
+    let notified = 0;
+    const unsubscribe = callStore.subscribe(() => {
+      notified++;
+    });
+    try {
+      acceptCall(); // Nothing to accept from idle.
+      assert.equal(notified, 0);
+      assert.equal(callStore.getSnapshot().state, "idle");
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  test("unsubscribe stops notifications", () => {
+    let notified = 0;
+    const unsubscribe = callStore.subscribe(() => {
+      notified++;
+    });
+    unsubscribe();
+    startOutgoingCall(MAYA);
+    assert.equal(notified, 0);
+  });
+
+  test("full incoming flow: incoming → accept → hangup → reset", () => {
+    startIncomingCall(MAYA);
+    assert.equal(callStore.getSnapshot().state, "incoming");
+    assert.equal(
+      callStatusText(callStore.getSnapshot()),
+      "Incoming call",
+    );
+    acceptCall();
+    assert.equal(callStore.getSnapshot().state, "active");
+    assert.equal(
+      callStatusText(callStore.getSnapshot()),
+      "Connected • (555) 014-2343",
+    );
+    toggleCallMic();
+    assert.equal(callStore.getSnapshot().micMuted, true);
+    hangupCall();
+    assert.equal(callStore.getSnapshot().state, "ended");
+    resetCall();
+    assert.equal(callStore.getSnapshot().state, "idle");
+    assert.equal(callStore.getSnapshot().party, null);
+    assert.equal(callStore.getSnapshot().micMuted, false);
+  });
+
+  test("decline ends an incoming call", () => {
+    startIncomingCall(MAYA);
+    declineCall();
+    assert.equal(callStore.getSnapshot().state, "ended");
+    resetCall();
+    assert.equal(callStore.getSnapshot().state, "idle");
+  });
+
+  test("a second incoming call while active is dropped", () => {
+    startIncomingCall(MAYA);
+    acceptCall();
+    startIncomingCall(JORDAN);
+    assert.equal(callStore.getSnapshot().state, "active");
+    assert.equal(callStore.getSnapshot().party, MAYA);
+  });
+
+  test("toggle-speaker flips through the store", () => {
+    startOutgoingCall(MAYA);
+    toggleCallSpeaker();
+    assert.equal(callStore.getSnapshot().speakerMuted, true);
+    toggleCallSpeaker();
+    assert.equal(callStore.getSnapshot().speakerMuted, false);
+  });
+
+  test("connectCall connects an outgoing call (the other side picked up)", () => {
+    startOutgoingCall(MAYA);
+    connectCall();
+    assert.equal(callStore.getSnapshot().state, "active");
+    assert.equal(
+      callStatusText(callStore.getSnapshot()),
+      "Connected • (555) 014-2343",
+    );
+  });
+
+  test("duplicate connects and ends do not notify", () => {
+    let notified = 0;
+    const unsubscribe = callStore.subscribe(() => {
+      notified++;
+    });
+    try {
+      startOutgoingCall(MAYA);
+      connectCall();
+      assert.equal(notified, 2);
+      connectCall(); // The second source saying the same thing.
+      assert.equal(notified, 2);
+      remoteEndCall();
+      assert.equal(callStore.getSnapshot().state, "ended");
+      assert.equal(notified, 3);
+      remoteEndCall();
+      assert.equal(notified, 3);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  test("remoteEndCall ends an incoming call (the caller hung up)", () => {
+    startIncomingCall(MAYA);
+    remoteEndCall();
+    assert.equal(callStore.getSnapshot().state, "ended");
+  });
+});

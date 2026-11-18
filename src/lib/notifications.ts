@@ -18,6 +18,15 @@
  * setting). Only live inbound messages notify — the caller (App.tsx,
  * the `onMessageNew` engine callback) runs the decision on the live
  * path only, never on bulk/initial sync inserts.
+ *
+ * Avatars (Notification avatars): the popup carries the sender's
+ * photo as the plugin's `icon` when one is cached — the contact's
+ * photo in a 1:1, the sender's in a group. Only Linux shows it: the
+ * plugin passes `icon` as the freedesktop `app_icon`, while macOS
+ * and Windows silently ignore it (notify-rust only reads `icon` on
+ * XDG; the image on macOS/Windows comes from `image_path`, which the
+ * plugin does not expose). No photo means no `icon` field at all —
+ * the popup then shows the app icon, exactly as before.
  */
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -177,6 +186,39 @@ export function buildNotificationContent(
   return { title, body: text };
 }
 
+/**
+ * Notification avatars: whose photo the popup shows. A 1:1 shows the
+ * contact's photo (the conversation's `phoneNumber`); a group shows
+ * the SENDER's photo (`message.address`), not the group's. Null when
+ * the address is unknown — the popup then carries no icon.
+ */
+export function notificationAvatarAddress(
+  message: Message,
+  conversation: Conversation,
+): string | null {
+  if (conversation.isGroup) return message.address ?? null;
+  return conversation.phoneNumber ?? null;
+}
+
+/**
+ * Notification avatars: the plugin `icon` value for a cached avatar's
+ * absolute path. Linux (the only desktop OS that shows it) takes a
+ * `file://` URI or an absolute path as the freedesktop `app_icon`;
+ * the URI form is the spec-correct one. Null/empty means no icon.
+ */
+export function avatarFileUri(
+  absolutePath: string | null | undefined,
+): string | undefined {
+  if (
+    absolutePath === null ||
+    absolutePath === undefined ||
+    absolutePath === ""
+  ) {
+    return undefined;
+  }
+  return encodeURI(`file://${absolutePath}`);
+}
+
 // ---- Click routing: notification id -> conversation id ----
 
 const notificationRoutes = new Map<number, string>();
@@ -244,14 +286,18 @@ export function notificationRouteCount(): number {
 /**
  * Show the popup for one message. Registers the click route first so
  * a fast click still routes, then shows the popup — silent (no
- * `sound` field). Returns the notification id, or null when the popup
- * couldn't be shown (the route is dropped in that case).
+ * `sound` field). The optional `icon` is the sender's avatar as a
+ * `file://` URI (see `avatarFileUri`); when it is undefined the
+ * `icon` key is absent entirely and the popup shows the app icon.
+ * Returns the notification id, or null when the popup couldn't be
+ * shown (the route is dropped in that case).
  */
 export function sendMessageNotification(
   message: Message,
   conversation: Conversation,
   previewMode: PreviewModeOption,
   windowFocused: boolean,
+  icon?: string,
 ): number | null {
   const content = buildNotificationContent(
     message,
@@ -266,6 +312,9 @@ export function sendMessageNotification(
       id,
       title: content.title,
       body: content.body,
+      // Notification avatars: only when a photo was resolved — the
+      // key must be absent entirely otherwise (see above).
+      ...(icon !== undefined ? { icon } : {}),
     });
   } catch {
     removeNotificationRoute(id);

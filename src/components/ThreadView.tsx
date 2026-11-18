@@ -14,6 +14,7 @@ import { detectOtpCode } from "../lib/categories";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import { isEmojiOnlyMessage, stickerSvgUrl } from "../lib/twemoji";
 import { loadJson, saveJson } from "../lib/prefs";
+import { startOutgoingCall, type CallParty } from "../lib/calls";
 import type { KlipyGif } from "../lib/klipy";
 import {
   MMS_CAP_MESSAGE,
@@ -25,11 +26,13 @@ import {
   emojiMatchesQuery,
 } from "../lib/emojiData";
 import { Avatar } from "./Avatar";
+import { BubbleHoverActions } from "./BubbleHoverActions";
 import { Dialog } from "./Dialog";
 import { LinkPreviewCard } from "./LinkPreviewCard";
 import { ScheduleDialog } from "./ScheduleDialog";
 import { SyncAttachmentView, syncAttachmentLabel } from "./SyncAttachmentView";
 import { PickerDrawer, type PickerTab } from "./PickerDrawer";
+import { hoverActionsFor } from "../lib/bubbleHover";
 import {
   AddCircleIcon,
   ArrowBackIcon,
@@ -147,6 +150,13 @@ interface ThreadViewProps {
    * resolves at render time, so a rename shows immediately.
    */
   resolveContactName?: (address: string) => string | null;
+  /**
+   * Start an outgoing call for the open 1:1 (App-owned — the
+   * engine's dial path, Wi-Fi first with the HFP fallback). Absent
+   * outside the desktop app, where the header button just opens the
+   * popup with no dial.
+   */
+  onCall?: (party: CallParty) => void;
 }
 
 const RECENT_REACTIONS_KEY = "relay.recentReactions";
@@ -274,6 +284,12 @@ interface PopupAnchor {
   outgoing: boolean;
   /** Picker mode shows the full emoji grid instead of the menu. */
   picker: boolean;
+  /**
+   * Reactions-only mode shows just the quick-reaction row (the hover
+   * strip's emoji button) — no menu items below it. Picker mode
+   * (the row's + button) keeps this set, so Back returns to the row.
+   */
+  reactionsOnly: boolean;
 }
 
 interface ReplyTarget {
@@ -314,6 +330,7 @@ export function ThreadView({
   avatarFor,
   onRequestAvatar,
   resolveContactName,
+  onCall,
 }: ThreadViewProps) {
   const [draft, setDraft] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -332,9 +349,11 @@ export function ThreadView({
   const [staged, setStaged] = useState<StagedItem[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [phoneNoteOpen, setPhoneNoteOpen] = useState(false);
-  // Click-only popup, like mobile's tap: quick reactions + menu, or the
-  // full emoji grid in picker mode. No hover behavior on bubbles.
+  // The bubble popup, like mobile's tap: quick reactions + menu
+  // (bubble click, or the hover strip's 3-dots), the quick-reaction
+  // row only (the hover strip's emoji button — `reactionsOnly`), or
+  // the full emoji grid in picker mode. The hover strip itself is
+  // CSS-only visibility; it lives in BubbleHoverActions.
   const [popup, setPopup] = useState<PopupAnchor | null>(null);
   const [pickerQuery, setPickerQuery] = useState("");
   const [recents, setRecents] = useState<string[]>(loadRecents);
@@ -423,7 +442,6 @@ export function ThreadView({
   const photoInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const attachRef = useRef<HTMLDivElement>(null);
-  const phoneRef = useRef<HTMLDivElement>(null);
   const highlightTimer = useRef<number | null>(null);
 
   // Scroll anchoring (the polyfill — replaces the ResizeObserver +
@@ -566,25 +584,6 @@ export function ThreadView({
     };
   }, [attachOpen]);
 
-  // Close the phone note on an outside click or Escape.
-  useEffect(() => {
-    if (!phoneNoteOpen) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (phoneRef.current && !phoneRef.current.contains(e.target as Node)) {
-        setPhoneNoteOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPhoneNoteOpen(false);
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [phoneNoteOpen]);
-
   // Close the bubble popup on Escape, an outside click, or a scroll —
   // except a scroll inside the popup itself (the picker grid scrolls).
   useEffect(() => {
@@ -594,7 +593,14 @@ export function ThreadView({
     };
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement;
-      if (!target.closest(".bubble-menu") && !target.closest(".bubble")) {
+      // The hover strip's buttons are exempt: they open (or switch)
+      // the popup themselves, so closing here would flicker it shut
+      // and open again on the click that follows.
+      if (
+        !target.closest(".bubble-menu") &&
+        !target.closest(".bubble") &&
+        !target.closest(".bubble-hover-actions")
+      ) {
         setPopup(null);
       }
     };
@@ -1018,20 +1024,47 @@ export function ThreadView({
     setPickerOpen(false);
   };
 
-  const openPopup = (message: Message, el: HTMLElement) => {
+  /**
+   * Anchor the bubble popup to a bubble's viewport rect. `reactionsOnly`
+   * shows just the quick-reaction row (the hover strip's emoji button);
+   * otherwise the full menu. Always opens — the hover buttons are exempt
+   * from the popup's pointerdown-close, so a second click re-opens the
+   * same popup instead of flickering it shut and open again.
+   */
+  const anchorPopup = (
+    message: Message,
+    el: HTMLElement,
+    reactionsOnly: boolean,
+  ) => {
     const rect = el.getBoundingClientRect();
     setPickerQuery("");
-    setPopup((prev) =>
-      prev?.messageId === message.id
-        ? null
-        : {
-            messageId: message.id,
-            x: message.isOutgoing ? rect.right : rect.left,
-            y: rect.bottom,
-            outgoing: message.isOutgoing,
-            picker: false,
-          },
-    );
+    setPopup({
+      messageId: message.id,
+      x: message.isOutgoing ? rect.right : rect.left,
+      y: rect.bottom,
+      outgoing: message.isOutgoing,
+      picker: false,
+      reactionsOnly,
+    });
+  };
+
+  /** Bubble click: toggle the full menu for this message. */
+  const openPopup = (message: Message, el: HTMLElement) => {
+    if (popup?.messageId === message.id) {
+      setPopup(null);
+      return;
+    }
+    anchorPopup(message, el, false);
+  };
+
+  /** Hover strip's 3-dots: open the full menu for this message. */
+  const openMenuPopup = (message: Message, el: HTMLElement) => {
+    anchorPopup(message, el, false);
+  };
+
+  /** Hover strip's emoji button: open the quick-reaction row only. */
+  const openReactionsPopup = (message: Message, el: HTMLElement) => {
+    anchorPopup(message, el, true);
   };
 
   /**
@@ -1231,6 +1264,34 @@ export function ThreadView({
     popupMessage !== undefined &&
     pinnedByConversation[conversation.id]?.messageId === popupMessage.id;
 
+  // The quick-reaction row, shared by the full menu and the
+  // reactions-only popup (the hover strip's emoji button) — one
+  // implementation, not two. The + opens the full grid and keeps the
+  // anchor's mode, so Back returns to whichever popup opened it.
+  const renderReactionsRow = (anchor: PopupAnchor, target: Message) => (
+    <div className="bubble-menu-reactions">
+      {quickReactionEmojis(recents).map((emoji) => (
+        <button
+          key={emoji}
+          type="button"
+          className={`quick-reaction${target.reaction === emoji ? " active" : ""}`}
+          onClick={() => pickReaction(target.id, emoji)}
+          aria-label={`React ${emoji}`}
+        >
+          {emoji}
+        </button>
+      ))}
+      <button
+        type="button"
+        className="quick-reaction more"
+        onClick={() => setPopup({ ...anchor, picker: true })}
+        aria-label="More reactions"
+      >
+        +
+      </button>
+    </div>
+  );
+
   // Forwarding a media message forwards the text only: re-sending the
   // media bytes is a separate feature, not Slice 4. A media message
   // with no text has nothing sendable, so the dialog says so instead
@@ -1263,6 +1324,7 @@ export function ThreadView({
             photoSrc={headerAvatar?.src ?? null}
             photoPath={headerAvatar?.path ?? null}
             photoVersion={headerAvatar?.version ?? null}
+            unknown={conversation.isContact === false}
           />
         )}
         <div className="thread-header-text">
@@ -1285,23 +1347,39 @@ export function ThreadView({
           >
             <SearchIcon size={22} />
           </button>
-          <div className="phone-note-anchor" ref={phoneRef}>
-            <button
-              type="button"
-              className="icon-button"
-              onClick={() => setPhoneNoteOpen((v) => !v)}
-              aria-label="Call"
-              aria-expanded={phoneNoteOpen}
-              title="Call"
-            >
-              <PhoneIcon size={22} />
-            </button>
-            {phoneNoteOpen && (
-              <div className="phone-note">
-                Calling arrives with phone sync — calls go through the hub phone.
-              </div>
-            )}
-          </div>
+          {/* Start an outgoing call for the open 1:1 (the large
+              popup). Groups have no call design this round and a
+              thread with no address has nothing to call, so the
+              button is disabled there — `threadAddress` is null
+              for both. */}
+          <button
+            type="button"
+            className="icon-button"
+            onClick={() => {
+              if (conversation === null || threadAddress === null) return;
+              const party: CallParty = {
+                conversationId: conversation.id,
+                displayName: conversation.title,
+                phoneNumber: threadAddress,
+                avatar: avatarFor?.(threadAddress) ?? null,
+              };
+              // App-owned when present (the engine's dial path);
+              // otherwise just the popup (browser preview).
+              if (onCall) onCall(party);
+              else startOutgoingCall(party);
+            }}
+            disabled={conversation === null || threadAddress === null}
+            aria-label="Call"
+            title={
+              conversation?.isGroup
+                ? "Calling a group isn't supported yet"
+                : threadAddress === null
+                  ? "No phone number to call"
+                  : "Call"
+            }
+          >
+            <PhoneIcon size={22} />
+          </button>
           <button
             type="button"
             className={`icon-button${detailOpen ? " active" : ""}`}
@@ -1452,6 +1530,10 @@ export function ThreadView({
           );
           const isVoiceLabel = /^🎤 \d+:\d{2}$/.test(message.body.trim());
           const showCaption = hasCaption && !(hasAudioMedia && isVoiceLabel);
+          // The hover strip (copy / react / 3-dots): hidden while the
+          // message is still sending, like the click that does nothing
+          // then; copy only with text, react only with a phone id.
+          const hover = hoverActionsFor(message);
           return (
           <div
             key={message.id}
@@ -1629,6 +1711,23 @@ export function ThreadView({
                   {message.reaction}
                 </button>
               )}
+              {/* The hover strip (copy / react / 3-dots menu): a sibling
+                  of the bubble inside the wrap, absolutely positioned
+                  beside it on the inner side — CSS shows it only while
+                  the row is hovered or focused, so it never shifts
+                  layout. The 3-dots opens the same popup the bubble
+                  click opens; the emoji button opens the same popup in
+                  reactions-only mode. Copy reuses the menu's action. */}
+              {hover.showRow && (
+                <BubbleHoverActions
+                  outgoing={message.isOutgoing}
+                  showCopy={hover.showCopy}
+                  showReact={hover.showReact}
+                  onCopy={() => void copyMessage(message.body)}
+                  onReact={(el) => openReactionsPopup(message, el)}
+                  onOpenMenu={(el) => openMenuPopup(message, el)}
+                />
+              )}
             </div>
             {/* Why the send failed, inline under the bubble — the
                 hub-not-default wording matches the list banner, so the
@@ -1658,15 +1757,16 @@ export function ThreadView({
       {popup && popupMessage &&
         createPortal(
           <div
-          className={`bubble-menu${popup.outgoing ? " outgoing" : ""}${popup.picker ? " picker" : ""}`}
+          className={`bubble-menu${popup.outgoing ? " outgoing" : ""}${popup.picker ? " picker" : ""}${popup.reactionsOnly && !popup.picker ? " reactions-only" : ""}`}
           style={{
             left: popup.x,
             // Clamp inside the viewport: the popup is ~340px tall in menu
-            // mode and ~470px in picker mode, so a bubble near the bottom
-            // of the list would otherwise run it off the bottom edge.
+            // mode, ~470px in picker mode, and ~56px reactions-only, so
+            // a bubble near the bottom of the list would otherwise run
+            // it off the bottom edge.
             top: Math.max(
               8,
-              Math.min(popup.y + 6, window.innerHeight - (popup.picker ? 478 : 348)),
+              Math.min(popup.y + 6, window.innerHeight - (popup.picker ? 478 : popup.reactionsOnly ? 64 : 348)),
             ),
             // `translate` (not `transform`) so the pop-in keyframes, which
             // animate `transform`, don't override the shift during the
@@ -1681,8 +1781,12 @@ export function ThreadView({
                   type="button"
                   className="icon-button"
                   onClick={() => setPopup({ ...popup, picker: false })}
-                  aria-label="Back to menu"
-                  title="Back to menu"
+                  aria-label={
+                    popup.reactionsOnly ? "Back to reactions" : "Back to menu"
+                  }
+                  title={
+                    popup.reactionsOnly ? "Back to reactions" : "Back to menu"
+                  }
                 >
                   <ArrowBackIcon size={20} />
                 </button>
@@ -1735,29 +1839,22 @@ export function ThreadView({
                     )}
               </div>
             </>
+          ) : popup.reactionsOnly ? (
+            // Reactions-only mode (the hover strip's emoji button):
+            // the quick-reaction row and nothing else. Only reachable
+            // with a phone id — the strip hides its emoji button for
+            // `local-` rows — so no guard is needed here.
+            renderReactionsRow(popup, popupMessage)
           ) : (
             <>
-              <div className="bubble-menu-reactions">
-                {quickReactionEmojis(recents).map((emoji) => (
-                  <button
-                    key={emoji}
-                    type="button"
-                    className={`quick-reaction${popupMessage.reaction === emoji ? " active" : ""}`}
-                    onClick={() => pickReaction(popupMessage.id, emoji)}
-                    aria-label={`React ${emoji}`}
-                  >
-                    {emoji}
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  className="quick-reaction more"
-                  onClick={() => setPopup({ ...popup, picker: true })}
-                  aria-label="More reactions"
-                >
-                  +
-                </button>
-              </div>
+              {/* No reactions for a `local-` row (a failed send from
+                  this session): it has no phone id yet, so the phone
+                  could not match the reaction. The bubble click never
+                  reaches this menu for such a row (it retries
+                  instead); the hover strip's 3-dots does, so the row
+                  is guarded here. */}
+              {!popupMessage.id.startsWith("local-") &&
+                renderReactionsRow(popup, popupMessage)}
               {/* Menu order mirrors mobile's BubbleMenu, minus Translate
                   and Starred (Kristin's exclusions) — and minus React:
                   the + in the reaction row above already opens the full
@@ -2094,7 +2191,13 @@ export function ThreadView({
                       className="forward-item"
                       onClick={() => forwardTo(c.id)}
                     >
-                      {showAvatars && <Avatar title={c.title} size={36} />}
+                      {showAvatars && (
+                        <Avatar
+                          title={c.title}
+                          size={36}
+                          unknown={c.isContact === false}
+                        />
+                      )}
                       <span className="forward-item-title">{c.title}</span>
                     </button>
                   ))}

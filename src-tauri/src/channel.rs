@@ -30,6 +30,7 @@ use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config, tungstenite::Message,
 };
 
+use crate::discovery::{self, DiscoveredPhone};
 use crate::keys::{self, DeviceIdentity};
 use crate::sync::DeviceKind;
 
@@ -44,6 +45,21 @@ const PONG_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Reconnect backoff steps (seconds), capped at the last value.
 const BACKOFF_SECS: &[u64] = &[1, 2, 5, 10, 30];
+/// A connect to a dead host must fail fast: without a timeout the TCP
+/// SYN retransmits for ~2 minutes, and the loop would sit inside one
+/// attempt while the phone is already back on the network at a new
+/// address. 10s is far more than a LAN connect needs.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Consecutive failed attempts before the loop re-runs mDNS discovery
+/// to find the hub at a new address (its IP can change while it is
+/// away, and retrying the remembered address then fails forever).
+const REDISCOVERY_AFTER_FAILURES: usize = 3;
+/// Failed attempts between re-discovery scans after the first one —
+/// the scan itself browses for seconds, so it must not run on every
+/// failure.
+const REDISCOVERY_EVERY_FAILURES: usize = 3;
+/// How long a re-discovery scan browses.
+const REDISCOVERY_SCAN_SECS: u64 = 5;
 /// How long `connect_to_phone` waits for the first attempt to resolve
 /// before returning the current status.
 const FIRST_ATTEMPT_WAIT: Duration = Duration::from_secs(20);
@@ -99,6 +115,15 @@ const SYNC_MESSAGE_TYPES: &[&str] = &[
     // silently dropped and the dialog hangs forever (the frontend
     // has the case; Rust never forwarded it).
     "conversation_created",
+    // Live audio calling: the phone's call frames — `incoming_call`
+    // (a call arrived, with the number), `call_state` (active /
+    // ended), `dial_result` (the phone's answer to `dial_request`).
+    // Without these the frames are silently dropped and the call UI
+    // never moves (the frontend has the cases; Rust never forwarded
+    // them).
+    "incoming_call",
+    "call_state",
+    "dial_result",
 ];
 
 /// The live WebSocket to the hub (TLS stream over TCP).
@@ -180,22 +205,30 @@ pub fn install_crypto_provider() {
 /// on first connect and stored next to the device key. A later mismatch
 /// is a hard refusal. Hostname checking is deliberately skipped: the
 /// fingerprint IS the identity check. There is no unencrypted fallback.
+///
+/// The pin is per hub, keyed by the expected hub id (from the mDNS TXT
+/// record / the stored link): with two hubs on one network a single pin
+/// would deadlock pairing — the first hub's handshake pins its cert and
+/// the second hub then hard-fails TLS. A mismatch fails only that hub.
 #[derive(Debug)]
 struct TofuVerifier {
-    /// Fingerprint pinned on an earlier connect, if any.
+    /// Fingerprint pinned on an earlier connect to this hub, if any.
     pinned: Option<[u8; 32]>,
     /// Where a newly pinned fingerprint is stored.
     data_dir: PathBuf,
+    /// The hub this verifier is for (its pin file's key).
+    hub_id: String,
     /// Crypto provider used for handshake signature verification.
     provider: Arc<CryptoProvider>,
 }
 
 impl TofuVerifier {
-    fn new(data_dir: PathBuf, provider: Arc<CryptoProvider>) -> Self {
-        let pinned = keys::load_pinned_fingerprint(&data_dir);
+    fn new(data_dir: PathBuf, hub_id: String, provider: Arc<CryptoProvider>) -> Self {
+        let pinned = keys::load_pinned_fingerprint(&data_dir, &hub_id);
         Self {
             pinned,
             data_dir,
+            hub_id,
             provider,
         }
     }
@@ -213,10 +246,11 @@ impl ServerCertVerifier for TofuVerifier {
         let fingerprint: [u8; 32] = Sha256::digest(end_entity.as_ref()).into();
         match self.pinned {
             None => {
-                // First connect: pin and persist. A persistence failure
-                // must not silently leave us unpinned, so fail the
-                // handshake rather than continuing without a pin.
-                keys::store_pinned_fingerprint(&self.data_dir, &fingerprint)
+                // First connect to this hub: pin and persist (per-hub —
+                // another hub's pin never applies here). A persistence
+                // failure must not silently leave us unpinned, so fail
+                // the handshake rather than continuing without a pin.
+                keys::store_pinned_fingerprint(&self.data_dir, &self.hub_id, &fingerprint)
                     .map_err(RustlsError::General)?;
                 Ok(ServerCertVerified::assertion())
             }
@@ -262,14 +296,15 @@ impl ServerCertVerifier for TofuVerifier {
     }
 }
 
-/// TLS client config for one connect attempt: TOFU verifier, TLS 1.2
-/// minimum (rustls default versions are 1.3 + 1.2), no client cert.
-fn tls_config(data_dir: &Path) -> Result<ClientConfig, String> {
+/// TLS client config for one connect attempt: TOFU verifier (pinned to
+/// the expected hub), TLS 1.2 minimum (rustls default versions are 1.3
+/// + 1.2), no client cert.
+fn tls_config(data_dir: &Path, hub_id: &str) -> Result<ClientConfig, String> {
     install_crypto_provider();
     let provider = CryptoProvider::get_default()
         .cloned()
         .ok_or_else(|| "no TLS crypto provider available".to_string())?;
-    let verifier = TofuVerifier::new(data_dir.to_path_buf(), provider);
+    let verifier = TofuVerifier::new(data_dir.to_path_buf(), hub_id.to_string(), provider);
     Ok(ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
@@ -492,22 +527,35 @@ async fn authenticate(
 
 /// One connect + auth attempt. On success returns the live stream and the
 /// hub's identity; on failure returns a human-readable error string.
+/// `hub_id` is the expected hub (from discovery / the stored link) —
+/// the TLS pin is keyed by it, so a mismatch fails only this hub.
 async fn attempt_connect(
     host: &str,
     port: u16,
     identity: &DeviceIdentity,
     data_dir: &Path,
+    hub_id: &str,
 ) -> Result<(WsStream, String, String), String> {
     let url = ws_url(host, port);
-    let config = tls_config(data_dir)?;
-    let (mut ws, _response) = connect_async_tls_with_config(
+    let config = tls_config(data_dir, hub_id)?;
+    // Bounded: a dead host must fail here in seconds, not after the
+    // OS TCP timeout (~2 min) — the retry loop needs the failure
+    // promptly so it can reach re-discovery.
+    let connect = connect_async_tls_with_config(
         url.as_str(),
         None,
         false,
         Some(Connector::Rustls(Arc::new(config))),
-    )
-    .await
-    .map_err(|e| describe_ws_error(&e))?;
+    );
+    let (mut ws, _response) = match timeout(CONNECT_TIMEOUT, connect).await {
+        Ok(result) => result.map_err(|e| describe_ws_error(&e))?,
+        Err(_) => {
+            return Err(format!(
+                "cannot reach the hub at {host}:{port}: connection timed out after {}s",
+                CONNECT_TIMEOUT.as_secs()
+            ));
+        }
+    };
 
     // Auth phase inside the 10s budget (the hub closes unauthenticated
     // sockets after 10s).
@@ -640,19 +688,33 @@ async fn run_session(
     }
 }
 
-/// Target hub for (re)connects.
+/// Target hub for (re)connects. The hub id rides along: the TLS pin is
+/// keyed by it, and two hubs sharing one address (a DHCP reassignment)
+/// are different targets, never the same.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HubTarget {
     host: String,
     port: u16,
+    hub_id: String,
 }
 
 struct Inner {
     status: ConnectionStatus,
     /// Known hub: auto-reconnect only runs while this is set.
     hub: Option<HubTarget>,
+    /// The hub id from the last successful auth on this target (the
+    /// stable id in the mDNS TXT record — the address is not stable).
+    /// Re-discovery matches a phone found at a new address against
+    /// it. Cleared when the target changes, on disconnect, and on
+    /// revocation, so a stale id can never steer a different hub's
+    /// reconnect.
+    hub_id: Option<String>,
     /// The running connect/session task, if any.
     task: Option<tokio::task::JoinHandle<()>>,
+    /// Outbound queue for the live session, if any. Set when a session
+    /// starts, cleared when it ends — `None` means "not connected".
+    outbound: Option<mpsc::Sender<String>>,
+}
     /// Outbound queue for the live session, if any. Set when a session
     /// starts, cleared when it ends — `None` means "not connected".
     outbound: Option<mpsc::Sender<String>>,
@@ -681,6 +743,7 @@ impl ChannelManager {
             inner: Mutex::new(Inner {
                 status: initial,
                 hub: None,
+                hub_id: None,
                 task: None,
                 outbound: None,
             }),
@@ -696,10 +759,21 @@ impl ChannelManager {
     /// Connect to a hub: TLS + auth, then keep the session alive with
     /// reconnects until `disconnect` or revocation.
     ///
+    /// `hub_id` is the expected hub (from discovery / the stored link)
+    /// — the TLS pin is keyed by it, so a mismatch fails only this
+    /// hub and the caller can try another. An empty id (an old phone
+    /// whose mDNS record carries none) falls back to the legacy
+    /// single pin file.
+    ///
     /// Returns the status the first attempt resolves to (connected, or
     /// failed with the reason). The background task keeps retrying after
     /// that; later outcomes arrive via the `connection-state` event.
-    pub async fn connect(self: &Arc<Self>, host: String, port: u16) -> ConnectionStatus {
+    pub async fn connect(
+        self: &Arc<Self>,
+        host: String,
+        port: u16,
+        hub_id: String,
+    ) -> ConnectionStatus {
         // Already on this hub? Report the live status.
         {
             let inner = self.lock_inner();
@@ -707,6 +781,7 @@ impl ChannelManager {
                 == Some(&HubTarget {
                     host: host.clone(),
                     port,
+                    hub_id: hub_id.clone(),
                 })
                 && matches!(
                     inner.status.state,
@@ -738,8 +813,19 @@ impl ChannelManager {
             }
         };
 
-        let target = HubTarget { host, port };
-        self.lock_inner().hub = Some(target.clone());
+        let target = HubTarget { host, port, hub_id };
+        {
+            let mut inner = self.lock_inner();
+            // A new target is a new hub until auth says otherwise —
+            // the old hub's id must never steer re-discovery for this
+            // target. Reconnecting to the SAME target keeps the id:
+            // the phone may have moved since the last session, and
+            // re-discovery is exactly how the loop finds it again.
+            if inner.hub.as_ref() != Some(&target) {
+                inner.hub_id = None;
+            }
+            inner.hub = Some(target.clone());
+        }
         self.set_status(ConnectionStatus::connecting());
 
         let mut status_rx = self.status_tx.subscribe();
@@ -762,8 +848,23 @@ impl ChannelManager {
     /// Close the channel and stop reconnecting.
     pub fn disconnect(&self) {
         self.stop_task();
-        self.lock_inner().hub = None;
+        {
+            let mut inner = self.lock_inner();
+            inner.hub = None;
+            inner.hub_id = None;
+        }
         self.set_status(ConnectionStatus::disconnected());
+    }
+
+    /// Forget a hub: close the channel and stop reconnecting (like
+    /// `disconnect`), and delete that hub's pinned TLS fingerprint, so
+    /// a later pairing re-trusts it from scratch. Only that hub's pin
+    /// goes — other hubs' pins survive. The frontend wipes the cached
+    /// messages itself after this returns.
+    pub fn forget(&self, hub_id: &str) -> Result<(), String> {
+        self.disconnect();
+        let data_dir = self.app_data_dir()?;
+        keys::delete_pinned_fingerprint(&data_dir, hub_id)
     }
 
     /// Enqueue one JSON message (a sync request) for the live session.
@@ -813,13 +914,21 @@ impl ChannelManager {
     /// Background task: connect, run the session, reconnect with backoff.
     /// Runs until the hub is forgotten (disconnect), the device is
     /// revoked, or the task is aborted.
+    ///
+    /// The hub's address can change while it is away (a new IP from
+    /// the router), so retrying the remembered address alone would
+    /// fail forever: once failures pile up, the loop re-runs mDNS
+    /// discovery and switches to the same hub — matched by its stable
+    /// id — at its new address (see `rediscover`).
     async fn run_loop(
         self: Arc<Self>,
-        target: HubTarget,
+        mut target: HubTarget,
         identity: DeviceIdentity,
         data_dir: PathBuf,
     ) {
         let mut backoff_idx = 0usize;
+        let mut consecutive_failures = 0usize;
+        let mut next_rediscovery_at = REDISCOVERY_AFTER_FAILURES;
         loop {
             // Stop if the hub was forgotten while we were working.
             if self.lock_inner().hub.as_ref() != Some(&target) {
@@ -829,9 +938,23 @@ impl ChannelManager {
                 self.set_status(ConnectionStatus::connecting());
             }
 
-            match attempt_connect(&target.host, target.port, &identity, &data_dir).await {
+            match attempt_connect(
+                &target.host,
+                target.port,
+                &identity,
+                &data_dir,
+                &target.hub_id,
+            )
+            .await
+            {
                 Ok((mut ws, hub_id, hub_name)) => {
                     backoff_idx = 0;
+                    consecutive_failures = 0;
+                    next_rediscovery_at = REDISCOVERY_AFTER_FAILURES;
+                    // Remember the hub id: re-discovery matches a
+                    // phone found at a new address against it (the id
+                    // is stable — the address is not).
+                    self.lock_inner().hub_id = Some(hub_id.clone());
                     // Open the outbound queue BEFORE announcing
                     // "connected": a sync request issued on the
                     // connection event must find a live session.
@@ -850,6 +973,7 @@ impl ChannelManager {
                             {
                                 let mut inner = self.lock_inner();
                                 inner.hub = None;
+                                inner.hub_id = None;
                                 inner.task = None;
                             }
                             let mut status = ConnectionStatus::disconnected();
@@ -859,11 +983,14 @@ impl ChannelManager {
                         }
                         SessionEnd::Dropped(error) => {
                             self.set_status(ConnectionStatus::failed(error));
+                            consecutive_failures =
+                                consecutive_failures.saturating_add(1);
                         }
                     }
                 }
                 Err(error) => {
                     self.set_status(ConnectionStatus::failed(error));
+                    consecutive_failures = consecutive_failures.saturating_add(1);
                 }
             }
 
@@ -872,11 +999,85 @@ impl ChannelManager {
             if self.lock_inner().hub.as_ref() != Some(&target) {
                 return;
             }
+
+            // The hub may have moved: once failures pile up, re-run
+            // discovery and switch to the same hub at its new address.
+            // A switch connects at once (no backoff sleep on a fresh
+            // target); a scan that finds nothing just falls through
+            // to the backoff below, and the next scan waits for more
+            // failures — the loop never spins.
+            if consecutive_failures >= next_rediscovery_at {
+                next_rediscovery_at =
+                    consecutive_failures.saturating_add(REDISCOVERY_EVERY_FAILURES);
+                if let Some(found) = self.rediscover(&target).await {
+                    target = found;
+                    self.lock_inner().hub = Some(target.clone());
+                    backoff_idx = 0;
+                    consecutive_failures = 0;
+                    next_rediscovery_at = REDISCOVERY_AFTER_FAILURES;
+                    continue;
+                }
+            }
+
             let delay = BACKOFF_SECS[backoff_idx.min(BACKOFF_SECS.len() - 1)];
             backoff_idx = backoff_idx.saturating_add(1);
             tokio::time::sleep(Duration::from_secs(delay)).await;
         }
     }
+
+    /// Re-run mDNS discovery looking for the known hub at a new
+    /// address. Returns the new target when the SAME hub id answers
+    /// from a different host/port; `None` when the hub is not found,
+    /// has not moved, has never authenticated in this run, or the scan
+    /// itself fails — the retry loop then just continues on the
+    /// remembered address until the next scan. A failed scan is
+    /// logged, never fatal.
+    async fn rediscover(&self, target: &HubTarget) -> Option<HubTarget> {
+        let hub_id = self.lock_inner().hub_id.clone()?;
+        let phones =
+            match discovery::scan_for_phones(Duration::from_secs(REDISCOVERY_SCAN_SECS)).await {
+                Ok(phones) => phones,
+                Err(error) => {
+                    eprintln!("re-discovery scan failed: {error}");
+                    return None;
+                }
+            };
+        let found = phones
+            .into_iter()
+            .find(|phone| is_same_hub_at_new_address(phone, &hub_id, target))?;
+        eprintln!(
+            "hub moved: {}:{} -> {}:{}",
+            target.host, target.port, found.host, found.port
+        );
+        // Visible on the frontend too: the diagnostics log records
+        // every `failed` status, so the move shows there before the
+        // next attempt replaces it with `connecting`.
+        self.set_status(ConnectionStatus::failed(format!(
+            "found your phone at a new address ({}:{}) — reconnecting",
+            found.host, found.port
+        )));
+        Some(HubTarget {
+            host: found.host,
+            port: found.port,
+            // The found phone matched this hub id — the target keeps it,
+            // so the next attempt pins against the same hub.
+            hub_id,
+        })
+    }
+}
+
+/// The re-discovery match: the same hub id at a different address.
+/// Matching on the id (stable, carried in the mDNS TXT record) rather
+/// than the instance name or IP is what makes the switch safe when
+/// another hub is on the same network. An empty id never matches.
+fn is_same_hub_at_new_address(
+    phone: &DiscoveredPhone,
+    hub_id: &str,
+    target: &HubTarget,
+) -> bool {
+    !hub_id.is_empty()
+        && phone.hub_id == hub_id
+        && (phone.host != target.host || phone.port != target.port)
 }
 
 #[cfg(test)]
@@ -932,12 +1133,46 @@ mod tests {
             "contact_updated",
             "contact_deleted",
             "contacts_error",
+            // Live audio calling: the phone's call frames.
+            "incoming_call",
+            "call_state",
+            "dial_result",
         ] {
             assert!(SYNC_MESSAGE_TYPES.contains(&t), "{t} is not forwarded");
         }
         // The generic `error` type is NOT a sync type — it keeps its own
         // arm (logged, channel stays up).
         assert!(!SYNC_MESSAGE_TYPES.contains(&"error"));
+    }
+
+    #[test]
+    fn rediscovery_matches_same_hub_at_new_address_only() {
+        let target = HubTarget {
+            host: "192.168.1.5".to_string(),
+            port: 47831,
+            hub_id: "hub-1".to_string(),
+        };
+        let moved = DiscoveredPhone {
+            name: "Relay".to_string(),
+            host: "192.168.1.9".to_string(),
+            port: 47831,
+            hub_id: "hub-1".to_string(),
+        };
+        assert!(is_same_hub_at_new_address(&moved, "hub-1", &target));
+        // Same hub, same address: no move, no switch.
+        let same = DiscoveredPhone {
+            host: "192.168.1.5".to_string(),
+            ..moved.clone()
+        };
+        assert!(!is_same_hub_at_new_address(&same, "hub-1", &target));
+        // A different hub at a new address: never switch to it.
+        let other = DiscoveredPhone {
+            hub_id: "hub-2".to_string(),
+            ..moved.clone()
+        };
+        assert!(!is_same_hub_at_new_address(&other, "hub-1", &target));
+        // An unknown hub id never matches.
+        assert!(!is_same_hub_at_new_address(&moved, "", &target));
     }
 
     #[test]

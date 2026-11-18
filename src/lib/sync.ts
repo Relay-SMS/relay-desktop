@@ -42,13 +42,25 @@ import {
   localAvatarRelativePath,
   writeVerifiedFile,
 } from "./attachments";
+import { loadCacheHubId, saveCacheHubId } from "./cacheHub";
+import {
+  callStore,
+  connectCall,
+  hangupCall,
+  remoteEndCall,
+  startIncomingCall,
+  startOutgoingCall,
+  type CallParty,
+} from "./calls";
 import {
   ContactDirectory,
   normalizePhone,
+  samePhoneNumber,
   type ContactRow,
   type StaleAvatar,
 } from "./contacts";
-import { diag } from "./diag"; // TEMP-DIAG (temporary diagnostics, remove before release)
+import { diag } from "./diag"; // Error log (local-only, see src/lib/diag.ts)
+import { dialViaHfp } from "./hfp";
 import {
   countMessages,
   clearLocalAvatar,
@@ -79,6 +91,7 @@ import {
   cancelScheduled as invokeCancelScheduled,
   conversationAction,
   createConversation as invokeCreateConversation,
+  dialRequest as invokeDialRequest,
   markAllRead as invokeMarkAllRead,
   markRead as invokeMarkRead,
   onSyncMessage,
@@ -112,6 +125,7 @@ import { stickerSvgUrl } from "./twemoji";
 import type {
   ActionRevertInfo,
   AvatarSource,
+  CallDialFailureInfo,
   ContactPhotoFailureInfo,
   Conversation,
   ConversationCreateFailureInfo,
@@ -159,6 +173,40 @@ export interface SyncUiState {
   contactsAvailable: boolean;
   /** The last `contacts_error`, when `contactsAvailable` is false. */
   contactsError: SyncErrorInfo | null;
+  /**
+   * True while the current run is a delta (resumed from a stored
+   * cursor — a reconnect or a retry) rather than a first sync. The
+   * dialog shows at once for a first sync; for a delta it waits for
+   * real work or a moment's delay (see `shouldShowSyncDialog`), so
+   * a brief blip never flashes the popup.
+   */
+  isDelta: boolean;
+}
+
+/**
+ * How long a delta (reconnect) sync must run before its dialog
+ * appears when the phone has not announced any work yet — long
+ * enough that a sub-second empty catch-up stays invisible, short
+ * enough that a real catch-up never feels stuck.
+ */
+export const DELTA_SYNC_DIALOG_DELAY_MS = 1000;
+
+/**
+ * Whether the sync dialog shows for this UI state. A first sync
+ * shows at once; a delta shows only once the phone has announced
+ * real work (`total > 0`, from `sync_started`) or the run has
+ * lasted past `DELTA_SYNC_DIALOG_DELAY_MS` (`deltaElapsed`) — a
+ * sub-second empty delta, the usual shape of a brief Wi-Fi blip,
+ * never flashes the popup, while a catch-up with messages to pull
+ * shows as soon as its size is known.
+ */
+export function shouldShowSyncDialog(
+  ui: SyncUiState,
+  deltaElapsed: boolean,
+): boolean {
+  if (ui.phase !== "syncing" || !ui.progress) return false;
+  if (!ui.isDelta) return true;
+  return deltaElapsed || ui.progress.total > 0;
 }
 
 /** What the engine reports back to the app (App wires these to setState). */
@@ -293,6 +341,14 @@ export interface SyncEngineCallbacks {
    * synced photo are the same bytes.
    */
   onContactPhotoSaved: (address: string) => void;
+  // ---- Live audio calling ----
+  /**
+   * A dial never got through: the phone refused it (`dial_result`
+   * with `ok: false`), or both dial paths failed (the Wi-Fi send
+   * and the HFP fallback). The outgoing popup is already gone by
+   * the time this fires — the app just tells the user.
+   */
+  onCallDialFailed: (info: CallDialFailureInfo) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -677,6 +733,13 @@ export class SyncEngine {
   private hubId: string | null = null;
   private syncState: SyncState | null = null;
   private phase: SyncPhase = "idle";
+  /**
+   * True since the last `connected` status, false since the last
+   * non-connected one. A same-hub reconnect resumes the delta only
+   * on a false → true transition, so a duplicate `connected` event
+   * while already connected never re-syncs.
+   */
+  private connected = false;
   private progress: SyncProgress | null = null;
   private error: SyncErrorInfo | null = null;
   /** Whether the hub app is the phone's default SMS app (`null` = unknown). */
@@ -995,13 +1058,16 @@ export class SyncEngine {
    * React to a connection change. On connect: no stored state for this
    * hub → prompt for the sync mode; stored state → auto-start a delta
    * sync with the stored cursor. On disconnect mid-sync → back to idle;
-   * the reconnect re-runs this and resumes from the stored frontiers.
+   * otherwise the phase stays (usually `live`). The reconnect re-runs
+   * this and resumes the delta from the stored cursor — from `live`
+   * too, so a return home catches up on messages received while away.
    */
   async handleConnection(status: ConnectionStatus): Promise<void> {
     if (this.disposed) return;
     if (!(await this.ready())) return;
     if (status.state !== "connected" || !status.hub_id) {
       const wasSyncing = this.phase === "syncing";
+      this.connected = false;
       // Disconnected: the phone's status is unknown again, so the
       // banner hides until the next sync reports it.
       const hadStatus = this.isDefaultSms !== null;
@@ -1040,6 +1106,11 @@ export class SyncEngine {
       return;
     }
     const hubId = status.hub_id;
+    // A genuine (re)connect, not a duplicate `connected` event while
+    // already connected: the flag flips false on every non-connected
+    // status above.
+    const justReconnected = !this.connected;
+    this.connected = true;
     // Reconnected: re-queue any downloads the drop interrupted (the
     // thread's request-on-render covers the rest on its next pass).
     this.downloader.handleReconnect();
@@ -1050,18 +1121,65 @@ export class SyncEngine {
       // untracked. Skipped on the first connect, when there is no old
       // hub.
       if (this.hubId !== null) this.failTrackedSchedules();
+      const firstConnect = this.hubId === null;
+      // A different hub is a different message store — and the cache
+      // tables hold one hub's rows (no hub_id column). Syncing from
+      // this hub into another hub's rows mixes the two phones'
+      // messages (both hubs' Room ids start at 1, so ids collide:
+      // the new hub's rows upsert over the old hub's same-id rows
+      // and the old hub's other rows linger). So when the cache
+      // belongs to another hub, wipe it before this hub's sync
+      // writes into it — the wipe also drops this hub's sync state,
+      // so the run below re-prompts for the mode instead of delta-
+      // resuming into an empty cache. The owner is known three ways:
+      // an in-session switch (the cache is the old hub's), the
+      // recorded owner (see `cacheHub.ts` — `""` means the cache was
+      // already wiped, and the wipe below is a no-op except for the
+      // sync-state delete, which still matters), and — when the
+      // owner was never recorded — this hub's sync state: a hub that
+      // never synced cannot own the cache, while a hub that did
+      // almost certainly does (an install from before the record
+      // existed returning to its one hub), so it adopts the cache.
+      const cacheHubId = loadCacheHubId();
+      const storedState = await getSyncState(hubId).catch(() => null);
+      const cacheIsForeign =
+        !firstConnect ||
+        (cacheHubId !== null && cacheHubId !== hubId) ||
+        (cacheHubId === null && storedState === null);
+      if (cacheIsForeign) {
+        await wipeCache(hubId);
+        saveCacheHubId("");
+        this.isGroupById = new Map();
+        this.callbacks.onConversations([]);
+        this.callbacks.onMessages({});
+      }
       this.hubId = hubId;
+      // A different hub is a different phone: any live call UI
+      // belongs to the old hub, whose call frames will never arrive
+      // here. (A plain disconnect does NOT end the call — the HFP
+      // session is separate from Wi-Fi and may still control it.)
+      remoteEndCall();
       // A different hub: its default-SMS status is unknown until its
       // first sync reports it.
       this.isDefaultSms = null;
-      // A different hub is a different address book: the directory +
-      // avatar URLs clear now (the snapshot inside the next
-      // `sync_request` rebuilds them), and in-flight transfers belong
-      // to the old hub — they drop with them instead of writing the
-      // old hub's bytes into the new hub's cache.
-      this.directory.clear();
-      this.avatarUrls.clear();
-      this.avatarUrlPending.clear();
+      this.syncState = cacheIsForeign ? null : storedState;
+      // A different hub is a different address book — but a first
+      // connect to a hub this install already synced with keeps its
+      // cached directory: the snapshot inside the next `sync_request`
+      // upserts over it (the stored avatar path survives when the
+      // photo version matches — see `upsertRows`), so cached avatars
+      // show from the first paint instead of waiting on a
+      // re-download. Only a genuine hub switch, or a hub never
+      // synced with (nothing cached for it — and whatever IS cached
+      // belongs to another phone), clears. In-flight transfers
+      // belong to the old hub either way — they drop with them
+      // instead of writing the old hub's bytes into the new hub's
+      // cache.
+      if (!(firstConnect && this.syncState !== null)) {
+        this.directory.clear();
+        this.avatarUrls.clear();
+        this.avatarUrlPending.clear();
+      }
       this.pendingContactPhotos.clear();
       this.snapshotContactNumbers = new Set();
       this.contactsAvailable = true;
@@ -1073,7 +1191,6 @@ export class SyncEngine {
       this.fetchInFlight.clear();
       this.fetchedThisSession.clear();
       this.resetRun();
-      this.syncState = await getSyncState(hubId).catch(() => null);
       if (!this.syncState) {
         this.setUi("prompting", null, null);
         return;
@@ -1085,8 +1202,15 @@ export class SyncEngine {
       return;
     }
     // Same hub, reconnected after a drop or an error: resume the delta.
+    // The phase is usually `live` here — a drop leaves it alone (only
+    // a drop mid-sync resets it to `idle`) — so `live` must resume
+    // too, or a return home never catches up: the socket is back but
+    // no sync ever runs and the missed messages never arrive.
     if (
-      (this.phase === "idle" || this.phase === "error") &&
+      justReconnected &&
+      (this.phase === "idle" ||
+        this.phase === "error" ||
+        this.phase === "live") &&
       this.syncState
     ) {
       await this.startSyncRequest(
@@ -1134,8 +1258,42 @@ export class SyncEngine {
    */
   async resync(): Promise<void> {
     if (!this.hubId) return;
+    await this.clearCacheState();
+    this.setUi("prompting", null, null);
+  }
+
+  /**
+   * "Forget this phone": wipe the cache, forget the sync state, and
+   * drop the hub — the app is unlinked until the user pairs again
+   * (QR). The Rust side (`forget_phone`) already disconnected and
+   * deleted the hub's TLS pin; this clears the desktop-side state.
+   * Unlike `resync` there is no hub to re-prompt for, so the phase
+   * goes idle — and the tracked schedules fail now, since their hub
+   * is gone and their acks can never arrive.
+   */
+  async forgetHub(): Promise<void> {
+    if (!this.hubId) return;
+    this.failTrackedSchedules();
+    // The hub is gone — any live call UI belongs to it.
+    remoteEndCall();
+    await this.clearCacheState();
+    this.hubId = null;
+    this.setUi("idle", null, null);
+  }
+
+  /**
+   * The shared cache wipe behind `resync` and `forgetHub`: drop the
+   * rows, the sync state, and every in-memory + UI reference to them.
+   * Scheduled messages are NOT cleared: their local records live in
+   * App state (not the cache) — `resync` keeps them (their acks and
+   * fired messages still resolve them), and `forgetHub` fails them
+   * itself before calling this.
+   */
+  private async clearCacheState(): Promise<void> {
+    if (!this.hubId) return;
     this.resetRun();
     await wipeCache(this.hubId);
+    saveCacheHubId("");
     this.syncState = null;
     this.isGroupById = new Map();
     this.isDefaultSms = null;
@@ -1151,10 +1309,7 @@ export class SyncEngine {
     this.contactsError = null;
     this.notifyContactsChanged();
     // The wipe drops the optimistic rows from React state too, so
-    // their pending entries (and any retry) go with them. Scheduled
-    // messages are NOT cleared: their local records live in App state
-    // (not the cache), so they survive the wipe — and their acks and
-    // fired messages still resolve them.
+    // their pending entries (and any retry) go with them.
     this.pendingSends.clear();
     this.reconciledSends.clear();
     this.pendingMediaSends.clear();
@@ -1170,7 +1325,6 @@ export class SyncEngine {
     this.fetchedThisSession.clear();
     this.callbacks.onConversations([]);
     this.callbacks.onMessages({});
-    this.setUi("prompting", null, null);
   }
 
   // -------------------------------------------------------------------------
@@ -1221,6 +1375,43 @@ export class SyncEngine {
             : "Couldn't reach your phone.",
       });
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Live audio calling: dial
+  // -------------------------------------------------------------------------
+
+  /**
+   * Dial a number: the outgoing popup goes up at once, and the dial
+   * goes over Wi-Fi first (`dial_request` — the phone places the
+   * call, answers with `dial_result`, and reports the connect via
+   * `call_state`). If the Wi-Fi send fails (not connected to the
+   * hub) and HFP is connected, the HFP dial (ATD) is the fallback.
+   * If both paths fail, the popup ends and the app reports the
+   * failure (`onCallDialFailed`). A no-op while another call is
+   * live — the store drops the second call anyway.
+   *
+   * A dial the phone never answers (no `dial_result`, no
+   * `call_state`) leaves the popup on "Calling" until hangup — the
+   * phone answers every dial it receives, so a missing answer means
+   * the reply was lost, not that the phone is slow.
+   */
+  async dialCall(party: CallParty): Promise<void> {
+    const state = callStore.getSnapshot().state;
+    if (state !== "idle" && state !== "ended") return;
+    startOutgoingCall(party);
+    try {
+      await invokeDialRequest(party.phoneNumber);
+      return;
+    } catch {
+      // The Wi-Fi send failed — fall through to the HFP dial.
+    }
+    if (await dialViaHfp(party.phoneNumber)) return;
+    hangupCall();
+    this.callbacks.onCallDialFailed({
+      message:
+        "Couldn't place the call — your phone isn't reachable. Check the connection and try again.",
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -1747,6 +1938,12 @@ export class SyncEngine {
    * connect/snapshot, never per render.
    */
   private async flushPendingAvatars(final: boolean): Promise<void> {
+    // TEMP-DIAG: the pending set holds addresses (phone numbers) —
+    // counts only, never an address.
+    diag(
+      "info",
+      `avatar flush (${final ? "final" : "reconnect"}): ${this.pendingAvatarRequests.size} pending`,
+    );
     if (this.pendingAvatarRequests.size === 0) return;
     for (const address of [...this.pendingAvatarRequests]) {
       const number = this.directory.lookupNumber(address);
@@ -1755,6 +1952,10 @@ export class SyncEngine {
       }
       await this.requestAvatarInner(address, final);
     }
+    diag(
+      "info",
+      `avatar flush done: ${this.pendingAvatarRequests.size} still pending`,
+    );
   }
 
   /** The `requestAvatar` core: resolve, then ask the downloader. */
@@ -2110,6 +2311,7 @@ export class SyncEngine {
       isDefaultSms: this.isDefaultSms,
       contactsAvailable: this.contactsAvailable,
       contactsError: this.contactsError,
+      isDelta: this.runIsDelta,
     });
   }
 
@@ -2125,6 +2327,7 @@ export class SyncEngine {
       isDefaultSms: this.isDefaultSms,
       contactsAvailable: this.contactsAvailable,
       contactsError: this.contactsError,
+      isDelta: this.runIsDelta,
     });
   }
 
@@ -2138,6 +2341,11 @@ export class SyncEngine {
     this.setUi("syncing", { imported: 0, total: 0 }, null);
     try {
       await startSync(mode, sinceMessageId);
+      // The request is out: from here the cache is being written by
+      // this hub — record it as the owner, so a later connect to
+      // another hub wipes instead of mixing (see `handleConnection`).
+      // Only on success: a refused request writes nothing.
+      if (this.hubId) saveCacheHubId(this.hubId);
     } catch (err) {
       // The session dropped between the connected event and the
       // request; the reconnect re-triggers the sync, and Retry works
@@ -2237,6 +2445,15 @@ export class SyncEngine {
           break;
         case "attachment_upload_error":
           this.onUploadError(payload);
+          break;
+        case "incoming_call":
+          this.onIncomingCall(payload);
+          break;
+        case "call_state":
+          this.onCallState(payload);
+          break;
+        case "dial_result":
+          this.onDialResult(payload);
           break;
         case "error":
           // The phone's generic error frame (Rust forwards it) — an
@@ -2616,6 +2833,100 @@ export class SyncEngine {
     );
   }
 
+  // -------------------------------------------------------------------------
+  // Live audio calling: call frames
+  // -------------------------------------------------------------------------
+
+  /**
+   * Whether a call frame's number is the call on screen. The
+   * comparison is the directory's `samePhoneNumber` — exact after
+   * normalization, or the same 10-digit NANP suffix — because the
+   * phone may report the number in a different format than the one
+   * the desktop dialed. A frame for another number (or for no call
+   * at all) is ignored: with no call waiting there is never a
+   * second live call to update, and a stale frame must never end
+   * the call on screen.
+   *
+   * An empty number matches only a call we dialed: the phone
+   * reports no number for outgoing calls (its telephony API never
+   * delivers the dialed number), so without this the outgoing
+   * popup would never connect or clear on Wi-Fi alone. An
+   * incoming call with no number never shows a popup (see
+   * `onIncomingCall`), so an empty-number frame can never belong
+   * to an incoming call on screen.
+   */
+  private callIsFor(number: string): boolean {
+    const snapshot = callStore.getSnapshot();
+    const party = snapshot.party;
+    if (party === null) return false;
+    if (number === "") return snapshot.direction === "outgoing";
+    return samePhoneNumber(party.phoneNumber, number);
+  }
+
+  /**
+   * An incoming call arrived (`incoming_call` {number, timestamp}):
+   * show the incoming popup. The number resolves to a contact name
+   * via the directory; no contact shows the formatted number. The
+   * popup's message button has no conversation id yet — it creates
+   * the 1:1 when tapped (the phone's findOrCreate means no
+   * duplicate). The contact's photo is requested when missing, so
+   * the popup shows it once it lands. A second call while one is
+   * live is dropped by the store (no call waiting).
+   */
+  private onIncomingCall(payload: Record<string, unknown>): void {
+    const number = asString(payload.number, "");
+    if (number === "") return;
+    const displayName =
+      this.resolveContactName(number) ?? formatPhoneNumberForDisplay(number);
+    startIncomingCall({
+      conversationId: null,
+      displayName,
+      phoneNumber: number,
+      avatar: this.avatarFor(number),
+    });
+    void this.requestAvatar(number);
+  }
+
+  /**
+   * The phone's call state (`call_state` {state, number}).
+   * `ringing` changes nothing — an outgoing call is already
+   * "Calling" and an incoming one is already on screen. `active`
+   * connects the call on screen (the other person picked up, or an
+   * answer from the phone itself); `ended` ends it. The HFP
+   * `hfp-call-state` event drives the same transitions, and the
+   * reducer no-ops the duplicates when both sources agree.
+   */
+  private onCallState(payload: Record<string, unknown>): void {
+    const state = asString(payload.state, "");
+    if (state !== "active" && state !== "ended") return;
+    if (!this.callIsFor(asString(payload.number, ""))) {
+      // No PII in the log — the number never appears.
+      diag("info", `call_state ${state} ignored (not the live call)`);
+      return;
+    }
+    if (state === "active") connectCall();
+    else remoteEndCall();
+  }
+
+  /**
+   * The phone's answer to our `dial_request` (`dial_result` {ok,
+   * error?}). `ok` means the phone is dialing — the connect
+   * confirmation comes later via `call_state` / HFP. `ok: false`
+   * ends the outgoing UI with a failure (the error code is
+   * diagnostic-only, logged, never shown). A late answer for a call
+   * the user already hung up is ignored.
+   */
+  private onDialResult(payload: Record<string, unknown>): void {
+    if (asBool(payload.ok, false)) return;
+    if (callStore.getSnapshot().state !== "outgoing") return;
+    // TEMP-DIAG: the code only — the phone's message is not logged.
+    diag("warn", `dial refused (${asString(payload.error, "unknown")})`);
+    hangupCall();
+    this.callbacks.onCallDialFailed({
+      message: "Couldn't place the call — your phone couldn't dial that number.",
+    });
+  }
+
   /**
    * The phone's default-SMS status changed (the user switched the
    * default app in Settings). Re-emit the UI state so the banner
@@ -2669,6 +2980,12 @@ export class SyncEngine {
       this.setUi(this.phase, this.progress, this.error);
       await this.refreshIsContact();
       this.notifyContactsChanged();
+      // TEMP-DIAG: the snapshot's arrival is what the avatar flush
+      // waits on — a count proves it completed.
+      diag(
+        "info",
+        `contacts snapshot complete: ${this.snapshotContactNumbers.size} numbers`,
+      );
       // The directory is complete now: re-ask the avatar requests
       // that arrived before it was (the list mounts disconnected —
       // see `requestAvatar`). Final: what still can't resolve is

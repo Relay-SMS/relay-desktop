@@ -10,6 +10,11 @@ import {
 import { diag } from "../lib/diag";
 import { pngDimensions, stickerVerdictBySize } from "../lib/stickers";
 import type { SyncAttachment } from "../lib/types";
+import { useNearViewport } from "../lib/useNearViewport";
+import {
+  getVideoThumbnail,
+  shouldCaptureVideoThumbnail,
+} from "../lib/videoThumbnails";
 import { PlayOverlayIcon } from "./icons";
 import { VoicePlayer } from "./VoicePlayer";
 
@@ -98,7 +103,8 @@ interface SyncAttachmentViewProps {
  * (the asset protocol's app-data scope is a device check) — images
  * only. Clicking a photo or a video tile opens the in-app lightbox;
  * a video renders a dark tile with a big CENTRED play button (the
- * old small bottom-right one overlapped the timestamp) — NO `<video>`
+ * old small bottom-right one overlapped the timestamp), a captured
+ * frame behind the button when one is available — NO `<video>`
  * element mounts in the thread (mounting one froze the thread at the
  * same spot every time: WebKitGTK/GStreamer probing the MMS 3GP on
  * the UI thread). The lightbox is the one place a video element
@@ -129,6 +135,13 @@ export function SyncAttachmentView({
   );
   const [loadFailed, setLoadFailed] = useState(false);
   const fallbackTriedRef = useRef(false);
+  // The captured video frame, once available — null while capturing
+  // or when capture failed (the tile stays the plain dark tile).
+  const [thumbnail, setThumbnail] = useState<string | null>(null);
+  // Off-screen video tiles capture nothing: the ref sits on the
+  // video tile button (it mounts only once the download lands —
+  // the callback ref observes it when it appears).
+  const [tileRef, nearViewport] = useNearViewport<HTMLButtonElement>();
 
   const label = syncAttachmentLabel(attachment);
   const kind = mediaKind(attachment.mimeType);
@@ -162,6 +175,43 @@ export function SyncAttachmentView({
       cancelled = true;
     };
   }, [localPath, kind]);
+
+  // Video thumbnail: the same discipline as the Videos tab — only
+  // for a downloaded video whose tile is visible (the capture
+  // itself is queued + timed out inside videoThumbnails.ts, one
+  // at a time across every tile). MP4/WebM probe the cached bytes
+  // from a blob URL; 3GP/3GPP and anything else go to the ffmpeg
+  // sidecar instead (out of process, never the webview probe).
+  // Null = capture failed — the plain dark tile stays.
+  useEffect(() => {
+    if (localPath === null) return;
+    if (
+      !shouldCaptureVideoThumbnail({
+        isVideo: kind === "video",
+        downloaded: localPath !== null,
+        nearViewport,
+      })
+    ) {
+      return;
+    }
+    let cancelled = false;
+    void getVideoThumbnail(
+      attachment.id,
+      localPath,
+      attachment.mimeType,
+    ).then((thumb) => {
+      if (!cancelled) setThumbnail(thumb);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    kind,
+    localPath,
+    nearViewport,
+    attachment.id,
+    attachment.mimeType,
+  ]);
 
   // The asset URL didn't serve (scope behavior is a device check):
   // the cached Blob-URL fallback instead (owned by the display-URL
@@ -331,12 +381,15 @@ export function SyncAttachmentView({
   // (the lightbox is the one place a video element mounts); without
   // a lightbox (the preview) the tap opens the system viewer. The
   // play button is big and CENTRED — the old small bottom-right one
-  // overlapped the timestamp (image-54). No thumbnail here: capture
-  // must never run during thread scroll.
+  // overlapped the timestamp (image-54). A captured frame fills
+  // the tile behind the play button when one is available (the
+  // effect above, same discipline as the Videos tab) — the frame
+  // is a plain `<img>`, never a `<video>` element.
   if (kind === "video") {
     return (
       <button
         type="button"
+        ref={tileRef}
         className="sync-video-tile"
         style={{ aspectRatio: mediaAspect }}
         onClick={(e) => {
@@ -347,6 +400,17 @@ export function SyncAttachmentView({
         aria-label={label}
         title={label}
       >
+        {thumbnail !== null && (
+          <>
+            <img
+              src={thumbnail}
+              alt=""
+              className="sync-video-thumb"
+              draggable={false}
+            />
+            <span className="sync-video-thumb-dim" aria-hidden="true" />
+          </>
+        )}
         <span className="sync-video-play">
           <PlayOverlayIcon size={44} />
         </span>

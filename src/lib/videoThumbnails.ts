@@ -1,6 +1,6 @@
 /**
- * Video thumbnails for the Videos tab: one frame captured from the
- * downloaded file. Two routes, chosen by container:
+ * Video thumbnails for video tiles — the Videos tab and the thread:
+ * one frame captured from the downloaded file. Two routes, chosen by container:
  *
  * - MP4/WebM: the native route — an off-DOM `<video>` + `<canvas>`
  *   reading the cached bytes from a blob URL (no new dependency,
@@ -28,6 +28,13 @@
  *   tile + play button, never a spinner forever and never a block.
  * Thumbnails are cached per attachment id (generated once).
  *
+ * TEMP-DIAG: every capture logs its route and its outcome to the
+ * error log, and a cached failure logs instead of silently
+ * returning null — the 2026-11-17 field failure (a played video's
+ * tile never showed a frame, with no log line anywhere) was
+ * undebuggable without it. Prunable later with the rest of the
+ * TEMP-DIAG trace lines (grep TEMP-DIAG); the log itself stays.
+ *
  * 3GP/3GPP IS NEVER PROBED IN THE WEBVIEW (standing decision,
  * round 3): opening the Videos tab on a conversation with a 3GP
  * video froze the app with the probe on the asset URL (2026-11-16,
@@ -40,8 +47,12 @@
  * process, one at a time, killed on timeout — by sync MIME and,
  * after the read, by content sniff alike (a 3GP misfiled as MP4
  * is still 3GP bytes, and routes to ffmpeg, not the probe).
- * Thread tiles do NOT capture at all (capture must never run
- * during thread scroll).
+ * Thread tiles capture under the same gates (visible + downloaded,
+ * one at a time through the shared queue below) — the round-3
+ * blanket ban predated the queue; a tile that is off-screen or
+ * still downloading never starts a capture, so scrolling alone
+ * never starts one either. The thread tile still mounts no
+ * `<video>` element — the captured frame is a plain `<img>`.
  *
  * The native probe reads the cached bytes and plays them from a
  * BLOB URL, never the `asset://` URL. A 0-byte file (or an
@@ -53,6 +64,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { absolutePathFor, readCachedFile } from "./attachments";
+import { diag, type DiagLevel } from "./diag";
 import {
   is3gpMimeType,
   isThumbnailableVideoMime,
@@ -88,12 +100,36 @@ export interface VideoThumbnailDeps {
   invoke?: ThumbnailInvoke;
   /** Milliseconds before the ffmpeg invoke is abandoned (default 15 s). */
   ffmpegTimeoutMs?: number;
+  /**
+   * TEMP-DIAG: capture logging (default: the diagnostics log).
+   * Attachment ids are opaque numbers, safe to log.
+   */
+  log?: (level: DiagLevel, message: string) => void;
 }
 
 /** Resolved capture dependencies, carried into the queued job. */
 interface CaptureContext {
   invokeFn: ThumbnailInvoke;
   ffmpegTimeoutMs: number;
+  attachmentId: string;
+  log: (level: DiagLevel, message: string) => void;
+}
+
+/**
+ * Whether a video tile may start a capture — the wiring gate both
+ * tile kinds share: the attachment must be a video, its bytes must
+ * already be downloaded (a capture never triggers a download), and
+ * the tile must be near the viewport (a long thread holds many
+ * videos — off-screen tiles capture nothing, so scrolling never
+ * starts a burst). The one-at-a-time queue and the timeouts live
+ * inside `getVideoThumbnail` itself.
+ */
+export function shouldCaptureVideoThumbnail(args: {
+  isVideo: boolean;
+  downloaded: boolean;
+  nearViewport: boolean;
+}): boolean {
+  return args.isVideo && args.downloaded && args.nearViewport;
 }
 
 /**
@@ -115,15 +151,34 @@ export function getVideoThumbnail(
   mimeType: string,
   deps: VideoThumbnailDeps = {},
 ): Promise<string | null> {
+  const log = deps.log ?? diag;
   const cached = cache.get(attachmentId);
-  if (cached !== undefined) return Promise.resolve(cached);
+  if (cached !== undefined) {
+    // A cached failure is returned without retrying — log it, or a
+    // tile that stays blank all session looks exactly like a tile
+    // whose capture never ran.
+    if (cached === null) {
+      log(
+        "warn",
+        `thumbnail: ${attachmentId} cached failure returned (no retry this session)`,
+      );
+    }
+    return Promise.resolve(cached);
+  }
   const inflight = pending.get(attachmentId);
   if (inflight) return inflight;
+  const native = isThumbnailableVideoMime(mimeType);
+  log(
+    "info",
+    `thumbnail: ${attachmentId} capture via ${native ? "native probe" : "ffmpeg"}`,
+  );
   const context: CaptureContext = {
     invokeFn: deps.invoke ?? invoke,
     ffmpegTimeoutMs: deps.ffmpegTimeoutMs ?? THUMBNAIL_FFMPEG_TIMEOUT_MS,
+    attachmentId,
+    log,
   };
-  const job = isThumbnailableVideoMime(mimeType)
+  const job = native
     ? queue.then(() => captureFrame(localPath, mimeType, context))
     : queue.then(() => captureFrameFfmpeg(localPath, context));
   queue = job.then(
@@ -133,6 +188,7 @@ export function getVideoThumbnail(
   const result = job.then((thumb) => {
     cache.set(attachmentId, thumb);
     pending.delete(attachmentId);
+    if (thumb !== null) log("info", `thumbnail: ${attachmentId} captured`);
     return thumb;
   });
   pending.set(attachmentId, result);
@@ -154,6 +210,11 @@ async function captureFrameFfmpeg(
   try {
     absolutePath = await absolutePathFor(localPath);
   } catch {
+    // The path itself carries the hub id — never logged.
+    context.log(
+      "warn",
+      `thumbnail: ${context.attachmentId} path resolve failed`,
+    );
     return null;
   }
   let base64: string;
@@ -164,10 +225,21 @@ async function captureFrameFfmpeg(
       }),
       context.ffmpegTimeoutMs,
     );
-  } catch {
+  } catch (e: unknown) {
+    // The error message only — never the path (it carries the hub id).
+    context.log(
+      "error",
+      `thumbnail: ${context.attachmentId} ffmpeg invoke failed: ${e instanceof Error ? e.message : "unknown"}`,
+    );
     return null;
   }
-  if (typeof base64 !== "string" || base64.length === 0) return null;
+  if (typeof base64 !== "string" || base64.length === 0) {
+    context.log(
+      "warn",
+      `thumbnail: ${context.attachmentId} ffmpeg returned empty`,
+    );
+    return null;
+  }
   return `data:image/jpeg;base64,${base64}`;
 }
 
@@ -211,9 +283,19 @@ async function captureFrame(
   try {
     bytes = await readCachedFile(localPath);
   } catch {
+    context.log(
+      "warn",
+      `thumbnail: ${context.attachmentId} unreadable file, no capture`,
+    );
     return null;
   }
-  if (bytes.length === 0) return null;
+  if (bytes.length === 0) {
+    context.log(
+      "warn",
+      `thumbnail: ${context.attachmentId} empty file, no capture`,
+    );
+    return null;
+  }
   if (is3gpMimeType(sniffVideoMimeType(bytes, mimeType))) {
     return captureFrameFfmpeg(localPath, context);
   }
@@ -227,6 +309,10 @@ async function captureFrame(
     URL.revokeObjectURL(src);
   }
   if (thumb !== null) return thumb;
+  context.log(
+    "info",
+    `thumbnail: ${context.attachmentId} native probe failed, trying ffmpeg`,
+  );
   return captureFrameFfmpeg(localPath, context);
 }
 

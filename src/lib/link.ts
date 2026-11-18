@@ -75,17 +75,40 @@ export async function scanForPhones(
   });
 }
 
+/**
+ * TLS-connect to a hub phone and authenticate. `hubId` is the
+ * expected hub (from discovery — the mDNS TXT record — or the stored
+ * link): the backend keys the TLS pin by it, so a mismatch fails only
+ * this hub and the caller can try another. Without it, two hubs on one
+ * network deadlock pairing (the first hub's handshake pins its cert
+ * and the second hub then hard-fails TLS). The Rust side declares
+ * `hub_id`, but the bridge wants the camelCase key `hubId` (same rule
+ * as `scanForPhones`).
+ */
 export async function connectToPhone(
   host: string,
   port: number,
+  hubId: string,
 ): Promise<ConnectionStatus> {
   requireTauri();
-  return invoke<ConnectionStatus>("connect_to_phone", { host, port });
+  return invoke<ConnectionStatus>("connect_to_phone", { host, port, hubId });
 }
 
 export async function disconnectFromPhone(): Promise<void> {
   requireTauri();
   return invoke<void>("disconnect");
+}
+
+/**
+ * Forget a linked phone: the backend closes the channel, stops
+ * reconnecting, and deletes that hub's pinned TLS fingerprint, so
+ * pairing again starts from scratch. Only that hub's pin is deleted.
+ * The caller wipes the cached messages itself after this returns.
+ * CamelCase key: `hubId`.
+ */
+export async function forgetPhone(hubId: string): Promise<void> {
+  requireTauri();
+  return invoke<void>("forget_phone", { hubId });
 }
 
 export async function getConnectionStatus(): Promise<ConnectionStatus> {
@@ -432,6 +455,131 @@ export async function setPinnedMessage(
     conversationId,
     messageId,
   });
+}
+
+// ---------------------------------------------------------------------------
+// Live audio calling: the sync-channel dial request + the Bluetooth HFP
+// commands (the Rust side owns the HFP session; these wrappers are the
+// typed JS surface over it — same contract as the rest of this file).
+// ---------------------------------------------------------------------------
+
+/**
+ * Ask the hub to dial a number (the live-calling dial path): the
+ * phone places the call itself and answers with `dial_result`
+ * (ok / refused) plus `call_state` frames as the call connects or
+ * ends. Rejects with "not connected" when no session is live — the
+ * caller falls back to the HFP dial then (see `SyncEngine.dialCall`).
+ */
+export async function dialRequest(number: string): Promise<void> {
+  requireTauri();
+  return invoke<void>("dial_request", { number });
+}
+
+/** The HFP session state, as `hfp_status` reports it. `available` is
+ * whether this machine has Bluetooth HFP at all; `connected` is
+ * whether the HFP session to the phone is up right now; `aec` is
+ * whether echo cancellation is engaged for the current call
+ * (PipeWire echo-cancel, loaded per call — false between calls
+ * and when the setup failed). */
+export interface HfpStatus {
+  available: boolean;
+  connected: boolean;
+  aec: boolean;
+}
+
+/**
+ * Read the HFP session state. Rejects when the HFP backend is absent
+ * or broken — the caller treats that as disconnected, never a crash.
+ */
+export async function hfpStatus(): Promise<HfpStatus> {
+  requireTauri();
+  return invoke<HfpStatus>("hfp_status");
+}
+
+/** Answer the ringing call over HFP (AT+ATA). Rejects when there is
+ * no HFP session or the phone refuses. */
+export async function hfpAnswer(): Promise<void> {
+  requireTauri();
+  return invoke<void>("hfp_answer");
+}
+
+/** End the current call over HFP (AT+CHUP) — hangup and decline
+ * alike. Rejects when there is no HFP session. */
+export async function hfpHangup(): Promise<void> {
+  requireTauri();
+  return invoke<void>("hfp_hangup");
+}
+
+/**
+ * Dial a number over HFP (ATD) — the FALLBACK dial path, used only
+ * when the Wi-Fi `dial_request` failed (not connected to the hub)
+ * and HFP is up. Rejects when there is no HFP session.
+ */
+export async function hfpDial(number: string): Promise<void> {
+  requireTauri();
+  return invoke<void>("hfp_dial", { number });
+}
+
+/** Mute / unmute the call microphone over HFP. */
+export async function hfpSetMuted(muted: boolean): Promise<void> {
+  requireTauri();
+  return invoke<void>("hfp_set_muted", { muted });
+}
+
+/** Mute / unmute the call speaker over HFP. */
+export async function hfpSetSpeakerMuted(muted: boolean): Promise<void> {
+  requireTauri();
+  return invoke<void>("hfp_set_speaker_muted", { muted });
+}
+
+/**
+ * Route call audio to the chosen devices: the mic/speaker ids from
+ * the call-device selection (`null` = the system default on that
+ * side — the selection stores "" for it, and the Rust side takes
+ * null). Called whenever the selection changes and when a call
+ * becomes active.
+ */
+export async function hfpSetAudioDevices(
+  micId: string | null,
+  speakerId: string | null,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("hfp_set_audio_devices", { micId, speakerId });
+}
+
+/** The HFP-side call state, as the `hfp-call-state` event reports
+ * it. `ringing` has no number attached — the Wi-Fi `incoming_call`
+ * frame is what shows the popup. */
+export interface HfpCallStateEvent {
+  state: "ringing" | "active" | "ended";
+}
+
+/**
+ * Subscribe to the `hfp-call-state` event the backend emits when the
+ * HFP-side call state changes. Active = the call connected; ended =
+ * the call ended (from either side). Returns the unlisten function.
+ */
+export async function onHfpCallState(
+  handler: (event: HfpCallStateEvent) => void,
+): Promise<UnlistenFn> {
+  requireTauri();
+  return listen<HfpCallStateEvent>("hfp-call-state", (event) =>
+    handler(event.payload),
+  );
+}
+
+/**
+ * Subscribe to the `hfp-status-changed` event the backend emits when
+ * the HFP session comes up or goes down. Returns the unlisten
+ * function.
+ */
+export async function onHfpStatusChanged(
+  handler: (status: HfpStatus) => void,
+): Promise<UnlistenFn> {
+  requireTauri();
+  return listen<HfpStatus>("hfp-status-changed", (event) =>
+    handler(event.payload),
+  );
 }
 
 /**

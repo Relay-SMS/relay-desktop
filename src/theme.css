@@ -31,6 +31,9 @@
   --pill-blue: #214fdf;
   --brand-tint: #e4eaff;
   --on-brand-tint: #001c40;
+  /* Unknown-contact avatar (mobile's RelayAvatar `unknownGrey`):
+     the neutral grey behind the solid person glyph. */
+  --avatar-unknown-bg: #e6e6e6;
   --bubble-incoming: #e9e9eb;
   --bubble-meta-incoming: #6b6b6b;
   --bubble-meta-outgoing: rgba(255, 255, 255, 0.75);
@@ -65,6 +68,9 @@
   --pill-blue: #214fdf;
   --brand-tint: #e4eaff;
   --on-brand-tint: #001c40;
+  /* Unknown-contact avatar (mobile's RelayAvatar `unknownGrey`):
+     the neutral grey behind the solid person glyph. */
+  --avatar-unknown-bg: #424242;
   --bubble-incoming: #292929;
   --bubble-meta-incoming: #9a9a9a;
   --bubble-meta-outgoing: rgba(255, 255, 255, 0.75);
@@ -226,10 +232,23 @@ input {
   padding: 19px 0 12px;
 }
 
+/* The rail's icons share the full panel's 40px icon column (15px
+   section padding + 15px row padding + half the 20px icon box), so
+   the collapse never moves them — centering them at 36px (half the
+   72px rail) shifted every icon 4px left on collapse, and the
+   cross-fade showed both sizes at once (see the Sidebar comment).
+   The rail aligns its children to the left edge and each child
+   carries the margin that puts its centre on 40px: the ⋮ toggle
+   (36px button, 22px margin), the actions (15px margin + 8px
+   padding, 34px buttons), and the gear below (23px margin). */
 .sidebar-rail {
   width: 72px;
-  align-items: center;
+  align-items: flex-start;
   padding: 19px 0 12px;
+}
+
+.sidebar-rail-toggle {
+  margin-left: 22px;
 }
 
 .sidebar-header {
@@ -277,7 +296,10 @@ input {
   color: var(--sidebar-link);
   display: flex;
   align-items: center;
-  gap: 10px;
+  /* The icon-to-text gap matches the side padding (15px) — the same
+     rule as `.dialog-button.has-icon` (see there): the icon sits the
+     same distance from the label as the label sits from the edges. */
+  gap: 15px;
   padding: 0 15px;
   font-size: 14px;
   font-weight: 500;
@@ -326,7 +348,9 @@ input {
 .sidebar-action {
   display: flex;
   align-items: center;
-  gap: 10px;
+  /* Icon-to-text gap matches the side padding (15px) — the same rule
+     as `.dialog-button.has-icon` (see there). */
+  gap: 15px;
   height: 34px;
   padding: 0 15px;
   /* Fully rounded (half the 34px height), like the category pills —
@@ -398,13 +422,17 @@ input {
    stands in for the full panel's Actions section title (30px top
    margin + ~19px title + 10px bottom margin = 59px). With categories
    hidden the actions start at 114px (55px margin + 4px padding),
-   where the full panel's actions start without categories. */
+   where the full panel's actions start without categories.
+   Horizontally the buttons sit on the full panel's 40px icon column
+   too: 15px left margin + 8px padding puts the 34px buttons at
+   23–57px (centre 40px), matching the panel's rows. */
 .sidebar-rail-actions {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 2px;
   margin-top: 8px;
+  margin-left: 15px;
   /* Breathing room for the tally badges: a badge overhangs its 34px
      button by 5px on the right and 3px on top, and overflow-y: auto
      below forces horizontal clipping too, so without this padding the
@@ -570,7 +598,7 @@ input {
 
 .bulk-bar {
   display: flex;
-  align-items: center;
+  flex-direction: column;
   gap: 6px;
   margin: 0 15px 8px;
   padding: 8px 10px;
@@ -579,11 +607,28 @@ input {
   flex-shrink: 0;
 }
 
+/* Line one: the count at the left, Cancel at the far right. */
+.bulk-bar-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .bulk-count {
   font-size: 13px;
   color: var(--on-surface-variant);
   margin-right: auto;
   white-space: nowrap;
+}
+
+/* Line two: the four action buttons. The bar's content width is
+   278px (328px column − 2×15px margin − 2×10px padding) and the
+   four buttons come to ~280px at 13px, so the row wraps rather
+   than ever clipping a button. */
+.bulk-bar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .bulk-button {
@@ -721,6 +766,19 @@ input {
   gap: 8px;
 }
 
+/* The unread badge (20px tall) must never move the text: without a
+   floor, `.row-bottom` grows from a 1-line preview's ~16.2px to 20px
+   when the badge mounts (and shrinks back when it unmounts), and the
+   centred row shifts the whole name + preview block ~2px. A
+   min-height floor reserves the badge's height whether or not it
+   renders — the badge stays conditional, so a read row keeps its
+   full preview width (no hidden badge stealing ~28px). A floor, not
+   a fixed height: a scaled-up or 2-line preview still grows past it
+   naturally, and the 20px badge stays the shorter element there. */
+.row-bottom {
+  min-height: 20px;
+}
+
 .row-title {
   flex: 1;
   min-width: 0;
@@ -800,6 +858,14 @@ input {
   flex-shrink: 0;
   user-select: none;
   overflow: hidden;
+}
+
+/* An unknown number's avatar: the solid person glyph on the neutral
+   grey, tinted like the phone (`onSurfaceVariant`), instead of digit
+   initials on the brand tint. */
+.avatar-unknown {
+  background: var(--avatar-unknown-bg);
+  color: var(--on-surface-variant);
 }
 
 /* A contact photo fills the circle (Slice 5); the initials show when
@@ -2886,6 +2952,22 @@ input {
   background: var(--danger);
 }
 
+/* An icon + text dialog button (first use: the lightbox Download
+   button): the icon and the text are a flex row, vertically centred,
+   and the gap between them MATCHES the button's side padding (18px)
+   — so the icon sits the same distance from the text as the text
+   sits from the button's edges. The content stays centred in the
+   button. Apply this class to the other icon + text dialog buttons
+   too (same rule everywhere). No icon in the button (e.g. the
+   "Downloading…" state) still renders centred — a single text item
+   in a centred flex row. Size, colour and radius are untouched. */
+.dialog-button.has-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+}
+
 /* ---------- Schedule dialog ---------- */
 
 /* The message to schedule: a bordered textarea, not a pill — it can hold
@@ -3297,9 +3379,9 @@ input {
 /* ---------- Media lightbox ---------- */
 
 /* Images/videos open in the app (the same dialog shell as New group,
-   wider): the media centred and fitted, Forward + Download below it,
-   prev/next arrows at the sides. The X close button is the shared
-   .dialog-close. */
+   wider): filename + size centred at the top, the media centred and
+   fitted, Forward + Download below it, prev/next arrows at the
+   sides. The X close button is the shared .dialog-close. */
 .dialog-card.lightbox-card {
   width: min(880px, calc(100vw - 48px));
   max-height: calc(100vh - 96px);
@@ -3426,6 +3508,15 @@ input {
   align-items: center;
   gap: 10px;
   width: 100%;
+  /* The inline style (`runtimeControlsStyle`) narrows the bar to the
+     canvas width minus 12px per side; the 100% here is only the
+     fallback when the probe gave no dimensions. The floor keeps the
+     controls usable on a narrow portrait video: 28px play button +
+     2×10px gaps + ~78px of seek bar + ~70px time label + 24px
+     padding — capped at the stage width so a tiny stage never
+     overflows. Height stays 40px, so the vertical budget (the 48px
+     the canvas formula and the spinner inset reserve) is untouched. */
+  min-width: min(220px, 100%);
   height: 40px;
   padding: 0 12px;
   border-radius: 999px;
@@ -3556,8 +3647,18 @@ input {
   margin: 0;
 }
 
+/* The filename + size, centred at the TOP of the card, above the
+   media. It shares its row with the X (`.dialog-close`: 32px wide,
+   12px from the card's right edge, so its left edge sits 44px in;
+   the card's own padding is 16px) — the 32px side padding keeps a
+   long name's ellipsis clear of the X, and keeping both sides equal
+   keeps the centred text centred on the card. The 12px margin is
+   BELOW the caption now (it was above, when the caption sat under
+   the media) — the stack height is unchanged, so the stage-height
+   budget in `.dialog-card.lightbox-card` still holds. */
 .lightbox-caption {
-  margin: 12px 0 0;
+  margin: 0 0 12px;
+  padding: 0 32px;
   text-align: center;
   font-size: 13px;
   color: var(--on-surface-variant);
@@ -3774,7 +3875,8 @@ input {
 }
 
 /* Honest note under a group heading (Notifications: the rows take
-   effect once desktop notifications arrive with phone sync). */
+   effect once a phone is linked, since notifications arrive with
+   phone sync). */
 .settings-group-note {
   margin: 0 16px 8px;
   font-size: 13px;
@@ -3831,6 +3933,67 @@ input {
   left: 24px;
 }
 
+/* Accent color swatches (Settings → Appearance): preset circles plus a
+   native color input styled as one more swatch. The row wraps so it
+   fits narrow windows. */
+.accent-swatches {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.accent-swatch {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+/* Selected state: a double ring — an inner gap in the row's surface
+   colour, then a ring in the theme's on-surface colour, so it reads
+   clearly in both light and dark themes (and on any swatch colour,
+   since the ring never depends on the accent). */
+.accent-swatch.selected {
+  box-shadow:
+    0 0 0 2px var(--surface),
+    0 0 0 4px var(--on-surface);
+}
+
+/* The custom picker, styled as one more swatch in the row: the native
+   input is stripped down to a circle, and its inner colour swatch is
+   inset 2px so the dashed ring stays visible as the "custom" marker.
+   WebKitGTK (Tauri) uses the -webkit- pseudo-elements; the -moz- rule
+   covers the plain-browser preview. */
+.accent-custom {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 1px dashed var(--on-surface-variant);
+  background: transparent;
+  padding: 0;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.accent-custom::-webkit-color-swatch-wrapper {
+  padding: 2px;
+}
+
+.accent-custom::-webkit-color-swatch {
+  border: none;
+  border-radius: 50%;
+}
+
+.accent-custom::-moz-color-swatch {
+  border: none;
+  border-radius: 50%;
+}
+
 .theme-option {
   width: 100%;
   text-align: left;
@@ -3838,6 +4001,22 @@ input {
 
 .theme-option:hover {
   background: var(--surface-high);
+}
+
+/* Landing nav row: a tappable section title with a chevron — the
+   Settings landing is one card of these, each opening a sub-screen. */
+.settings-nav-row {
+  width: 100%;
+  text-align: left;
+}
+
+.settings-nav-row:hover {
+  background: var(--surface-high);
+}
+
+.settings-nav-chevron {
+  color: var(--on-surface-variant);
+  flex-shrink: 0;
 }
 
 .radio-circle {
@@ -4133,7 +4312,10 @@ button.sync-attachment.failed:hover {
    240px width and 320px cap as .bubble-image; the play button is
    big (44px) and CENTRED by the tile's flex centring — the old
    small bottom-right button overlapped the timestamp (image-54).
-   The Videos tab keeps its bottom-right play button per the mockup. */
+   The Videos tab keeps its bottom-right play button per the mockup.
+   A captured frame fills the tile behind the play button when one
+   is available (same treatment as the Videos tab's
+   .detail-media-thumb); without one the tile stays plain dark. */
 .sync-video-tile {
   position: relative;
   display: flex;
@@ -4151,6 +4333,25 @@ button.sync-attachment.failed:hover {
 .sync-video-play {
   display: flex;
   filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.4));
+}
+
+/* The captured video frame fills the tile behind the play button —
+   absolute, so the flex centring of the button never moves — dimmed
+   so the button reads well, like .detail-media-thumb-dim. */
+.sync-video-thumb {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.sync-video-thumb-dim {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.25);
+  pointer-events: none;
 }
 
 .sync-media-audio {
@@ -4293,7 +4494,9 @@ button.sync-attachment.failed:hover {
   align-self: flex-start;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  /* The code-to-copy-icon gap matches the side padding (15px) — the
+     same rule as `.dialog-button.has-icon` (see there). */
+  gap: 15px;
   padding: 9px 15px;
   border-radius: 999px;
   border: 1px solid var(--on-surface-60);
@@ -4355,9 +4558,9 @@ button.sync-attachment.failed:hover {
   cursor: default;
 }
 
-/* TEMP-DIAG (temporary diagnostics, remove before release): the log
-   viewer in Settings. The log is a scrollable monospace block inside
-   the card; the buttons sit in a row like the Re-sync confirm. */
+/* Error log: the log viewer in Settings → Advanced. The log is a
+   scrollable monospace block inside the card; the buttons sit in a
+   row like the Re-sync confirm. */
 .diag-actions {
   display: flex;
   gap: 12px;
@@ -4536,6 +4739,32 @@ button.sync-attachment.failed:hover {
 
 .link-error-text {
   color: var(--danger);
+}
+
+/* Auto-link status (shown while the pairing QR is open and the device
+   isn't connected yet): the live line, the wait note, and any failure
+   detail — errors stay visible for debugging. */
+.link-auto-status {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.link-auto-line {
+  margin: 0;
+  font-size: 14px;
+  color: var(--on-surface);
+}
+
+.link-auto-errors {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
 }
 
 /* ---------- Crash screen (ErrorBoundary) ---------- */

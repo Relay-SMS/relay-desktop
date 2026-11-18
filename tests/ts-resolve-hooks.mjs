@@ -18,6 +18,7 @@ const STUBS = {
   "@tauri-apps/plugin-fs": "./stubs/tauri-fs.mjs",
   "@tauri-apps/plugin-notification": "./stubs/tauri-notification.mjs",
   "@tauri-apps/api/core": "./stubs/tauri-api-core.mjs",
+  "@tauri-apps/api/event": "./stubs/tauri-api-event.mjs",
   "@tauri-apps/api/path": "./stubs/tauri-api-path.mjs",
 };
 

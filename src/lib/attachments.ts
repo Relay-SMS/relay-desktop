@@ -40,7 +40,7 @@ import {
   writeFile,
 } from "@tauri-apps/plugin-fs";
 import { setAttachmentLocalPath } from "./db";
-import { diag, sanitizeAttachmentId } from "./diag"; // TEMP-DIAG (temporary diagnostics, remove before release)
+import { diag, sanitizeAttachmentId } from "./diag"; // Error log (local-only, see src/lib/diag.ts)
 import { sha256Hex } from "./mediaPrep";
 import type { SyncAttachment } from "./types";
 

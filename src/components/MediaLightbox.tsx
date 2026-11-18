@@ -24,6 +24,7 @@ import {
   nextLightboxIndex,
   prevLightboxIndex,
   runtimeCanvasStyle,
+  runtimeControlsStyle,
 } from "../lib/lightbox";
 import {
   resolveVideoPath,
@@ -172,7 +173,8 @@ interface MediaLightboxProps {
  * The in-app media viewer: images and videos open HERE instead of the
  * system viewer (other file types keep opening there). Same dialog
  * shell as NewGroupDialog (`dialog-backdrop`, `dialog-card`), X
- * top-right, media centred and fitted, Forward + Download below, and
+ * top-right, filename + size centred at the top, media centred and
+ * fitted, Forward + Download below, and
  * prev/next arrows across the current conversation's images + videos
  * (greyed to ~50% at the first/last item).
  *
@@ -958,6 +960,7 @@ export function MediaLightbox({
                             photoSrc={photo?.src ?? null}
                             photoPath={photo?.path ?? null}
                             photoVersion={photo?.version ?? null}
+                            unknown={conversation.isContact === false}
                           />
                         )}
                         <span className="new-group-row-text">
@@ -1037,6 +1040,22 @@ export function MediaLightbox({
           </>
         ) : (
           <>
+            {/* The caption sits ABOVE the media: filename + size
+                centred at the top of the card (the X stays top-right
+                — the caption's side padding keeps long names from
+                running under it; see theme.css). */}
+            <div className="lightbox-caption">
+              <span className="lightbox-caption-name">
+                {attachment.fileName ?? label}
+              </span>
+              <span className="lightbox-caption-sep" aria-hidden="true">
+                ·
+              </span>
+              <span className="lightbox-caption-size">
+                {formatBytes(attachment.sizeBytes)}
+              </span>
+            </div>
+
             <div className="lightbox-media">
               {/* Arrows only when there is more than one item; at the
                   ends the arrow stays visible but disabled (~50%
@@ -1202,7 +1221,17 @@ export function MediaLightbox({
                           aria-label="Loading video…"
                         />
                       )}
-                      <div className="lightbox-runtime-controls">
+                      {/* The bar tracks the canvas width (same probe
+                          dimensions — see `runtimeControlsStyle`),
+                          inset 12px per side, so it never sticks out
+                          past the black media area. */}
+                      <div
+                        className="lightbox-runtime-controls"
+                        style={runtimeControlsStyle(
+                          runtimePlan.width,
+                          runtimePlan.height,
+                        )}
+                      >
                         <button
                           type="button"
                           className="lightbox-runtime-toggle"
@@ -1403,18 +1432,6 @@ export function MediaLightbox({
               )}
             </div>
 
-            <div className="lightbox-caption">
-              <span className="lightbox-caption-name">
-                {attachment.fileName ?? label}
-              </span>
-              <span className="lightbox-caption-sep" aria-hidden="true">
-                ·
-              </span>
-              <span className="lightbox-caption-size">
-                {formatBytes(attachment.sizeBytes)}
-              </span>
-            </div>
-
             <div className="lightbox-actions">
               <button
                 type="button"
@@ -1432,7 +1449,7 @@ export function MediaLightbox({
               </button>
               <button
                 type="button"
-                className={`dialog-button secondary${downloadFailed ? " save-failed" : ""}`}
+                className={`dialog-button secondary has-icon${downloadFailed ? " save-failed" : ""}`}
                 disabled={downloadPending}
                 title={
                   downloadFailed
@@ -1447,7 +1464,8 @@ export function MediaLightbox({
                   "Downloading…"
                 ) : (
                   <>
-                    <CloudDownloadIcon size={16} /> Download
+                    <CloudDownloadIcon size={16} />
+                    Download
                   </>
                 )}
               </button>

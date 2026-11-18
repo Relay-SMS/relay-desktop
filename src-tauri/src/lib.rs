@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod aec;
 mod audio;
 mod badge;
 #[cfg(target_os = "windows")]
@@ -6,8 +8,10 @@ mod channel;
 mod db;
 #[cfg(target_os = "linux")]
 mod desktop_integration;
+mod devices;
 mod diag;
 mod discovery;
+mod hfp;
 mod keys;
 mod license;
 mod media;
@@ -64,6 +68,13 @@ async fn scan_for_phones(timeout_secs: u64) -> Result<Vec<DiscoveredPhone>, Stri
 /// first attempt resolves to (connected, or failed with the reason).
 /// Later changes arrive via the `connection-state` event.
 ///
+/// `hub_id` is the expected hub (from discovery / the stored link) —
+/// the TLS pin is keyed by it, so a mismatch fails only this hub and
+/// the caller can try another (with two hubs on one network a single
+/// pin would deadlock pairing). The JS side sends camelCase `hubId`.
+/// An empty id (an old phone whose mDNS record carries none) falls
+/// back to the legacy single pin file.
+///
 /// Two Tauri rules for async commands, both bitten by the first version:
 /// an async command must return a `Result` (E0277), and it must not hold
 /// a borrow of the IPC message across an `.await` — so the `Arc` is
@@ -73,16 +84,30 @@ async fn scan_for_phones(timeout_secs: u64) -> Result<Vec<DiscoveredPhone>, Stri
 async fn connect_to_phone(
     host: String,
     port: u16,
+    hub_id: String,
     manager: tauri::State<'_, Arc<ChannelManager>>,
 ) -> Result<ConnectionStatus, String> {
     let manager = manager.inner().clone();
-    Ok(manager.connect(host, port).await)
+    Ok(manager.connect(host, port, hub_id).await)
 }
 
 /// Close the channel and stop reconnecting.
 #[tauri::command]
 fn disconnect(manager: tauri::State<'_, Arc<ChannelManager>>) {
     manager.disconnect();
+}
+
+/// Forget a linked phone: close the channel, stop reconnecting, and
+/// delete that hub's pinned TLS fingerprint, so pairing again starts
+/// from scratch. Only that hub's pin is deleted — other hubs' pins
+/// survive. The frontend wipes the cached messages itself after this
+/// returns. The JS side sends camelCase `hubId`.
+#[tauri::command]
+fn forget_phone(
+    hub_id: String,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    manager.forget(&hub_id)
 }
 
 /// Current connection status.
@@ -365,6 +390,28 @@ async fn upload_attachment_chunk(
     manager.send_sync_message(json).await
 }
 
+/// Ask the hub to dial a number (live audio calling, the Wi-Fi dial
+/// path — the phone places the call itself). The phone answers with
+/// `dial_result` (ok / refused) and reports the connect via
+/// `call_state`. Errors with "not connected" when no session is live
+/// — the caller falls back to the HFP dial then (see
+/// `SyncEngine.dialCall` in `src/lib/sync.ts`). The JS side sends
+/// `number` as-is (the phone validates it).
+#[tauri::command]
+async fn dial_request(
+    number: String,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "dial_request",
+        "number": number,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode dial request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
 /// Ask the hub to mark one conversation read (Slice 3). Errors with
 /// "not connected" when no session is live. The JS side sends camelCase
 /// `conversationId`.
@@ -638,6 +685,16 @@ pub fn run() {
         )
         .setup(|app| {
             app.manage(Arc::new(ChannelManager::new(app.handle().clone())));
+            // Bluetooth HFP hands-free calling (Linux only — see
+            // `hfp.rs`): the session manager plus its background
+            // monitor, which polls the telephony backends and emits
+            // `hfp-call-state` / `hfp-status-changed`. The monitor
+            // starts here so the status cache is fresh by the time
+            // the frontend asks; on macOS/Windows `start` is a no-op
+            // and `hfp_status` reports unavailable.
+            let hfp = Arc::new(hfp::HfpManager::new(app.handle().clone()));
+            hfp.start();
+            app.manage(hfp);
             // Voice playback: the one native rodio player (see
             // `audio.rs`) — one clip at a time, shared by every
             // voice-message row.
@@ -645,9 +702,9 @@ pub fn run() {
             // Runtime video playback (see `media.rs`): live decode
             // sessions, keyed by the frontend's session id.
             app.manage(Arc::new(media::PlayerState::new()));
-            // TEMPORARY diagnostics (remove before release): Rust
-            // panics go to the local diagnostics log. A missing data
-            // dir just skips the hook — never a launch failure.
+            // Error log (permanent): Rust panics go to the local
+            // error log. A missing data dir just skips the hook —
+            // never a launch failure.
             if let Ok(data_dir) = app.path().app_data_dir() {
                 diag::install_panic_hook(data_dir);
             }
@@ -672,6 +729,7 @@ pub fn run() {
             scan_for_phones,
             connect_to_phone,
             disconnect,
+            forget_phone,
             get_connection_status,
             start_sync,
             request_messages,
@@ -683,6 +741,9 @@ pub fn run() {
             request_attachment,
             upload_attachment_start,
             upload_attachment_chunk,
+            // Live audio calling: the Wi-Fi dial path (the phone
+            // places the call; `dial_result` / `call_state` answer).
+            dial_request,
             mark_read,
             mark_all_read,
             conversation_action,
@@ -700,13 +761,26 @@ pub fn run() {
             audio::audio_seek,
             audio::audio_stop,
             audio::audio_position,
+            // Call audio devices (cpal enumeration — see `devices.rs`).
+            devices::list_audio_devices,
+            // Bluetooth HFP hands-free calling (Linux only — see
+            // `hfp.rs`). The commands exist on every platform; on
+            // macOS/Windows `hfp_status` reports unavailable and the
+            // rest error plainly.
+            hfp::hfp_status,
+            hfp::hfp_answer,
+            hfp::hfp_hangup,
+            hfp::hfp_dial,
+            hfp::hfp_set_muted,
+            hfp::hfp_set_speaker_muted,
+            hfp::hfp_set_audio_devices,
             // Runtime video playback (bundled ffmpeg sidecar — see
             // `media.rs`).
             media::probe_media,
             media::start_runtime,
             media::stop_runtime,
             media::extract_video_thumbnail,
-            // TEMPORARY diagnostics (remove before release).
+            // Error log (local-only, permanent — see `diag.rs`).
             diag::log_diag,
             diag::read_diagnostics,
             diag::clear_diagnostics,

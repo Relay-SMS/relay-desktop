@@ -36,9 +36,18 @@
  * `error` from any failed start. `stop()` returns to idle from any
  * state and is idempotent — the lightbox calls it on close and on
  * unmount, so no ffmpeg is ever orphaned.
+ *
+ * `loading` is bounded: every start arms a first-frame timer (5 s
+ * by default). A start whose first frame never lands — a seek past
+ * the last frame makes ffmpeg emit zero frames and exit, so the
+ * pump has nothing to send — retries once, then resolves instead of
+ * spinning forever: `ended` when the target is at the clip's end,
+ * `error` otherwise (the caller shows the system-player fallback).
+ * A seek to within one frame of the end never respawns at all — it
+ * goes straight to `ended`.
  */
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { diag } from "./diag"; // TEMP-DIAG (temporary diagnostics, remove before release)
+import { diag } from "./diag"; // Error log (local-only, see src/lib/diag.ts)
 
 /** What the `probe_media` Rust command returns (camelCase, as Rust serializes it). */
 export interface MediaProbeResult {
@@ -115,11 +124,22 @@ export interface RuntimePlayerDeps {
   readAudioPosition?: () => Promise<number | null>;
   /** Playhead poll interval (default 250 ms, the voice player's rate). */
   tickMs?: number;
+  /** First-frame wait after a start/respawn (default 5000 ms). */
+  firstFrameTimeoutMs?: number;
   events?: RuntimePlayerEvents;
 }
 
 /** Playhead poll interval (~4 Hz, the voice player's rate). */
 const DEFAULT_TICK_MS = 250;
+
+/**
+ * Longest a start/respawn waits for its first frame before it
+ * retries once, then gives up (see the module doc). A healthy
+ * respawn delivers in well under a second — even a seek across a
+ * clip with a single keyframe decodes forward at full speed — so
+ * 5 s is a generous bound that only bites on a genuine stall.
+ */
+const DEFAULT_FIRST_FRAME_TIMEOUT_MS = 5000;
 
 // ---------------------------------------------------------------------------
 // Probe dispatch
@@ -183,6 +203,7 @@ export class RuntimePlayer {
   private readonly now: () => number;
   private readonly readAudioPosition: () => Promise<number | null>;
   private readonly tickMs: number;
+  private readonly firstFrameTimeoutMs: number;
   private readonly events: RuntimePlayerEvents | undefined;
 
   private currentState: RuntimePlayerState = "idle";
@@ -213,6 +234,10 @@ export class RuntimePlayer {
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   /** A tick already awaiting the bridge — the next one skips, never stacks. */
   private tickInFlight = false;
+  /** The first-frame timer for the current start (null when no start is awaiting a frame). */
+  private firstFrameTimer: ReturnType<typeof setTimeout> | null = null;
+  /** This start already spent its one first-frame retry. */
+  private firstFrameTimedOut = false;
 
   /** Playhead anchor: the position at `anchorNowMs` (re-anchored by every rodio poll). */
   private baseSecs = 0;
@@ -225,6 +250,8 @@ export class RuntimePlayer {
       deps.createChannel ?? (() => new Channel<ArrayBuffer>());
     this.now = deps.now ?? (() => performance.now());
     this.tickMs = deps.tickMs ?? DEFAULT_TICK_MS;
+    this.firstFrameTimeoutMs =
+      deps.firstFrameTimeoutMs ?? DEFAULT_FIRST_FRAME_TIMEOUT_MS;
     this.events = deps.events;
     this.readAudioPosition =
       deps.readAudioPosition ??
@@ -289,15 +316,20 @@ export class RuntimePlayer {
     }
     this.hasFrame = false;
     this.awaitingFirstFrame = true;
+    this.firstFrameTimedOut = false;
     this.baseSecs = this.clampPosition(startAt);
     this.anchorNowMs = this.now();
     this.channel = this.createChannelFn();
     this.channel.onmessage = (buf) => this.drawFrame(buf);
     this.setState("loading");
+    // Armed BEFORE the start: a start whose Rust command never
+    // resolves is bounded too, not just one that starts silent.
+    this.armFirstFrameTimer(gen);
     try {
       await this.invokeStart(this.baseSecs, gen);
     } catch (e: unknown) {
       if (gen !== this.gen) return; // stopped while starting
+      this.clearFirstFrameTimer();
       this.setState("error");
       this.logStartFailure(e);
       throw e;
@@ -325,6 +357,7 @@ export class RuntimePlayer {
     const position = await this.readPositionBeforeStop();
     if (gen !== this.gen) return;
     this.stopTick();
+    this.clearFirstFrameTimer();
     this.baseSecs = position;
     this.anchorNowMs = this.now();
     await this.invokeStop();
@@ -350,6 +383,8 @@ export class RuntimePlayer {
    * same Channel. While paused the player stops again after the
    * preview frame lands, so the canvas shows the new position and
    * playback stays paused. Seeking from `ended` plays from the target.
+   * Seeking to within one frame of the end resolves to `ended` at
+   * once — no respawn, since no frame can follow the target.
    */
   async seek(seconds: number): Promise<void> {
     if (
@@ -361,16 +396,34 @@ export class RuntimePlayer {
     const wasPaused = this.currentState === "paused";
     const gen = ++this.gen;
     this.stopTick();
+    this.clearFirstFrameTimer();
     this.baseSecs = this.clampPosition(seconds);
     this.anchorNowMs = this.now();
+    if (this.isAtEnd(this.baseSecs)) {
+      // Within one frame of the end: no frame can follow the
+      // target, so a respawn would emit zero frames and the player
+      // would sit in `loading` forever — resolve as ended at once.
+      this.pauseAfterFirstFrame = false;
+      this.awaitingFirstFrame = false;
+      this.baseSecs = this.plan?.durationSecs ?? this.baseSecs;
+      this.anchorNowMs = this.now();
+      await this.invokeStop();
+      if (gen !== this.gen) return;
+      this.setState("ended");
+      this.events?.onTimeUpdate?.(this.baseSecs);
+      return;
+    }
     this.setState("loading");
     this.pauseAfterFirstFrame = wasPaused;
     this.awaitingFirstFrame = true;
+    this.firstFrameTimedOut = false;
+    this.armFirstFrameTimer(gen);
     try {
       await this.invokeStop();
       await this.invokeStart(this.baseSecs, gen);
     } catch (e: unknown) {
       if (gen !== this.gen) return;
+      this.clearFirstFrameTimer();
       this.setState("error");
       this.logStartFailure(e);
       throw e;
@@ -384,7 +437,9 @@ export class RuntimePlayer {
   async stop(): Promise<void> {
     ++this.gen;
     this.stopTick();
+    this.clearFirstFrameTimer();
     this.pauseAfterFirstFrame = false;
+    this.awaitingFirstFrame = false;
     this.setState("idle");
     await this.invokeStop();
   }
@@ -408,17 +463,35 @@ export class RuntimePlayer {
   private async respawn(
     startAt: number,
     pauseAfterFirstFrame: boolean,
+    alreadyRetried = false,
   ): Promise<void> {
     const gen = ++this.gen;
+    this.clearFirstFrameTimer();
     this.pauseAfterFirstFrame = pauseAfterFirstFrame;
     this.awaitingFirstFrame = true;
+    this.firstFrameTimedOut = alreadyRetried;
     this.baseSecs = this.clampPosition(startAt);
     this.anchorNowMs = this.now();
+    if (this.isAtEnd(this.baseSecs)) {
+      // A resume (or a retry) at the end: no frame can follow —
+      // resolve as ended instead of respawning for zero frames.
+      this.pauseAfterFirstFrame = false;
+      this.awaitingFirstFrame = false;
+      this.baseSecs = this.plan?.durationSecs ?? this.baseSecs;
+      this.anchorNowMs = this.now();
+      await this.invokeStop();
+      if (gen !== this.gen) return;
+      this.setState("ended");
+      this.events?.onTimeUpdate?.(this.baseSecs);
+      return;
+    }
     this.setState("loading");
+    this.armFirstFrameTimer(gen);
     try {
       await this.invokeStart(this.baseSecs, gen);
     } catch (e: unknown) {
       if (gen !== this.gen) return;
+      this.clearFirstFrameTimer();
       this.setState("error");
       this.logStartFailure(e);
       throw e;
@@ -446,6 +519,7 @@ export class RuntimePlayer {
     this.hasFrame = true;
     if (this.awaitingFirstFrame) {
       this.awaitingFirstFrame = false;
+      this.clearFirstFrameTimer();
       this.anchorNowMs = this.now();
       if (firstFrameEver) this.events?.onFirstFrame?.();
       if (this.pauseAfterFirstFrame) {
@@ -471,6 +545,86 @@ export class RuntimePlayer {
     await this.invokeStop();
     this.setState("paused");
     this.events?.onTimeUpdate?.(this.baseSecs);
+  }
+
+  /**
+   * The first-frame wait ran out: the start never delivered a frame
+   * (a seek past the last frame, a wedged decode, a start whose
+   * Rust command never resolved). Never a permanent spinner: at
+   * the end → `ended`; first timeout → one respawn retry; second
+   * timeout → `error` (the caller shows the system-player
+   * fallback). Generation-guarded — a newer start supersedes this
+   * one, and the timer is cleared the moment a frame lands.
+   */
+  private async onFirstFrameTimeout(gen: number): Promise<void> {
+    if (gen !== this.gen) return;
+    if (!this.awaitingFirstFrame || this.currentState !== "loading") {
+      return;
+    }
+    if (this.isAtEnd(this.baseSecs)) {
+      // Nothing left to play — resolve as ended, not an error.
+      ++this.gen;
+      this.awaitingFirstFrame = false;
+      this.baseSecs = this.plan?.durationSecs ?? this.baseSecs;
+      this.anchorNowMs = this.now();
+      // TEMP-DIAG: the wait ran out at the end of the clip.
+      diag("info", `runtime first frame timeout at end (${this.baseSecs}s)`);
+      this.setState("ended");
+      this.events?.onTimeUpdate?.(this.baseSecs);
+      await this.invokeStop();
+      return;
+    }
+    if (!this.firstFrameTimedOut) {
+      this.firstFrameTimedOut = true;
+      // TEMP-DIAG: the first frame never landed — one retry.
+      diag(
+        "error",
+        `runtime first frame timeout at=${this.baseSecs}, retrying once`,
+      );
+      const target = this.baseSecs;
+      const paused = this.pauseAfterFirstFrame;
+      await this.respawn(target, paused, true).catch(() => {
+        // A failed retry already set the `error` state.
+      });
+      return;
+    }
+    // Second timeout: give up — `error`, never a stuck spinner.
+    // The generation bump makes a late in-flight start clean itself
+    // up (see `invokeStart`); the state change comes first so that
+    // cleanup runs (it skips while a newer start owns the session).
+    ++this.gen;
+    this.awaitingFirstFrame = false;
+    // TEMP-DIAG: the retry's first frame never landed either.
+    diag(
+      "error",
+      `runtime first frame timeout at=${this.baseSecs}, giving up`,
+    );
+    this.setState("error");
+    await this.invokeStop();
+  }
+
+  /** True when a position is within one frame of the clip's end — no frame can follow it. */
+  private isAtEnd(seconds: number): boolean {
+    const duration = this.plan?.durationSecs ?? 0;
+    if (duration <= 0) return false;
+    const fps = this.plan?.fps ?? 0;
+    const lastFrameAt = fps > 0 ? duration - 1 / fps : duration;
+    return seconds >= lastFrameAt;
+  }
+
+  private armFirstFrameTimer(gen: number): void {
+    this.clearFirstFrameTimer();
+    this.firstFrameTimer = setTimeout(() => {
+      this.firstFrameTimer = null;
+      void this.onFirstFrameTimeout(gen);
+    }, this.firstFrameTimeoutMs);
+  }
+
+  private clearFirstFrameTimer(): void {
+    if (this.firstFrameTimer !== null) {
+      clearTimeout(this.firstFrameTimer);
+      this.firstFrameTimer = null;
+    }
   }
 
   /** One playhead tick: re-anchor to the rodio clock, report the position, check the end. */
@@ -556,6 +710,12 @@ export class RuntimePlayer {
    * still landed — kill what it just created, so no ffmpeg is
    * orphaned. The caller checks the generation too and returns
    * without touching state.
+   *
+   * The cleanup only runs when no newer start owns the session
+   * (idle/paused/ended/error): while `loading` or `playing` a newer
+   * start is in flight or running, and stopping by id would kill
+   * THAT session — the Rust side kills the replaced session itself
+   * when the newer start inserts (see `start_runtime`).
    */
   private async invokeStart(startAt: number, gen: number): Promise<void> {
     if (this.plan === null || this.path === null || this.channel === null) {
@@ -570,7 +730,13 @@ export class RuntimePlayer {
       startAt,
       onFrame: this.channel,
     });
-    if (gen !== this.gen) await this.invokeStop();
+    if (
+      gen !== this.gen &&
+      this.currentState !== "loading" &&
+      this.currentState !== "playing"
+    ) {
+      await this.invokeStop();
+    }
   }
 
   /** Stop the runtime. Idempotent, never throws — stop paths must not fail. */

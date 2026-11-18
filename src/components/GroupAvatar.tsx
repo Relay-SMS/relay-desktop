@@ -6,6 +6,8 @@ import type { AvatarSource } from "../lib/types";
 export interface GroupAvatarMember {
   label: string;
   photo?: AvatarSource | null;
+  /** Unknown number — the grey person glyph instead of initials, like the phone's group minis. */
+  unknown?: boolean;
 }
 
 /**
@@ -63,6 +65,7 @@ export function GroupAvatar({
             photoSrc={first.photo?.src ?? null}
             photoPath={first.photo?.path ?? null}
             photoVersion={first.photo?.version ?? null}
+            unknown={first.unknown}
           />
           <div style={ringStyle} />
         </div>
@@ -75,6 +78,7 @@ export function GroupAvatar({
             photoSrc={second.photo?.src ?? null}
             photoPath={second.photo?.path ?? null}
             photoVersion={second.photo?.version ?? null}
+            unknown={second.unknown}
           />
           <div style={ringStyle} />
         </div>

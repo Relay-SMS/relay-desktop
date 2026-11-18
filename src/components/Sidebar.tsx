@@ -2,20 +2,22 @@ import type { MessageCategory } from "../lib/categories";
 import { CATEGORY_LABELS } from "../lib/categories";
 import type { ListView } from "../lib/types";
 import {
+  ArchiveIcon,
   CardIcon,
   ChatbubbleIcon,
   ChatbubblesIcon,
   CheckmarkIcon,
   CreateIcon,
-  FileTrayFullIcon,
   MoreVertIcon,
   NewGroupIcon,
   PersonIcon,
+  PhoneIcon,
   PricetagIcon,
   ScheduleIcon,
   SettingsIcon,
   ShieldCheckmarkIcon,
 } from "./icons";
+import "./ChatColors.css";
 
 export interface CategoryTabData {
   /** null is the All row. */
@@ -38,6 +40,14 @@ interface SidebarProps {
   onToggleCollapse: () => void;
   listView: ListView;
   onMarkAllRead: () => void;
+  /**
+   * Open the contact picker to start a call (the Call row). Optional
+   * until the Call agent wires it in App.tsx — the row renders either
+   * way and no-ops until then, so the prop can stay optional without
+   * breaking the typecheck mid-round.
+   */
+  onStartCall?: () => void;
+  /** The "Message" row — the prop keeps its old name (minimal churn). */
   onNewMessage: () => void;
   onNewGroup: () => void;
   onOpenScheduled: () => void;
@@ -63,6 +73,15 @@ interface SidebarProps {
  * 72px collapsed, 34px rows with 2px gaps, 15px side margins, grey
  * menu links that go white on hover and sit on a blue pill when active.
  * The rail carries the same categories as icons, with unread tallies.
+ *
+ * The icons must be IDENTICAL in both states, or the cross-fade shows
+ * them changing size and position mid-collapse (seen in the last
+ * AppImage build): the rail used 22px icons against the panel's 20px,
+ * and its buttons centered at 36px (half the 72px rail) against the
+ * panel's 40px icon column. Both states now render 20px icons (the
+ * gear and the ⋮ are 22px in both) on the same 40px centre column —
+ * see the rail rules in theme.css — so the collapse only hides the
+ * labels, and the icons never move.
  */
 export function Sidebar({
   tabs,
@@ -73,6 +92,7 @@ export function Sidebar({
   onToggleCollapse,
   listView,
   onMarkAllRead,
+  onStartCall = () => {},
   onNewMessage,
   onNewGroup,
   onOpenScheduled,
@@ -141,8 +161,13 @@ export function Sidebar({
         <div className="sidebar-section-title sidebar-section">Actions</div>
         <div className="sidebar-actions">
           <SidebarAction
+            icon={<PhoneIcon size={20} />}
+            label="Call"
+            onClick={onStartCall}
+          />
+          <SidebarAction
             icon={<CreateIcon size={20} />}
-            label="New message"
+            label="Message"
             onClick={onNewMessage}
           />
           <SidebarAction
@@ -163,7 +188,7 @@ export function Sidebar({
             onClick={onOpenScheduled}
           />
           <SidebarAction
-            icon={<FileTrayFullIcon size={20} strokeWidth={3.5} />}
+            icon={<ArchiveIcon size={20} />}
             label="Archived"
             count={archivedCount}
             active={listView === "archived"}
@@ -173,6 +198,38 @@ export function Sidebar({
         </div>
 
         <div className="sidebar-bottom">
+          {/* Free-trial card (mockup): above the Settings row, full
+              panel only — the collapsed rail carries no card. The
+              days-left copy is STATIC for now: no first-link date
+              exists anywhere to wire it from (license.rs is a stub
+              that always passes, no localStorage key records the
+              first link, and the Rust `linked_at` is a hub-side
+              per-device field no command exposes). The 43% fill is
+              3 of 7 trial days elapsed, matching the "4 days left"
+              copy. When licensing lands, this card reads the real
+              trial state — and hides entirely for licensed users.
+              Upgrade opens Settings until then (no licensing UI
+              exists yet): the upgrade flow will live there. */}
+          <div className="sidebar-trial">
+            <div className="sidebar-trial-header">
+              <span>Free trial</span>
+              <span>4 days left</span>
+            </div>
+            <div className="sidebar-trial-bar">
+              <div className="sidebar-trial-fill" style={{ width: "43%" }} />
+            </div>
+            <p className="sidebar-trial-text">
+              Bring your messaging, calls, and files together in one
+              seamless workflow across all devices.
+            </p>
+            <button
+              type="button"
+              className="sidebar-trial-upgrade"
+              onClick={onOpenSettings}
+            >
+              Upgrade now
+            </button>
+          </div>
           <SidebarAction
             icon={<SettingsIcon size={22} />}
             label="Settings"
@@ -188,7 +245,7 @@ export function Sidebar({
       >
         <button
           type="button"
-          className="icon-button"
+          className="icon-button sidebar-rail-toggle"
           onClick={onToggleCollapse}
           aria-label="Expand sidebar"
           title="Expand sidebar"
@@ -214,39 +271,44 @@ export function Sidebar({
                     }}
                     active={isSelected}
                     badge={tab.unread}
-                    icon={<CategoryIcon category={tab.category} size={22} />}
+                    icon={<CategoryIcon category={tab.category} size={20} />}
                   />
                 );
               })}
             </div>
           )}
           <RailButton
-            label="New message"
+            label="Call"
+            onClick={onStartCall}
+            icon={<PhoneIcon size={20} />}
+          />
+          <RailButton
+            label="Message"
             onClick={onNewMessage}
-            icon={<CreateIcon size={22} />}
+            icon={<CreateIcon size={20} />}
           />
           <RailButton
             label="New group"
             onClick={onNewGroup}
-            icon={<NewGroupIcon size={22} />}
+            icon={<NewGroupIcon size={20} />}
           />
           <RailButton
             label="Mark all read"
             onClick={onMarkAllRead}
-            icon={<CheckmarkIcon size={22} />}
+            icon={<CheckmarkIcon size={20} />}
           />
           <RailButton
             label="Scheduled"
             onClick={onOpenScheduled}
             active={listView === "scheduled"}
-            icon={<ScheduleIcon size={22} />}
+            icon={<ScheduleIcon size={20} />}
             badge={scheduledCount}
           />
           <RailButton
             label="Archived"
             onClick={onOpenArchived}
             active={listView === "archived"}
-            icon={<FileTrayFullIcon size={22} strokeWidth={3.5} />}
+            icon={<ArchiveIcon size={20} />}
           />
         </div>
         <div className="sidebar-bottom">

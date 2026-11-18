@@ -18,10 +18,25 @@ export interface LightboxItem {
 }
 
 /**
+ * A MIME type the lightbox shows: images and videos — EXCEPT GIFs.
+ * GIFs play inline in the thread and never enter the lightbox
+ * rotation (the same exact `image/gif` exclusion the Photos tab
+ * uses). Audio and files are not lightbox media either (they keep
+ * opening in the system viewer).
+ *
+ * This is the gate `openLightbox` in App.tsx uses too, so the tap
+ * path and the list can't disagree about what opens.
+ */
+export function isLightboxMimeType(mimeType: string): boolean {
+  if (mimeType === "image/gif") return false;
+  return mimeType.startsWith("image/") || mimeType.startsWith("video/");
+}
+
+/**
  * The conversation's images + videos, in message order — every
- * `image/*` and `video/*` sync attachment (GIFs included: they
- * animate natively in the lightbox's `<img>`). Audio and files are
- * not lightbox media (they keep opening in the system viewer).
+ * lightbox MIME type (`isLightboxMimeType`), so GIFs are out: they
+ * animate inline in the thread and must not appear in the
+ * prev/next rotation.
  *
  * This is the SAME list the Photos/Videos tabs show — the lightbox
  * opens on the tapped item and its prev/next walks this list, so a
@@ -34,7 +49,9 @@ export interface LightboxItem {
  * fires once the downloaded file is measured). `pinId` keeps the
  * currently open item in the list even if it classifies as a
  * sticker mid-view — otherwise the open item would vanish from the
- * list under the lightbox and close it.
+ * list under the lightbox and close it. The pin rescues stickers
+ * only: the MIME gate runs first, so a pinned GIF still can't
+ * re-enter the list.
  */
 export function lightboxItems(
   messages: Message[],
@@ -49,10 +66,7 @@ export function lightboxItems(
     const noText =
       message.body.trim() === "" || isEmojiOnlyMessage(message.body);
     for (const attachment of message.syncAttachments ?? []) {
-      if (
-        attachment.mimeType.startsWith("image/") ||
-        attachment.mimeType.startsWith("video/")
-      ) {
+      if (isLightboxMimeType(attachment.mimeType)) {
         const pinned = pinId !== null && attachment.id === pinId;
         const sticker =
           !pinned &&
@@ -105,6 +119,37 @@ export function runtimeCanvasStyle(
   return {
     width: `min(100%, calc((var(--lightbox-stage-height) - 48px) * ${ratio}))`,
     aspectRatio: `${videoWidth} / ${videoHeight}`,
+  };
+}
+
+/**
+ * The CSS width for a runtime video's controls bar, from the same
+ * probe dimensions `runtimeCanvasStyle` sizes the canvas from — so
+ * the bar tracks the canvas's rendered width instead of spanning
+ * the full card (`.lightbox-runtime` centres it under the canvas).
+ * The bar is the canvas width minus 12px per side: min() distributes
+ * over the subtraction, so each branch of the canvas formula loses
+ * 24px. The inset keeps the bar clear of the prev/next arrows at
+ * the stage edges. A narrow portrait video is floored by the
+ * `min-width` on `.lightbox-runtime-controls` in theme.css, not
+ * here. Invalid dimensions return no style (the CSS fallback keeps
+ * the bar full-width, as before).
+ */
+export function runtimeControlsStyle(
+  videoWidth: number,
+  videoHeight: number,
+): { width: string } | Record<string, never> {
+  if (
+    !Number.isFinite(videoWidth) ||
+    !Number.isFinite(videoHeight) ||
+    videoWidth <= 0 ||
+    videoHeight <= 0
+  ) {
+    return {};
+  }
+  const ratio = Math.round((videoWidth / videoHeight) * 10000) / 10000;
+  return {
+    width: `min(calc(100% - 24px), calc((var(--lightbox-stage-height) - 48px) * ${ratio} - 24px))`,
   };
 }
 

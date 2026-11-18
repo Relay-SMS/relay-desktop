@@ -15,6 +15,13 @@
  * to `.ts`:
  *
  *   node --test --import ./tests/register-hooks.mjs tests/videoThumbnails.test.ts
+ *
+ * The thread-tile wiring itself (SyncAttachmentView's effect) is a
+ * React effect and can't mount in node — its decision is the
+ * `shouldCaptureVideoThumbnail` gate, tested below, and the
+ * pipeline it calls is tested above. Together they cover the
+ * thread tile's contract: a downloaded, visible video gets a
+ * capture; anything else gets the plain dark tile.
  */
 import { describe, test } from "node:test";
 import type { TestContext } from "node:test";
@@ -24,6 +31,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   getVideoThumbnail,
+  shouldCaptureVideoThumbnail,
   type ThumbnailInvoke,
 } from "../src/lib/videoThumbnails.ts";
 import { setFsRoot } from "./stubs/root.mjs";
@@ -293,5 +301,152 @@ describe("native route fallbacks (MP4/WebM labels)", () => {
     );
     assert.equal(thumb, null);
     assert.equal(calls, 0);
+  });
+});
+
+describe("capture logging (TEMP-DIAG)", () => {
+  test("a capture logs its route and its success", async (t) => {
+    await freshRoot(t);
+    const lines: string[] = [];
+    const log = (_level: string, message: string) => {
+      lines.push(message);
+    };
+    const invokeFn: ThumbnailInvoke = async () =>
+      FAKE_JPEG_BASE64 as never;
+    const thumb = await getVideoThumbnail(
+      "log-route",
+      "attachments/hub1/vid.3gp",
+      "video/3gpp",
+      { invoke: invokeFn, log },
+    );
+    assert.equal(thumb, FAKE_DATA_URL);
+    assert.ok(
+      lines.some((line) => line.includes("capture via ffmpeg")),
+      `route line missing in: ${lines.join(" | ")}`,
+    );
+    assert.ok(
+      lines.some((line) => line.includes("captured")),
+      `success line missing in: ${lines.join(" | ")}`,
+    );
+  });
+
+  test("an invoke rejection logs the ffmpeg failure", async (t) => {
+    await freshRoot(t);
+    const lines: string[] = [];
+    const log = (_level: string, message: string) => {
+      lines.push(message);
+    };
+    const invokeFn: ThumbnailInvoke = async () => {
+      throw new Error("the video player is missing from this install");
+    };
+    const thumb = await getVideoThumbnail(
+      "log-reject",
+      "attachments/hub1/vid.3gp",
+      "video/3gpp",
+      { invoke: invokeFn, log },
+    );
+    assert.equal(thumb, null);
+    assert.ok(
+      lines.some((line) =>
+        line.includes(
+          "ffmpeg invoke failed: the video player is missing from this install",
+        ),
+      ),
+      `failure line missing in: ${lines.join(" | ")}`,
+    );
+  });
+
+  test("a cached failure logs instead of invoking again", async (t) => {
+    await freshRoot(t);
+    const lines: string[] = [];
+    const log = (_level: string, message: string) => {
+      lines.push(message);
+    };
+    let calls = 0;
+    const invokeFn: ThumbnailInvoke = async () => {
+      calls += 1;
+      throw new Error("boom");
+    };
+    const deps = { invoke: invokeFn, log };
+    assert.equal(
+      await getVideoThumbnail(
+        "log-cached",
+        "attachments/hub1/vid.3gp",
+        "video/3gpp",
+        deps,
+      ),
+      null,
+    );
+    assert.equal(
+      await getVideoThumbnail(
+        "log-cached",
+        "attachments/hub1/vid.3gp",
+        "video/3gpp",
+        deps,
+      ),
+      null,
+    );
+    assert.equal(calls, 1);
+    assert.ok(
+      lines.some((line) => line.includes("cached failure returned")),
+      `cached-failure line missing in: ${lines.join(" | ")}`,
+    );
+  });
+});
+
+describe("thread-tile wiring gate (shouldCaptureVideoThumbnail)", () => {
+  test("a downloaded video whose tile is visible may capture", () => {
+    assert.equal(
+      shouldCaptureVideoThumbnail({
+        isVideo: true,
+        downloaded: true,
+        nearViewport: true,
+      }),
+      true,
+    );
+  });
+
+  test("an undownloaded video never captures (a capture must not trigger a download)", () => {
+    assert.equal(
+      shouldCaptureVideoThumbnail({
+        isVideo: true,
+        downloaded: false,
+        nearViewport: true,
+      }),
+      false,
+    );
+  });
+
+  test("an off-screen video never captures (scrolling starts no burst)", () => {
+    assert.equal(
+      shouldCaptureVideoThumbnail({
+        isVideo: true,
+        downloaded: true,
+        nearViewport: false,
+      }),
+      false,
+    );
+  });
+
+  test("a non-video never captures, even downloaded and visible", () => {
+    assert.equal(
+      shouldCaptureVideoThumbnail({
+        isVideo: false,
+        downloaded: true,
+        nearViewport: true,
+      }),
+      false,
+    );
+  });
+
+  test("nothing captures when every arm is off", () => {
+    assert.equal(
+      shouldCaptureVideoThumbnail({
+        isVideo: false,
+        downloaded: false,
+        nearViewport: false,
+      }),
+      false,
+    );
   });
 });

@@ -5,7 +5,6 @@ import { useDialogExit } from "../lib/dialogExit";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import type { AvatarSource } from "../lib/types";
 import { Avatar } from "./Avatar";
-import { PersonIcon } from "./icons";
 
 /**
  * New Message popup: a search box over the synced directory, plus a
@@ -199,7 +198,7 @@ export function NewMessageDialog({
                   <Avatar
                     title={direct}
                     size={40}
-                    glyph={<PersonIcon size={20} />}
+                    unknown
                   />
                   <span className="new-message-row-text">
                     <span className="new-message-row-name">{direct}</span>

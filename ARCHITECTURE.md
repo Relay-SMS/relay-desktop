@@ -29,8 +29,8 @@ matching copy in `SYNC_PROTOCOL.md` — keep the two in sync.
 
 ### Discovery (mDNS)
 
-- Service type `_relay._tcp.`, instance name `SMS Relay`, fixed port
-  **47831**.
+- Service type `_relay._tcp.`, instance name is the hub phone's device
+  model (e.g. `Pixel 8`; falls back to `Relay`), fixed port **47831**.
 - TXT records: `v=1`, `hub=<hub-id>` (the phone's stable hub id, a UUID
   generated on first run and stored on the phone).
 - The desktop browses with `mdns-sd` and shows the instance name, host,
@@ -69,7 +69,7 @@ first:
 | Client → server | `hello` | `{"type":"hello","protocol":1,"device_id":"...","kind":"desktop","name":"..."}` |
 | Server → client | `challenge` | `{"type":"challenge","challenge":"<base64url 32 random bytes>"}` |
 | Client → server | `auth` | `{"type":"auth","device_id":"...","signature":"<base64url 64-byte Ed25519 signature over the raw challenge bytes>"}` |
-| Server → client | `auth_ok` | `{"type":"auth_ok","hub_id":"...","hub_name":"SMS Relay"}` |
+| Server → client | `auth_ok` | `{"type":"auth_ok","hub_id":"...","hub_name":"<device model>"}` |
 | Server → client | `auth_failed` | `{"type":"auth_failed","reason":"unknown_device"\|"bad_signature"\|"revoked"\|"protocol"}` |
 | Either way | `ping` / `pong` | `{"type":"ping","t":<unix ms>}` / `{"type":"pong","t":<same t>}` |
 | Server → client | `revoked` | `{"type":"revoked"}` |
@@ -105,9 +105,20 @@ from it get `unknown_device`.
   URL the frontend renders as a QR.
 - `scan_for_phones(timeout_secs) -> [{ name, host, port, hub_id }]` —
   one-shot mDNS browse for `timeout_secs` (default 5).
-- `connect_to_phone(host, port) -> { state, hub_name?, hub_id?, error? }`
-  — TLS connect (TOFU pin), then hello/challenge/auth.
+- `connect_to_phone(host, port, hub_id) -> { state, hub_name?, hub_id?, error? }`
+  — TLS connect (TOFU pin, keyed by the expected hub id so two hubs on
+  one network don't deadlock pairing), then hello/challenge/auth. The JS
+  side sends the camelCase key `hubId`.
 - `disconnect() -> ()` — closes the channel.
+- `forget_phone(hub_id) -> ()` — disconnects and deletes that hub's
+  pinned TLS fingerprint, so pairing again starts from scratch. Only
+  that hub's pin is deleted. The JS side sends camelCase `hubId`.
+- `list_audio_devices() -> { inputs: [...], outputs: [...] }` —
+  enumerates audio input/output devices via cpal (through rodio's
+  re-export) for the call device picker; each device is
+  `{ id, name, isDefault }` with the id being the device name (cpal
+  ids have no stable string form). Fail-soft: empty lists on any
+  enumeration error.
 - `get_connection_status() -> { state, hub_name?, hub_id?, error? }` —
   state is `disconnected` | `connecting` | `connected` | `failed`.
 - Event `connection-state`, emitted on every state change (payload = the

@@ -1,0 +1,491 @@
+/**
+ * node:test for the Bluetooth HFP bridge in `src/lib/hfp.ts`: the
+ * session status store, the `hfp-call-state` /
+ * `hfp-status-changed` event wiring, the answer / decline / hangup
+ * / mute actions (invoke first, store second), and the audio-device
+ * routing. The stubbed `invoke` answers via `setInvokeImpl` (the
+ * HFP commands resolve; `hfp_status` returns the canned session
+ * state), and the stubbed `listen` delivers events via
+ * `emitTauriEvent`. Run with plain node:
+ *
+ *   node --test --import ./tests/register-hooks.mjs tests/hfp.test.ts
+ */
+import { after, afterEach, before, beforeEach, describe, test } from "node:test";
+import assert from "node:assert/strict";
+
+const {
+  HFP_DISCONNECTED,
+  answerIncomingCall,
+  applyCallAudioDevices,
+  declineIncomingCall,
+  getHfpStatus,
+  hangupActiveCall,
+  initHfp,
+  refreshHfpStatus,
+  setHfpStatusForTests,
+  shouldShowHeadsetNote,
+  toggleCallMicRemote,
+  toggleCallSpeakerRemote,
+} = await import("../src/lib/hfp.ts");
+const {
+  callStore,
+  connectCall,
+  declineCall,
+  hangupCall,
+  resetCall,
+  startIncomingCall,
+  startOutgoingCall,
+} = await import("../src/lib/calls.ts");
+const {
+  resetCallDeviceSelectionCache,
+  setSelectedMic,
+  setSelectedSpeaker,
+} = await import("../src/lib/callDevices.ts");
+const coreStub = await import("./stubs/tauri-api-core.mjs");
+const eventStub = await import("./stubs/tauri-api-event.mjs");
+
+const MAYA = {
+  conversationId: "conv-maya",
+  displayName: "Maya Chen",
+  phoneNumber: "5550142343",
+  avatar: null,
+};
+
+const CONNECTED = { available: true, connected: true, aec: false };
+
+/** The canned `hfp_status` answer, per test. */
+let cannedStatus = { ...HFP_DISCONNECTED };
+
+/**
+ * Fake a connected session: the canned `hfp_status` answer AND the
+ * store. Both matter — opening a call UI re-queries the status, so
+ * a canned disconnected answer would flip the store back down
+ * mid-test.
+ */
+function connectHfp() {
+  cannedStatus = { ...CONNECTED };
+  setHfpStatusForTests({ ...CONNECTED });
+}
+
+/** In-memory localStorage + the Tauri bridge marker, on a fake window. */
+function installFakeWindow() {
+  const store = new Map();
+  globalThis.window = {
+    __TAURI_INTERNALS__: {},
+    localStorage: {
+      getItem: (key) => store.get(key) ?? null,
+      setItem: (key, value) => {
+        store.set(key, String(value));
+      },
+      removeItem: (key) => {
+        store.delete(key);
+      },
+      clear: () => {
+        store.clear();
+      },
+    },
+  };
+  return store;
+}
+
+/** Leave the shared call store idle (same shape as calls.test.ts). */
+function resetCallStore() {
+  declineCall();
+  hangupCall();
+  resetCall();
+  assert.equal(callStore.getSnapshot().state, "idle");
+}
+
+describe("hfp bridge", () => {
+  let teardownHfp = null;
+
+  before(async () => {
+    installFakeWindow();
+    cannedStatus = { ...CONNECTED };
+    coreStub.setInvokeImpl((cmd) => {
+      if (cmd === "hfp_status") return { ...cannedStatus };
+      return undefined;
+    });
+    teardownHfp = await initHfp();
+  });
+
+  after(() => {
+    teardownHfp?.();
+    coreStub.resetInvokeImpl();
+    coreStub.resetInvokeCalls();
+    eventStub.resetTauriEventListeners();
+    delete globalThis.window;
+  });
+
+  beforeEach(() => {
+    coreStub.resetInvokeCalls();
+    resetCallStore();
+    resetCallDeviceSelectionCache();
+    setSelectedMic("");
+    setSelectedSpeaker("");
+    coreStub.resetInvokeCalls();
+    setHfpStatusForTests({ ...HFP_DISCONNECTED });
+    cannedStatus = { ...HFP_DISCONNECTED };
+  });
+
+  afterEach(() => {
+    resetCallStore();
+  });
+
+  test("init queries hfp_status and adopts the answer", () => {
+    // initHfp ran in before() with the canned connected status —
+    // beforeEach reset it to disconnected, so re-query here.
+    cannedStatus = { ...CONNECTED };
+    return refreshHfpStatus().then(() => {
+      assert.deepEqual(getHfpStatus(), CONNECTED);
+    });
+  });
+
+  test("a failed hfp_status query reads as disconnected", async () => {
+    setHfpStatusForTests({ ...CONNECTED });
+    coreStub.setInvokeImpl((cmd) => {
+      if (cmd === "hfp_status") throw new Error("no hfp backend");
+      return undefined;
+    });
+    try {
+      await refreshHfpStatus();
+      assert.deepEqual(getHfpStatus(), HFP_DISCONNECTED);
+    } finally {
+      coreStub.setInvokeImpl((cmd) => {
+        if (cmd === "hfp_status") return { ...cannedStatus };
+        return undefined;
+      });
+    }
+  });
+
+  test("hfp-status-changed updates the store", () => {
+    eventStub.emitTauriEvent("hfp-status-changed", { ...CONNECTED });
+    assert.deepEqual(getHfpStatus(), CONNECTED);
+    eventStub.emitTauriEvent("hfp-status-changed", {
+      available: true,
+      connected: false,
+    });
+    assert.deepEqual(getHfpStatus(), {
+      available: true,
+      connected: false,
+      aec: false,
+    });
+  });
+
+  test("hfp-status-changed with aec updates the store", () => {
+    eventStub.emitTauriEvent("hfp-status-changed", {
+      ...CONNECTED,
+      aec: true,
+    });
+    assert.deepEqual(getHfpStatus(), { ...CONNECTED, aec: true });
+    // An aec-only change still lands — the comparison must cover
+    // aec, or the UI would never learn cancellation engaged.
+    eventStub.emitTauriEvent("hfp-status-changed", { ...CONNECTED });
+    assert.deepEqual(getHfpStatus(), CONNECTED);
+  });
+
+  test("a status answer without aec reads as no cancellation", async () => {
+    cannedStatus = { available: true, connected: true };
+    await refreshHfpStatus();
+    assert.deepEqual(getHfpStatus(), CONNECTED);
+  });
+
+  test("the headset note shows only for a live call without AEC", () => {
+    assert.equal(shouldShowHeadsetNote("active", true, false), true);
+    assert.equal(shouldShowHeadsetNote("active", true, true), false);
+    assert.equal(shouldShowHeadsetNote("active", false, false), false);
+    assert.equal(shouldShowHeadsetNote("outgoing", true, false), false);
+    assert.equal(shouldShowHeadsetNote("incoming", true, false), false);
+    assert.equal(shouldShowHeadsetNote("idle", true, false), false);
+    assert.equal(shouldShowHeadsetNote("ended", true, false), false);
+  });
+
+  test("a malformed status event reads as disconnected, never a crash", () => {
+    setHfpStatusForTests({ ...CONNECTED });
+    eventStub.emitTauriEvent("hfp-status-changed", "garbage");
+    assert.deepEqual(getHfpStatus(), HFP_DISCONNECTED);
+    eventStub.emitTauriEvent("hfp-status-changed", null);
+    assert.deepEqual(getHfpStatus(), HFP_DISCONNECTED);
+  });
+
+  test("hfp-call-state active connects the call on screen", () => {
+    startOutgoingCall(MAYA);
+    eventStub.emitTauriEvent("hfp-call-state", { state: "active" });
+    assert.equal(callStore.getSnapshot().state, "active");
+  });
+
+  test("hfp-call-state ended ends the call on screen", () => {
+    startIncomingCall(MAYA);
+    eventStub.emitTauriEvent("hfp-call-state", { state: "ended" });
+    assert.equal(callStore.getSnapshot().state, "ended");
+  });
+
+  test("hfp-call-state ringing alone shows nothing (no number attached)", () => {
+    eventStub.emitTauriEvent("hfp-call-state", { state: "ringing" });
+    assert.equal(callStore.getSnapshot().state, "idle");
+    startIncomingCall(MAYA);
+    eventStub.emitTauriEvent("hfp-call-state", { state: "ringing" });
+    assert.equal(callStore.getSnapshot().state, "incoming");
+  });
+
+  test("duplicate hfp-call-state events are harmless", () => {
+    startOutgoingCall(MAYA);
+    let notified = 0;
+    const unsubscribe = callStore.subscribe(() => {
+      notified++;
+    });
+    try {
+      eventStub.emitTauriEvent("hfp-call-state", { state: "active" });
+      assert.equal(notified, 1);
+      eventStub.emitTauriEvent("hfp-call-state", { state: "active" });
+      assert.equal(notified, 1);
+      eventStub.emitTauriEvent("hfp-call-state", { state: "ended" });
+      assert.equal(notified, 2);
+      eventStub.emitTauriEvent("hfp-call-state", { state: "ended" });
+      assert.equal(notified, 2);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  test("answer: connected invokes hfp_answer and goes active", async () => {
+    connectHfp();
+    startIncomingCall(MAYA);
+    coreStub.resetInvokeCalls();
+    assert.equal(await answerIncomingCall(), true);
+    // Answering connects the call, and the call-active transition
+    // routes the (default) audio devices.
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      { cmd: "hfp_answer", args: undefined },
+      {
+        cmd: "hfp_set_audio_devices",
+        args: { micId: null, speakerId: null },
+      },
+    ]);
+    assert.equal(callStore.getSnapshot().state, "active");
+  });
+
+  test("answer: not connected does not attempt and stays incoming", async () => {
+    startIncomingCall(MAYA);
+    coreStub.resetInvokeCalls();
+    assert.equal(await answerIncomingCall(), false);
+    assert.deepEqual(coreStub.getInvokeCalls(), []);
+    assert.equal(callStore.getSnapshot().state, "incoming");
+  });
+
+  test("answer: a failed hfp_answer leaves the popup up for a retry", async () => {
+    connectHfp();
+    startIncomingCall(MAYA);
+    coreStub.setInvokeImpl((cmd) => {
+      if (cmd === "hfp_answer") throw new Error("at error");
+      if (cmd === "hfp_status") return { ...cannedStatus };
+      return undefined;
+    });
+    try {
+      coreStub.resetInvokeCalls();
+      assert.equal(await answerIncomingCall(), false);
+      assert.equal(callStore.getSnapshot().state, "incoming");
+    } finally {
+      coreStub.setInvokeImpl((cmd) => {
+        if (cmd === "hfp_status") return { ...cannedStatus };
+        return undefined;
+      });
+    }
+  });
+
+  test("decline: connected invokes hfp_hangup and ends the call", async () => {
+    connectHfp();
+    startIncomingCall(MAYA);
+    coreStub.resetInvokeCalls();
+    await declineIncomingCall();
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      { cmd: "hfp_hangup", args: undefined },
+    ]);
+    assert.equal(callStore.getSnapshot().state, "ended");
+  });
+
+  test("decline: not connected does not attempt and stays incoming", async () => {
+    startIncomingCall(MAYA);
+    coreStub.resetInvokeCalls();
+    await declineIncomingCall();
+    assert.deepEqual(coreStub.getInvokeCalls(), []);
+    assert.equal(callStore.getSnapshot().state, "incoming");
+  });
+
+  test("hangup: connected invokes hfp_hangup and ends the call", async () => {
+    connectHfp();
+    startOutgoingCall(MAYA);
+    connectCall();
+    coreStub.resetInvokeCalls();
+    await hangupActiveCall();
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      { cmd: "hfp_hangup", args: undefined },
+    ]);
+    assert.equal(callStore.getSnapshot().state, "ended");
+  });
+
+  test("hangup: a failed hfp_hangup leaves the call up", async () => {
+    connectHfp();
+    startOutgoingCall(MAYA);
+    connectCall();
+    coreStub.setInvokeImpl((cmd) => {
+      if (cmd === "hfp_hangup") throw new Error("at error");
+      if (cmd === "hfp_status") return { ...cannedStatus };
+      return undefined;
+    });
+    try {
+      coreStub.resetInvokeCalls();
+      await hangupActiveCall();
+      assert.equal(callStore.getSnapshot().state, "active");
+    } finally {
+      coreStub.setInvokeImpl((cmd) => {
+        if (cmd === "hfp_status") return { ...cannedStatus };
+        return undefined;
+      });
+    }
+  });
+
+  test("mic mute: connected invokes hfp_set_muted and flips the store", async () => {
+    connectHfp();
+    startOutgoingCall(MAYA);
+    coreStub.resetInvokeCalls();
+    await toggleCallMicRemote();
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      { cmd: "hfp_set_muted", args: { muted: true } },
+    ]);
+    assert.equal(callStore.getSnapshot().micMuted, true);
+    await toggleCallMicRemote();
+    assert.equal(callStore.getSnapshot().micMuted, false);
+    assert.deepEqual(coreStub.getInvokeCalls()[1], {
+      cmd: "hfp_set_muted",
+      args: { muted: false },
+    });
+  });
+
+  test("mic mute: not connected flips nothing and invokes nothing", async () => {
+    startOutgoingCall(MAYA);
+    coreStub.resetInvokeCalls();
+    await toggleCallMicRemote();
+    assert.deepEqual(coreStub.getInvokeCalls(), []);
+    assert.equal(callStore.getSnapshot().micMuted, false);
+  });
+
+  test("mic mute: a failed invoke leaves the store unflipped", async () => {
+    connectHfp();
+    startOutgoingCall(MAYA);
+    coreStub.setInvokeImpl((cmd) => {
+      if (cmd === "hfp_set_muted") throw new Error("at error");
+      if (cmd === "hfp_status") return { ...cannedStatus };
+      return undefined;
+    });
+    try {
+      await toggleCallMicRemote();
+      assert.equal(callStore.getSnapshot().micMuted, false);
+    } finally {
+      coreStub.setInvokeImpl((cmd) => {
+        if (cmd === "hfp_status") return { ...cannedStatus };
+        return undefined;
+      });
+    }
+  });
+
+  test("mic mute: a rapid double-tap serializes (no desync)", async () => {
+    connectHfp();
+    startOutgoingCall(MAYA);
+    coreStub.resetInvokeCalls();
+    await Promise.all([toggleCallMicRemote(), toggleCallMicRemote()]);
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      { cmd: "hfp_set_muted", args: { muted: true } },
+      { cmd: "hfp_set_muted", args: { muted: false } },
+    ]);
+    assert.equal(callStore.getSnapshot().micMuted, false);
+  });
+
+  test("speaker mute: connected invokes hfp_set_speaker_muted", async () => {
+    connectHfp();
+    startOutgoingCall(MAYA);
+    coreStub.resetInvokeCalls();
+    await toggleCallSpeakerRemote();
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      { cmd: "hfp_set_speaker_muted", args: { muted: true } },
+    ]);
+    assert.equal(callStore.getSnapshot().speakerMuted, true);
+  });
+
+  test("a device pick routes to hfp_set_audio_devices (null = default)", async () => {
+    connectHfp();
+    coreStub.resetInvokeCalls();
+    setSelectedMic("USB Headset Mic");
+    // The selection subscription invokes synchronously on emit.
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      {
+        cmd: "hfp_set_audio_devices",
+        args: { micId: "USB Headset Mic", speakerId: null },
+      },
+    ]);
+    coreStub.resetInvokeCalls();
+    setSelectedSpeaker("USB Headset");
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      {
+        cmd: "hfp_set_audio_devices",
+        args: { micId: "USB Headset Mic", speakerId: "USB Headset" },
+      },
+    ]);
+  });
+
+  test("a device pick while disconnected routes nothing", () => {
+    coreStub.resetInvokeCalls();
+    setSelectedMic("USB Headset Mic");
+    assert.deepEqual(coreStub.getInvokeCalls(), []);
+  });
+
+  test("a call becoming active routes the current selection", () => {
+    connectHfp();
+    setSelectedMic("USB Headset Mic");
+    startOutgoingCall(MAYA);
+    coreStub.resetInvokeCalls();
+    connectCall();
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      {
+        cmd: "hfp_set_audio_devices",
+        args: { micId: "USB Headset Mic", speakerId: null },
+      },
+    ]);
+  });
+
+  test("HFP connecting mid-call routes the selection (made while down)", () => {
+    // The pick happened while disconnected (routed nothing); the
+    // session comes up while the call is active.
+    setSelectedMic("USB Headset Mic");
+    startOutgoingCall(MAYA);
+    connectCall();
+    coreStub.resetInvokeCalls();
+    eventStub.emitTauriEvent("hfp-status-changed", { ...CONNECTED });
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      {
+        cmd: "hfp_set_audio_devices",
+        args: { micId: "USB Headset Mic", speakerId: null },
+      },
+    ]);
+  });
+
+  test("a call UI opening re-queries hfp_status", () => {
+    coreStub.resetInvokeCalls();
+    startIncomingCall(MAYA);
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      { cmd: "hfp_status", args: undefined },
+    ]);
+  });
+
+  test("applyCallAudioDevices is a no-op without the bridge", async () => {
+    delete globalThis.window;
+    try {
+      coreStub.resetInvokeCalls();
+      await applyCallAudioDevices();
+      assert.deepEqual(coreStub.getInvokeCalls(), []);
+      assert.equal(await answerIncomingCall(), false);
+    } finally {
+      installFakeWindow();
+    }
+  });
+});

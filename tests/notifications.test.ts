@@ -1,6 +1,7 @@
 /**
  * node:test for `src/lib/notifications.ts`: the should-notify matrix,
- * the preview-mode mapping, the media-only labels, and the
+ * the preview-mode mapping, the media-only labels, the
+ * notification-avatar resolution (Notification avatars), and the
  * click-routing map (including a full send → click round-trip through
  * the plugin stub). Run with plain node (no test framework in
  * package.json) — the resolve hooks redirect the Tauri plugin to its
@@ -13,11 +14,13 @@ import assert from "node:assert/strict";
 import {
   GENERIC_NOTIFICATION_BODY,
   allocateNotificationId,
+  avatarFileUri,
   buildNotificationContent,
   clearNotificationRoutes,
   listenForNotificationClicks,
   lookupNotificationRoute,
   mediaOnlyLabel,
+  notificationAvatarAddress,
   notificationRouteCount,
   previewShowsText,
   registerNotificationRoute,
@@ -416,6 +419,22 @@ describe("send + click end to end (plugin stub)", () => {
     assert.equal(lookupNotificationRoute(id), "c1");
   });
 
+  test("an icon is passed through to the popup when provided", () => {
+    const id = sendMessageNotification(
+      makeMessage(),
+      makeConversation(),
+      "always",
+      false,
+      "file:///home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
+    );
+    assert.notEqual(id, null);
+    assert.equal(sentNotifications.length, 1);
+    assert.equal(
+      sentNotifications[0].icon,
+      "file:///home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
+    );
+  });
+
   test("a click opens the routed conversation", async () => {
     const opened = [];
     const unlisten = await listenForNotificationClicks((id) =>
@@ -509,5 +528,68 @@ describe("send + click end to end (plugin stub)", () => {
       notification: { id, title: "Marie" },
     });
     assert.deepEqual(opened, []);
+  });
+});
+
+describe("notificationAvatarAddress (Notification avatars)", () => {
+  test("a 1:1 uses the conversation's phone number", () => {
+    assert.equal(
+      notificationAvatarAddress(
+        makeMessage(),
+        makeConversation({ phoneNumber: "+15551234567" }),
+      ),
+      "+15551234567",
+    );
+  });
+
+  test("a 1:1 without a phone number has no avatar address", () => {
+    assert.equal(
+      notificationAvatarAddress(makeMessage(), makeConversation()),
+      null,
+    );
+  });
+
+  test("a group uses the message sender's address, not the group", () => {
+    assert.equal(
+      notificationAvatarAddress(
+        makeMessage({ address: "+15559876543" }),
+        makeConversation({ isGroup: true, phoneNumber: "+15551234567" }),
+      ),
+      "+15559876543",
+    );
+  });
+
+  test("a group message without a sender address has no avatar address", () => {
+    assert.equal(
+      notificationAvatarAddress(
+        makeMessage(),
+        makeConversation({ isGroup: true }),
+      ),
+      null,
+    );
+  });
+});
+
+describe("avatarFileUri (Notification avatars)", () => {
+  test("null, undefined, and empty mean no icon", () => {
+    assert.equal(avatarFileUri(null), undefined);
+    assert.equal(avatarFileUri(undefined), undefined);
+    assert.equal(avatarFileUri(""), undefined);
+  });
+
+  test("an absolute path becomes a file:// URI", () => {
+    assert.equal(
+      avatarFileUri(
+        "/home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
+      ),
+      "file:///home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
+    );
+  });
+
+  test("spaces in the path are percent-encoded", () => {
+    assert.equal(
+      avatarFileUri("/home/first last/app/avatars/hub/abc.jpg"),
+      "file:///home/first%20last/app/avatars/hub/abc.jpg",
+    );
   });
 });

@@ -1,0 +1,170 @@
+/* Calls-UI batch additions: the sidebar free-trial card, the
+   per-chat colors popup, and the ThreadView accent wrapper. Kept in
+   their own file (not theme.css) so the batch's new styles stay
+   together; the popup reuses theme.css's `.accent-swatches` /
+   `.accent-swatch` / `.accent-custom` classes so its picker mirrors
+   the Settings accent picker exactly. */
+
+/* ---------- Sidebar free-trial card ---------- */
+
+/* Blue card pinned at the bottom of the full sidebar, above the
+   Settings row (mockup): "Free trial" + days left, a progress bar,
+   the pitch line, and a white Upgrade pill. Brand blue, so it
+   follows the app accent like the other blue surfaces. Hidden with
+   the full panel when the sidebar collapses (the rail carries no
+   card, per the collapsed mockup). */
+.sidebar-trial {
+  background: var(--brand);
+  border-radius: 16px;
+  padding: 14px 14px 16px;
+  color: #ffffff;
+  margin-bottom: 12px;
+}
+
+.sidebar-trial-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+/* Elapsed-time bar: a translucent white track with a solid white
+   fill (43% = 3 of 7 trial days elapsed, matching the static "4
+   days left" copy until licensing wires a real date). */
+.sidebar-trial-bar {
+  height: 5px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.35);
+  margin-top: 10px;
+  overflow: hidden;
+}
+
+.sidebar-trial-fill {
+  height: 100%;
+  border-radius: 3px;
+  background: #ffffff;
+}
+
+.sidebar-trial-text {
+  margin: 10px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: rgba(255, 255, 255, 0.92);
+}
+
+/* White pill, brand-blue text — the inverse of the card. */
+.sidebar-trial-upgrade {
+  display: block;
+  width: 100%;
+  margin-top: 14px;
+  padding: 9px 0;
+  border-radius: 999px;
+  background: #ffffff;
+  color: var(--brand);
+  font-size: 13px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.sidebar-trial-upgrade:hover {
+  background: rgba(255, 255, 255, 0.92);
+}
+
+/* ---------- Chat colors popup ---------- */
+
+/* Floating picker anchored to the detail pane's Chat colors row,
+   portaled to #overlay-root (same shell as the context menu: fixed,
+   surface-high, outline border, menu-in/out animation). Two swatch
+   rows: 224px fits five 30px swatches per row (5×30 + 4×10 gaps +
+   24px padding), so the 7 presets + custom picker land 5 + 3. */
+.chat-colors-popup {
+  position: fixed;
+  z-index: 40;
+  width: 224px;
+  background: var(--surface-high);
+  border: 1px solid var(--outline);
+  border-radius: 12px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+  padding: 12px;
+  animation: menu-in 150ms ease-out;
+}
+
+.chat-colors-popup.closing {
+  animation: menu-out 150ms ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-colors-popup,
+  .chat-colors-popup.closing {
+    animation: none;
+  }
+}
+
+.chat-colors-title {
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--on-surface);
+}
+
+/* The selected swatch's inner gap ring must match THIS popup's
+   background (surface-high), not the Settings card's surface —
+   otherwise the ring reads as a wrong-shade circle. Same double
+   ring as `.accent-swatch.selected`, re-anchored. */
+.chat-colors-popup .accent-swatch.selected {
+  box-shadow:
+    0 0 0 2px var(--surface-high),
+    0 0 0 4px var(--on-surface);
+}
+
+/* The Default row: the app accent shown as a swatch, so "Default"
+   reads as what it is (this chat uses your app accent), with a
+   checkmark while no override is set. Same row treatment as the
+   context-menu items. */
+.chat-colors-default {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--outline);
+  font-size: 14px;
+  text-align: left;
+  color: var(--on-surface);
+}
+
+.chat-colors-default:hover {
+  background: var(--surface-raised);
+}
+
+.chat-colors-default-swatch {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.chat-colors-default-label {
+  flex: 1;
+}
+
+/* ---------- Thread accent wrapper ---------- */
+
+/* The div wrapping ThreadView in App.tsx, carrying the selected
+   conversation's per-chat accent variables (deriveAccentVars) so
+   they cascade into the thread only — the list and detail pane keep
+   the app accent. It replicates `.thread-pane`'s flex-item role
+   (flex: 1, min-width: 0, column flex) so the wrap is layout-neutral:
+   ThreadView's own `flex: 1` fills it exactly as it filled `.app`
+   before. Always rendered (even with no override) so picking a
+   color never remounts ThreadView and loses its draft/scroll state. */
+.thread-accent-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}

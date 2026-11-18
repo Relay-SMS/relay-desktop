@@ -85,8 +85,10 @@ export type ListView = "conversations" | "scheduled" | "archived";
 /** A message scheduled to send at `sendAt` — the hub phone sends it at
  * the chosen time, and the item waits in the Scheduled view until it
  * fires (or fails) and can be cancelled. The conversation title is
- * captured at schedule time so the row renders without a conversation
- * lookup. */
+ * captured at schedule time so the row still renders when the
+ * conversation is gone; the row looks the conversation up by id for
+ * its avatar (photo / unknown glyph / group minis) and falls back to
+ * the title initials when there is no conversation to find. */
 export interface ScheduledMessage {
   id: string;
   conversationId: string;
@@ -336,6 +338,17 @@ export interface SendFailureInfo {
   messageId: string;
   conversationId: string;
   code: string;
+  message: string;
+}
+
+/**
+ * A dial that never got through: the phone refused it (`dial_result`
+ * with `ok: false`), or both dial paths failed (the Wi-Fi send and
+ * the HFP fallback). `message` is human-readable, never a stack
+ * trace; the wire error code, when the phone sent one, is
+ * diagnostic-only and never shown.
+ */
+export interface CallDialFailureInfo {
   message: string;
 }
 

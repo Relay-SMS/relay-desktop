@@ -869,7 +869,7 @@ pub async fn start_runtime(
     };
     let killed = Arc::new(AtomicBool::new(false));
     let child = Arc::new(Mutex::new(video));
-    {
+    let replaced = {
         let mut sessions = state
             .sessions
             .lock()
@@ -885,7 +885,17 @@ pub async fn start_runtime(
                 fps,
                 has_audio,
             },
-        );
+        )
+    };
+    // A start that raced this one may have inserted first (two
+    // seeks in quick succession run their decodes concurrently):
+    // the map replace drops its `Session` WITHOUT killing it —
+    // `Session` has no `Drop` impl — so kill the replaced session
+    // here, outside the map lock (same order as `stop_session`).
+    // Otherwise its ffmpeg keeps decoding and its pump keeps
+    // sending stale frames on the shared channel.
+    if let Some(old) = replaced {
+        old.kill();
     }
     let pump = std::thread::Builder::new()
         .name("relay-frame-pump".to_string())

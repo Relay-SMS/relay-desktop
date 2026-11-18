@@ -59,6 +59,16 @@ futures-util = { version = "0.3", features = ["sink"] }
 # network, no telemetry. Linux CI needs libasound2-dev (cpal/ALSA).
 rodio = "0.21"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Bluetooth HFP hands-free calling (Linux only — see `src/hfp.rs`):
+# the D-Bus client for PipeWire's telephony API (primary) and oFono
+# (fallback). Pure Rust — no system libraries, so no CI workflow
+# change is needed. The `tokio` feature (and no default features) is
+# the setup from zbus's own README: the client runs on Tauri's tokio
+# runtime. Pinned to major 5 (latest 5.19.0 at the time of writing);
+# zbus 6 is a breaking release (blocking API removed, MSRV 1.89).
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

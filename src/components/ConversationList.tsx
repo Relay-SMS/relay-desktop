@@ -1,12 +1,24 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import type { AvatarSource, Conversation, ListView, ScheduledMessage, SortOrder } from "../lib/types";
 import { formatListTime, formatTime } from "../lib/dateGroups";
-import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import type { MessageCategory } from "../lib/categories";
 import { sectionConversations } from "../lib/listSections";
+import {
+  bulkSelection,
+  bulkDeleteConfirmCopy,
+  cancelBulkSelect,
+  confirmBulkDelete,
+  dismissBulkDelete,
+  idleBulkSelect,
+  requestBulkDelete,
+  startBulkSelect,
+  toggleBulkSelection,
+  type BulkSelectState,
+} from "../lib/bulkSelect";
 import { Avatar } from "./Avatar";
-import { GroupAvatar } from "./GroupAvatar";
+import { ConversationAvatar } from "./ConversationAvatar";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
+import { Dialog } from "./Dialog";
 import { ArchiveIcon, CloseDrawerIcon, FilterIcon, ScheduleIcon, SearchIcon, VolumeMuteIcon } from "./icons";
 
 export interface ConversationListActions {
@@ -122,7 +134,12 @@ export function ConversationList({
   resolveContactName,
 }: ConversationListProps) {
   const [menu, setMenu] = useState<{ x: number; y: number; id: string } | null>(null);
-  const [multiSelected, setMultiSelected] = useState<Set<string> | null>(null);
+  // The multi-select session (idle / selecting / confirming-delete);
+  // the transitions live in `lib/bulkSelect` so the session logic is
+  // unit-tested. `multiSelected` is the current selection, null
+  // outside a session — the bar and the row checkboxes read it.
+  const [bulkSelect, setBulkSelect] = useState<BulkSelectState>(idleBulkSelect);
+  const multiSelected = bulkSelection(bulkSelect);
   // The sort menu's anchor (the sort button's bottom-right corner).
   const [sortMenu, setSortMenu] = useState<{ x: number; y: number } | null>(null);
 
@@ -260,7 +277,7 @@ export function ConversationList({
     if (!archived) {
       items.push({
         label: "Select Multiple",
-        onSelect: () => setMultiSelected(new Set([conversation.id])),
+        onSelect: () => setBulkSelect(startBulkSelect(conversation.id)),
       });
     }
     items.push({
@@ -277,13 +294,7 @@ export function ConversationList({
   };
 
   const toggleMultiSelect = (id: string) => {
-    setMultiSelected((prev) => {
-      if (prev === null) return prev;
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+    setBulkSelect((prev) => toggleBulkSelection(prev, id));
   };
 
   const bulkAction = (fn: (id: string) => void) => {
@@ -294,7 +305,19 @@ export function ConversationList({
     for (const id of multiSelected) {
       if (!blockedSet.has(id)) fn(id);
     }
-    setMultiSelected(null);
+    setBulkSelect((prev) => cancelBulkSelect(prev));
+  };
+
+  // The bulk-delete confirm: hand the selected ids to the delete
+  // action and end the session. The Dialog calls onConfirm then
+  // onClose, so the close handler below (dismiss) runs after the
+  // session has already ended and is a no-op.
+  const confirmBulkDeleteAction = () => {
+    const { state, deletedIds } = confirmBulkDelete(bulkSelect);
+    for (const id of deletedIds) {
+      if (!blockedSet.has(id)) actions.onDelete(id);
+    }
+    setBulkSelect(state);
   };
 
   const rowProps = (conversation: Conversation) => {
@@ -366,55 +389,74 @@ export function ConversationList({
 
       {multiSelected !== null && (
         <div className="bulk-bar" role="toolbar" aria-label="Bulk actions">
-          <span className="bulk-count">
-            {multiSelected.size} selected
-          </span>
-          <button
-            type="button"
-            className="bulk-button"
-            disabled={multiSelected.size === 0}
-            onClick={() => bulkAction(actions.onToggleArchive)}
-          >
-            Archive
-          </button>
-          <button
-            type="button"
-            className="bulk-button"
-            disabled={multiSelected.size === 0}
-            onClick={() => bulkAction(actions.onToggleMute)}
-          >
-            Mute
-          </button>
-          <button
-            type="button"
-            className="bulk-button"
-            disabled={multiSelected.size === 0}
-            onClick={() =>
-              bulkAction((id) => {
-                const c = conversations.find((conv) => conv.id === id);
-                if (c && c.unread > 0) actions.onToggleUnread(id);
-              })
-            }
-          >
-            Mark read
-          </button>
-          <button
-            type="button"
-            className="bulk-button destructive"
-            disabled={multiSelected.size === 0}
-            onClick={() => bulkAction(actions.onDelete)}
-          >
-            Delete
-          </button>
-          <button
-            type="button"
-            className="bulk-button"
-            onClick={() => setMultiSelected(null)}
-          >
-            Done
-          </button>
+          <div className="bulk-bar-top">
+            <span className="bulk-count">
+              {multiSelected.size} selected
+            </span>
+            <button
+              type="button"
+              className="bulk-button"
+              onClick={() => setBulkSelect((prev) => cancelBulkSelect(prev))}
+            >
+              Cancel
+            </button>
+          </div>
+          <div className="bulk-bar-actions">
+            <button
+              type="button"
+              className="bulk-button"
+              disabled={multiSelected.size === 0}
+              onClick={() => bulkAction(actions.onToggleArchive)}
+            >
+              Archive
+            </button>
+            <button
+              type="button"
+              className="bulk-button"
+              disabled={multiSelected.size === 0}
+              onClick={() => bulkAction(actions.onToggleMute)}
+            >
+              Mute
+            </button>
+            <button
+              type="button"
+              className="bulk-button"
+              disabled={multiSelected.size === 0}
+              onClick={() =>
+                bulkAction((id) => {
+                  const c = conversations.find((conv) => conv.id === id);
+                  if (c && c.unread > 0) actions.onToggleUnread(id);
+                })
+              }
+            >
+              Mark read
+            </button>
+            <button
+              type="button"
+              className="bulk-button destructive"
+              disabled={multiSelected.size === 0}
+              onClick={() => setBulkSelect((prev) => requestBulkDelete(prev))}
+            >
+              Delete
+            </button>
+          </div>
         </div>
       )}
+
+      {bulkSelect.phase === "confirming-delete" &&
+        (() => {
+          const copy = bulkDeleteConfirmCopy(bulkSelect.selected.size);
+          return (
+            <Dialog
+              title={copy.title}
+              body={copy.body}
+              confirmLabel="Delete"
+              destructive
+              onConfirm={confirmBulkDeleteAction}
+              onClose={() => setBulkSelect((prev) => dismissBulkDelete(prev))}
+            />
+          );
+        })()}
 
       <div
         className={`conversation-list${previewLines === 1 ? " preview-1" : ""}`}
@@ -438,7 +480,14 @@ export function ConversationList({
                 <ScheduledRowItem
                   key={item.id}
                   item={item}
+                  conversation={
+                    conversations.find((c) => c.id === item.conversationId) ??
+                    null
+                  }
                   showAvatars={showAvatars}
+                  avatarFor={avatarFor}
+                  onRequestAvatar={onRequestAvatar}
+                  resolveContactName={resolveContactName}
                   onOpen={onSelect}
                   onCancel={onCancelScheduled}
                 />
@@ -450,7 +499,15 @@ export function ConversationList({
                     <ScheduledRowItem
                       key={item.id}
                       item={item}
+                      conversation={
+                        conversations.find(
+                          (c) => c.id === item.conversationId,
+                        ) ?? null
+                      }
                       showAvatars={showAvatars}
+                      avatarFor={avatarFor}
+                      onRequestAvatar={onRequestAvatar}
+                      resolveContactName={resolveContactName}
                       onOpen={onSelect}
                       onCancel={onCancelScheduled}
                     />
@@ -592,44 +649,6 @@ function ConversationRow({
   onClick: () => void;
   onContextMenu: (e: React.MouseEvent) => void;
 }) {
-  // 1:1 rows show the contact photo when one is cached. Group rows
-  // show the first two members as overlapping minis, like the phone
-  // (Slice 5 §9, question 3 — two overlapping minis, Kristin's call);
-  // a group with no member addresses falls back to title initials.
-  // The requests fire on render — the download manager dedupes and
-  // checks the cache before anything goes on the wire.
-  const address = !conversation.isGroup
-    ? (conversation.phoneNumber ?? conversation.addresses?.[0] ?? null)
-    : null;
-  const avatar = address !== null ? (avatarFor?.(address) ?? null) : null;
-  const memberAddresses = useMemo(
-    () =>
-      conversation.isGroup
-        ? (conversation.addresses ?? conversation.participants ?? []).slice(0, 2)
-        : [],
-    [conversation.isGroup, conversation.addresses, conversation.participants],
-  );
-  // A joined key, so the request effect re-runs exactly when the
-  // member list changes (the array identity is not stable).
-  const memberKey = memberAddresses.join("\0");
-  // The avatar paths this row renders (1:1 path + member paths):
-  // the connect-time directory upsert can INVALIDATE a cached avatar
-  // (the phone's photo version moved — the file is deleted, the path
-  // clears) while the row stays mounted, and the request effect's
-  // deps (address, members) don't change — without this key the row
-  // never re-requests and the avatar stays gone until a remount
-  // (a category click). A path change re-fires the request; the
-  // download manager cache-checks first, so a landed download
-  // re-fires once and returns cached.
-  const avatarPathsKey = [
-    avatar?.path ?? "",
-    ...memberAddresses.map((m) => avatarFor?.(m)?.path ?? ""),
-  ].join("\0");
-  useEffect(() => {
-    if (address !== null) onRequestAvatar?.(address);
-    for (const member of memberAddresses) onRequestAvatar?.(member);
-  }, [address, memberKey, avatarPathsKey, onRequestAvatar]);
-
   return (
     <button
       type="button"
@@ -646,23 +665,12 @@ function ConversationRow({
           {multiChecked ? "✓" : ""}
         </span>
       ) : showAvatars ? (
-        conversation.isGroup && memberAddresses.length > 0 ? (
-          <GroupAvatar
-            members={memberAddresses.map((memberAddress) => ({
-              label:
-                resolveContactName?.(memberAddress) ??
-                formatPhoneNumberForDisplay(memberAddress),
-              photo: avatarFor?.(memberAddress) ?? null,
-            }))}
-          />
-        ) : (
-          <Avatar
-            title={conversation.title}
-            photoSrc={avatar?.src ?? null}
-            photoPath={avatar?.path ?? null}
-            photoVersion={avatar?.version ?? null}
-          />
-        )
+        <ConversationAvatar
+          conversation={conversation}
+          avatarFor={avatarFor}
+          onRequestAvatar={onRequestAvatar}
+          resolveContactName={resolveContactName}
+        />
       ) : null}
       <span className="row-text">
         <span className="row-top">
@@ -717,16 +725,28 @@ function groupForSend(sendAt: number, now: Date = new Date()): string {
  * A scheduled message, rendered like a conversation row (avatar, title,
  * preview) with the send time as a blue third line and the cancel × in
  * the timestamp spot. Tapping the row opens the conversation; the ×
- * cancels without opening it.
+ * cancels without opening it. The avatar is the conversation's own
+ * (ConversationAvatar), looked up by id — a deleted conversation falls
+ * back to the title initials.
  */
 function ScheduledRowItem({
   item,
+  conversation,
   showAvatars,
+  avatarFor,
+  onRequestAvatar,
+  resolveContactName,
   onOpen,
   onCancel,
 }: {
   item: ScheduledMessage;
+  /** The conversation, when it is still in the list — null (a deleted
+      conversation) falls back to the title initials, as before. */
+  conversation: Conversation | null;
   showAvatars: boolean;
+  avatarFor?: (address: string) => AvatarSource | null;
+  onRequestAvatar?: (address: string) => void;
+  resolveContactName?: (address: string) => string | null;
   onOpen: (conversationId: string) => void;
   onCancel: (id: string) => void;
 }) {
@@ -743,7 +763,17 @@ function ScheduledRowItem({
         }
       }}
     >
-      {showAvatars && <Avatar title={item.title} />}
+      {showAvatars &&
+        (conversation !== null ? (
+          <ConversationAvatar
+            conversation={conversation}
+            avatarFor={avatarFor}
+            onRequestAvatar={onRequestAvatar}
+            resolveContactName={resolveContactName}
+          />
+        ) : (
+          <Avatar title={item.title} />
+        ))}
       <span className="row-text">
         <span className="row-top">
           <span className="row-title">{item.title}</span>

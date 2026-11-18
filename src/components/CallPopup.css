@@ -1,0 +1,433 @@
+/* Call UI (incoming + outgoing/active popups, device picker).
+ * Own file — NOT theme.css — so the call styles live with the call
+ * components. Both popups are frosted glass in both themes:
+ * rgba(255,255,255,0.10) + blur(30px), radius 20 (the mockups).
+ * Text uses the theme's surface colors so it reads on light too.
+ * z-index: popups 70 sit above dialogs (50) and the sync overlay
+ * (60) — an incoming call must be answerable over anything; the
+ * device picker (80) sits above its own popup.
+ *
+ * Motion (the call rule): every call popup slides DOWN from the
+ * top when it appears and back UP when it goes away — 300ms, the
+ * app's slide timing (`CALL_SLIDE_MS` in calls.ts — the exit
+ * timers match these keyframes). Nothing snaps in or out. The
+ * slide animates `transform`, which composes with the `translate`
+ * property the popups use for centering / dragging, so a dragged
+ * popup slides up from wherever it sits. A closing popup takes no
+ * clicks (`pointer-events: none`) — it is already leaving. */
+
+/* Enter: drop in from above the viewport (120% of the popup's own
+ * height clears the top edge for the small and the large popup
+ * alike), fading in as it lands. Ease-out, like the pinned banner's
+ * enter. */
+@keyframes call-slide-in {
+  from {
+    opacity: 0;
+    transform: translateY(-120%);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Exit: the reverse — fly back up out through the top. `forwards`
+ * (on the `.closing` rules below) holds the end state until the
+ * parent unmounts the popup. Ease-in, like the pinned banner's
+ * exit. */
+@keyframes call-slide-out {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-120%);
+  }
+}
+
+/* Backdrops don't slide — they fade. (The card inside them slides.) */
+@keyframes call-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* ---- Shared frosted popup ---- */
+
+.call-popup,
+.incoming-call-popup {
+  position: fixed;
+  z-index: 70;
+  background: rgba(255, 255, 255, 0.1);
+  -webkit-backdrop-filter: blur(30px);
+  backdrop-filter: blur(30px);
+  border: 1px solid var(--outline);
+  border-radius: 20px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
+  color: var(--on-surface);
+  animation: call-slide-in 300ms ease-out;
+  /* Draggable anywhere except on buttons (the drag hook ignores
+   * pointer-downs on interactive elements). */
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+/* The exit slide (see `useClosingCallPopup`): the parent keeps the
+ * popup mounted with this class for one slide after the call state
+ * leaves, then unmounts it. No clicks while closing — the call is
+ * already over (or the other popup has taken over). */
+.call-popup.closing,
+.incoming-call-popup.closing {
+  animation: call-slide-out 300ms ease-in forwards;
+  pointer-events: none;
+}
+
+.call-popup:active,
+.incoming-call-popup:active {
+  cursor: grabbing;
+}
+
+/* ---- Large popup (outgoing / active) ---- */
+
+.call-popup {
+  /* Centered over the thread pane by default (the mockup); the user
+   * can drag it anywhere, and the drag hook switches to explicit
+   * left/top once it moves. `translate` (not `transform`) so the
+   * slide keyframes, which animate `transform`, don't override the
+   * centering during the animation. */
+  left: 50%;
+  top: 50%;
+  translate: -50% -50%;
+  width: 400px;
+  max-width: calc(100vw - 32px);
+  padding: 40px 24px 28px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0;
+}
+
+.call-popup-gear {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--on-surface-variant);
+  cursor: pointer;
+}
+
+.call-popup-gear:hover {
+  background: rgba(127, 127, 127, 0.18);
+  color: var(--on-surface);
+}
+
+.call-popup-name {
+  margin-top: 20px;
+  font-size: 24px;
+  font-weight: 600;
+  line-height: 1.2;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.call-popup-status {
+  margin-top: 6px;
+  font-size: 14px;
+  color: var(--on-surface-variant);
+  text-align: center;
+}
+
+/* The fallback note on a live call without echo cancellation —
+ * small and muted, so it reads as information, not an alarm. */
+.call-popup-note {
+  margin-top: 12px;
+  font-size: 12px;
+  color: var(--on-surface-variant);
+  text-align: center;
+}
+
+.call-popup-actions {
+  margin-top: 28px;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+/* ---- Small popup (incoming) ---- */
+
+.incoming-call-popup {
+  /* Top of the thread pane (the mockup) — centered in the app; the
+   * user can drag it elsewhere. Same `translate` note as above. */
+  left: 50%;
+  top: 12px;
+  translate: -50% 0;
+  width: 400px;
+  max-width: calc(100vw - 32px);
+  padding: 12px 16px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.incoming-call-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.incoming-call-name {
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.incoming-call-label {
+  font-size: 13px;
+  color: var(--on-surface-variant);
+}
+
+/* The no-Bluetooth note (display-only incoming call): small, muted,
+ * wraps to two lines inside the text column. */
+.incoming-call-note {
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--on-surface-variant);
+}
+
+.incoming-call-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+/* ---- Call buttons ---- */
+
+.call-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 56px;
+  height: 56px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.55);
+  color: #ffffff;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.call-btn:hover {
+  background: rgba(0, 0, 0, 0.7);
+}
+
+/* Disabled (no Bluetooth HFP): faded, no hover lift — the button
+ * must not look tappable when it can't do anything. */
+.call-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.call-btn:disabled:hover {
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.call-btn-hangup:disabled:hover,
+.call-btn-decline:disabled:hover {
+  background: var(--danger);
+}
+
+.call-btn-accept:disabled:hover,
+.call-btn-message:disabled:hover {
+  background: #34c759;
+}
+
+.call-btn-small {
+  width: 48px;
+  height: 48px;
+}
+
+.call-btn-hangup,
+.call-btn-decline {
+  background: var(--danger);
+}
+
+.call-btn-hangup:hover,
+.call-btn-decline:hover {
+  background: #d13438;
+}
+
+.call-btn-accept,
+.call-btn-message {
+  /* No green in the theme — the mockups' vivid call green. */
+  background: #34c759;
+}
+
+.call-btn-accept:hover,
+.call-btn-message:hover {
+  background: #2db34f;
+}
+
+/* ---- Device picker (centered, above the call popup) ---- */
+
+.call-device-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  background: rgba(0, 0, 0, 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  animation: call-fade-in 300ms ease-out;
+}
+
+/* The backdrop fades out with the card's exit slide. */
+.call-device-backdrop.closing {
+  opacity: 0;
+  transition: opacity 300ms ease-out;
+}
+
+.call-device-card {
+  width: 360px;
+  max-width: calc(100vw - 32px);
+  padding: 24px;
+  background: rgba(255, 255, 255, 0.1);
+  -webkit-backdrop-filter: blur(30px);
+  backdrop-filter: blur(30px);
+  border: 1px solid var(--outline);
+  border-radius: 20px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
+  color: var(--on-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  animation: call-slide-in 300ms ease-out;
+}
+
+.call-device-card.closing {
+  animation: call-slide-out 300ms ease-in forwards;
+}
+
+.call-device-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.call-device-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.call-device-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--on-surface-variant);
+}
+
+.call-device-select {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--outline);
+  border-radius: 10px;
+  background: var(--surface-raised);
+  color: var(--on-surface);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.call-device-select:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 1px;
+}
+
+.call-device-note {
+  margin: 0;
+  font-size: 13px;
+  color: var(--on-surface-variant);
+}
+
+.call-device-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.call-device-done {
+  padding: 8px 20px;
+  border: none;
+  border-radius: 999px;
+  background: var(--brand);
+  color: var(--on-brand);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.call-device-done:hover {
+  background: var(--brand-pressed);
+}
+
+/* ---- Call contact picker (same dialog shell, call motion) ---- */
+
+/* The contact picker reuses the New Message dialog shell
+ * (`.dialog-card.new-message-card`, same layout) but slides like a
+ * call popup, not like a dialog — these selectors out-specify the
+ * shared `dialog-in` / `dialog-out` rules in theme.css (three
+ * classes beat two), so the other dialogs keep their fade + zoom
+ * and only the call picker slides. */
+.dialog-card.new-message-card.call-picker-card {
+  animation: call-slide-in 300ms ease-out;
+}
+
+.dialog-card.new-message-card.call-picker-card.closing {
+  animation: call-slide-out 300ms ease-in forwards;
+}
+
+.dialog-backdrop.call-picker-backdrop {
+  animation: call-fade-in 300ms ease-out;
+}
+
+.dialog-backdrop.call-picker-backdrop.closing {
+  transition: opacity 300ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .call-popup,
+  .incoming-call-popup,
+  .call-popup.closing,
+  .incoming-call-popup.closing,
+  .call-device-backdrop,
+  .call-device-card,
+  .call-device-card.closing,
+  .dialog-card.new-message-card.call-picker-card,
+  .dialog-card.new-message-card.call-picker-card.closing,
+  .dialog-backdrop.call-picker-backdrop {
+    animation: none;
+  }
+  .call-device-backdrop.closing,
+  .dialog-backdrop.call-picker-backdrop.closing {
+    transition: none;
+  }
+}

@@ -12,10 +12,12 @@ import assert from "node:assert/strict";
 import {
   clampLightboxIndex,
   findDirectConversation,
+  isLightboxMimeType,
   lightboxItems,
   nextLightboxIndex,
   prevLightboxIndex,
   runtimeCanvasStyle,
+  runtimeControlsStyle,
 } from "../src/lib/lightbox.ts";
 import {
   is3gpMimeType,
@@ -75,7 +77,7 @@ function conversation(
 }
 
 describe("lightboxItems", () => {
-  test("keeps images and videos in message order, drops audio and files", () => {
+  test("keeps images and videos in message order, drops audio, files and GIFs", () => {
     const items = lightboxItems([
       message("m1", [
         attachment("a1", "image/jpeg"),
@@ -85,15 +87,17 @@ describe("lightboxItems", () => {
         attachment("a3", "application/pdf"),
         attachment("a4", "video/mp4"),
       ]),
+      // A GIF plays inline in the thread — it never enters the
+      // lightbox rotation (the Photos tab excludes it the same way).
       message("m3", [attachment("a5", "image/gif")]),
     ]);
     assert.deepEqual(
       items.map((i) => i.attachment.id),
-      ["a1", "a4", "a5"],
+      ["a1", "a4"],
     );
     assert.deepEqual(
       items.map((i) => i.messageId),
-      ["m1", "m2", "m3"],
+      ["m1", "m2"],
     );
   });
 
@@ -198,6 +202,74 @@ describe("lightboxItems excludes stickers", () => {
       items.map((i) => i.attachment.id),
       ["a1"],
     );
+  });
+});
+
+describe("lightboxItems excludes GIFs", () => {
+  test("a GIF between photos is dropped from the rotation", () => {
+    const items = lightboxItems([
+      message("m1", [
+        attachment("a1", "image/jpeg"),
+        attachment("a2", "image/gif"),
+        attachment("a3", "image/png"),
+      ]),
+    ]);
+    assert.deepEqual(
+      items.map((i) => i.attachment.id),
+      ["a1", "a3"],
+    );
+  });
+
+  test("a GIF-only conversation yields an empty list", () => {
+    const items = lightboxItems([
+      message("m1", [attachment("a1", "image/gif")]),
+      message("m2", [attachment("a2", "image/gif")]),
+    ]);
+    assert.deepEqual(items, []);
+  });
+
+  test("a pinned GIF does not re-enter the list (the pin rescues stickers only)", () => {
+    // The MIME gate runs before the pin check, so even the open
+    // item can't be a GIF — a tap that somehow set a GIF id still
+    // finds an empty list and the lightbox never renders.
+    const items = lightboxItems(
+      [message("m1", [attachment("a1", "image/gif")])],
+      { pinId: "a1" },
+    );
+    assert.deepEqual(items, []);
+  });
+});
+
+describe("isLightboxMimeType — the tap gate openLightbox uses", () => {
+  test("GIFs are refused, so tapping one opens nothing", () => {
+    // openLightbox itself lives in App.tsx (React, not
+    // unit-testable here); this is the predicate it refuses on.
+    assert.equal(isLightboxMimeType("image/gif"), false);
+  });
+
+  test("photos and videos are accepted", () => {
+    for (const mime of [
+      "image/jpeg",
+      "image/png",
+      "image/webp",
+      "video/mp4",
+      "video/3gpp",
+      "video/webm",
+    ]) {
+      assert.equal(isLightboxMimeType(mime), true, mime);
+    }
+  });
+
+  test("audio and files are refused (they open in the system viewer)", () => {
+    for (const mime of [
+      "audio/amr",
+      "audio/ogg",
+      "application/pdf",
+      "text/vcard",
+      "",
+    ]) {
+      assert.equal(isLightboxMimeType(mime), false, mime);
+    }
   });
 });
 
@@ -438,5 +510,36 @@ describe("runtimeCanvasStyle", () => {
     assert.deepEqual(runtimeCanvasStyle(-176, 144), {});
     assert.deepEqual(runtimeCanvasStyle(Number.NaN, 144), {});
     assert.deepEqual(runtimeCanvasStyle(176, Number.POSITIVE_INFINITY), {});
+  });
+});
+
+describe("runtimeControlsStyle", () => {
+  test("a 176x144 clip's bar is the canvas width minus 12px per side", () => {
+    assert.deepEqual(runtimeControlsStyle(176, 144), {
+      width:
+        "min(calc(100% - 24px), calc((var(--lightbox-stage-height) - 48px) * 1.2222 - 24px))",
+    });
+  });
+
+  test("a landscape clip's bar is inset from both the stage and the height budget", () => {
+    assert.deepEqual(runtimeControlsStyle(1920, 1080), {
+      width:
+        "min(calc(100% - 24px), calc((var(--lightbox-stage-height) - 48px) * 1.7778 - 24px))",
+    });
+  });
+
+  test("a portrait clip's bar stays narrow with the canvas", () => {
+    assert.deepEqual(runtimeControlsStyle(144, 176), {
+      width:
+        "min(calc(100% - 24px), calc((var(--lightbox-stage-height) - 48px) * 0.8182 - 24px))",
+    });
+  });
+
+  test("invalid dimensions return no style", () => {
+    assert.deepEqual(runtimeControlsStyle(0, 144), {});
+    assert.deepEqual(runtimeControlsStyle(176, 0), {});
+    assert.deepEqual(runtimeControlsStyle(-176, 144), {});
+    assert.deepEqual(runtimeControlsStyle(Number.NaN, 144), {});
+    assert.deepEqual(runtimeControlsStyle(176, Number.POSITIVE_INFINITY), {});
   });
 });

@@ -1,0 +1,91 @@
+/**
+ * Bubble hover actions — the small pill beside a bubble on hover
+ * (copy / react / 3-dots menu). Own file: these styles belong to
+ * BubbleHoverActions, not the shared theme.
+ *
+ * PLACEMENT — the INNER side (toward the centre of the thread), not
+ * the outer side: the message list has only 20px of padding on the
+ * outer side, and two 32px buttons need ~70px — on the outer side
+ * they would be clipped by the scrolling list (overflow-y: auto
+ * forces overflow-x to auto) and flash a horizontal scrollbar on
+ * hover. The inner side always has room (bubbles cap at 70% width),
+ * and the reaction chip already hangs off the inner edge for the
+ * same reason. If the outer side is ever wanted, the list padding
+ * has to grow first — then the `left`/`right` rules below flip.
+ */
+
+/* The strip: absolutely positioned against the shrink-wrapped bubble
+   wrap, vertically centred on the bubble, so it never shifts bubble
+   layout. Hidden until the row is hovered or focused — `visibility`
+   (not just opacity) so the buttons leave the tab order while
+   hidden; the delayed visibility transition lets the fade finish
+   before the strip vanishes. */
+.bubble-hover-actions {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 1;
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--surface-high);
+  border: 1px solid var(--outline);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 120ms ease, visibility 0s linear 120ms;
+}
+
+.message-row:hover .bubble-hover-actions,
+.message-row:focus-within .bubble-hover-actions {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 120ms ease, visibility 0s linear 0s;
+}
+
+/* Inner side: left of an outgoing (right-aligned) bubble, right of
+   an incoming (left-aligned) one. Outgoing reverses the row so the
+   quick action (copy) sits against the bubble and the 3-dots anchors
+   the outer end — the same order, read outward from the bubble, on
+   both sides. DOM order stays quick-action-first, so tab order is
+   the same for both directions. */
+.message-row.outgoing .bubble-hover-actions {
+  right: calc(100% + 6px);
+  flex-direction: row-reverse;
+}
+
+.message-row.incoming .bubble-hover-actions {
+  left: calc(100% + 6px);
+}
+
+.bubble-hover-action {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface-variant);
+  flex-shrink: 0;
+}
+
+.bubble-hover-action:hover {
+  background: var(--surface-raised);
+  color: var(--on-surface);
+}
+
+.bubble-hover-action:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+/* Reactions-only mode of the bubble popup (the hover strip's emoji
+   button): the quick-reaction row is the whole popup, so it loses
+   the divider and bottom spacing that separate it from the menu
+   items in full-menu mode. */
+.bubble-menu.reactions-only .bubble-menu-reactions {
+  border-bottom: none;
+  margin-bottom: 0;
+  padding-bottom: 2px;
+}

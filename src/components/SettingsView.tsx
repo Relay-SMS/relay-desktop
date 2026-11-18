@@ -1,16 +1,40 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toDataURL } from "qrcode";
+import {
+  ACCENT_PRESETS,
+  DEFAULT_ACCENT,
+  parseAccentColor,
+} from "../lib/accent";
 import { deleteHubAttachments, deleteHubAvatars } from "../lib/attachments";
+import {
+  AUTO_LINK_MAX_WAIT_MS,
+  AUTO_LINK_SCAN_TIMEOUT_SECS,
+  addErrorLine,
+  autoLinkStatusLine,
+  classifyConnectFailure,
+  initialAutoLinkState,
+  nextCycleDelayMs,
+  orderPhonesForCycle,
+  type AutoLinkViewState,
+} from "../lib/autoLink";
 import { CATEGORY_LABELS, CATEGORY_ORDER, type MessageCategory } from "../lib/categories";
+import {
+  audioDeviceOptions,
+  setSelectedMic,
+  setSelectedSpeaker,
+  useAudioDevices,
+  useCallDeviceSelection,
+} from "../lib/callDevices";
 import {
   clearDiagnostics,
   isDiagnosticsEnabled,
   readDiagnostics,
   setDiagnosticsEnabled,
-} from "../lib/diag"; // TEMP-DIAG (temporary diagnostics, remove before release)
+} from "../lib/diag"; // Error log (local-only, see src/lib/diag.ts)
 import {
   connectToPhone,
   disconnectFromPhone,
+  forgetPhone,
   getDeviceIdentity,
   isTauri,
   isUnknownDevice,
@@ -27,11 +51,19 @@ import {
   type TextScaleOption,
   type ThemePreference,
 } from "../lib/types";
-import { ArrowBackIcon } from "./icons";
+import { ArrowBackIcon, ChevronRightIcon } from "./icons";
+import {
+  SETTINGS_SECTIONS,
+  settingsSectionTitle,
+  type SettingsSectionId,
+} from "../lib/settingsSections";
 
 interface SettingsViewProps {
   theme: ThemePreference;
   onThemeChange: (theme: ThemePreference) => void;
+  /** The accent color (`null` = default Relay blue, no overrides). */
+  accent: string | null;
+  onAccentChange: (accent: string | null) => void;
   amoled: boolean;
   onAmoledChange: (value: boolean) => void;
   textScale: TextScaleOption;
@@ -64,6 +96,8 @@ interface SettingsViewProps {
   onRetryContacts: () => void;
   /** Wipe the local message cache and re-prompt for the sync mode. */
   onResync: () => void;
+  /** Forget the linked phone: disconnect, delete its pin, wipe the cache. */
+  onForget: () => void;
   onBack: () => void;
 }
 
@@ -106,15 +140,19 @@ const PREVIEW_MODE_OPTIONS: {
 
 /**
  * Settings in the grouped style of the mobile app, carrying over the
- * mobile settings that work on desktop (Appearance, Conversations,
- * Notifications). Labels and subtitles reuse mobile's wording where it
- * fits. Everything here is real persisted state — except the
- * notification rows, which take effect once desktop notifications arrive
- * with phone sync (see the note in that section).
+ * mobile settings that work on desktop. A landing screen lists the
+ * sections (see `src/lib/settingsSections.ts`); tapping one opens a
+ * sub-screen with that section's rows, and the sub-screen's back arrow
+ * returns to the landing. Labels and subtitles reuse mobile's wording
+ * where it fits. Everything here is real persisted state — desktop
+ * notifications work (device-confirmed), arriving with phone sync, so
+ * the notification rows take effect once a phone is linked.
  */
 export function SettingsView({
   theme,
   onThemeChange,
+  accent,
+  onAccentChange,
   amoled,
   onAmoledChange,
   textScale,
@@ -141,15 +179,25 @@ export function SettingsView({
   contactsError,
   onRetryContacts,
   onResync,
+  onForget,
   onBack,
 }: SettingsViewProps) {
+  // null = the landing; otherwise the open sub-screen. Leaving Settings
+  // unmounts the view, so coming back always lands on the landing.
+  const [section, setSection] = useState<SettingsSectionId | null>(null);
+
   return (
     <div className="settings-view">
       <header className="settings-header">
-        <button type="button" className="icon-button" onClick={onBack} aria-label="Back to chats">
+        <button
+          type="button"
+          className="icon-button"
+          onClick={section === null ? onBack : () => setSection(null)}
+          aria-label={section === null ? "Back to chats" : "Back to settings"}
+        >
           <ArrowBackIcon size={22} />
         </button>
-        <h2>Settings</h2>
+        <h2>{section === null ? "Settings" : settingsSectionTitle(section)}</h2>
       </header>
 
       <div className="settings-body">
@@ -157,17 +205,33 @@ export function SettingsView({
             the side margins too; this inner column keeps the 720px
             centred layout. */}
         <div className="settings-body-inner">
-        <LinkedDevicesSection
-          connection={connection}
-          onConnectionChange={onConnectionChange}
-          contactsAvailable={contactsAvailable}
-          contactsError={contactsError}
-          onRetryContacts={onRetryContacts}
-          onResync={onResync}
-        />
-
-        <section className="settings-group">
-          <h3>Appearance</h3>
+        {section === null ? (
+          <div className="settings-card">
+            {SETTINGS_SECTIONS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className="settings-row settings-nav-row"
+                onClick={() => setSection(item.id)}
+              >
+                <span className="settings-row-text">
+                  <span className="settings-row-title">{item.title}</span>
+                </span>
+                <ChevronRightIcon size={20} className="settings-nav-chevron" />
+              </button>
+            ))}
+          </div>
+        ) : section === "linked-devices" ? (
+          <LinkedDevicesSection
+            connection={connection}
+            onConnectionChange={onConnectionChange}
+            contactsAvailable={contactsAvailable}
+            contactsError={contactsError}
+            onRetryContacts={onRetryContacts}
+            onResync={onResync}
+            onForget={onForget}
+          />
+        ) : section === "appearance" ? (
           <div className="settings-card">
             <RadioRow
               label="Light"
@@ -186,6 +250,50 @@ export function SettingsView({
               subtitle="Follows your computer"
               selected={theme === "system"}
               onSelect={() => onThemeChange("system")}
+            />
+            <SettingRow
+              title="Accent color"
+              subtitle="Buttons, bubbles and highlights"
+              control={
+                <div className="accent-swatches">
+                  {ACCENT_PRESETS.map((preset) => {
+                    // The default accent is stored as null, so the
+                    // Relay-blue preset reads as selected when unset.
+                    const selected =
+                      accent === preset ||
+                      (accent === null && preset === DEFAULT_ACCENT);
+                    return (
+                      <button
+                        key={preset}
+                        type="button"
+                        className={`accent-swatch${selected ? " selected" : ""}`}
+                        style={{ backgroundColor: preset }}
+                        aria-label={`Accent color ${preset}`}
+                        aria-pressed={selected}
+                        onClick={() =>
+                          // Tapping the default-blue preset clears the
+                          // stored value; the visible result is identical.
+                          onAccentChange(
+                            preset === DEFAULT_ACCENT ? null : preset,
+                          )
+                        }
+                      />
+                    );
+                  })}
+                  <input
+                    type="color"
+                    className="accent-custom"
+                    aria-label="Custom accent color"
+                    value={accent ?? DEFAULT_ACCENT}
+                    onChange={(e) => {
+                      const parsed = parseAccentColor(e.target.value);
+                      onAccentChange(
+                        parsed === DEFAULT_ACCENT ? null : parsed,
+                      );
+                    }}
+                  />
+                </div>
+              }
             />
             <SettingRow
               title="AMOLED true black"
@@ -217,12 +325,10 @@ export function SettingsView({
               options={DENSITY_OPTIONS}
               onChange={onDensityChange}
             />
-          </div>
-        </section>
-
-        <section className="settings-group">
-          <h3>Conversations</h3>
-          <div className="settings-card">
+            {/* The conversation-list display options live here too (they
+                are list-display options, like text size and density);
+                the signature moved to Sending. */}
+            <CardLabel>Conversation list</CardLabel>
             <SettingRow
               title="Show avatars"
               control={
@@ -257,6 +363,9 @@ export function SettingsView({
               selected={previewLines === 2}
               onSelect={() => onPreviewLinesChange(2)}
             />
+          </div>
+        ) : section === "sending" ? (
+          <div className="settings-card">
             <div className="settings-row settings-row-stack">
               <div className="settings-row-text">
                 <span className="settings-row-title">Automatic signature</span>
@@ -275,59 +384,55 @@ export function SettingsView({
               />
             </div>
           </div>
-        </section>
-
-        <section className="settings-group">
-          <h3>Notifications</h3>
-          <p className="settings-group-note">
-            Desktop notifications arrive with phone sync — these settings
-            take effect once your phone is linked.
-          </p>
-          <div className="settings-card">
-            <SettingRow
-              title="Desktop notifications"
-              subtitle="Show a notification for new messages"
-              control={
-                <SwitchControl
-                  checked={notificationsEnabled}
-                  label="Desktop notifications"
-                  onToggle={() => onNotificationsEnabledChange(!notificationsEnabled)}
-                />
-              }
-            />
-            <SelectRow
-              title="Message preview"
-              subtitle={
-                PREVIEW_MODE_OPTIONS.find((o) => o.value === previewMode)
-                  ?.subtitle
-              }
-              value={previewMode}
-              options={PREVIEW_MODE_OPTIONS}
-              onChange={onPreviewModeChange}
-            />
-            <CardLabel>Muted categories</CardLabel>
-            {CATEGORY_ORDER.map((category) => {
-              const isMuted = mutedCategories.includes(category);
-              return (
-                <SettingRow
-                  key={category}
-                  title={CATEGORY_LABELS[category]}
-                  subtitle="Turn off notifications for this category"
-                  control={
-                    <SwitchControl
-                      checked={isMuted}
-                      label={`Mute ${CATEGORY_LABELS[category]} notifications`}
-                      onToggle={() => onToggleMutedCategory(category)}
-                    />
-                  }
-                />
-              );
-            })}
-          </div>
-        </section>
-
-        <section className="settings-group">
-          <h3>About</h3>
+        ) : section === "notifications" ? (
+          <>
+            <p className="settings-group-note">
+              Desktop notifications arrive with phone sync — these settings
+              take effect once your phone is linked.
+            </p>
+            <div className="settings-card">
+              <SettingRow
+                title="Desktop notifications"
+                subtitle="Show a notification for new messages"
+                control={
+                  <SwitchControl
+                    checked={notificationsEnabled}
+                    label="Desktop notifications"
+                    onToggle={() => onNotificationsEnabledChange(!notificationsEnabled)}
+                  />
+                }
+              />
+              <SelectRow
+                title="Message preview"
+                subtitle={
+                  PREVIEW_MODE_OPTIONS.find((o) => o.value === previewMode)
+                    ?.subtitle
+                }
+                value={previewMode}
+                options={PREVIEW_MODE_OPTIONS}
+                onChange={onPreviewModeChange}
+              />
+              <CardLabel>Muted categories</CardLabel>
+              {CATEGORY_ORDER.map((category) => {
+                const isMuted = mutedCategories.includes(category);
+                return (
+                  <SettingRow
+                    key={category}
+                    title={CATEGORY_LABELS[category]}
+                    subtitle="Turn off notifications for this category"
+                    control={
+                      <SwitchControl
+                        checked={isMuted}
+                        label={`Mute ${CATEGORY_LABELS[category]} notifications`}
+                        onToggle={() => onToggleMutedCategory(category)}
+                      />
+                    }
+                  />
+                );
+              })}
+            </div>
+          </>
+        ) : section === "about" ? (
           <div className="settings-card">
             <SettingRow title="Relay Desktop" subtitle="Version 0.1.0 — scaffold build" />
             <SettingRow title="License" subtitle="License checks arrive in a later phase" />
@@ -336,9 +441,12 @@ export function SettingsView({
               subtitle="No ads, no trackers, no analytics, no Google services"
             />
           </div>
-        </section>
-
-        <DiagnosticsSection />
+        ) : section === "advanced" ? (
+          <>
+            <CallAudioSection />
+            <ErrorLogSection />
+          </>
+        ) : null}
         </div>
       </div>
     </div>
@@ -346,13 +454,56 @@ export function SettingsView({
 }
 
 /**
- * TEMP-DIAG (temporary diagnostics, remove before release): a local
- * troubleshooting log while the media-heavy freeze is being sorted
- * out. The log lives in a file on this computer only — nothing is sent
- * anywhere. The toggle stops the heartbeat and event logging; the
- * section stays visible so it can be turned back on.
+ * Call audio devices: the same mic/speaker store the call popup's
+ * device picker uses, so a pick in either place shows in the other.
+ * The pick is UI-only for now — nothing routes audio yet — but it
+ * already persists, so the choice survives to the live-audio round.
+ * Outside the desktop app there are no devices to list and both
+ * rows offer only "System default".
  */
-function DiagnosticsSection() {
+function CallAudioSection() {
+  const { devices, loading } = useAudioDevices();
+  const selection = useCallDeviceSelection();
+  return (
+    <section className="settings-group">
+      <div className="settings-card">
+        <CardLabel>Audio devices</CardLabel>
+        <SelectRow
+          title="Microphone"
+          subtitle={
+            loading
+              ? "Loading devices…"
+              : !isTauri()
+                ? "Audio devices are listed in the desktop app."
+                : undefined
+          }
+          value={selection.micId}
+          options={audioDeviceOptions(devices.inputs, selection.micId)}
+          onChange={setSelectedMic}
+        />
+        <SelectRow
+          title="Speakers"
+          value={selection.speakerId}
+          options={audioDeviceOptions(
+            devices.outputs,
+            selection.speakerId,
+          )}
+          onChange={setSelectedSpeaker}
+        />
+      </div>
+    </section>
+  );
+}
+
+/**
+ * Error log: a permanent, user-facing troubleshooting aid. The log
+ * lives in a file on this computer only — nothing is sent anywhere.
+ * If the app crashes or misbehaves, the user copies it here and sends
+ * it to us. The toggle stops the logging; the section stays visible
+ * so it can be turned back on. Copy and Clear are the whole point of
+ * the section — a log the user can't send us is no help.
+ */
+function ErrorLogSection() {
   const [logEnabled, setLogEnabled] = useState(isDiagnosticsEnabled());
   const [logText, setLogText] = useState("");
   const [loading, setLoading] = useState(true);
@@ -401,15 +552,15 @@ function DiagnosticsSection() {
 
   return (
     <section className="settings-group">
-      <h3>Diagnostics</h3>
+      {/* No <h3> here: the sub-screen header already says "Advanced". */}
       <div className="settings-card">
         <SettingRow
-          title="Diagnostics log"
-          subtitle="Temporary troubleshooting log for the freeze. Stays on this computer — nothing is sent anywhere."
+          title="Error log"
+          subtitle="If the app crashes or misbehaves, copy this log and send it to us. Stays on this computer — nothing is sent anywhere."
           control={
             <SwitchControl
               checked={logEnabled}
-              label="Diagnostics log"
+              label="Error log"
               onToggle={toggle}
             />
           }
@@ -420,7 +571,7 @@ function DiagnosticsSection() {
               {loading
                 ? "Loading…"
                 : logText.length === 0
-                  ? "No diagnostics yet."
+                  ? "No errors logged yet."
                   : "Newest lines are at the bottom."}
             </span>
           </div>
@@ -616,6 +767,7 @@ function LinkedDevicesSection({
   contactsError,
   onRetryContacts,
   onResync,
+  onForget,
 }: {
   connection: ConnectionStatus;
   onConnectionChange: (status: ConnectionStatus) => void;
@@ -623,6 +775,7 @@ function LinkedDevicesSection({
   contactsError: { code: string; message: string } | null;
   onRetryContacts: () => void;
   onResync: () => void;
+  onForget: () => void;
 }) {
   const available = isTauri();
   const [identity, setIdentity] = useState<DeviceIdentity | null>(null);
@@ -640,6 +793,30 @@ function LinkedDevicesSection({
   // Re-sync asks once before wiping: the first tap arms the confirm,
   // the second wipes the cache and re-prompts for the sync mode.
   const [resyncArmed, setResyncArmed] = useState(false);
+  // Forget asks once too: the first tap arms the confirm, the second
+  // disconnects, deletes the hub's pin, and wipes the cache.
+  const [forgetArmed, setForgetArmed] = useState(false);
+
+  // Auto-link: while the pairing QR is open and the device isn't
+  // connected, the section links itself — no "Find your phone" tap,
+  // no "Connect" tap. The manual section below stays for the QR-closed
+  // case (re-connecting an already-paired phone).
+  const autoLinkActive =
+    available && qrOpen && connection.state !== "connected";
+  const [autoLink, setAutoLink] = useState<AutoLinkViewState>(() =>
+    initialAutoLinkState(),
+  );
+  // The loop reads the live connection through this ref so it doesn't
+  // restart on every connecting/failed flicker from the backend.
+  const connectionRef = useRef(connection);
+  connectionRef.current = connection;
+  // True once the loop started a connect attempt: the backend's retry
+  // task then runs forever until disconnect(), so stopping the loop
+  // without success must disconnect — but only for attempts the loop
+  // itself started, never a manual one.
+  const autoLinkStartedRef = useRef(false);
+  const lastTriedHubRef = useRef<string | null>(null);
+  const failedCyclesRef = useRef(0);
 
   // This device's identity, loaded once when the section opens.
   useEffect(() => {
@@ -679,6 +856,190 @@ function LinkedDevicesSection({
     };
   }, [identity]);
 
+  // The auto-link loop: scan, try each phone found in turn, and keep
+  // cycling with backoff until one accepts. The backend retries each
+  // phone's auth in the background too, so one connect attempt per
+  // phone is enough — the "connection-state" event flips `connection`
+  // to connected once the phone registers this device (scan + the
+  // confirm tap on the phone). Unknown-device is a wait state, not an
+  // error; anything else is shown in the section and retried.
+  useEffect(() => {
+    if (!autoLinkActive) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ms);
+      });
+    // Park while a first connect attempt is still in flight (the
+    // backend waits up to 20 s for it to resolve): switching phones
+    // would abort that attempt's retry task.
+    const waitForNotConnecting = async () => {
+      const deadline = Date.now() + AUTO_LINK_MAX_WAIT_MS;
+      while (
+        !cancelled &&
+        connectionRef.current.state === "connecting" &&
+        Date.now() < deadline
+      ) {
+        await sleep(1000);
+      }
+    };
+    // Read through a helper so TypeScript doesn't narrow the ref's
+    // state from the loop condition across awaits — the value changes
+    // under us via the connection-state event.
+    const isConnected = () => connectionRef.current.state === "connected";
+    const run = async () => {
+      // A manual attempt already in flight when the QR opens: wait for
+      // it to resolve first, so the loop never claims (or disconnects)
+      // a connection it didn't start.
+      if (connectionRef.current.state === "connecting") {
+        setAutoLink((s) => ({ ...s, phase: "connecting" }));
+        await waitForNotConnecting();
+        if (cancelled) return;
+      }
+      while (!cancelled && !isConnected()) {
+        setAutoLink((s) => ({
+          ...s,
+          phase: "scanning",
+          noPhonesFound: false,
+          waitDetail: undefined,
+        }));
+        let phones: DiscoveredPhone[];
+        try {
+          phones = await scanForPhones(AUTO_LINK_SCAN_TIMEOUT_SECS);
+        } catch (err) {
+          if (cancelled) return;
+          setAutoLink((s) => ({
+            ...s,
+            phase: "error",
+            waitOnly: false,
+            errors: [`Scan failed — ${errorMessage(err)}`],
+          }));
+          failedCyclesRef.current += 1;
+          await sleep(nextCycleDelayMs(failedCyclesRef.current));
+          continue;
+        }
+        if (cancelled) return;
+        if (phones.length === 0) {
+          setAutoLink((s) => ({
+            ...s,
+            phase: "scanning",
+            noPhonesFound: true,
+          }));
+          failedCyclesRef.current += 1;
+          await sleep(nextCycleDelayMs(failedCyclesRef.current));
+          continue;
+        }
+        const ordered = orderPhonesForCycle(phones, lastTriedHubRef.current);
+        let sawWait = false;
+        let lastWaitError: string | undefined;
+        let cycleErrors: string[] = [];
+        let parked = false;
+        for (const phone of ordered) {
+          if (cancelled) return;
+          if (isConnected()) break;
+          setAutoLink((s) => ({
+            ...s,
+            phase: "connecting",
+            phoneName: phone.name,
+          }));
+          let status: ConnectionStatus;
+          try {
+            status = await connectToPhone(phone.host, phone.port, phone.hub_id);
+          } catch (err) {
+            // The command itself failed (no bridge, backend error) —
+            // shown, and the next phone still gets its turn.
+            cycleErrors = addErrorLine(cycleErrors, errorMessage(err));
+            continue;
+          }
+          if (cancelled) return;
+          autoLinkStartedRef.current = true;
+          lastTriedHubRef.current = phone.hub_id;
+          onConnectionChange(status);
+          if (status.state === "connected") break;
+          if (status.state === "connecting") {
+            // First attempt still in flight after the backend's wait:
+            // the background task owns this phone now — park until it
+            // resolves instead of trying another phone.
+            parked = true;
+            await waitForNotConnecting();
+            break;
+          }
+          if (classifyConnectFailure(status.error) === "wait") {
+            sawWait = true;
+            lastWaitError = status.error;
+          } else {
+            cycleErrors = addErrorLine(
+              cycleErrors,
+              status.error ?? "Couldn't connect.",
+            );
+          }
+        }
+        if (cancelled) return;
+        if (isConnected()) break;
+        if (parked) {
+          // The parked attempt resolved while we waited: fold its
+          // outcome into this cycle's result.
+          const live = connectionRef.current;
+          if (live.state === "failed") {
+            if (classifyConnectFailure(live.error) === "wait") {
+              sawWait = true;
+              lastWaitError = live.error;
+            } else {
+              cycleErrors = addErrorLine(
+                cycleErrors,
+                live.error ?? "Couldn't connect.",
+              );
+            }
+          }
+        }
+        if (cycleErrors.length > 0) {
+          setAutoLink((s) => ({
+            ...s,
+            phase: "error",
+            waitOnly: false,
+            errors: cycleErrors,
+          }));
+        } else if (sawWait) {
+          setAutoLink((s) => ({
+            ...s,
+            phase: "waiting",
+            waitOnly: true,
+            waitDetail: lastWaitError,
+          }));
+        } else {
+          setAutoLink((s) => ({ ...s, phase: "scanning" }));
+        }
+        failedCyclesRef.current += 1;
+        await sleep(nextCycleDelayMs(failedCyclesRef.current));
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      if (connectionRef.current.state === "connected") {
+        // The link is done — close the QR. Only this path closes it,
+        // so a user who re-opens the QR while connected keeps it open.
+        setQrOpen(false);
+      } else if (autoLinkStartedRef.current) {
+        // The loop started a retry task that would otherwise hammer
+        // the phone forever — stop it. A manual attempt is never
+        // touched: the loop only sets this flag for its own connect
+        // calls, and it waits out any manual attempt in flight first.
+        autoLinkStartedRef.current = false;
+        void disconnectFromPhone().catch(() => {});
+      }
+      failedCyclesRef.current = 0;
+      lastTriedHubRef.current = null;
+      setAutoLink(initialAutoLinkState());
+    };
+    // The loop reads the live connection through connectionRef, so it
+    // must NOT restart on every connecting/failed flicker — only when
+    // the active flag itself flips.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoLinkActive]);
+
   const handleScan = async () => {
     setScanning(true);
     setScanError(null);
@@ -698,7 +1059,7 @@ function LinkedDevicesSection({
     setConnectingHost(phone.host);
     setActionError(null);
     try {
-      const status = await connectToPhone(phone.host, phone.port);
+      const status = await connectToPhone(phone.host, phone.port, phone.hub_id);
       onConnectionChange(status);
     } catch (err) {
       // The command itself failed (no bridge, backend error) — report it
@@ -736,11 +1097,35 @@ function LinkedDevicesSection({
     onResync();
   };
 
+  const handleForget = async () => {
+    if (!forgetArmed) {
+      setForgetArmed(true);
+      return;
+    }
+    setForgetArmed(false);
+    const hubId = connection.hub_id;
+    if (!hubId) return;
+    setActionError(null);
+    try {
+      // The backend disconnects and deletes this hub's pin first — if
+      // that fails the link stays live and the cache must not wipe.
+      await forgetPhone(hubId);
+    } catch (err) {
+      setActionError(errorMessage(err));
+      return;
+    }
+    // The hub's cached files go with its rows (same split as Re-sync).
+    void deleteHubAttachments(hubId).catch(() => {});
+    void deleteHubAvatars(hubId).catch(() => {});
+    onForget();
+    onConnectionChange({ state: "disconnected" });
+  };
+
   const busy = scanning || connectingHost !== null || connection.state === "connecting";
 
   return (
     <section className="settings-group">
-      <h3>Linked devices</h3>
+      {/* No <h3> here: the sub-screen header already says "Linked devices". */}
       <div className="settings-card">
         {!available ? (
           <SettingRow
@@ -760,7 +1145,18 @@ function LinkedDevicesSection({
             />
             <SettingRow
               title="Connection"
-              subtitle={connectionStatusText(connection)}
+              subtitle={
+                // During the auto-link wait the backend flips between
+                // connecting and failed(unknown_device) on every
+                // retry — hold the calm wait line here instead of
+                // flickering. The failure detail stays visible in the
+                // auto-link status area below, not hidden.
+                autoLinkActive &&
+                autoLink.waitOnly &&
+                connection.state !== "connected"
+                  ? "Waiting for the scan…"
+                  : connectionStatusText(connection)
+              }
               control={
                 connection.state === "connected" ? (
                   <button
@@ -838,6 +1234,44 @@ function LinkedDevicesSection({
                 }
               />
             )}
+            {connection.state === "connected" && (
+              <SettingRow
+                title="Forget this phone"
+                subtitle={
+                  forgetArmed
+                    ? "This disconnects, removes the link, and clears the messages stored on this computer. Nothing is deleted from your phone."
+                    : "Disconnects and removes this phone, so you can link a different one."
+                }
+                control={
+                  forgetArmed ? (
+                    <span className="link-resync-confirm">
+                      <button
+                        type="button"
+                        className="link-text-button link-destructive"
+                        onClick={handleForget}
+                      >
+                        Forget
+                      </button>
+                      <button
+                        type="button"
+                        className="link-text-button"
+                        onClick={() => setForgetArmed(false)}
+                      >
+                        Cancel
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="link-text-button"
+                      onClick={handleForget}
+                    >
+                      Forget
+                    </button>
+                  )
+                }
+              />
+            )}
             <div className="settings-row settings-row-stack">
               <button
                 type="button"
@@ -878,55 +1312,93 @@ function LinkedDevicesSection({
                   Searches your Wi-Fi for a phone running Relay.
                 </span>
               </div>
-              <button
-                type="button"
-                className="link-scan-button"
-                onClick={handleScan}
-                disabled={busy}
-              >
-                {scanning ? "Searching…" : "Find your phone"}
-              </button>
-              {scanError && (
-                <p className="link-note link-error-text">{scanError}</p>
-              )}
-              {phones.length > 0 && (
-                <div className="link-phone-list">
-                  {phones.map((phone) => {
-                    const rowBusy =
-                      connectingHost === phone.host ||
-                      connection.state === "connecting";
-                    const isCurrent =
-                      connection.state === "connected" &&
-                      connection.hub_id === phone.hub_id;
-                    return (
-                      <button
-                        key={phone.hub_id}
-                        type="button"
-                        className="link-phone-row"
-                        onClick={() => handleConnect(phone)}
-                        disabled={busy}
-                      >
-                        <span className="link-phone-text">
-                          <span className="link-phone-name">{phone.name}</span>
-                          <span className="link-phone-host">{phone.host}</span>
-                        </span>
-                        <span className="link-phone-action">
-                          {isCurrent
-                            ? "Connected"
-                            : rowBusy
-                              ? "Connecting…"
-                              : "Connect"}
-                        </span>
-                      </button>
-                    );
-                  })}
+              {autoLinkActive ? (
+                <div className="link-auto-status" role="status">
+                  <p className="link-auto-line">
+                    {autoLinkStatusLine(autoLink)}
+                  </p>
+                  {autoLink.phase === "waiting" && (
+                    <>
+                      <p className="link-note">
+                        Scan the code above on your phone, then confirm
+                        the pairing there — this connects on its own
+                        once that&apos;s done.
+                      </p>
+                      {autoLink.waitDetail && (
+                        <p className="link-note">{autoLink.waitDetail}</p>
+                      )}
+                    </>
+                  )}
+                  {autoLink.errors.length > 0 && (
+                    <ul className="link-auto-errors">
+                      {autoLink.errors.map((line, idx) => (
+                        <li
+                          key={`${line}::${idx}`}
+                          className="link-error-text"
+                        >
+                          {line}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
-              )}
-              {scanDone && !scanning && phones.length === 0 && !scanError && (
-                <p className="link-note">
-                  No phone found — make sure Relay is open on your phone
-                  and both are on the same Wi-Fi.
-                </p>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="link-scan-button"
+                    onClick={handleScan}
+                    disabled={busy}
+                  >
+                    {scanning ? "Searching…" : "Find your phone"}
+                  </button>
+                  {scanError && (
+                    <p className="link-note link-error-text">{scanError}</p>
+                  )}
+                  {phones.length > 0 && (
+                    <div className="link-phone-list">
+                      {phones.map((phone) => {
+                        const rowBusy =
+                          connectingHost === phone.host ||
+                          connection.state === "connecting";
+                        const isCurrent =
+                          connection.state === "connected" &&
+                          connection.hub_id === phone.hub_id;
+                        return (
+                          <button
+                            key={phone.hub_id}
+                            type="button"
+                            className="link-phone-row"
+                            onClick={() => handleConnect(phone)}
+                            disabled={busy}
+                          >
+                            <span className="link-phone-text">
+                              <span className="link-phone-name">
+                                {phone.name}
+                              </span>
+                              <span className="link-phone-host">
+                                {phone.host}
+                              </span>
+                            </span>
+                            <span className="link-phone-action">
+                              {isCurrent
+                                ? "Connected"
+                                : rowBusy
+                                  ? "Connecting…"
+                                  : "Connect"}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {scanDone && !scanning && phones.length === 0 && !scanError && (
+                    <p className="link-note">
+                      No phone found — make sure Relay is open on your phone
+                      and both are on the same Wi-Fi.
+                    </p>
+                  )}
+                </>
               )}
             </div>
           </>

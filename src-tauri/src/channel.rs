@@ -715,10 +715,6 @@ struct Inner {
     /// starts, cleared when it ends — `None` means "not connected".
     outbound: Option<mpsc::Sender<String>>,
 }
-    /// Outbound queue for the live session, if any. Set when a session
-    /// starts, cleared when it ends — `None` means "not connected".
-    outbound: Option<mpsc::Sender<String>>,
-}
 
 /// Owns the channel to the hub phone: connection state, the background
 /// connect/session task, and the `connection-state` event.

@@ -65,7 +65,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: src-tauri/binaries
-          key: ffmpeg-${{ matrix.target }}-8.1.3-minimal-v1
+          key: ffmpeg-${{ matrix.target }}-8.1.3-minimal-v2
 
       - name: Set up MSYS2 (Windows only)
         if: runner.os == 'Windows' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
@@ -73,7 +73,7 @@ jobs:
         with:
           msystem: MINGW64
           update: true
-          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-make mingw-w64-x86_64-pkg-config diffutils
+          install: mingw-w64-x86_64-gcc make mingw-w64-x86_64-pkg-config diffutils
 
       - name: Build minimal ffmpeg (Linux/macOS)
         if: runner.os != 'Windows' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
@@ -85,7 +85,7 @@ jobs:
           rm -rf /tmp/ffmpeg-build && mkdir -p /tmp/ffmpeg-build
           tar -xf /tmp/ffmpeg.tar.xz -C /tmp/ffmpeg-build
           cd "/tmp/ffmpeg-build/ffmpeg-${FFMPEG_VERSION}"
-          ./configure --disable-everything --enable-small --disable-doc --disable-ffplay --disable-ffprobe --disable-network --disable-autodetect --disable-debug --disable-x86asm --enable-ffmpeg --enable-demuxer=mov,matroska,avi --enable-decoder=h263,mpeg4,amrnb,amrwb --enable-encoder=rawvideo,pcm_s16le --enable-parser=h263,mpeg4,amr,h264,aac --enable-muxer=rawvideo,wav --enable-filter=scale,format,fps,aresample --enable-swscale --enable-swresample --enable-protocol=file,pipe --disable-zlib
+          ./configure --disable-everything --enable-small --disable-doc --disable-ffplay --disable-ffprobe --disable-network --disable-autodetect --disable-debug --disable-x86asm --enable-ffmpeg --enable-demuxer=mov,matroska,avi --enable-decoder=h263,mpeg4,amrnb,amrwb --enable-encoder=rawvideo,pcm_s16le,mjpeg --enable-parser=h263,mpeg4,amr,h264,aac --enable-muxer=rawvideo,wav,mjpeg --enable-filter=scale,format,fps,aresample --enable-swscale --enable-swresample --enable-protocol=file,pipe --disable-zlib
           make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
           cp ffmpeg "$GITHUB_WORKSPACE/src-tauri/binaries/ffmpeg-${{ matrix.target }}"
           chmod +x "$GITHUB_WORKSPACE/src-tauri/binaries/ffmpeg-${{ matrix.target }}"
@@ -103,7 +103,7 @@ jobs:
           rm -rf /tmp/ffmpeg-build && mkdir -p /tmp/ffmpeg-build
           tar -xf /tmp/ffmpeg.tar.xz -C /tmp/ffmpeg-build
           cd "/tmp/ffmpeg-build/ffmpeg-${FFMPEG_VERSION}"
-          ./configure --disable-everything --enable-small --disable-doc --disable-ffplay --disable-ffprobe --disable-network --disable-autodetect --disable-debug --disable-x86asm --enable-ffmpeg --enable-demuxer=mov,matroska,avi --enable-decoder=h263,mpeg4,amrnb,amrwb --enable-encoder=rawvideo,pcm_s16le --enable-parser=h263,mpeg4,amr,h264,aac --enable-muxer=rawvideo,wav --enable-filter=scale,format,fps,aresample --enable-swscale --enable-swresample --enable-protocol=file,pipe --disable-zlib --extra-ldflags=-static
+          ./configure --disable-everything --enable-small --disable-doc --disable-ffplay --disable-ffprobe --disable-network --disable-autodetect --disable-debug --disable-x86asm --enable-ffmpeg --enable-demuxer=mov,matroska,avi --enable-decoder=h263,mpeg4,amrnb,amrwb --enable-encoder=rawvideo,pcm_s16le,mjpeg --enable-parser=h263,mpeg4,amr,h264,aac --enable-muxer=rawvideo,wav,mjpeg --enable-filter=scale,format,fps,aresample --enable-swscale --enable-swresample --enable-protocol=file,pipe --disable-zlib --extra-ldflags=-static
           make -j"$(nproc)"
           cp ffmpeg.exe "${WORKSPACE}/src-tauri/binaries/ffmpeg-${{ matrix.target }}.exe"
           ls -la "${WORKSPACE}/src-tauri/binaries/"

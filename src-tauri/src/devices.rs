@@ -38,7 +38,7 @@ struct AudioDeviceInfo {
 /// The `list_audio_devices` response: inputs (microphones) and
 /// outputs (speakers) separately.
 #[derive(Debug, Serialize)]
-struct AudioDevicesResponse {
+pub struct AudioDevicesResponse {
     inputs: Vec<AudioDeviceInfo>,
     outputs: Vec<AudioDeviceInfo>,
 }

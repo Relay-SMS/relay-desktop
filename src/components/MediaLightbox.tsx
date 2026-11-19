@@ -24,7 +24,6 @@ import {
   nextLightboxIndex,
   prevLightboxIndex,
   runtimeCanvasStyle,
-  runtimeControlsStyle,
 } from "../lib/lightbox";
 import {
   resolveVideoPath,
@@ -1205,132 +1204,139 @@ export function MediaLightbox({
                 ) : isVideo ? (
                   runtimePlan !== null ? (
                     <div className="lightbox-runtime">
-                      <canvas
-                        key={attachment.id}
-                        ref={canvasRef}
-                        className="lightbox-canvas"
-                        style={runtimeCanvasStyle(
-                          runtimePlan.width,
-                          runtimePlan.height,
-                        )}
-                        aria-label={attachment.fileName ?? "Video"}
-                      />
-                      {runtimeState === "loading" && (
-                        <span
-                          className="sync-spinner lightbox-runtime-spinner"
-                          aria-label="Loading video…"
-                        />
-                      )}
-                      {/* The bar tracks the canvas width (same probe
-                          dimensions — see `runtimeControlsStyle`),
-                          inset 12px per side, so it never sticks out
-                          past the black media area. */}
-                      <div
-                        className="lightbox-runtime-controls"
-                        style={runtimeControlsStyle(
-                          runtimePlan.width,
-                          runtimePlan.height,
-                        )}
-                      >
-                        <button
-                          type="button"
-                          className="lightbox-runtime-toggle"
-                          disabled={
-                            runtimeState === "loading" ||
-                            runtimeState === "idle" ||
-                            runtimeState === "error"
-                          }
-                          onClick={toggleRuntimePlayback}
-                          aria-label={
-                            runtimeState === "playing"
-                              ? "Pause video"
-                              : runtimeState === "ended"
-                                ? "Replay video"
-                                : "Play video"
-                          }
-                          title={
-                            runtimeState === "playing"
-                              ? "Pause"
-                              : runtimeState === "ended"
-                                ? "Replay"
-                                : "Play"
-                          }
-                        >
-                          {runtimeState === "playing" ? (
-                            <VoicePauseIcon size={28} />
-                          ) : (
-                            <VoicePlayIcon size={28} />
+                      {/* The stage hugs the canvas exactly (it shrink-
+                          wraps the block canvas), so the spinner
+                          centres on the video and the controls bar
+                          overlays the video's bottom edge — not the
+                          stage's — whatever the aspect ratio. */}
+                      <div className="lightbox-runtime-stage">
+                        <canvas
+                          key={attachment.id}
+                          ref={canvasRef}
+                          className="lightbox-canvas"
+                          style={runtimeCanvasStyle(
+                            runtimePlan.width,
+                            runtimePlan.height,
                           )}
-                        </button>
+                          aria-label={attachment.fileName ?? "Video"}
+                        />
+                        {runtimeState === "loading" && (
+                          <span
+                            className="sync-spinner lightbox-runtime-spinner"
+                            aria-label="Loading video…"
+                          />
+                        )}
+                        {/* The bar overlays the bottom of the video
+                            (12px in from the canvas edges) and shows
+                            only on hover, fading in (see
+                            `.lightbox-runtime-controls` in theme.css).
+                            The `scrubbing` class holds it visible
+                            while a seek drag runs — a drag can carry
+                            the pointer off the stage, which would
+                            otherwise fade the bar out mid-scrub. */}
                         <div
-                          className={`lightbox-seek${runtimeDurationSecs <= 0 ? " disabled" : ""}`}
-                          role="slider"
-                          aria-label="Video progress — drag to seek"
-                          aria-valuemin={0}
-                          aria-valuemax={Math.round(runtimeDurationSecs)}
-                          aria-valuenow={Math.round(runtimeDisplaySecs)}
-                          aria-valuetext={`${formatDurationMs(Math.round(runtimeDisplaySecs * 1000))} of ${formatDurationMs(Math.round(runtimeDurationSecs * 1000))}`}
-                          tabIndex={runtimeDurationSecs > 0 ? 0 : -1}
-                          onPointerDown={(e) => {
-                            if (runtimeDurationSecs <= 0) return;
-                            scrubbingRef.current = true;
-                            e.currentTarget.setPointerCapture(e.pointerId);
-                            setScrubPosition(
-                              seekFromClientX(e.clientX, e.currentTarget),
-                            );
-                          }}
-                          onPointerMove={(e) => {
-                            if (!scrubbingRef.current) return;
-                            setScrubPosition(
-                              seekFromClientX(e.clientX, e.currentTarget),
-                            );
-                          }}
-                          onPointerUp={(e) => {
-                            if (!scrubbingRef.current) return;
-                            scrubbingRef.current = false;
-                            setScrubPosition(null);
-                            void playerRef.current?.seek(
-                              seekFromClientX(e.clientX, e.currentTarget),
-                            );
-                          }}
-                          onPointerCancel={() => {
-                            scrubbingRef.current = false;
-                            setScrubPosition(null);
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === "ArrowRight") {
-                              e.preventDefault();
-                              seekRuntimeByMs(5000);
-                            } else if (e.key === "ArrowLeft") {
-                              e.preventDefault();
-                              seekRuntimeByMs(-5000);
-                            } else if (e.key === "Home") {
-                              e.preventDefault();
-                              void playerRef.current?.seek(0);
-                            } else if (e.key === "End") {
-                              e.preventDefault();
-                              void playerRef.current?.seek(
-                                runtimeDurationSecs,
-                              );
-                            }
-                          }}
+                          className={`lightbox-runtime-controls${scrubPosition !== null ? " scrubbing" : ""}`}
                         >
-                          <span
-                            className="lightbox-seek-fill"
-                            style={{ width: `${runtimeFraction * 100}%` }}
-                          />
-                          <span
-                            className="lightbox-seek-thumb"
-                            style={{ left: `${runtimeFraction * 100}%` }}
-                          />
+                          <button
+                            type="button"
+                            className="lightbox-runtime-toggle"
+                            disabled={
+                              runtimeState === "loading" ||
+                              runtimeState === "idle" ||
+                              runtimeState === "error"
+                            }
+                            onClick={toggleRuntimePlayback}
+                            aria-label={
+                              runtimeState === "playing"
+                                ? "Pause video"
+                                : runtimeState === "ended"
+                                  ? "Replay video"
+                                  : "Play video"
+                            }
+                            title={
+                              runtimeState === "playing"
+                                ? "Pause"
+                                : runtimeState === "ended"
+                                  ? "Replay"
+                                  : "Play"
+                            }
+                          >
+                            {runtimeState === "playing" ? (
+                              <VoicePauseIcon size={28} />
+                            ) : (
+                              <VoicePlayIcon size={28} />
+                            )}
+                          </button>
+                          <div
+                            className={`lightbox-seek${runtimeDurationSecs <= 0 ? " disabled" : ""}`}
+                            role="slider"
+                            aria-label="Video progress — drag to seek"
+                            aria-valuemin={0}
+                            aria-valuemax={Math.round(runtimeDurationSecs)}
+                            aria-valuenow={Math.round(runtimeDisplaySecs)}
+                            aria-valuetext={`${formatDurationMs(Math.round(runtimeDisplaySecs * 1000))} of ${formatDurationMs(Math.round(runtimeDurationSecs * 1000))}`}
+                            tabIndex={runtimeDurationSecs > 0 ? 0 : -1}
+                            onPointerDown={(e) => {
+                              if (runtimeDurationSecs <= 0) return;
+                              scrubbingRef.current = true;
+                              e.currentTarget.setPointerCapture(e.pointerId);
+                              setScrubPosition(
+                                seekFromClientX(e.clientX, e.currentTarget),
+                              );
+                            }}
+                            onPointerMove={(e) => {
+                              if (!scrubbingRef.current) return;
+                              setScrubPosition(
+                                seekFromClientX(e.clientX, e.currentTarget),
+                              );
+                            }}
+                            onPointerUp={(e) => {
+                              if (!scrubbingRef.current) return;
+                              scrubbingRef.current = false;
+                              setScrubPosition(null);
+                              void playerRef.current?.seek(
+                                seekFromClientX(e.clientX, e.currentTarget),
+                              );
+                            }}
+                            onPointerCancel={() => {
+                              scrubbingRef.current = false;
+                              setScrubPosition(null);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "ArrowRight") {
+                                e.preventDefault();
+                                seekRuntimeByMs(5000);
+                              } else if (e.key === "ArrowLeft") {
+                                e.preventDefault();
+                                seekRuntimeByMs(-5000);
+                              } else if (e.key === "Home") {
+                                e.preventDefault();
+                                void playerRef.current?.seek(0);
+                              } else if (e.key === "End") {
+                                e.preventDefault();
+                                void playerRef.current?.seek(
+                                  runtimeDurationSecs,
+                                );
+                              }
+                            }}
+                          >
+                            <span
+                              className="lightbox-seek-fill"
+                              style={{ width: `${runtimeFraction * 100}%` }}
+                            />
+                            <span
+                              className="lightbox-seek-thumb"
+                              style={{ left: `${runtimeFraction * 100}%` }}
+                            />
+                          </div>
+                          <span className="lightbox-time">
+                            {runtimeDurationSecs > 0
+                              ? `${formatDurationMs(Math.round(runtimeDisplaySecs * 1000))} / ${formatDurationMs(Math.round(runtimeDurationSecs * 1000))}`
+                              : formatDurationMs(
+                                  Math.round(runtimeDisplaySecs * 1000),
+                                )}
+                          </span>
                         </div>
-                        <span className="lightbox-time">
-                          {runtimeDurationSecs > 0
-                            ? `${formatDurationMs(Math.round(runtimeDisplaySecs * 1000))} / ${formatDurationMs(Math.round(runtimeDurationSecs * 1000))}`
-                            : formatDurationMs(
-                                Math.round(runtimeDisplaySecs * 1000),
-                              )}
-                        </span>
                       </div>
                     </div>
                   ) : videoSrc === null ? (

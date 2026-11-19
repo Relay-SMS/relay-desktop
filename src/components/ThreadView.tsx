@@ -183,9 +183,17 @@ interface ThreadViewProps {
    * Start an outgoing call for the open 1:1 (App-owned — the
    * engine's dial path, Wi-Fi first with the HFP fallback). Absent
    * outside the desktop app, where the header button just opens the
-   * popup with no dial.
+   * popup with no dial. When a live call is hidden (dismissed) the
+   * App handler brings its popup back instead of dialing — see
+   * `liveCallDismissed`.
    */
   onCall?: (party: CallParty) => void;
+  /**
+   * A live call is hidden (dismissed with the popup's close
+   * button): the header phone icon re-shows its popup instead of
+   * dialing, so the button reads "Show call" rather than "Call".
+   */
+  liveCallDismissed?: boolean;
 }
 
 const RECENT_REACTIONS_KEY = "relay.recentReactions";
@@ -364,6 +372,7 @@ export function ThreadView({
   onRequestAvatar,
   resolveContactName,
   onCall,
+  liveCallDismissed = false,
 }: ThreadViewProps) {
   const [draft, setDraft] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -1418,13 +1427,23 @@ export function ThreadView({
               else startOutgoingCall(party);
             }}
             disabled={conversation === null || threadAddress === null}
-            aria-label="Call"
+            aria-label={
+              liveCallDismissed &&
+              conversation !== null &&
+              threadAddress !== null
+                ? "Show call"
+                : "Call"
+            }
             title={
-              conversation?.isGroup
-                ? "Calling a group isn't supported yet"
-                : threadAddress === null
-                  ? "No phone number to call"
-                  : "Call"
+              liveCallDismissed &&
+              conversation !== null &&
+              threadAddress !== null
+                ? "Show call"
+                : conversation?.isGroup
+                  ? "Calling a group isn't supported yet"
+                  : threadAddress === null
+                    ? "No phone number to call"
+                    : "Call"
             }
           >
             <PhoneIcon size={22} />

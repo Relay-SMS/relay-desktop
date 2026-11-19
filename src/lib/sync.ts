@@ -1424,11 +1424,22 @@ export class SyncEngine {
     startOutgoingCall(party);
     try {
       await invokeDialRequest(party.phoneNumber);
+      // TEMP-DIAG: the request left over Wi-Fi — the phone's
+      // answer comes as `dial_result` (see `onDialResult`).
+      diag("info", "dial: request sent over Wi-Fi");
       return;
     } catch {
       // The Wi-Fi send failed — fall through to the HFP dial.
+      // TEMP-DIAG: the fallback only runs when no session is live.
+      diag("info", "dial: Wi-Fi send failed — trying Bluetooth dial");
     }
-    if (await dialViaHfp(party.phoneNumber)) return;
+    if (await dialViaHfp(party.phoneNumber)) {
+      // TEMP-DIAG: the Bluetooth gateway accepted the dial — the
+      // connect confirmation comes via `call_state` / HFP.
+      diag("info", "dial: Bluetooth dial accepted");
+      return;
+    }
+    diag("info", "dial: Bluetooth dial failed");
     hangupCall();
     this.callbacks.onCallDialFailed({
       message:
@@ -3034,7 +3045,14 @@ export class SyncEngine {
    * the user already hung up is ignored.
    */
   private onDialResult(payload: Record<string, unknown>): void {
-    if (asBool(payload.ok, false)) return;
+    if (asBool(payload.ok, false)) {
+      // TEMP-DIAG: the phone is dialing — the connect confirmation
+      // comes later via `call_state` / HFP.
+      if (callStore.getSnapshot().state === "outgoing") {
+        diag("info", "dial: phone is dialing");
+      }
+      return;
+    }
     if (callStore.getSnapshot().state !== "outgoing") return;
     // TEMP-DIAG: the code only — the phone's message is not logged.
     diag("warn", `dial refused (${asString(payload.error, "unknown")})`);

@@ -250,9 +250,15 @@ export function CallPopup({
   const drag = useDraggablePopup();
   const [pickerOpen, setPickerOpen] = useState(false);
   // The picker's close plays its exit slide first (the standard
-  // dialog exit pattern, at the call slide timing).
-  const { closing: pickerClosing, requestClose: closePicker } =
-    useDialogExit(() => setPickerOpen(false), CALL_SLIDE_MS);
+  // dialog exit pattern, at the call slide timing). The hook lives
+  // here — not in the picker — so it outlives the picker's unmount:
+  // the gear cancels any pending exit before reopening, or a close
+  // requested a moment ago fires under the reopened picker.
+  const {
+    closing: pickerClosing,
+    requestClose: closePicker,
+    reset: resetPickerExit,
+  } = useDialogExit(() => setPickerOpen(false), CALL_SLIDE_MS);
   // A failed hangup shows a note (the popup stays for a retry —
   // the call is still live on the phone). One attempt's note: a
   // new call phase or a changed HFP session clears it, so the
@@ -286,21 +292,27 @@ export function CallPopup({
         <button
           type="button"
           className="call-popup-gear"
-          onClick={() => setPickerOpen(true)}
+          onClick={() => {
+            resetPickerExit();
+            setPickerOpen(true);
+          }}
           aria-label="Audio devices"
           title="Audio devices"
         >
           <SettingsGearIcon size={24} />
         </button>
         {/* The close button, next to the gear (Kristin's mockup):
-            only without Bluetooth — with Bluetooth the hangup button
+            without Bluetooth — with Bluetooth the hangup button
             ends the call, so the gear sits alone in its current
-            spot. Hides the popup only; the call continues on the
-            phone (the tooltip says so honestly). The dismiss slides
-            out through the same closing path as every other exit
-            (`useClosingCallPopup` + `dismissedPopupKind`), never a
-            snap. The incoming popup has no close button at all. */}
-        {callCloseButtonVisible(snapshot, hfpConnected) && (
+            spot — and after a failed hangup, as the way out of a
+            popup whose hangup has nothing to end. Hides the popup
+            only; the call continues on the phone (the tooltip says
+            so honestly), and the thread header's phone icon brings
+            it back. The dismiss slides out through the same closing
+            path as every other exit (`useClosingCallPopup` +
+            `dismissedPopupKind`), never a snap. The incoming popup
+            has no close button at all. */}
+        {callCloseButtonVisible(snapshot, hfpConnected, hangupFailed) && (
           <button
             type="button"
             className="call-popup-close"
@@ -308,7 +320,12 @@ export function CallPopup({
             aria-label="Hide this popup"
             title="Hide this popup — the call continues on your phone"
           >
-            <CloseCircleFilledIcon size={24} />
+            {/* Size 27, not 24: the close circle's glyph spans
+                23.16 of its 29-unit viewBox (80%) while the gear
+                spans 22.46 of 25 (90%), so at the same size prop
+                the X renders visibly smaller than the gear. 27
+                renders both glyphs at ~21.6px. */}
+            <CloseCircleFilledIcon size={27} />
           </button>
         )}
       </div>

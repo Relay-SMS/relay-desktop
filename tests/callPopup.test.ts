@@ -94,6 +94,27 @@ describe("callCloseButtonVisible", () => {
     assert.equal(callCloseButtonVisible(active, true), false);
   });
 
+  test("present after a failed hangup, even with Bluetooth connected", () => {
+    const outgoing = step(INITIAL_CALL_SNAPSHOT, {
+      type: "outgoing",
+      party: MAYA,
+    });
+    assert.equal(callCloseButtonVisible(outgoing, true, true), true);
+    const active = step(
+      step(INITIAL_CALL_SNAPSHOT, { type: "incoming", party: MAYA }),
+      { type: "accept" },
+    );
+    assert.equal(callCloseButtonVisible(active, true, true), true);
+    // Still absent on the incoming popup and once dismissed.
+    const incoming = step(INITIAL_CALL_SNAPSHOT, {
+      type: "incoming",
+      party: MAYA,
+    });
+    assert.equal(callCloseButtonVisible(incoming, true, true), false);
+    const dismissed = step(outgoing, { type: "dismiss" });
+    assert.equal(callCloseButtonVisible(dismissed, true, true), false);
+  });
+
   test("absent from the incoming popup entirely, even without Bluetooth", () => {
     const incoming = step(INITIAL_CALL_SNAPSHOT, {
       type: "incoming",

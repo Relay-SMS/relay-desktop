@@ -47,10 +47,14 @@
  * the call continues on the phone — by setting `dismissed` on the
  * snapshot; the popups render only while `!dismissed`. Dismissing
  * also stops the ringtone. `dismissed` survives accept / connect
- * (the whole call stays hidden) and clears on a new call and on
- * reset. Only the large popup has a close button — the incoming
- * popup goes away on its own once the caller stops or the call is
- * answered, and a close button there would look wrong.
+ * (the whole call stays hidden) and clears on a new call, on reset,
+ * and on `undismiss` — the thread header's phone icon brings a
+ * dismissed call's popup back (so Bluetooth connected mid-call
+ * still reaches the hangup button). Undismiss restores the popup
+ * only, never the ringtone: a dismissed call stays silent. Only
+ * the large popup has a close button — the incoming popup goes
+ * away on its own once the caller stops or the call is answered,
+ * and a close button there would look wrong.
  */
 import { invoke } from "@tauri-apps/api/core";
 import { useSyncExternalStore } from "react";
@@ -95,7 +99,8 @@ export interface CallSnapshot {
   /** The popup was hidden with the close button — the call is still
    * live on the phone, only the popup is gone. Set by `dismiss`
    * from any live state, preserved by accept / connected, cleared
-   * by a new call and by reset. The popups render only while this
+   * by a new call, by reset, and by `undismiss` (the phone icon
+   * bringing the popup back). The popups render only while this
    * is false (see `dismissCall`). */
   dismissed: boolean;
 }
@@ -120,6 +125,7 @@ export type CallAction =
   | { type: "toggle-mic" }
   | { type: "toggle-speaker" }
   | { type: "dismiss" }
+  | { type: "undismiss" }
   | { type: "reset" };
 
 /**
@@ -202,6 +208,20 @@ export function callReducer(
       )
         return state;
       return { ...state, dismissed: true };
+    case "undismiss":
+      // Bring a dismissed call's popup back (the thread header's
+      // phone icon) — from any dismissed live state; a repeat
+      // undismiss no-ops, like every inapplicable action. Changes
+      // no call state, so the ringtone stays as it is: a dismissed
+      // call was silenced on dismiss and stays silent.
+      if (
+        !state.dismissed ||
+        (state.state !== "incoming" &&
+          state.state !== "outgoing" &&
+          state.state !== "active")
+      )
+        return state;
+      return { ...state, dismissed: false };
     case "reset":
       if (state.state !== "ended") return state;
       return INITIAL_CALL_SNAPSHOT;
@@ -305,21 +325,26 @@ export function dismissedPopupKind(
 }
 
 /**
- * Whether the large popup shows its close button: only while the
- * large popup is live (outgoing / active), only while it isn't
- * dismissed, and only WITHOUT Bluetooth — with Bluetooth the red
- * hangup button ends the call and closes the dialog, so the close
- * button isn't needed. The incoming popup never has one (it goes
- * away on its own once the caller stops or the call is answered).
- * The gear stays right-aligned in its current spot when the close
- * button is absent (see `CallPopup.css`).
+ * Whether the large popup shows its close button: while the large
+ * popup is live (outgoing / active) and not dismissed, and either
+ * WITHOUT Bluetooth — with Bluetooth the red hangup button ends
+ * the call and closes the dialog, so the close button isn't
+ * needed — or after a failed hangup, as the way out of a popup
+ * whose hangup has nothing to end (a call that never connected).
+ * The button hides the popup only; the phone icon brings it back
+ * (see `undismiss`), so a dismissed call can still be hung up
+ * from the popup on retry. The incoming popup never has one (it
+ * goes away on its own once the caller stops or the call is
+ * answered). The gear stays right-aligned in its current spot
+ * when the close button is absent (see `CallPopup.css`).
  */
 export function callCloseButtonVisible(
   snapshot: CallSnapshot,
   hfpConnected: boolean,
+  hangupFailed = false,
 ): boolean {
   return (
-    !hfpConnected &&
+    (!hfpConnected || hangupFailed) &&
     !snapshot.dismissed &&
     (snapshot.state === "outgoing" || snapshot.state === "active")
   );
@@ -483,6 +508,16 @@ export function toggleCallSpeaker(): void {
  */
 export function dismissCall(): void {
   dispatch({ type: "dismiss" });
+}
+
+/**
+ * Bring a dismissed call's popup back (the thread header's phone
+ * icon, or the contact picker's call button, while a call is live
+ * and hidden). Restores the popup only — never the ringtone, and
+ * never a dial: the call is already live on the phone.
+ */
+export function showCall(): void {
+  dispatch({ type: "undismiss" });
 }
 
 /**

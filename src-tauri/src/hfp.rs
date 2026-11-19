@@ -81,6 +81,18 @@
 // when a live call has no cancellation. A headset in HFP mode
 // cancels echo in hardware, so the note matters for speakers.
 //
+// VOLUME: the phone's own call volume sets the Bluetooth audio
+// level — a quiet phone means a quiet caller no matter how loud
+// the PC is. While a call is live the monitor mirrors the PC's
+// default sink volume onto the phone (HFP `SpeakerVolume`, the
+// same property the speaker mute sets — 0-15 PipeWire, 0-100
+// oFono), pushing only when it changes, so turning the PC up
+// turns the phone up. A mute wins over the sync, and between
+// calls the phone keeps whatever volume the last call left. No
+// UI: it just happens. (The reverse — phone buttons driving the
+// PC volume — would need a PropertiesChanged listener; the
+// monitor is poll-only in v1, so that waits.)
+//
 // MONITORING: the background task polls GetModems + GetCalls once a
 // second and emits `hfp-call-state` / `hfp-status-changed` on change.
 // Polling (not CallAdded/CallRemoved/PropertiesChanged signal
@@ -136,6 +148,8 @@ use tauri::Emitter;
 use crate::aec::{self, AecSession};
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
+use std::process::Command;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 #[cfg(target_os = "linux")]
@@ -284,6 +298,18 @@ struct HfpInner {
     /// line per tick.
     #[cfg(target_os = "linux")]
     last_probe_failure: Option<String>,
+    /// The phone-scale speaker volume the volume sync last pushed
+    /// this call (see `step_volume_sync`): `None` between calls
+    /// and before the first push, so a new call always pushes
+    /// fresh. PipeWire 0-15, oFono 0-100 — the scale the phone
+    /// was last set to, not the PC percentage.
+    #[cfg(target_os = "linux")]
+    last_synced_speaker_volume: Option<u8>,
+    /// Whether the "cannot read the PC volume" line already fired
+    /// this call — the read runs every monitor tick, so the
+    /// failure logs once per call, not once per second.
+    #[cfg(target_os = "linux")]
+    volume_read_failed_logged: bool,
 }
 
 impl HfpInner {
@@ -302,6 +328,10 @@ impl HfpInner {
             aec: None,
             #[cfg(target_os = "linux")]
             last_probe_failure: None,
+            #[cfg(target_os = "linux")]
+            last_synced_speaker_volume: None,
+            #[cfg(target_os = "linux")]
+            volume_read_failed_logged: false,
         }
     }
 }
@@ -803,7 +833,11 @@ impl HfpManager {
                 .emit("hfp-call-state", HfpCallStateEvent { state });
         }
         // Best-effort restore after the events: if the gateway is
-        // already gone the volumes are moot anyway.
+        // already gone the volumes are moot anyway. The restore
+        // moves the probe's gateway, so the volume sync below
+        // takes a clone saved here.
+        let sync_backend = probe.backend;
+        let sync_gateway = probe.gateway.clone();
         if let Some(restore) = restore {
             if let (Some(backend), Some(gateway)) = (probe.backend, probe.gateway) {
                 self.restore_volumes(backend, &gateway, restore).await;
@@ -818,6 +852,11 @@ impl HfpManager {
         // the `aec` flag, `sync_aec_status` emits its own
         // `hfp-status-changed`.
         self.step_aec(old_call, new_call).await;
+        // Volume sync, same shape (see `step_volume_sync`): the
+        // probe's gateway moved into the restore above, so the
+        // sync takes the clone saved before it.
+        self.step_volume_sync(old_call, new_call, sync_backend, sync_gateway.as_ref())
+            .await;
     }
 
     /// Restore muted volumes after a call ends. Every step may fail
@@ -904,12 +943,28 @@ impl HfpManager {
             (None, Some(_)) => {
                 // A call started — engage, unless a session is
                 // already running (defensive: the ended transition
-                // always disengages first).
+                // always disengages first). TEMP-DIAG: engage is
+                // otherwise silent, and a failed engage is the
+                // first suspect when a call has no audio — log the
+                // outcome either way.
                 if self.lock_inner().aec.is_some() {
                     return;
                 }
-                if let Some(Ok(session)) = run_aec_blocking(aec::engage).await {
-                    self.lock_inner().aec = Some(session);
+                match run_aec_blocking(aec::engage).await {
+                    Some(Ok(session)) => {
+                        self.lock_inner().aec = Some(session);
+                        crate::diag::log_line(&self.app, "hfp", "aec engage ok");
+                    }
+                    Some(Err(e)) => {
+                        crate::diag::log_line(
+                            &self.app,
+                            "hfp",
+                            &format!("aec engage failed: {e}"),
+                        );
+                    }
+                    None => {
+                        crate::diag::log_line(&self.app, "hfp", "aec engage timed out");
+                    }
                 }
                 self.sync_aec_status();
             }
@@ -936,17 +991,155 @@ impl HfpManager {
                     return;
                 }
                 // A timeout consumes no attempt — the check never
-                // ran, so the next tick retries it.
+                // ran, so the next tick retries it. TEMP-DIAG: the
+                // verify outcome is otherwise silent, and it is
+                // what separates "the Bluetooth audio link never
+                // came up" (no SCO nodes) from "the audio is
+                // routed past the echo-cancel nodes" (bypassed).
                 if let Some(result) = run_aec_blocking(aec::verify_links).await {
                     let mut inner = self.lock_inner();
                     if let Some(session) = inner.aec.as_mut() {
                         session.note_verify_attempt(result);
                     }
+                    drop(inner);
+                    let note = match result {
+                        Some(true) => {
+                            "aec verify: SCO routed through echo-cancel".to_string()
+                        }
+                        Some(false) => {
+                            "aec verify: SCO bypassing echo-cancel".to_string()
+                        }
+                        None => "aec verify: no SCO nodes yet".to_string(),
+                    };
+                    crate::diag::log_line(&self.app, "hfp", &note);
                 }
                 self.sync_aec_status();
             }
             _ => {}
         }
+    }
+
+    /// Mirror the PC's speaker volume onto the phone while a call
+    /// is live (Kristin's ask, 2026-11-18): the phone's own call
+    /// volume sets the Bluetooth audio level, so a quiet phone
+    /// means a barely audible caller no matter how loud the PC is.
+    /// Each monitor tick reads the PC's default sink volume and
+    /// pushes it to the phone (HFP `SpeakerVolume`, the same
+    /// property the speaker mute sets) whenever it changes — so
+    /// turning the PC up turns the phone up, with no control to
+    /// touch. A mute wins over the sync (a muted speaker stays
+    /// muted until unmuted); the first tick of a call always
+    /// pushes (the last-push resets when the call ends); between
+    /// calls the phone keeps whatever volume the last call left.
+    /// Best-effort throughout: a missing pactl or a refused set
+    /// just means no sync, never a broken call.
+    #[cfg(target_os = "linux")]
+    async fn step_volume_sync(
+        &self,
+        old_call: Option<CallState>,
+        new_call: Option<CallState>,
+        backend: Option<Backend>,
+        gateway: Option<&OwnedObjectPath>,
+    ) {
+        // The call ended — forget the last push (and the failure
+        // note) so the next call pushes fresh. The phone keeps
+        // its volume.
+        if matches!((old_call, new_call), (Some(_), None)) {
+            let mut inner = self.lock_inner();
+            inner.last_synced_speaker_volume = None;
+            inner.volume_read_failed_logged = false;
+            return;
+        }
+        if new_call.is_none() {
+            return;
+        }
+        // A call just started — read the gateway's volumes once
+        // (TEMP-DIAG, see `read_gateway_volumes`): a mic gain of
+        // 0 with no mute active is a stuck mute from an earlier
+        // session, and the caller would be silent with no visible
+        // sign — restore it, and the log line proves whether this
+        // fired. Runs before the mute check below: the read is
+        // diagnostic, and the restore only fires when the app
+        // thinks the mic is NOT muted.
+        if matches!((old_call, new_call), (None, Some(_))) {
+            if let (Some(backend), Some(gateway)) = (backend, gateway) {
+                if let Some((mic, speaker)) =
+                    read_gateway_volumes(backend, gateway).await
+                {
+                    crate::diag::log_line(
+                        &self.app,
+                        "hfp",
+                        &format!("call volumes: mic={mic}/15 speaker={speaker}/15"),
+                    );
+                    if mic == 0 && !self.lock_inner().mic_muted {
+                        if set_gateway_mic_volume(
+                            backend,
+                            gateway,
+                            DEFAULT_PIPEWIRE_VOLUME,
+                        )
+                        .await
+                        {
+                            crate::diag::log_line(
+                                &self.app,
+                                "hfp",
+                                "mic volume was 0 — restored to 10/15",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let (muted, last) = {
+            let inner = self.lock_inner();
+            (
+                inner.speaker_muted,
+                inner.last_synced_speaker_volume,
+            )
+        };
+        if muted {
+            return;
+        }
+        let (Some(backend), Some(gateway)) = (backend, gateway) else {
+            return;
+        };
+        let Some(pct) = run_aec_blocking(read_pc_speaker_percent)
+            .await
+            .flatten()
+        else {
+            // The read failed (no pactl, no default sink) or timed
+            // out — one line per call, not one per tick.
+            let mut inner = self.lock_inner();
+            if !inner.volume_read_failed_logged {
+                inner.volume_read_failed_logged = true;
+                crate::diag::log_line(
+                    &self.app,
+                    "hfp",
+                    "volume sync: cannot read the PC volume",
+                );
+            }
+            return;
+        };
+        let target = match backend {
+            Backend::PipeWire => ((pct as u16 * 15 + 50) / 100) as u8,
+            Backend::Ofono => pct,
+        };
+        if last == Some(target) {
+            return;
+        }
+        if set_phone_speaker_volume(backend, gateway, target).await {
+            self.lock_inner().last_synced_speaker_volume = Some(target);
+            let scale = match backend {
+                Backend::PipeWire => "15",
+                Backend::Ofono => "100",
+            };
+            crate::diag::log_line(
+                &self.app,
+                "hfp",
+                &format!("volume sync: phone speaker -> {target}/{scale} (PC {pct}%)"),
+            );
+        }
+        // A refused set is silent — the last push only updates on
+        // success, so the next tick retries it.
     }
 
     /// Recompute `status.aec` from the session and emit
@@ -1401,10 +1594,148 @@ fn validate_number(number: &str) -> Result<String, String> {
     Ok(number.to_string())
 }
 
+/// The gateway's current mic + speaker volumes (PipeWire 0-15):
+/// the phone-side gains for this call. `None` when the gateway
+/// can't be reached, or on oFono (its mic is a `Muted` boolean,
+/// not a volume — see `set_speaker_muted`).
+///
+/// TEMP-DIAG: the mic read is the prime suspect for a one-way
+/// call. The mute restores run on the monitor's ended transition
+/// — an app restart (or crash) between mute and hangup skips the
+/// restore, and the gateway keeps MicrophoneVolume 0 into the
+/// next call while the fresh app thinks nothing is muted. The
+/// caller is silent with no visible sign, and the mic works fine
+/// everywhere else (another app's own audio path never touches
+/// this gain).
+#[cfg(target_os = "linux")]
+async fn read_gateway_volumes(
+    backend: Backend,
+    gateway: &OwnedObjectPath,
+) -> Option<(u8, u8)> {
+    if !matches!(backend, Backend::PipeWire) {
+        return None;
+    }
+    let conn = connect(backend).await.ok()?;
+    let proxy = zbus::Proxy::new(
+        &conn,
+        backend.service(),
+        gateway.as_str(),
+        "org.pipewire.Telephony.AudioGateway1",
+    )
+    .await
+    .ok()?;
+    let mic: u8 = proxy.get_property("MicrophoneVolume").await.ok()?;
+    let speaker: u8 = proxy.get_property("SpeakerVolume").await.ok()?;
+    Some((mic, speaker))
+}
+
+/// Set the gateway's mic volume (PipeWire `MicrophoneVolume`
+/// 0-15). False when the gateway can't be reached or refuses, or
+/// on oFono (its mic is a boolean — see `read_gateway_volumes`).
+#[cfg(target_os = "linux")]
+async fn set_gateway_mic_volume(
+    backend: Backend,
+    gateway: &OwnedObjectPath,
+    value: u8,
+) -> bool {
+    if !matches!(backend, Backend::PipeWire) {
+        return false;
+    }
+    let Ok(conn) = connect(backend).await else {
+        return false;
+    };
+    let Ok(proxy) = zbus::Proxy::new(
+        &conn,
+        backend.service(),
+        gateway.as_str(),
+        "org.pipewire.Telephony.AudioGateway1",
+    )
+    .await
+    else {
+        return false;
+    };
+    proxy
+        .set_property("MicrophoneVolume", value)
+        .await
+        .is_ok()
+}
+
+/// The PC's default sink volume as a percentage (0-100), from
+/// `pactl get-sink-volume @DEFAULT_SINK@`. Blocking (local IPC) —
+/// callers run it on a blocking thread (see `run_aec_blocking`).
+/// `None` when pactl is missing, the sink is missing, or the
+/// output doesn't parse.
+#[cfg(target_os = "linux")]
+fn read_pc_speaker_percent() -> Option<u8> {
+    let output = Command::new("pactl")
+        .args(["get-sink-volume", "@DEFAULT_SINK@"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    // "Volume: front-left: 39321 /  60% / -13.28 dB, ..." — the
+    // last token before the first % is the volume (channels agree
+    // on a stereo sink; a split sink takes the left channel, close
+    // enough for a 0-15 scale).
+    let percent = text.split('%').next()?.split_whitespace().last()?;
+    let value: u32 = percent.parse().ok()?;
+    Some(value.min(100) as u8)
+}
+
+/// Set the phone's call speaker volume (HFP `SpeakerVolume`, the
+/// same property the speaker mute sets): 0-15 on PipeWire, 0-100
+/// on oFono. False when the gateway can't be reached or refuses.
+#[cfg(target_os = "linux")]
+async fn set_phone_speaker_volume(
+    backend: Backend,
+    gateway: &OwnedObjectPath,
+    value: u8,
+) -> bool {
+    let Ok(conn) = connect(backend).await else {
+        return false;
+    };
+    match backend {
+        Backend::PipeWire => {
+            let Ok(proxy) = zbus::Proxy::new(
+                &conn,
+                backend.service(),
+                gateway.as_str(),
+                "org.pipewire.Telephony.AudioGateway1",
+            )
+            .await
+            else {
+                return false;
+            };
+            proxy.set_property("SpeakerVolume", value).await.is_ok()
+        }
+        Backend::Ofono => {
+            let Ok(proxy) = zbus::Proxy::new(
+                &conn,
+                backend.service(),
+                gateway.as_str(),
+                "org.ofono.CallVolume",
+            )
+            .await
+            else {
+                return false;
+            };
+            let v = Value::from(value);
+            proxy
+                .call_method("SetProperty", &("SpeakerVolume", v))
+                .await
+                .is_ok()
+        }
+    }
+}
+
 /// Run blocking AEC work (CLI calls) off the async runtime, with
 /// a timeout. Returns `None` on timeout — the work is abandoned
 /// (a wedged audio server must never stall the monitor) — and the
-/// caller treats it as a failed step.
+/// caller treats it as a failed step. (Named for the AEC steps it
+/// was written for; the volume sync reuses it — the shape is the
+/// same: a short CLI call that must never stall the monitor.)
 #[cfg(target_os = "linux")]
 async fn run_aec_blocking<F, T>(f: F) -> Option<T>
 where

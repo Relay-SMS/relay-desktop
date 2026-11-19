@@ -24,6 +24,13 @@ export function prefersReducedMotion(): boolean {
  * Every close path (X button, backdrop click, Escape, parent-driven
  * choice) must funnel through `requestClose` — calling the parent's
  * close callback directly skips the exit.
+ *
+ * `closing` resets to false once the close completes, so a popup
+ * that reopens under the same hook instance (the call device
+ * picker, whose hook lives in the still-mounted call popup) starts
+ * fresh instead of mounting in its exit state. A reopen DURING
+ * the exit must also cancel the pending close — call `reset`
+ * before reopening, or the timer still fires the old close.
  */
 export function useDialogExit(onClose: () => void, exitMs = DIALOG_EXIT_MS) {
   const [closing, setClosing] = useState(false);
@@ -48,8 +55,24 @@ export function useDialogExit(onClose: () => void, exitMs = DIALOG_EXIT_MS) {
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
       onCloseRef.current();
+      // The close completed: the next open starts un-closed. For
+      // dialogs that unmount on close this is a no-op (React drops
+      // state updates on unmounted components); for dialogs whose
+      // hook outlives them it is the reopen fix.
+      setClosing(false);
     }, exitMs);
   }, [exitMs]);
 
-  return { closing, requestClose };
+  /** Cancel a pending exit (and clear `closing`) — call before
+   * reopening a popup that closed under this hook, so a close
+   * requested a moment ago doesn't fire under the reopened popup. */
+  const reset = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    setClosing(false);
+  }, []);
+
+  return { closing, requestClose, reset };
 }

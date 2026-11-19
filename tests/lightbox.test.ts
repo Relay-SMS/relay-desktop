@@ -17,7 +17,6 @@ import {
   nextLightboxIndex,
   prevLightboxIndex,
   runtimeCanvasStyle,
-  runtimeControlsStyle,
 } from "../src/lib/lightbox.ts";
 import {
   is3gpMimeType,
@@ -482,24 +481,21 @@ describe("lightboxItems noText", () => {
 describe("runtimeCanvasStyle", () => {
   test("a 176x144 clip scales to the stage height, aspect preserved", () => {
     assert.deepEqual(runtimeCanvasStyle(176, 144), {
-      width:
-        "min(100%, calc((var(--lightbox-stage-height) - 48px) * 1.2222))",
+      width: "min(100%, calc(var(--lightbox-stage-height) * 1.2222))",
       aspectRatio: "176 / 144",
     });
   });
 
   test("a landscape clip takes the height budget times its ratio", () => {
     assert.deepEqual(runtimeCanvasStyle(1920, 1080), {
-      width:
-        "min(100%, calc((var(--lightbox-stage-height) - 48px) * 1.7778))",
+      width: "min(100%, calc(var(--lightbox-stage-height) * 1.7778))",
       aspectRatio: "1920 / 1080",
     });
   });
 
   test("a portrait clip stays narrow", () => {
     assert.deepEqual(runtimeCanvasStyle(144, 176), {
-      width:
-        "min(100%, calc((var(--lightbox-stage-height) - 48px) * 0.8182))",
+      width: "min(100%, calc(var(--lightbox-stage-height) * 0.8182))",
       aspectRatio: "144 / 176",
     });
   });
@@ -513,33 +509,3 @@ describe("runtimeCanvasStyle", () => {
   });
 });
 
-describe("runtimeControlsStyle", () => {
-  test("a 176x144 clip's bar is the canvas width minus 12px per side", () => {
-    assert.deepEqual(runtimeControlsStyle(176, 144), {
-      width:
-        "min(calc(100% - 24px), calc((var(--lightbox-stage-height) - 48px) * 1.2222 - 24px))",
-    });
-  });
-
-  test("a landscape clip's bar is inset from both the stage and the height budget", () => {
-    assert.deepEqual(runtimeControlsStyle(1920, 1080), {
-      width:
-        "min(calc(100% - 24px), calc((var(--lightbox-stage-height) - 48px) * 1.7778 - 24px))",
-    });
-  });
-
-  test("a portrait clip's bar stays narrow with the canvas", () => {
-    assert.deepEqual(runtimeControlsStyle(144, 176), {
-      width:
-        "min(calc(100% - 24px), calc((var(--lightbox-stage-height) - 48px) * 0.8182 - 24px))",
-    });
-  });
-
-  test("invalid dimensions return no style", () => {
-    assert.deepEqual(runtimeControlsStyle(0, 144), {});
-    assert.deepEqual(runtimeControlsStyle(176, 0), {});
-    assert.deepEqual(runtimeControlsStyle(-176, 144), {});
-    assert.deepEqual(runtimeControlsStyle(Number.NaN, 144), {});
-    assert.deepEqual(runtimeControlsStyle(176, Number.POSITIVE_INFINITY), {});
-  });
-});

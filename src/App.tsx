@@ -83,6 +83,7 @@ import { diag } from "./lib/diag"; // Error log (local-only, see src/lib/diag.ts
 import {
   dismissCall,
   isPartyThreadOpen,
+  showCall,
   startOutgoingCall,
   useCallState,
   type CallParty,
@@ -2745,6 +2746,18 @@ function App() {
    * preview) the popup just opens with no dial.
    */
   const startCallToContact = (address: string, displayName: string) => {
+    // A live call that's hidden (dismissed) comes back instead of
+    // dialing a second call — there is no call waiting, and
+    // `dialCall` would no-op anyway while a call is live.
+    if (
+      call.dismissed &&
+      (call.state === "incoming" ||
+        call.state === "outgoing" ||
+        call.state === "active")
+    ) {
+      showCall();
+      return;
+    }
     const existing = findDirectConversation(conversations, address);
     const party: CallParty = {
       conversationId: existing?.id ?? null,
@@ -2983,10 +2996,29 @@ function App() {
             onRequestAvatar={requestAvatar}
             resolveContactName={resolveContactName}
             onCall={(party) => {
+              // A live call that's hidden (dismissed) comes back
+              // instead of dialing — the phone icon is how a
+              // dismissed popup is re-shown (Bluetooth connected
+              // mid-call still reaches the hangup button that way).
+              if (
+                call.dismissed &&
+                (call.state === "incoming" ||
+                  call.state === "outgoing" ||
+                  call.state === "active")
+              ) {
+                showCall();
+                return;
+              }
               const engine = engineRef.current;
               if (engine) void engine.dialCall(party);
               else startOutgoingCall(party);
             }}
+            liveCallDismissed={
+              call.dismissed &&
+              (call.state === "incoming" ||
+                call.state === "outgoing" ||
+                call.state === "active")
+            }
           />
           </div>
           <div className={`detail-wrap${detailOpen && selected ? "" : " closed"}`}>

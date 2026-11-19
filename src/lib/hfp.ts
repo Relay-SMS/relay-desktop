@@ -152,7 +152,7 @@ export async function refreshHfpStatus(): Promise<void> {
     setStatus(next);
     diag(
       "info",
-      `hfp status: available=${next.available} connected=${next.connected}`,
+      `hfp status: available=${next.available} connected=${next.connected} aec=${next.aec}`,
     );
   } catch (error) {
     setStatus(HFP_DISCONNECTED);

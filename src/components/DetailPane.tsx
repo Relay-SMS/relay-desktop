@@ -768,6 +768,10 @@ function MediaTile({
   // Idle retries spent (the effect below): a dropped first request
   // gets two more chances, then the tile gives up until a remount.
   const [photoRetries, setPhotoRetries] = useState(0);
+  // Img-element remounts spent on a hung image (the stall timer
+  // below): a blob URL that hangs like the asset URL did gets two
+  // fresh img elements before the tile gives up until a remount.
+  const [imgRetries, setImgRetries] = useState(0);
 
   useEffect(() => {
     if (
@@ -875,10 +879,12 @@ function MediaTile({
   }, [localPath, nearViewport, isVideo]);
 
   // A new URL (asset, then blob fallback) re-hides the photo until
-  // its dimensions classify it again.
+  // its dimensions classify it again — and resets the stall-remount
+  // budget, so each URL gets its own two remounts.
   useEffect(() => {
     loadedRef.current = false;
     setPhotoVisible(false);
+    setImgRetries(0);
   }, [src]);
 
   // Video thumbnail: only for a downloaded video whose tile is
@@ -963,24 +969,54 @@ function MediaTile({
     try {
       setSrc(await blobDisplayUrlFor(localPath, attachment.mimeType));
     } catch {
-      // Undecodable here — the tile keeps its placeholder; the system
+      // TEMP-DIAG: the blob fallback itself failed (the file can't
+      // be read) — the tile keeps its placeholder; the system
       // viewer may still open it on tap.
+      diag("error", `photo tile ${attachment.id}: blob fallback failed`);
     }
-  }, [localPath, attachment.mimeType]);
+  }, [localPath, attachment.mimeType, attachment.id]);
 
   // An asset URL can HANG (neither load nor error) when a tab switch
   // remounts a burst of tiles at once — the tile would sit dark
   // forever with no error to fall back on. After 5s with no load
   // event, take the Blob-URL fallback anyway (the same path as
   // onError). A tile that loaded clears the timer (photoVisible, or
-  // loadedRef for a square PNG awaiting its sticker verdict).
+  // loadedRef for a square PNG awaiting its sticker verdict). A
+  // blob URL can hang the same way — the fallback only fires once,
+  // so a hung blob gets two img-element remounts instead (a fresh
+  // element re-requests the in-memory blob URL, which resolves at
+  // once when the webview isn't choked). TEMP-DIAG: each stall logs
+  // — a tile that stays dark with no lines means the timer never
+  // fired (remount churn), one "blob fallback" line means the asset
+  // URL hung, and "remounting" lines mean the blob hung too.
   useEffect(() => {
     if (src === null || isVideo || photoVisible) return;
+    if (fallbackTriedRef.current && imgRetries >= 2) return;
     const timer = window.setTimeout(() => {
-      if (!loadedRef.current) void handleImageError();
+      if (loadedRef.current) return;
+      if (!fallbackTriedRef.current) {
+        diag(
+          "info",
+          `photo tile ${attachment.id}: no load in 5s — blob fallback`,
+        );
+        void handleImageError();
+      } else if (imgRetries < 2) {
+        diag(
+          "info",
+          `photo tile ${attachment.id}: still not loaded — remounting image`,
+        );
+        setImgRetries((n) => n + 1);
+      }
     }, 5000);
     return () => window.clearTimeout(timer);
-  }, [src, isVideo, photoVisible, handleImageError]);
+  }, [
+    src,
+    isVideo,
+    photoVisible,
+    handleImageError,
+    imgRetries,
+    attachment.id,
+  ]);
 
   // A photo's real size, once it renders — a square PNG with no
   // text is a sticker (the metadata arms can't see incoming
@@ -1034,6 +1070,7 @@ function MediaTile({
       >
         {!isVideo && downloaded && src !== null ? (
           <img
+            key={`${src}:${imgRetries}`}
             src={src}
             style={{ opacity: photoVisible ? 1 : 0 }}
             onLoad={handleImageLoad}

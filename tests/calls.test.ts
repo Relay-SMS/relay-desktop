@@ -348,6 +348,44 @@ describe("callReducer", () => {
     assert.equal(step(dismissed, { type: "dismiss" }), dismissed);
   });
 
+  test("undismiss brings a dismissed call's popup back, call untouched", () => {
+    const dismissedIncoming = step(
+      step(INITIAL_CALL_SNAPSHOT, { type: "incoming", party: MAYA }),
+      { type: "dismiss" },
+    );
+    const shownIncoming = step(dismissedIncoming, { type: "undismiss" });
+    assert.equal(shownIncoming.state, "incoming");
+    assert.equal(shownIncoming.party, MAYA);
+    assert.equal(shownIncoming.dismissed, false);
+    const dismissedActive = step(
+      step(
+        step(INITIAL_CALL_SNAPSHOT, { type: "outgoing", party: MAYA }),
+        { type: "connected" },
+      ),
+      { type: "dismiss" },
+    );
+    const shownActive = step(dismissedActive, { type: "undismiss" });
+    assert.equal(shownActive.state, "active");
+    assert.equal(shownActive.dismissed, false);
+  });
+
+  test("undismiss outside a dismissed live call is a no-op, and a repeat is too", () => {
+    assert.equal(
+      step(INITIAL_CALL_SNAPSHOT, { type: "undismiss" }),
+      INITIAL_CALL_SNAPSHOT,
+    );
+    const live = step(INITIAL_CALL_SNAPSHOT, {
+      type: "outgoing",
+      party: MAYA,
+    });
+    assert.equal(step(live, { type: "undismiss" }), live);
+    const ended = step(live, { type: "hangup" });
+    assert.equal(step(ended, { type: "undismiss" }), ended);
+    const dismissed = step(live, { type: "dismiss" });
+    const shown = step(dismissed, { type: "undismiss" });
+    assert.equal(step(shown, { type: "undismiss" }), shown);
+  });
+
   test("dismiss survives accept and connected (the whole call stays hidden)", () => {
     const dismissedIncoming = step(
       step(INITIAL_CALL_SNAPSHOT, { type: "incoming", party: MAYA }),

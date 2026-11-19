@@ -2322,8 +2322,11 @@ input {
   padding: 16px 0;
 }
 
+/* The section title (Members): 10px below it, matching the
+   sidebar's section titles (`.sidebar-section` margin-bottom) —
+   the gap between the title and the first row. */
 .detail-section h3 {
-  margin: 0 0 8px;
+  margin: 0 0 10px;
   font-size: 13px;
   font-weight: 600;
   color: var(--on-surface-variant);
@@ -2335,7 +2338,7 @@ input {
   list-style: none;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 12px;
   font-size: 14px;
 }
 
@@ -2898,6 +2901,9 @@ input {
   .sync-backdrop.closing {
     transition: none;
   }
+  .lightbox-runtime-controls {
+    transition: none;
+  }
 }
 
 /* The X close button, top-right of a dialog card (New group, the
@@ -3406,17 +3412,17 @@ input {
   max-height: calc(100vh - 96px);
   display: flex;
   flex-direction: column;
-  padding: 16px;
+  padding: 16px 16px 24px;
   /* The media stage's height, shared by the stage itself and the
      runtime canvas's width formula (see `runtimeCanvasStyle`): 62vh
      of media, capped so the card never exceeds its own max-height
-     (96px viewport margin + 32px card padding + ~78px of caption
+     (96px viewport margin + 40px card padding + ~90px of caption
      and actions rows). Without a real stage height the card
      collapsed to the caption/actions rows — the crossfade layers
      are absolutely positioned and contribute no layout height —
      while the media sized against the viewport and overflowed the
      card entirely. */
-  --lightbox-stage-height: min(62vh, calc(100vh - 206px));
+  --lightbox-stage-height: min(62vh, calc(100vh - 226px));
 }
 
 .lightbox-media {
@@ -3481,25 +3487,30 @@ input {
 }
 
 /* A runtime video (live-decoded frames on a canvas): the canvas
-   sized like the <video> element, black behind the frame, with a
-   dark pill controls bar below it — the same dark-circle language
+   sized like the <video> element, black behind the frame, with the
+   dark pill controls bar OVERLAYING the bottom of the video itself
+   (12px in from the canvas edges) — the same dark-circle language
    as the nav arrows. Blue appears only on the played part of the
    seek bar (the active state). The arrows (z-index 1) and the X
    (z-index 2) stay above this layer — nothing here takes a z-index.
-   The loading spinner centres on the canvas: the inset's bottom
-   edge stops at the controls bar (40px bar + 8px gap). The runtime
-   box fills the layer (so the canvas's percentage width resolves
-   against a definite box) and centres its content — a short video
-   sits mid-stage, not at the top. */
+   The stage hugs the canvas exactly, so the bar sits on the video's
+   bottom edge whatever the aspect ratio, and the loading spinner
+   centres on the video. */
 .lightbox-runtime {
   position: relative;
   display: flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 8px;
   width: 100%;
   height: 100%;
+}
+
+/* Shrink-wraps the block canvas (an inline-block in the centred
+   flex parent), so the spinner and the controls position against
+   the video rect, not the stage. */
+.lightbox-runtime-stage {
+  position: relative;
+  display: inline-block;
 }
 
 .lightbox-canvas {
@@ -3508,7 +3519,8 @@ input {
      otherwise defaults to its backing-store size (176×144 renders
      at 176×144 px). max-height is only a backstop for a webview
      that rejects the width calc; the formula already keeps the
-     canvas inside the stage minus the controls bar. */
+     canvas inside the stage (the controls overlay the video, so no
+     height is reserved for them below it). */
   max-width: 100%;
   max-height: 100%;
   border-radius: 12px;
@@ -3518,29 +3530,45 @@ input {
 
 .lightbox-runtime-spinner {
   position: absolute;
-  inset: 0 0 48px 0;
+  inset: 0;
   margin: auto;
 }
 
+/* The bar overlays the video's bottom edge and shows only while
+   the mouse is over the video (or the bar holds keyboard focus, or
+   a seek drag is running) — fading in and out over 200ms. Hidden
+   means opacity 0 AND no pointer events, so a hidden bar never
+   swallows a click meant for the video; keyboard focus still
+   reaches it (opacity doesn't remove focusability) and
+   `:focus-within` reveals it the moment it does. The floor keeps
+   the controls usable on a narrow portrait video: 28px play button
+   + 2×10px gaps + ~78px of seek bar + ~70px time label + 24px
+   padding — capped at the canvas width minus the 12px insets, so
+   the bar never sticks out past the video. */
 .lightbox-runtime-controls {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 12px;
   display: flex;
   align-items: center;
   gap: 10px;
-  width: 100%;
-  /* The inline style (`runtimeControlsStyle`) narrows the bar to the
-     canvas width minus 12px per side; the 100% here is only the
-     fallback when the probe gave no dimensions. The floor keeps the
-     controls usable on a narrow portrait video: 28px play button +
-     2×10px gaps + ~78px of seek bar + ~70px time label + 24px
-     padding — capped at the stage width so a tiny stage never
-     overflows. Height stays 40px, so the vertical budget (the 48px
-     the canvas formula and the spinner inset reserve) is untouched. */
-  min-width: min(220px, 100%);
+  min-width: min(220px, calc(100% - 24px));
   height: 40px;
   padding: 0 12px;
   border-radius: 999px;
   background: rgba(0, 0, 0, 0.72);
   color: #ffffff;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 200ms ease;
+}
+
+.lightbox-runtime-stage:hover .lightbox-runtime-controls,
+.lightbox-runtime-stage:focus-within .lightbox-runtime-controls,
+.lightbox-runtime-controls.scrubbing {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .lightbox-runtime-toggle {
@@ -3693,9 +3721,9 @@ input {
 
 .lightbox-actions {
   display: flex;
-  gap: 8px;
+  gap: 16px;
   justify-content: center;
-  margin-top: 12px;
+  margin-top: 24px;
 }
 
 .lightbox-actions .dialog-button.save-failed {

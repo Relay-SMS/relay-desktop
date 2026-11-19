@@ -114,42 +114,14 @@ export function runtimeCanvasStyle(
     return {};
   }
   // Four decimals keep the calc tidy (176/144 → 1.2222); the rounding
-  // error is a fraction of a pixel at any stage size.
+  // error is a fraction of a pixel at any stage size. The canvas uses
+  // the FULL stage height — the controls bar overlays its bottom edge
+  // (see `.lightbox-runtime-controls`), so no height is reserved for
+  // it below the video any more.
   const ratio = Math.round((videoWidth / videoHeight) * 10000) / 10000;
   return {
-    width: `min(100%, calc((var(--lightbox-stage-height) - 48px) * ${ratio}))`,
+    width: `min(100%, calc(var(--lightbox-stage-height) * ${ratio}))`,
     aspectRatio: `${videoWidth} / ${videoHeight}`,
-  };
-}
-
-/**
- * The CSS width for a runtime video's controls bar, from the same
- * probe dimensions `runtimeCanvasStyle` sizes the canvas from — so
- * the bar tracks the canvas's rendered width instead of spanning
- * the full card (`.lightbox-runtime` centres it under the canvas).
- * The bar is the canvas width minus 12px per side: min() distributes
- * over the subtraction, so each branch of the canvas formula loses
- * 24px. The inset keeps the bar clear of the prev/next arrows at
- * the stage edges. A narrow portrait video is floored by the
- * `min-width` on `.lightbox-runtime-controls` in theme.css, not
- * here. Invalid dimensions return no style (the CSS fallback keeps
- * the bar full-width, as before).
- */
-export function runtimeControlsStyle(
-  videoWidth: number,
-  videoHeight: number,
-): { width: string } | Record<string, never> {
-  if (
-    !Number.isFinite(videoWidth) ||
-    !Number.isFinite(videoHeight) ||
-    videoWidth <= 0 ||
-    videoHeight <= 0
-  ) {
-    return {};
-  }
-  const ratio = Math.round((videoWidth / videoHeight) * 10000) / 10000;
-  return {
-    width: `min(calc(100% - 24px), calc((var(--lightbox-stage-height) - 48px) * ${ratio} - 24px))`,
   };
 }
 

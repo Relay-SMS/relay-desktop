@@ -2979,9 +2979,10 @@ input {
 
 /* An icon + text dialog button (first use: the lightbox Download
    button): the icon and the text are a flex row, vertically centred,
-   and the gap between them MATCHES the button's side padding (18px)
-   — so the icon sits the same distance from the text as the text
-   sits from the button's edges. The content stays centred in the
+   with a 10px gap between them — measured from Kristin's design
+   (image-102: an 11px gap at ~1.1 scale against a 16px icon; the
+   earlier 18px "matches the side padding" rule put too much space
+   between the icon and the text). The content stays centred in the
    button. Apply this class to the other icon + text dialog buttons
    too (same rule everywhere). No icon in the button (e.g. the
    "Downloading…" state) still renders centred — a single text item
@@ -2990,7 +2991,7 @@ input {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 18px;
+  gap: 10px;
 }
 
 /* ---------- Schedule dialog ---------- */
@@ -4629,6 +4630,68 @@ button.sync-attachment.failed:hover {
   word-break: break-word;
 }
 
+/* Call audio test (Settings → Advanced): the speaker beep and mic
+   meter buttons, the meter bar, and the section's error lines.
+   The buttons are compact filled brand buttons — the section's
+   actions are the point, not a secondary link. The meter track
+   uses the raised surface; the fill is brand blue and eases
+   between the 20 Hz level updates so the bar moves smoothly
+   instead of jumping. */
+.audio-test-button {
+  flex-shrink: 0;
+  padding: 8px 14px;
+  border-radius: 10px;
+  background: var(--brand);
+  color: var(--on-brand);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.audio-test-button:hover:not(:disabled) {
+  background: var(--brand-pressed);
+}
+
+.audio-test-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.audio-test-error {
+  margin: 2px 16px 6px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--danger);
+}
+
+.audio-test-meter-row {
+  gap: 12px;
+}
+
+.audio-test-meter {
+  flex: 1;
+  min-width: 0;
+  height: 10px;
+  border-radius: 5px;
+  background: var(--surface-high);
+  overflow: hidden;
+}
+
+.audio-test-meter-fill {
+  height: 100%;
+  border-radius: 5px;
+  background: var(--brand);
+  transition: width 50ms linear;
+}
+
+.audio-test-meter-label {
+  flex-shrink: 0;
+  min-width: 52px;
+  font-size: 13px;
+  color: var(--on-surface-variant);
+}
+
 /* Destructive text button (the armed Re-sync confirm). */
 .link-text-button.link-destructive {
   color: var(--danger);
@@ -4786,6 +4849,30 @@ button.sync-attachment.failed:hover {
 
 .link-error-text {
   color: var(--danger);
+}
+
+/* Manual address entry (Known phones): host + port + Connect in one
+   row. The host input flexes; the port stays narrow. */
+.link-manual-row {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+  align-items: center;
+}
+
+.link-manual-host {
+  flex: 1;
+  min-width: 0;
+}
+
+.link-manual-port {
+  width: 96px;
+  flex-shrink: 0;
+}
+
+.link-manual-row .link-scan-button {
+  align-self: center;
+  flex-shrink: 0;
 }
 
 /* Auto-link status (shown while the pairing QR is open and the device

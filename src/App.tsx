@@ -31,7 +31,9 @@ import {
   AUTO_CONNECT_SCAN_TIMEOUT_SECS,
   clearsSuppression,
   findKnownHub,
+  findKnownHubTunnelIp,
   nextScanDelayMs,
+  remoteDialDue,
   shouldWatch,
 } from "./lib/autoConnect";
 import { loadCacheHubId } from "./lib/cacheHub";
@@ -54,9 +56,11 @@ import {
   type ConversationFlags,
 } from "./lib/db";
 import {
+  DEFAULT_HUB_PORT,
   connectToPhone,
   getConnectionStatus,
   isTauri,
+  listKnownHubs,
   onConnectionState,
   scanForPhones,
   type ConnectionStatus,
@@ -1509,16 +1513,19 @@ function App() {
   // linked and the app is disconnected, scan for that hub (by its
   // stable hub id, at whatever address it answers from now) and
   // connect on its own — at startup, and whenever the phone comes
-  // back onto the Wi-Fi while the app runs. The loop only has to get
-  // ONE connect started: the backend's retry task owns the connection
-  // from there (it keeps retrying after any failure and re-discovers
-  // the hub at a new address), so the watch never scans while the
-  // state is connecting, connected, or failed — see `shouldWatch` in
-  // `src/lib/autoConnect.ts`. No UI of its own: the Settings
-  // Connection row already shows "Connecting…" while it runs, and a
-  // background connect flows through the same connection-state event
-  // as a manual one, so the engine's delta sync runs exactly as if
-  // the user had tapped Connect.
+  // back onto the Wi-Fi while the app runs. When the phone is not on
+  // the LAN at all (it is out), the watch dials the last-known
+  // tunnel address from the backend's store instead — once per
+  // activation, after a couple of failed LAN scans. The loop only has
+  // to get ONE connect started: the backend's retry task owns the
+  // connection from there (it keeps retrying after any failure and
+  // re-discovers the hub at a new address), so the watch never scans
+  // while the state is connecting, connected, or failed — see
+  // `shouldWatch` in `src/lib/autoConnect.ts`. No UI of its own: the
+  // Settings Connection row already shows "Connecting…" while it
+  // runs, and a background connect flows through the same
+  // connection-state event as a manual one, so the engine's delta
+  // sync runs exactly as if the user had tapped Connect.
   const autoConnectWatchActive = shouldWatch({
     available: isTauri(),
     linkedHubId: loadCacheHubId(),
@@ -1537,6 +1544,7 @@ function App() {
       });
     const run = async () => {
       let failedScans = 0;
+      let remoteDialTried = false;
       while (!cancelled) {
         // The linked hub is re-read every cycle: a forget clears the
         // record, and the loop must stop instead of dialling a hub
@@ -1558,6 +1566,39 @@ function App() {
         const known = findKnownHub(phones, linkedHubId);
         if (!known) {
           failedScans += 1;
+          // Remote case: the phone is not on this network at all —
+          // after a couple of failed LAN scans, dial the last-known
+          // tunnel address from the store (once per activation). A
+          // returned status means the backend owns it now (connected,
+          // connecting, or failed-with-retry-task), so the loop ends;
+          // a throw means no task started, so the loop keeps
+          // scanning the LAN and does not re-dial.
+          if (remoteDialDue(failedScans, remoteDialTried)) {
+            remoteDialTried = true;
+            let tunnelIp: string | null = null;
+            try {
+              const hubs = await listKnownHubs();
+              tunnelIp = findKnownHubTunnelIp(hubs, linkedHubId);
+            } catch {
+              tunnelIp = null;
+            }
+            if (cancelled) return;
+            if (tunnelIp) {
+              try {
+                const status = await connectToPhone(
+                  "",
+                  DEFAULT_HUB_PORT,
+                  linkedHubId,
+                  tunnelIp,
+                );
+                if (cancelled) return;
+                setConnection(status);
+                return;
+              } catch {
+                if (cancelled) return;
+              }
+            }
+          }
           await sleep(nextScanDelayMs(failedScans));
           continue;
         }
@@ -1565,12 +1606,15 @@ function App() {
         // and stop. Any returned status means the backend owns it now
         // (connected, connecting, or failed-with-retry-task), so the
         // loop ends either way; a throw means no task started, so
-        // the loop backs off and tries again.
+        // the loop backs off and tries again. The TXT tunnel address
+        // rides along: when the phone's tunnel is up, the backend
+        // dials it first, with the LAN host as fallback.
         try {
           const status = await connectToPhone(
             known.host,
             known.port,
             known.hub_id,
+            known.tunnel_ip,
           );
           if (cancelled) return;
           setConnection(status);

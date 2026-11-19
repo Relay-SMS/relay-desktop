@@ -1,7 +1,8 @@
 //! LAN discovery: one-shot mDNS browse for hub phones.
 //!
 //! The hub advertises `_relay._tcp.` (instance "SMS Relay", port 47831)
-//! with TXT `v=1` and `hub=<hub-id>`. This module browses for a bounded
+//! with TXT `v=1` and `hub=<hub-id>`, plus `tip=<tunnel-ipv4>` while
+//! its tunnel is up. This module browses for a bounded
 //! time and returns the phones it resolved. The QR flow carries no
 //! address — discovery is how the desktop finds the phone.
 //!
@@ -24,6 +25,14 @@ pub struct DiscoveredPhone {
     pub port: u16,
     /// Hub id from the TXT record ("" when the record carries none).
     pub hub_id: String,
+    /// The phone's tunnel IPv4 address from the TXT `tip` record, when
+    /// its tunnel is up — the address to dial when the LAN path is
+    /// broken by the tunnel (see ARCHITECTURE.md "VPN / tunnel").
+    /// Absent means no tunnel path right now, never an empty string.
+    /// Serialized only when present, so an older frontend never sees
+    /// a null it does not expect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tunnel_ip: Option<String>,
 }
 
 /// Service type as mdns-sd wants it (fully qualified).
@@ -90,5 +99,9 @@ fn phone_from_resolved(info: &ResolvedService) -> DiscoveredPhone {
         host,
         port: info.get_port(),
         hub_id: info.get_property_val_str("hub").unwrap_or("").to_string(),
+        tunnel_ip: info
+            .get_property_val_str("tip")
+            .map(str::to_string)
+            .filter(|tip| !tip.is_empty()),
     }
 }

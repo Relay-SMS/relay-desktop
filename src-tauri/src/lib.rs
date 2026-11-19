@@ -13,15 +13,18 @@ mod diag;
 mod discovery;
 mod hfp;
 mod keys;
+mod known_hubs;
 mod license;
 mod media;
+mod mic_test;
 mod ringtone;
 mod sync;
 
 use std::sync::Arc;
 
-use channel::{ChannelManager, ConnectionStatus};
+use channel::{ChannelManager, ConnectionStatus, HubTarget};
 use discovery::DiscoveredPhone;
+use known_hubs::KnownHub;
 use serde::Serialize;
 use sync::{DeviceKind, LinkedDevice};
 use tauri::Manager;
@@ -58,23 +61,57 @@ fn get_device_identity(app: tauri::AppHandle) -> Result<DeviceIdentityResponse, 
 
 /// One-shot mDNS browse for hub phones on the LAN. `timeout_secs` of 0
 /// means the 5s default. An empty list means nothing answered, not an
-/// error.
+/// error. Every sighting refreshes the last-known store (name, LAN
+/// host, TXT tunnel address when present) — the store is what the
+/// remote case dials when no scan can reach the phone at all. A
+/// persistence failure is logged, never an error for the scan.
 #[tauri::command]
-async fn scan_for_phones(timeout_secs: u64) -> Result<Vec<DiscoveredPhone>, String> {
+async fn scan_for_phones(
+    app: tauri::AppHandle,
+    timeout_secs: u64,
+) -> Result<Vec<DiscoveredPhone>, String> {
     let timeout = std::time::Duration::from_secs(if timeout_secs == 0 { 5 } else { timeout_secs });
-    discovery::scan_for_phones(timeout).await
+    let phones = discovery::scan_for_phones(timeout).await?;
+    if let Ok(data_dir) = app.path().app_data_dir() {
+        for phone in &phones {
+            if phone.hub_id.is_empty() {
+                continue;
+            }
+            if let Err(error) = known_hubs::note_sighting(
+                &data_dir,
+                &phone.hub_id,
+                &phone.name,
+                &phone.host,
+                phone.tunnel_ip.as_deref(),
+            ) {
+                eprintln!("cannot record the discovered hub: {error}");
+            }
+        }
+    }
+    Ok(phones)
 }
 
 /// TLS-connect to a hub phone and authenticate; returns the status the
 /// first attempt resolves to (connected, or failed with the reason).
 /// Later changes arrive via the `connection-state` event.
 ///
+/// `host` is the LAN address (from discovery); `tunnel_ip` the
+/// tunnel address from the TXT `tip` record, when the phone's tunnel
+/// is up. The candidate list is built from fresh discovery truth:
+/// tunnel first iff a tunnel address is present, else LAN only. An
+/// empty `host` means "no LAN address known" (a remote dial from the
+/// last-known store, or a manual address typed by the user): the
+/// tunnel candidate stands alone, and a successful connect stores the
+/// address as the hub's tunnel address (keyed by the hub id from
+/// `auth_ok`).
+///
 /// `hub_id` is the expected hub (from discovery / the stored link) —
 /// the TLS pin is keyed by it, so a mismatch fails only this hub and
 /// the caller can try another (with two hubs on one network a single
-/// pin would deadlock pairing). The JS side sends camelCase `hubId`.
-/// An empty id (an old phone whose mDNS record carries none) falls
-/// back to the legacy single pin file.
+/// pin would deadlock pairing). The JS side sends camelCase `hubId`
+/// / `tunnelIp`. An empty id (an old phone whose mDNS record carries
+/// none, or a manual address with no hub known yet) falls back to the
+/// legacy single pin file.
 ///
 /// Two Tauri rules for async commands, both bitten by the first version:
 /// an async command must return a `Result` (E0277), and it must not hold
@@ -85,11 +122,48 @@ async fn scan_for_phones(timeout_secs: u64) -> Result<Vec<DiscoveredPhone>, Stri
 async fn connect_to_phone(
     host: String,
     port: u16,
+    tunnel_ip: Option<String>,
     hub_id: String,
     manager: tauri::State<'_, Arc<ChannelManager>>,
 ) -> Result<ConnectionStatus, String> {
     let manager = manager.inner().clone();
-    Ok(manager.connect(host, port, hub_id).await)
+    let target = HubTarget::from_discovery(host, port, hub_id, tunnel_ip);
+    Ok(manager.connect(target).await)
+}
+
+/// The hubs this computer has seen before, most recently seen first —
+/// the "Known phones" list. An empty list means no hub has ever been
+/// seen (or the store is unreadable — never an error).
+#[tauri::command]
+fn list_known_hubs(app: tauri::AppHandle) -> Result<Vec<KnownHub>, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("cannot find app data dir: {e}"))?;
+    let mut hubs: Vec<KnownHub> = known_hubs::load_known_hubs(&data_dir)
+        .into_values()
+        .collect();
+    hubs.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+    Ok(hubs)
+}
+
+/// Record a tunnel address the phone reported over the wire
+/// (`sync_started` / `hub_status` — the TS engine owns sync payloads
+/// and reports the one field Rust needs). A null `tunnel_ip` is a
+/// no-op — it means "no tunnel right now", never "forget the stored
+/// address". The JS side sends camelCase `hubId` / `tunnelIp`.
+#[tauri::command]
+fn note_hub_tunnel_ip(
+    app: tauri::AppHandle,
+    hub_id: String,
+    tunnel_ip: Option<String>,
+) -> Result<(), String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("cannot find app data dir: {e}"))?;
+    known_hubs::note_tunnel_ip(&data_dir, &hub_id, tunnel_ip.as_deref())?;
+    Ok(())
 }
 
 /// Close the channel and stop reconnecting.
@@ -700,6 +774,10 @@ pub fn run() {
             // `audio.rs`) — one clip at a time, shared by every
             // voice-message row.
             app.manage(audio::AudioPlayer::new());
+            // Microphone test: the live level meter (see
+            // `mic_test.rs`) — one test at a time, driven from
+            // Settings → Advanced.
+            app.manage(mic_test::MicTestManager::new(app.handle().clone()));
             // Runtime video playback (see `media.rs`): live decode
             // sessions, keyed by the frontend's session id.
             app.manage(Arc::new(media::PlayerState::new()));
@@ -729,6 +807,8 @@ pub fn run() {
             get_device_identity,
             scan_for_phones,
             connect_to_phone,
+            list_known_hubs,
+            note_hub_tunnel_ip,
             disconnect,
             forget_phone,
             get_connection_status,
@@ -767,6 +847,12 @@ pub fn run() {
             ringtone::stop_ringtone,
             // Call audio devices (cpal enumeration — see `devices.rs`).
             devices::list_audio_devices,
+            // Call audio test (Settings → Advanced — the speaker
+            // beep in `audio.rs`, the mic level meter in
+            // `mic_test.rs`).
+            audio::test_speaker,
+            mic_test::start_mic_test,
+            mic_test::stop_mic_test,
             // Bluetooth HFP hands-free calling (Linux only — see
             // `hfp.rs`). The commands exist on every platform; on
             // macOS/Windows `hfp_status` reports unavailable and the

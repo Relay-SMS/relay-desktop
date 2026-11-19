@@ -44,8 +44,21 @@
 // the same thread-ownership rule applies, and the ringtone never
 // touches the voice sink or the playhead atomics.
 //
+// The speaker test (Settings → Advanced, "Test call audio") also
+// runs here (`TestSpeaker`), but on its OWN stream and sink: the
+// test plays on the SELECTED speaker, which may not be the default
+// device the voice stream is on, so it opens a second stream from
+// the chosen device (`OutputStreamBuilder::from_device`) and keeps
+// it for repeat tests on the same device. The beep is a 1 s 880 Hz
+// sine, pre-rendered into a `SamplesBuffer` like the ringtone
+// (never a chained source — rodio 0.21 has no `Source` impl for
+// `std::iter::Chain`). A repeat test restarts the beep; a device
+// that can't be opened is a plain `Err` to the frontend, which
+// shows it in the section.
+//
 // No network, no telemetry — local playback only.
 
+use std::f32::consts::TAU;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -54,7 +67,9 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use crate::devices::find_output_device_by_name;
 use crate::ringtone::{ringtone_source, RingtoneKind};
+use rodio::buffer::SamplesBuffer;
 use rodio::source::Source;
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink};
 use serde::Serialize;
@@ -100,6 +115,14 @@ enum AudioCommand {
     /// failure is silent (no ring, no error to the frontend).
     StartRingtone { kind: RingtoneKind },
     StopRingtone,
+    /// Play the speaker-test beep on the selected speaker: `None`
+    /// is the system default, `Some(name)` a device from
+    /// `list_audio_devices`. Answered (unlike the ringtone — the
+    /// section shows the error when the device can't be opened).
+    TestSpeaker {
+        speaker_id: Option<String>,
+        reply: Sender<Result<(), String>>,
+    },
 }
 
 /// The one voice player for the whole app (managed state).
@@ -206,6 +229,50 @@ impl AudioPlayer {
     pub(crate) fn stop_ringtone(&self) {
         let _ = self.send(AudioCommand::StopRingtone);
     }
+
+    /// Play the speaker-test beep on the selected speaker (`None`
+    /// = the system default). Same reply-timeout behavior as
+    /// `play_bytes`: the reply arrives once the beep is playing
+    /// (not when it ends — the frontend re-enables the button on
+    /// its own timer). Errors when the device is gone or can't be
+    /// opened — the section shows the reason.
+    pub(crate) fn test_speaker(&self, speaker_id: Option<String>) -> Result<(), String> {
+        let (reply_tx, reply_rx) = mpsc::channel::<Result<(), String>>();
+        self.send(AudioCommand::TestSpeaker {
+            speaker_id,
+            reply: reply_tx,
+        })
+        .map_err(|_| "the audio thread stopped".to_string())?;
+        match reply_rx.recv_timeout(REPLY_TIMEOUT) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err("the audio thread did not answer".to_string())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("the audio thread stopped".to_string())
+            }
+        }
+    }
+}
+
+/// The speaker-test beep: a 1 s 880 Hz sine at moderate volume,
+/// pre-rendered into a buffer (see the header note — never a
+/// chained source). 880 Hz × 1 s is exactly 880 cycles, so the
+/// beep starts and ends at a zero crossing: no click at either end.
+const TEST_BEEP_SAMPLE_RATE: u32 = 48_000;
+const TEST_BEEP_HZ: f32 = 880.0;
+const TEST_BEEP_MS: u32 = 1000;
+const TEST_BEEP_VOLUME: f32 = 0.4;
+
+fn test_beep_source() -> SamplesBuffer {
+    let n = (TEST_BEEP_MS as usize * TEST_BEEP_SAMPLE_RATE as usize) / 1000;
+    let samples: Vec<f32> = (0..n)
+        .map(|i| {
+            let t = i as f32 / TEST_BEEP_SAMPLE_RATE as f32;
+            (TAU * TEST_BEEP_HZ * t).sin() * TEST_BEEP_VOLUME
+        })
+        .collect();
+    SamplesBuffer::new(1, TEST_BEEP_SAMPLE_RATE, samples)
 }
 
 /// The audio thread's main loop: the ONLY place rodio types exist.
@@ -226,6 +293,12 @@ fn audio_thread(
     // voice message, and the playhead tick only ever reads the
     // voice sink.
     let mut ringtone_sink: Option<Sink> = None;
+    // The speaker test's own stream + sink (see the header note):
+    // the stream is tagged with the device id it was opened on
+    // (`None` = the system default), so a repeat test on the same
+    // device reuses it and a test on another device reopens.
+    let mut test_stream: Option<(Option<String>, OutputStream)> = None;
+    let mut test_sink: Option<Sink> = None;
     loop {
         match rx.recv_timeout(TICK_INTERVAL) {
             Ok(cmd) => {
@@ -234,6 +307,8 @@ fn audio_thread(
                     &mut stream,
                     &mut sink,
                     &mut ringtone_sink,
+                    &mut test_stream,
+                    &mut test_sink,
                     &position_ms,
                     &ended,
                 );
@@ -274,6 +349,8 @@ fn handle_command(
     stream: &mut Option<OutputStream>,
     sink: &mut Option<Sink>,
     ringtone_sink: &mut Option<Sink>,
+    test_stream: &mut Option<(Option<String>, OutputStream)>,
+    test_sink: &mut Option<Sink>,
     position_ms: &AtomicU64,
     ended: &AtomicBool,
 ) {
@@ -388,6 +465,48 @@ fn handle_command(
             // Dropping the sink stops its sounds.
             *ringtone_sink = None;
         }
+        AudioCommand::TestSpeaker { speaker_id, reply } => {
+            // A repeat test restarts the beep (dropping its sink
+            // stops its sounds). The stream is reused when it was
+            // opened on this same device; a different pick reopens.
+            *test_sink = None;
+            let reuse = matches!(test_stream.as_ref(), Some((id, _)) if *id == speaker_id);
+            if !reuse {
+                *test_stream = None;
+                let opened = match speaker_id.as_deref() {
+                    Some(name) => match find_output_device_by_name(name) {
+                        Some(device) => OutputStreamBuilder::from_device(device)
+                            .and_then(|builder| builder.open_stream_or_fallback())
+                            .map_err(|e| format!("cannot open that speaker: {e}")),
+                        None => Err(
+                            "that speaker isn't connected anymore".to_string()
+                        ),
+                    },
+                    None => OutputStreamBuilder::open_default_stream()
+                        .map_err(|e| format!("cannot open the audio device: {e}")),
+                };
+                match opened {
+                    Ok(new_stream) => *test_stream = Some((speaker_id, new_stream)),
+                    Err(message) => {
+                        let _ = reply.send(Err(message));
+                        return;
+                    }
+                }
+            }
+            let Some((_, stream)) = test_stream.as_ref() else {
+                let _ = reply.send(Err("cannot open the audio device".to_string()));
+                return;
+            };
+            let new_sink = Sink::connect_new(&stream.mixer());
+            new_sink.append(test_beep_source());
+            new_sink.play();
+            *test_sink = Some(new_sink);
+            // The reply lands once the beep is playing, not when it
+            // ends — the frontend re-enables the button on its own
+            // timer. The finished sink stays until the next test
+            // (dropping it early would cut the beep short).
+            let _ = reply.send(Ok(()));
+        }
     }
 }
 
@@ -488,4 +607,18 @@ pub fn audio_position(player: tauri::State<'_, AudioPlayer>) -> AudioPosition {
         position_ms: player.position_ms.load(Ordering::Relaxed),
         ended: player.ended.load(Ordering::Relaxed),
     }
+}
+
+/// Play the speaker-test beep (Settings → Advanced, "Test call
+/// audio"): a 1 s 880 Hz sine on the selected speaker. `speaker_id`
+/// is the stored pick (`None` = the system default — the JS side
+/// sends `null` for it, camelCase `speakerId`). Resolves once the
+/// beep is playing, not when it ends; errors when the device is
+/// gone or can't be opened, and the section shows the reason.
+#[tauri::command]
+pub fn test_speaker(
+    speaker_id: Option<String>,
+    player: tauri::State<'_, AudioPlayer>,
+) -> Result<(), String> {
+    player.test_speaker(speaker_id)
 }

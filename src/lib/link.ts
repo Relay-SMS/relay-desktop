@@ -23,7 +23,14 @@ export interface DiscoveredPhone {
   host: string;
   port: number;
   hub_id: string;
+  /** The phone's tunnel IPv4 address from the mDNS TXT `tip` record,
+   * when its tunnel is up — absent means no tunnel path right now. */
+  tunnel_ip?: string;
 }
+
+/** The hub phone's fixed sync port (mDNS advertises it; the manual
+ * address entry defaults to it). */
+export const DEFAULT_HUB_PORT = 47831;
 
 export type ConnectionState =
   | "disconnected"
@@ -36,6 +43,46 @@ export interface ConnectionStatus {
   hub_name?: string;
   hub_id?: string;
   error?: string;
+  /** Which address won the connect ("lan" | "tunnel") — INTERNAL
+   * ONLY, for logs and diagnostics. Never rendered: the status just
+   * says Connected. */
+  via?: "lan" | "tunnel";
+}
+
+/**
+ * One hub this computer has seen before, from the Rust last-known
+ * store (`known_hubs.json`): the addresses it was last reached at.
+ * `last_seen` is epoch seconds. `tunnel_ip` is the address the
+ * remote case dials — mDNS cannot reach a phone that is out, so the
+ * stored address is the only way to reach it.
+ */
+export interface KnownHub {
+  hub_id: string;
+  name: string;
+  tunnel_ip?: string | null;
+  lan_host?: string | null;
+  last_working?: "tunnel" | "lan" | null;
+  last_seen: number;
+}
+
+/**
+ * Short relative form of a known hub's `last_seen` (epoch seconds):
+ * "Just now", "5 min ago", "3 h ago", "2 d ago", else the date. `now`
+ * is epoch millis (injectable for tests).
+ */
+export function formatLastSeen(lastSeenSecs: number, nowMs = Date.now()): string {
+  const ageMs = Math.max(0, nowMs - lastSeenSecs * 1000);
+  const minute = 60_000;
+  const hour = 60 * minute;
+  const day = 24 * hour;
+  if (ageMs < minute) return "Just now";
+  if (ageMs < hour) return `${Math.floor(ageMs / minute)} min ago`;
+  if (ageMs < day) return `${Math.floor(ageMs / hour)} h ago`;
+  if (ageMs < 7 * day) return `${Math.floor(ageMs / day)} d ago`;
+  return new Date(lastSeenSecs * 1000).toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+  });
 }
 
 /** True when the page runs inside the Tauri webview (the bridge exists). */
@@ -84,14 +131,52 @@ export async function scanForPhones(
  * and the second hub then hard-fails TLS). The Rust side declares
  * `hub_id`, but the bridge wants the camelCase key `hubId` (same rule
  * as `scanForPhones`).
+ *
+ * `tunnelIp` is the phone's tunnel address from the TXT `tip` record
+ * (or the last-known store / a manually typed address): the backend
+ * dials it first, with the LAN host as fallback. An empty `host`
+ * means "no LAN address known" (a remote dial): the tunnel candidate
+ * stands alone. Omit `tunnelIp` when there is no tunnel address —
+ * the backend dials the LAN host only then.
  */
 export async function connectToPhone(
   host: string,
   port: number,
   hubId: string,
+  tunnelIp?: string,
 ): Promise<ConnectionStatus> {
   requireTauri();
-  return invoke<ConnectionStatus>("connect_to_phone", { host, port, hubId });
+  return invoke<ConnectionStatus>("connect_to_phone", {
+    host,
+    port,
+    hubId,
+    ...(tunnelIp !== undefined ? { tunnelIp } : {}),
+  });
+}
+
+/**
+ * The hubs this computer has seen before, most recently seen first —
+ * the "Known phones" list. An empty list means no hub has ever been
+ * seen.
+ */
+export async function listKnownHubs(): Promise<KnownHub[]> {
+  requireTauri();
+  return invoke<KnownHub[]>("list_known_hubs");
+}
+
+/**
+ * Record a tunnel address the phone reported over the wire
+ * (`sync_started` / `hub_status` — the sync engine owns the frames
+ * and reports the one field the backend needs). `tunnelIp: null` is
+ * a no-op on the backend — it means "no tunnel right now", never
+ * "forget the stored address". CamelCase keys: `hubId` / `tunnelIp`.
+ */
+export async function noteHubTunnelIp(
+  hubId: string,
+  tunnelIp: string | null,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("note_hub_tunnel_ip", { hubId, tunnelIp });
 }
 
 export async function disconnectFromPhone(): Promise<void> {

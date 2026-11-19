@@ -11,10 +11,13 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  REMOTE_DIAL_AFTER_FAILED_SCANS,
   clearsSuppression,
   findKnownHub,
+  findKnownHubTunnelIp,
   isRevokedError,
   nextScanDelayMs,
+  remoteDialDue,
   shouldWatch,
   threadEmptyState,
   type AutoConnectGate,
@@ -293,5 +296,54 @@ describe("threadEmptyState", () => {
       "connecting",
     );
     assert.equal(threadEmptyState({ ...input, error: undefined }), "connecting");
+  });
+});
+
+describe("remoteDialDue", () => {
+  test("the remote dial waits for two failed LAN scans", () => {
+    assert.equal(remoteDialDue(0, false), false);
+    assert.equal(remoteDialDue(1, false), false);
+    assert.equal(remoteDialDue(2, false), true);
+    assert.equal(remoteDialDue(5, false), true);
+  });
+
+  test("the remote dial happens once per activation", () => {
+    assert.equal(remoteDialDue(2, true), false);
+    assert.equal(remoteDialDue(100, true), false);
+  });
+
+  test("the threshold is two scans", () => {
+    assert.equal(REMOTE_DIAL_AFTER_FAILED_SCANS, 2);
+  });
+});
+
+describe("findKnownHubTunnelIp", () => {
+  const hubs = [
+    { hub_id: "hub-1", tunnel_ip: "10.6.0.2" },
+    { hub_id: "hub-2", tunnel_ip: null },
+    { hub_id: "hub-3" },
+  ];
+
+  test("returns the linked hub's stored tunnel address", () => {
+    assert.equal(findKnownHubTunnelIp(hubs, "hub-1"), "10.6.0.2");
+  });
+
+  test("a hub with no stored address yields null, never undefined", () => {
+    assert.equal(findKnownHubTunnelIp(hubs, "hub-2"), null);
+    assert.equal(findKnownHubTunnelIp(hubs, "hub-3"), null);
+  });
+
+  test("an unknown hub or no linked hub yields null", () => {
+    assert.equal(findKnownHubTunnelIp(hubs, "hub-9"), null);
+    assert.equal(findKnownHubTunnelIp(hubs, null), null);
+    assert.equal(findKnownHubTunnelIp(hubs, ""), null);
+    assert.equal(findKnownHubTunnelIp([], "hub-1"), null);
+  });
+
+  test("an empty stored address yields null", () => {
+    assert.equal(
+      findKnownHubTunnelIp([{ hub_id: "hub-1", tunnel_ip: "" }], "hub-1"),
+      null,
+    );
   });
 });

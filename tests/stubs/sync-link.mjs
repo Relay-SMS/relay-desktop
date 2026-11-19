@@ -13,6 +13,8 @@ const dialRequestCalls = [];
 let failNextDialRequestCount = 0;
 /** `requestAvatar` calls, in order — the avatar-cache tests assert on them. */
 const requestAvatarCalls = [];
+/** `noteHubTunnelIp` calls, in order — the tunnel-address tests assert on them. */
+const noteHubTunnelIpCalls = [];
 
 export function resetSyncLink() {
   syncMessageHandler = null;
@@ -21,11 +23,17 @@ export function resetSyncLink() {
   dialRequestCalls.length = 0;
   failNextDialRequestCount = 0;
   requestAvatarCalls.length = 0;
+  noteHubTunnelIpCalls.length = 0;
 }
 
 /** Numbers `requestAvatar` was called with, in order. */
 export function getRequestAvatarCalls() {
   return requestAvatarCalls.map((call) => ({ ...call }));
+}
+
+/** `{ hubId, tunnelIp }` pairs `noteHubTunnelIp` was called with, in order. */
+export function getNoteHubTunnelIpCalls() {
+  return noteHubTunnelIpCalls.map((call) => ({ ...call }));
 }
 
 export function getStartSyncCalls() {
@@ -96,6 +104,10 @@ export async function requestAttachment() {}
 
 export async function requestAvatar(number) {
   requestAvatarCalls.push({ number });
+}
+
+export async function noteHubTunnelIp(hubId, tunnelIp) {
+  noteHubTunnelIpCalls.push({ hubId, tunnelIp });
 }
 
 export async function requestContacts() {}

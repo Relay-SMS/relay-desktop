@@ -481,21 +481,21 @@ describe("lightboxItems noText", () => {
 describe("runtimeCanvasStyle", () => {
   test("a 176x144 clip scales to the stage height, aspect preserved", () => {
     assert.deepEqual(runtimeCanvasStyle(176, 144), {
-      width: "min(100%, calc(var(--lightbox-stage-height) * 1.2222))",
+      width: "calc(var(--lightbox-stage-height) * 1.2222)",
       aspectRatio: "176 / 144",
     });
   });
 
   test("a landscape clip takes the height budget times its ratio", () => {
     assert.deepEqual(runtimeCanvasStyle(1920, 1080), {
-      width: "min(100%, calc(var(--lightbox-stage-height) * 1.7778))",
+      width: "calc(var(--lightbox-stage-height) * 1.7778)",
       aspectRatio: "1920 / 1080",
     });
   });
 
   test("a portrait clip stays narrow", () => {
     assert.deepEqual(runtimeCanvasStyle(144, 176), {
-      width: "min(100%, calc(var(--lightbox-stage-height) * 0.8182))",
+      width: "calc(var(--lightbox-stage-height) * 0.8182)",
       aspectRatio: "144 / 176",
     });
   });

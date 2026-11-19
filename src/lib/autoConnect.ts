@@ -8,6 +8,12 @@
  * - Background watch: while the app runs disconnected, it keeps
  *   scanning, so when the phone comes back onto the Wi-Fi the desktop
  *   connects and pulls in the new messages.
+ * - Remote re-dial: when the phone is not on the LAN at all (it is
+ *   out), the watch dials the last-known tunnel address from the
+ *   backend's store instead — once per activation, after a couple of
+ *   failed LAN scans. The backend's retry task owns the connection
+ *   from there (it keeps retrying the tunnel address and re-runs
+ *   discovery, so a phone coming home still switches to the LAN).
  *
  * How the linked hub is known: the cache owner record
  * (`relay.cacheHubId` in localStorage — see `cacheHub.ts`). It holds
@@ -70,6 +76,42 @@ export function nextScanDelayMs(failedScans: number): number {
     AUTO_CONNECT_SCAN_DELAYS_MS.length - 1,
   );
   return AUTO_CONNECT_SCAN_DELAYS_MS[idx];
+}
+
+/**
+ * Failed LAN scans before the watch tries the remote re-dial: two
+ * misses means the phone is probably not on this network at all (one
+ * miss could just be a slow mDNS answer), and the LAN scan stays the
+ * first move — the tunnel dial is the fallback, not the default.
+ */
+export const REMOTE_DIAL_AFTER_FAILED_SCANS = 2;
+
+/**
+ * Whether the remote re-dial is due: enough failed LAN scans, and not
+ * already tried this activation. The dial happens once per activation
+ * — after it the backend's retry task owns the connection (or, if the
+ * dial itself failed to start a task, the LAN scans keep running and
+ * the re-dial is not worth repeating).
+ */
+export function remoteDialDue(failedScans: number, tried: boolean): boolean {
+  return !tried && failedScans >= REMOTE_DIAL_AFTER_FAILED_SCANS;
+}
+
+/**
+ * The linked hub's stored tunnel address, from the backend's
+ * last-known store (`listKnownHubs`) — the address the remote re-dial
+ * dials. `null` when the hub has no stored tunnel address (never seen
+ * one, or an older phone build that never reported it) or no hub is
+ * linked. Never mutates.
+ */
+export function findKnownHubTunnelIp(
+  hubs: { hub_id: string; tunnel_ip?: string | null }[],
+  linkedHubId: string | null,
+): string | null {
+  if (!linkedHubId) return null;
+  const hub = hubs.find((h) => h.hub_id === linkedHubId);
+  const tunnelIp = hub?.tunnel_ip;
+  return tunnelIp ? tunnelIp : null;
 }
 
 /** The connection states, as the backend reports them (see `link.ts`). */

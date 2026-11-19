@@ -91,13 +91,23 @@ export function clampLightboxIndex(index: number, count: number): number {
  * dimensions. A canvas's CSS box defaults to its backing-store size
  * (a 176×144 clip renders at 176×144 px), and max-width/max-height
  * only constrain — so the box is sized UP to fill the stage like
- * the `<video>` element: as wide as the stage allows, never taller
- * than the stage minus the controls bar (40px bar + 8px gap — the
- * same 48px the spinner inset uses in theme.css), aspect ratio
- * preserved. The stage height is the `--lightbox-stage-height`
- * custom property on the card, so the canvas and the stage can
- * never disagree (a short viewport caps both together). Upscaling
- * a tiny source looks soft — inherent to the source resolution,
+ * the `<video>` element: the full stage height times the aspect
+ * ratio, aspect preserved. The stage height is the
+ * `--lightbox-stage-height` custom property on the card, so the
+ * canvas and the stage can never disagree (a short viewport caps
+ * both together). The controls bar overlays the video's bottom
+ * edge, so no height is reserved for it below the video.
+ *
+ * The width is a plain `calc(...)`, NOT `min(100%, ...)` — the
+ * stage is an inline-block that shrink-wraps the canvas, so a
+ * percentage width is circular: the stage sizes to the canvas's
+ * intrinsic width and the canvas sizes to the stage, and a low-res
+ * clip renders tiny (proven 2026-11-18: a 3GP showed at native
+ * size in the middle of the lightbox). A definite calc length
+ * breaks the circle — the stage shrink-wraps to it — and the
+ * `.lightbox-canvas` CSS (`max-width`/`max-height: 100%`) is the
+ * clamp when the video is wider than the viewport. Upscaling a
+ * tiny source looks soft — inherent to the source resolution,
  * not a bug; nothing here sharpens it. Invalid dimensions return
  * no style (the CSS fallback sizes the canvas instead).
  */
@@ -114,13 +124,10 @@ export function runtimeCanvasStyle(
     return {};
   }
   // Four decimals keep the calc tidy (176/144 → 1.2222); the rounding
-  // error is a fraction of a pixel at any stage size. The canvas uses
-  // the FULL stage height — the controls bar overlays its bottom edge
-  // (see `.lightbox-runtime-controls`), so no height is reserved for
-  // it below the video any more.
+  // error is a fraction of a pixel at any stage size.
   const ratio = Math.round((videoWidth / videoHeight) * 10000) / 10000;
   return {
-    width: `min(100%, calc(var(--lightbox-stage-height) * ${ratio}))`,
+    width: `calc(var(--lightbox-stage-height) * ${ratio})`,
     aspectRatio: `${videoWidth} / ${videoHeight}`,
   };
 }

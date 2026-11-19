@@ -32,7 +32,10 @@ matching copy in `SYNC_PROTOCOL.md` — keep the two in sync.
 - Service type `_relay._tcp.`, instance name is the hub phone's device
   model (e.g. `Pixel 8`; falls back to `Relay`), fixed port **47831**.
 - TXT records: `v=1`, `hub=<hub-id>` (the phone's stable hub id, a UUID
-  generated on first run and stored on the phone).
+  generated on first run and stored on the phone), and `tip=<tunnel-ipv4>`
+  while the phone's tunnel is up (the address to dial when the tunnel
+  breaks the LAN path — see "VPN / tunnel" below). Absent means no
+  tunnel path right now, never an empty string.
 - The desktop browses with `mdns-sd` and shows the instance name, host,
   and port. The QR flow does not carry an address — discovery finds it.
 
@@ -58,6 +61,18 @@ matching copy in `SYNC_PROTOCOL.md` — keep the two in sync.
   no unencrypted fallback. TLS 1.2 minimum.
 - The TLS certificate is transport-only. Device authentication is the
   Ed25519 challenge/response below — two separate key systems by design.
+- Candidate dialing: a connect target is an ORDERED list of dial
+  candidates (address + kind, tunnel or LAN), tried one at a time, in
+  order — never raced (one device, one session). Each attempt gets an
+  8 s connect timeout (plus the 10 s auth budget once the handshake
+  completes); two failed candidates resolve inside the 20 s window
+  `connect_to_phone` waits for the first attempt. A terminal refusal
+  (auth/protocol/TLS-pin — the phone answered, so another address
+  would refuse identically) stops the walk at once; otherwise a total
+  failure names every attempted address, its kind, and its outcome.
+  The winning kind is recorded in the last-known store and in the
+  status object's `via` field — internal only (logs/diagnostics),
+  never rendered. See "VPN / tunnel" below.
 
 ### Wire protocol (JSON over WebSocket, protocol version 1)
 
@@ -103,12 +118,25 @@ from it get `unknown_device`.
 - `get_device_identity() -> { device_id, display_name, kind, pairing_url }`
   — creates/loads the device keypair; `pairing_url` is the `relay://pair`
   URL the frontend renders as a QR.
-- `scan_for_phones(timeout_secs) -> [{ name, host, port, hub_id }]` —
-  one-shot mDNS browse for `timeout_secs` (default 5).
-- `connect_to_phone(host, port, hub_id) -> { state, hub_name?, hub_id?, error? }`
+- `scan_for_phones(timeout_secs) -> [{ name, host, port, hub_id, tunnel_ip? }]` —
+  one-shot mDNS browse for `timeout_secs` (default 5). Every sighting
+  also refreshes the last-known store (see "VPN / tunnel").
+- `connect_to_phone(host, port, tunnel_ip?, hub_id) -> { state, hub_name?, hub_id?, error?, via? }`
   — TLS connect (TOFU pin, keyed by the expected hub id so two hubs on
-  one network don't deadlock pairing), then hello/challenge/auth. The JS
-  side sends the camelCase key `hubId`.
+  one network don't deadlock pairing), then hello/challenge/auth. The
+  candidate list is built from fresh discovery truth: tunnel first iff
+  a tunnel address is present, else LAN only; an empty `host` means
+  "no LAN address known" (a remote dial — the tunnel candidate stands
+  alone). The JS side sends the camelCase keys `hubId` / `tunnelIp`.
+  `via` ("lan" | "tunnel") records which address won — internal only,
+  never rendered.
+- `list_known_hubs() -> [{ hub_id, name, tunnel_ip?, lan_host?, last_working?, last_seen }]` —
+  the hubs this computer has seen before, most recently seen first
+  (the "Known phones" list). `last_seen` is epoch seconds.
+- `note_hub_tunnel_ip(hub_id, tunnel_ip?) -> ()` — record a tunnel
+  address the phone reported over the wire (`sync_started` /
+  `hub_status`); a null `tunnel_ip` is a no-op, never a clear. The JS
+  side sends camelCase `hubId` / `tunnelIp`.
 - `disconnect() -> ()` — closes the channel.
 - `forget_phone(hub_id) -> ()` — disconnects and deletes that hub's
   pinned TLS fingerprint, so pairing again starts from scratch. Only
@@ -119,8 +147,26 @@ from it get `unknown_device`.
   `{ id, name, isDefault }` with the id being the device name (cpal
   ids have no stable string form). Fail-soft: empty lists on any
   enumeration error.
-- `get_connection_status() -> { state, hub_name?, hub_id?, error? }` —
+- `test_speaker(speaker_id?) -> ()` (Settings → Advanced, "Test
+  call audio") — plays a 1 s 880 Hz beep on the selected speaker
+  (`null` = the system default), on the audio thread's own stream
+  for that device (`OutputStreamBuilder::from_device`). Resolves
+  once the beep starts playing; errors when the device is gone or
+  can't be opened. The JS side sends camelCase `speakerId`.
+- `start_mic_test(mic_id?) -> ()` / `stop_mic_test() -> ()`
+  (Settings → Advanced, "Test call audio") — starts/stops a cpal
+  input stream on the selected mic (`null` = the system default);
+  a running test restarts on the newly picked device. Levels arrive
+  as the `mic-test-level` event (20 Hz, `{ level: 0.0–1.0 }` RMS);
+  a device failure mid-test ends it with `mic-test-ended`
+  (`{ reason }`). The JS side sends camelCase `micId`. The captured
+  samples never leave the Rust side — only the RMS level is
+  computed, nothing is recorded. macOS needs
+  `NSMicrophoneUsageDescription` (see `src-tauri/Info.plist`, merged
+  into the bundle by Tauri) or the process ends on first mic open.
+- `get_connection_status() -> { state, hub_name?, hub_id?, error?, via? }` —
   state is `disconnected` | `connecting` | `connected` | `failed`.
+  `via` is internal only (see `connect_to_phone`).
 - Event `connection-state`, emitted on every state change (payload = the
   status object), so the frontend stays live without polling.
 - `start_sync(mode, since_message_id) -> ()` — enqueue a `sync_request`
@@ -234,6 +280,79 @@ carries the same paired-key traffic and cannot read message content; the
 LAN path stays the default offline path. No cloud dependency exists in this
 scaffold — nothing here talks to any server.
 
+## VPN / tunnel
+
+The phone is the server (listening on 47831) and the desktop connects
+to it — so a full tunnel on the phone breaks the LAN dial: the phone's
+reply packets route into the tunnel with the tunnel address as their
+source, and the desktop's TCP stack drops a SYN-ACK from an address it
+did not dial. Dialing the phone's tunnel address instead fixes the
+reply path (the source matches the dialed address), at home and when
+the phone is out. The tunnel is the user's own — nothing new is
+introduced between the devices, and no relay server, STUN/TURN, or
+hole-punching is involved. IPv4 only.
+
+How the desktop learns the tunnel address (three channels):
+
+- **mDNS TXT `tip`** — the phone advertises its tunnel IPv4 while the
+  tunnel is up (see Discovery above). Fresh TXT is the current truth:
+  tunnel first iff `tip` is present, else LAN only.
+- **Over the wire** — `sync_started.hub_tunnel_ip` (every sync start)
+  and `hub_status.tunnel_ip` (pushed on change mid-session). The TS
+  engine reports the field to Rust via `note_hub_tunnel_ip`,
+  fire-and-forget. Absent on the wire means "no tunnel right now" —
+  the stored value is never cleared on absent.
+- **Last-known store** — `known_hubs.json` in the app data dir
+  (`src-tauri/src/known_hubs.rs`), keyed by hub id: name, tunnel IP,
+  LAN host, last-working kind, last seen. Updated on mDNS sightings,
+  wire reports, and every successful connect (which address won).
+  mDNS cannot cross the tunnel, so the store is what the remote case
+  dials. A malformed file reads as empty, never a crash.
+
+Connection strategy (`src-tauri/src/channel.rs`):
+
+- A connect target is an ordered candidate list, walked sequentially
+  (never raced — one device, one session). Fresh discovery info orders
+  it (tunnel first iff advertised); the reconnect loop re-uses the
+  target it has, and after 2 consecutive all-failed rounds it re-runs
+  mDNS discovery (5 s) and refreshes the candidates + store from any
+  sighting of the same hub id.
+- Each attempt gets an 8 s connect timeout (plus the 10 s auth budget
+  once the handshake completes) — sized so a two-candidate fallback
+  resolves inside the 20 s window `connect_to_phone` waits for the
+  first attempt.
+- On total failure the error names every attempted address, its kind,
+  and its outcome; when a tunnel candidate failed it also names the
+  router check (`ping <tunnel-ip>` from this computer) and the
+  per-app exclusion workaround — failure-only, never standing UI.
+- The winning kind is recorded as `last_working` in the store and as
+  `via` on the status object — internal only (logs/diagnostics). The
+  UI never shows which path is live: the status just says Connected,
+  and no tunnel/VPN chrome appears anywhere user-facing.
+
+Remote case (phone out, desktop home):
+
+- Settings → Linked devices shows a "Known phones" list (from
+  `list_known_hubs`) with a Connect button per hub, dialing the stored
+  tunnel address. When a scan finds nothing and a known hub exists,
+  the section says the phone was not found on the network and the
+  saved address is used instead.
+- A manual address entry (host + port, port defaulting to 47831) is
+  the escape hatch for a changed tunnel address or a first-time remote
+  connect with no stored hub. On success the address is stored as the
+  hub's tunnel address, keyed by the hub id from `auth_ok`.
+- Auto-connect covers the remote case too: the background watch dials
+  the last-known tunnel address once per activation, after two failed
+  LAN scans (`src/lib/autoConnect.ts`). The backend's retry task owns
+  the connection from there.
+
+Router requirement: the home router must forward packets between the
+LAN subnet and the tunnel subnet, in both directions — the same
+forwarding the phone's own tunnel access already depends on in the
+opposite direction. The check, from the desktop: `ping <tunnel-ip>`.
+If it answers, the path works; if it does not, the router is not
+forwarding (not a Relay bug) and the error text says so.
+
 ## Sync (Slice 2 — real conversations + messages)
 
 The desktop syncs the phone's conversations and message history over the
@@ -251,7 +370,7 @@ any JS number-precision concern; the engine compares them with BigInt).
 |---|---|---|
 | Client → server | `sync_request` | `{"type":"sync_request","mode":"full"\|"new_only","since_message_id":"12345"}` |
 | Client → server | `messages_request` | `{"type":"messages_request","conversation_id":"123","before_id":"789","limit":200}` |
-| Server → client | `sync_started` | `{"type":"sync_started","mode":"full","total_conversations":87,"total_messages":12340,"cursor_message_id":"98765","hub_is_default_sms":true}` |
+| Server → client | `sync_started` | `{"type":"sync_started","mode":"full","total_conversations":87,"total_messages":12340,"cursor_message_id":"98765","hub_is_default_sms":true,"hub_tunnel_ip":"10.6.0.2"}` (`hub_tunnel_ip` is optional — present only while the phone's tunnel is up; see "VPN / tunnel") |
 | Server → client | `conversations` | `{"type":"conversations","conversations":[CONVERSATION],"has_more":false}` (batches of 100, most recent first) |
 | Server → client | `messages_batch` | `{"type":"messages_batch","conversation_id":"123","messages":[MESSAGE],"has_more":true,"next_before_id":"456"}` (newest first) |
 | Server → client | `sync_complete` | `{"type":"sync_complete","cursor_message_id":"98765"}` |
@@ -260,7 +379,7 @@ any JS number-precision concern; the engine compares them with BigInt).
 | Server → client | `conversation_updated` | `{"type":"conversation_updated","conversation":CONVERSATION}` (full row; `unread: 0` is the read-state signal — the phone only ever marks whole conversations read) |
 | Server → client | `conversation_deleted` | `{"type":"conversation_deleted","conversation_id":"123"}` |
 | Server → client | `sync_error` | `{"type":"sync_error","code":"hub_no_sms_access","message":"..."}` (codes: `hub_no_sms_access`, `hub_mirror_empty`, `internal`) |
-| Server → client | `hub_status` | `{"type":"hub_status","is_default_sms":false}` (the phone's default-SMS role changed) |
+| Server → client | `hub_status` | `{"type":"hub_status","is_default_sms":false,"tunnel_ip":"10.6.0.2"}` (the phone's default-SMS role changed, or its tunnel address changed — either field may arrive without the other; `tunnel_ip` is optional, present only while the tunnel is up) |
 
 Flow: one `sync_request` starts a server-driven stream (snapshot, then
 every conversation's messages newest-first for `full`; conversations

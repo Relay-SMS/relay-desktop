@@ -95,6 +95,7 @@ import {
   dialRequest as invokeDialRequest,
   markAllRead as invokeMarkAllRead,
   markRead as invokeMarkRead,
+  noteHubTunnelIp as invokeNoteHubTunnelIp,
   onSyncMessage,
   requestAttachment as invokeRequestAttachment,
   requestAvatar as invokeRequestAvatar,
@@ -2622,6 +2623,17 @@ export class SyncEngine {
     if (typeof payload.hub_is_default_sms === "boolean") {
       this.isDefaultSms = payload.hub_is_default_sms;
     }
+    // Every sync also reports the phone's tunnel address, when its
+    // tunnel is up — the backend stores it, so the phone stays
+    // reachable when it is out and no scan can find it. A missing
+    // field (an older phone build, or no tunnel right now) reports
+    // nothing: the stored address is never cleared on absent.
+    if (
+      typeof payload.hub_tunnel_ip === "string" &&
+      payload.hub_tunnel_ip !== ""
+    ) {
+      this.noteTunnelIp(payload.hub_tunnel_ip);
+    }
     // Full mode counts messages; `new_only` streams no messages, so it
     // counts conversations instead (else the dialog would sit at
     // "0 of N messages" and then complete).
@@ -3066,13 +3078,29 @@ export class SyncEngine {
    * The phone's default-SMS status changed (the user switched the
    * default app in Settings). Re-emit the UI state so the banner
    * clears — or appears — at once. A missing field (an older phone
-   * build) leaves the status unknown: no false banner.
+   * build) leaves the status unknown: no false banner. The tunnel
+   * address rides the same frame (on change, mid-session) and is
+   * handled independently of the default-SMS field — a frame can
+   * carry one without the other.
    */
   private onHubStatus(payload: Record<string, unknown>): void {
+    if (typeof payload.tunnel_ip === "string" && payload.tunnel_ip !== "") {
+      this.noteTunnelIp(payload.tunnel_ip);
+    }
     if (typeof payload.is_default_sms !== "boolean") return;
     if (payload.is_default_sms === this.isDefaultSms) return;
     this.isDefaultSms = payload.is_default_sms;
     this.setUi(this.phase, this.progress, this.error);
+  }
+
+  /**
+   * Report the phone's tunnel address to the backend's last-known
+   * store, keyed by this session's hub id. Fire-and-forget: a
+   * persistence failure must never break sync.
+   */
+  private noteTunnelIp(tunnelIp: string): void {
+    if (!this.hubId) return;
+    void invokeNoteHubTunnelIp(this.hubId, tunnelIp).catch(() => {});
   }
 
   // -------------------------------------------------------------------------

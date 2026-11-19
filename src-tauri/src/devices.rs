@@ -1,4 +1,6 @@
-// Call audio devices — enumeration only (no capture, no playback).
+// Call audio devices — enumeration + lookup by name (no capture,
+// no playback here; the speaker test in `audio.rs` and the mic
+// test in `mic_test.rs` open the devices these helpers find).
 //
 // The frontend's mic/speaker pickers (the call popup's gear, the
 // Settings → Advanced audio section) list the OS devices through
@@ -15,9 +17,12 @@
 // Fail-soft by design: any enumeration error (no audio host, a
 // device that won't give its name) yields an empty list for that
 // side, never an error — an empty list means "no devices found",
-// and the pickers fall back to "System default". No rodio/cpal
-// type crosses a thread boundary (only Strings leave here), so the
-// audio thread ownership rules in `audio.rs` don't apply.
+// and the pickers fall back to "System default". The lookup
+// helpers return `None` on the same failures — the callers turn
+// that into a "that device isn't connected anymore" error. The
+// lookups run on the calling thread (the audio thread / the
+// mic-test thread), so no cpal type crosses a thread boundary and
+// the audio thread ownership rules in `audio.rs` still hold.
 //
 // No network, no telemetry — local enumeration only.
 
@@ -60,6 +65,26 @@ fn collect_devices(
             })
         })
         .collect()
+}
+
+/// Find an output device by name (the stored id) — the speaker
+/// test (`audio.rs`) opens its stream on it. `None` when no device
+/// has that name (unplugged since the pick) or enumeration fails.
+pub(crate) fn find_output_device_by_name(name: &str) -> Option<rodio::cpal::Device> {
+    rodio::cpal::default_host()
+        .output_devices()
+        .ok()?
+        .find(|device| device.name().map(|n| n == name).unwrap_or(false))
+}
+
+/// Find an input device by name (the stored id) — the mic test
+/// (`mic_test.rs`) opens its stream on it. `None` when no device
+/// has that name (unplugged since the pick) or enumeration fails.
+pub(crate) fn find_input_device_by_name(name: &str) -> Option<rodio::cpal::Device> {
+    rodio::cpal::default_host()
+        .input_devices()
+        .ok()?
+        .find(|device| device.name().map(|n| n == name).unwrap_or(false))
 }
 
 /// Enumerate the input and output audio devices. An empty list on

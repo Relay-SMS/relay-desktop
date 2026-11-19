@@ -18,6 +18,7 @@ const {
   dialRequest,
   disconnectFromPhone,
   forgetPhone,
+  formatLastSeen,
   hfpAnswer,
   hfpDial,
   hfpHangup,
@@ -27,6 +28,8 @@ const {
   hfpStatus,
   isTauri,
   LinkUnavailableError,
+  listKnownHubs,
+  noteHubTunnelIp,
 } = await import("../src/lib/link.ts");
 const coreStub = await import("./stubs/tauri-api-core.mjs");
 
@@ -161,5 +164,114 @@ describe("link wrappers", () => {
       (err) => err instanceof LinkUnavailableError,
     );
     assert.deepEqual(coreStub.getInvokeCalls(), []);
+  });
+
+  test("connect passes the tunnel address as camelCase tunnelIp", async () => {
+    await assert.rejects(
+      connectToPhone("192.168.1.5", 47831, "hub-1", "10.6.0.2"),
+      /not available in node tests/,
+    );
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      {
+        cmd: "connect_to_phone",
+        args: {
+          host: "192.168.1.5",
+          port: 47831,
+          hubId: "hub-1",
+          tunnelIp: "10.6.0.2",
+        },
+      },
+    ]);
+  });
+
+  test("connect without a tunnel address omits the key entirely", async () => {
+    await assert.rejects(
+      connectToPhone("192.168.1.5", 47831, "hub-1"),
+      /not available in node tests/,
+    );
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      {
+        cmd: "connect_to_phone",
+        args: { host: "192.168.1.5", port: 47831, hubId: "hub-1" },
+      },
+    ]);
+  });
+
+  test("a remote dial passes an empty host with the tunnel address", async () => {
+    await assert.rejects(
+      connectToPhone("", 47831, "hub-1", "10.6.0.2"),
+      /not available in node tests/,
+    );
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      {
+        cmd: "connect_to_phone",
+        args: { host: "", port: 47831, hubId: "hub-1", tunnelIp: "10.6.0.2" },
+      },
+    ]);
+  });
+
+  test("list_known_hubs sends no arguments", async () => {
+    await assert.rejects(listKnownHubs(), /not available/);
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      { cmd: "list_known_hubs", args: undefined },
+    ]);
+  });
+
+  test("note_hub_tunnel_ip sends camelCase hubId/tunnelIp", async () => {
+    await assert.rejects(
+      noteHubTunnelIp("hub-1", "10.6.0.2"),
+      /not available/,
+    );
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      {
+        cmd: "note_hub_tunnel_ip",
+        args: { hubId: "hub-1", tunnelIp: "10.6.0.2" },
+      },
+    ]);
+  });
+
+  test("note_hub_tunnel_ip sends null explicitly (a backend no-op)", async () => {
+    await assert.rejects(noteHubTunnelIp("hub-1", null), /not available/);
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      { cmd: "note_hub_tunnel_ip", args: { hubId: "hub-1", tunnelIp: null } },
+    ]);
+  });
+
+  test("without the bridge the known-hub wrappers refuse instead of invoking", async () => {
+    removeFakeBridge();
+    await assert.rejects(
+      listKnownHubs(),
+      (err) => err instanceof LinkUnavailableError,
+    );
+    await assert.rejects(
+      noteHubTunnelIp("hub-1", "10.6.0.2"),
+      (err) => err instanceof LinkUnavailableError,
+    );
+    assert.deepEqual(coreStub.getInvokeCalls(), []);
+  });
+});
+
+describe("formatLastSeen", () => {
+  const NOW = Date.UTC(2026, 10, 18, 12, 0, 0);
+
+  test("under a minute is Just now", () => {
+    assert.equal(formatLastSeen(NOW / 1000 - 30, NOW), "Just now");
+    assert.equal(formatLastSeen(NOW / 1000, NOW), "Just now");
+  });
+
+  test("minutes and hours round down", () => {
+    assert.equal(formatLastSeen(NOW / 1000 - 5 * 60, NOW), "5 min ago");
+    assert.equal(formatLastSeen(NOW / 1000 - 59 * 60, NOW), "59 min ago");
+    assert.equal(formatLastSeen(NOW / 1000 - 3 * 3600, NOW), "3 h ago");
+    assert.equal(formatLastSeen(NOW / 1000 - 23 * 3600, NOW), "23 h ago");
+  });
+
+  test("days round down, up to a week", () => {
+    assert.equal(formatLastSeen(NOW / 1000 - 2 * 86400, NOW), "2 d ago");
+    assert.equal(formatLastSeen(NOW / 1000 - 6 * 86400, NOW), "6 d ago");
+  });
+
+  test("a future timestamp is Just now, never negative", () => {
+    assert.equal(formatLastSeen(NOW / 1000 + 3600, NOW), "Just now");
   });
 });

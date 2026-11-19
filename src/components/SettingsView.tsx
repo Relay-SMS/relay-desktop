@@ -28,23 +28,37 @@ import {
   useCallDeviceSelection,
 } from "../lib/callDevices";
 import {
+  SPEAKER_TEST_BEEP_MS,
+  micLevelLabel,
+  onMicTestEnded,
+  onMicTestLevel,
+  startMicTest,
+  stopMicTest,
+  testDeviceLabel,
+  testSpeaker,
+} from "../lib/audioTest";
+import {
   clearDiagnostics,
   isDiagnosticsEnabled,
   readDiagnostics,
   setDiagnosticsEnabled,
 } from "../lib/diag"; // Error log (local-only, see src/lib/diag.ts)
 import {
+  DEFAULT_HUB_PORT,
   connectToPhone,
   disconnectFromPhone,
   forgetPhone,
+  formatLastSeen,
   getDeviceIdentity,
   isTauri,
   isUnknownDevice,
+  listKnownHubs,
   scanForPhones,
   shortDeviceId,
   type ConnectionStatus,
   type DeviceIdentity,
   type DiscoveredPhone,
+  type KnownHub,
 } from "../lib/link";
 import {
   TEXT_SCALE_FACTORS,
@@ -461,6 +475,7 @@ export function SettingsView({
         ) : section === "advanced" ? (
           <>
             <CallAudioSection />
+            <TestCallAudioSection />
             <ErrorLogSection />
           </>
         ) : null}
@@ -510,6 +525,220 @@ function CallAudioSection() {
       </div>
     </section>
   );
+}
+
+/**
+ * Test call audio: a speaker beep and a live mic level meter, so
+ * the user can tell which PC device is which for calls. Both
+ * tests use the mic/speaker picked in the section above (the same
+ * store the call popup's picker uses) — the pick at press time,
+ * and a pick changed mid-test restarts the meter on the new mic.
+ * Leaving the section stops a running mic test (the mic is
+ * released); a test that dies by itself (unplugged device) shows
+ * the reason instead of a frozen meter. Outside the desktop app
+ * the buttons are disabled — there is no bridge to test through.
+ */
+function TestCallAudioSection() {
+  const { devices } = useAudioDevices();
+  const selection = useCallDeviceSelection();
+  const [speakerPlaying, setSpeakerPlaying] = useState(false);
+  const [speakerError, setSpeakerError] = useState<string | null>(null);
+  const [micTesting, setMicTesting] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
+  const [micError, setMicError] = useState<string | null>(null);
+  // Mirrors `micTesting` for the async restart below — state alone
+  // would go stale inside the stop/start sequence.
+  const micTestingRef = useRef(false);
+  const speakerTimerRef = useRef<number | null>(null);
+
+  const setTesting = (value: boolean) => {
+    micTestingRef.current = value;
+    setMicTesting(value);
+  };
+
+  // Subscribe to the meter events once, on mount. Leaving the
+  // section unsubscribes and stops a running test (the mic is
+  // released); the stop is a no-op when no test is running.
+  useEffect(() => {
+    let cancelled = false;
+    const unlistens: (() => void)[] = [];
+    void onMicTestLevel((level) => {
+      if (!cancelled) setMicLevel(level);
+    }).then((unlisten) => {
+      if (cancelled) unlisten();
+      else unlistens.push(unlisten);
+    });
+    void onMicTestEnded((reason) => {
+      if (cancelled) return;
+      setTesting(false);
+      setMicLevel(0);
+      setMicError(reason);
+    }).then((unlisten) => {
+      if (cancelled) unlisten();
+      else unlistens.push(unlisten);
+    });
+    return () => {
+      cancelled = true;
+      for (const unlisten of unlistens) unlisten();
+      void stopMicTest();
+    };
+  }, []);
+
+  // Clear the speaker re-enable timer on unmount.
+  useEffect(() => {
+    return () => {
+      if (speakerTimerRef.current !== null) {
+        window.clearTimeout(speakerTimerRef.current);
+      }
+    };
+  }, []);
+
+  // The mic pick changed mid-test — restart the meter on the new
+  // mic, so the bar always shows the picked device. The ref guard
+  // keeps a Stop pressed during the restart from leaving a test
+  // running with the button showing "Test microphone".
+  useEffect(() => {
+    if (!micTesting) return;
+    let cancelled = false;
+    void (async () => {
+      await stopMicTest();
+      if (cancelled || !micTestingRef.current) return;
+      try {
+        await startMicTest(selection.micId);
+      } catch (error) {
+        if (cancelled || !micTestingRef.current) return;
+        setTesting(false);
+        setMicLevel(0);
+        setMicError(testErrorMessage(error));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // Only the pick restarts the test — `micTesting` flipping true
+    // on Start must not trigger a second start.
+  }, [selection.micId]);
+
+  const playSpeakerTest = () => {
+    setSpeakerError(null);
+    setSpeakerPlaying(true);
+    void testSpeaker(selection.speakerId)
+      .then(() => {
+        // The invoke resolves once the beep STARTS playing — the
+        // button re-enables shortly after the beep ends.
+        speakerTimerRef.current = window.setTimeout(
+          () => setSpeakerPlaying(false),
+          SPEAKER_TEST_BEEP_MS + 200,
+        );
+      })
+      .catch((error: unknown) => {
+        setSpeakerPlaying(false);
+        setSpeakerError(testErrorMessage(error));
+      });
+  };
+
+  const startMic = () => {
+    setMicError(null);
+    setMicLevel(0);
+    void startMicTest(selection.micId)
+      .then(() => setTesting(true))
+      .catch((error: unknown) => {
+        setMicError(testErrorMessage(error));
+      });
+  };
+
+  const stopMic = () => {
+    setTesting(false);
+    setMicLevel(0);
+    void stopMicTest();
+  };
+
+  const speakerLabel = testDeviceLabel(devices.outputs, selection.speakerId);
+  const micLabel = testDeviceLabel(devices.inputs, selection.micId);
+  const inApp = isTauri();
+
+  return (
+    <section className="settings-group">
+      <div className="settings-card">
+        <CardLabel>Test call audio</CardLabel>
+        <p className="settings-group-note">
+          Tests use the microphone and speakers picked above.
+        </p>
+        <div className="settings-row">
+          <div className="settings-row-text">
+            <span className="settings-row-title">Speakers</span>
+            <span className="settings-row-subtitle">
+              Plays a short beep on {speakerLabel}.
+            </span>
+          </div>
+          <button
+            type="button"
+            className="audio-test-button"
+            onClick={playSpeakerTest}
+            disabled={!inApp || speakerPlaying}
+          >
+            {speakerPlaying ? "Playing…" : "Test speaker"}
+          </button>
+        </div>
+        {speakerError !== null && (
+          <p className="audio-test-error">{speakerError}</p>
+        )}
+        <div className="settings-row">
+          <div className="settings-row-text">
+            <span className="settings-row-title">Microphone</span>
+            <span className="settings-row-subtitle">
+              {micTesting
+                ? `Talk — the bar shows your level on ${micLabel}.`
+                : `Shows a live level meter for ${micLabel}.`}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="audio-test-button"
+            onClick={micTesting ? stopMic : startMic}
+            disabled={!inApp}
+          >
+            {micTesting ? "Stop" : "Test microphone"}
+          </button>
+        </div>
+        {micTesting && (
+          <div className="settings-row audio-test-meter-row">
+            <div
+              className="audio-test-meter"
+              role="meter"
+              aria-label="Microphone level"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(micLevel * 100)}
+            >
+              <div
+                className="audio-test-meter-fill"
+                style={{ width: `${Math.round(micLevel * 100)}%` }}
+              />
+            </div>
+            <span className="audio-test-meter-label">
+              {micLevelLabel(micLevel)}
+            </span>
+          </div>
+        )}
+        {micError !== null && (
+          <p className="audio-test-error">{micError}</p>
+        )}
+      </div>
+    </section>
+  );
+}
+
+/**
+ * A Tauri invoke rejection as a displayable sentence: Rust
+ * `Err(String)` arrives as a plain string, a bridge failure as an
+ * Error, anything else as the fallback.
+ */
+function testErrorMessage(error: unknown): string {
+  if (typeof error === "string" && error.length > 0) return error;
+  if (error instanceof Error && error.message.length > 0)
+    return error.message;
+  return "Something went wrong — please try again.";
 }
 
 /**
@@ -811,6 +1040,21 @@ function LinkedDevicesSection({
   const [scanError, setScanError] = useState<string | null>(null);
   const [connectingHost, setConnectingHost] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  // Known phones: hubs this computer has connected to before, from
+  // the backend's last-known store — reachable at their saved address
+  // even when they are not on this network. Loaded when the section
+  // opens, refreshed after a scan (a sighting updates the store) and
+  // after a connect (a win records the address).
+  const [knownHubs, setKnownHubs] = useState<KnownHub[]>([]);
+  // The hub id a Known-phones Connect is dialling (for the row's
+  // "Connecting…" state — the discovered-phone rows use the host).
+  const [connectingHubId, setConnectingHubId] = useState<string | null>(null);
+  // Manual address entry: host + port, for a phone whose saved
+  // address changed (or a first-time remote connect with no stored
+  // hub). The port stays a string in state — it is parsed on Connect.
+  const [manualHost, setManualHost] = useState("");
+  const [manualPort, setManualPort] = useState("");
+  const [manualConnecting, setManualConnecting] = useState(false);
   // Re-sync asks once before wiping: the first tap arms the confirm,
   // the second wipes the cache and re-prompts for the sync mode.
   const [resyncArmed, setResyncArmed] = useState(false);
@@ -860,6 +1104,38 @@ function LinkedDevicesSection({
       cancelled = true;
     };
   }, [available]);
+
+  // Known phones, loaded when the section opens. A failure leaves
+  // the last list standing (an empty store is an empty list, not an
+  // error).
+  useEffect(() => {
+    if (!available) return;
+    let cancelled = false;
+    listKnownHubs()
+      .then((value) => {
+        if (!cancelled) setKnownHubs(value);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [available]);
+
+  // A connect win records the address in the store, so the list is
+  // reloaded on connect — only on connect, not on every
+  // connecting/failed flicker of the retry loop.
+  useEffect(() => {
+    if (!available || connection.state !== "connected") return;
+    let cancelled = false;
+    listKnownHubs()
+      .then((value) => {
+        if (!cancelled) setKnownHubs(value);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [available, connection.state]);
 
   // Render the pairing QR from the identity's pairing URL — dark modules
   // on a white tile, rendered at 2x the displayed size so it stays crisp.
@@ -1011,7 +1287,12 @@ function LinkedDevicesSection({
           }));
           let status: ConnectionStatus;
           try {
-            status = await connectToPhone(phone.host, phone.port, phone.hub_id);
+            status = await connectToPhone(
+              phone.host,
+              phone.port,
+              phone.hub_id,
+              phone.tunnel_ip,
+            );
           } catch (err) {
             // The command itself failed (no bridge, backend error) —
             // shown, and the next phone still gets its turn.
@@ -1114,6 +1395,11 @@ function LinkedDevicesSection({
       const found = await scanForPhones(5);
       setPhones(found);
       setScanDone(true);
+      // A sighting refreshes the last-known store — reload so the
+      // Known phones list shows the fresh addresses.
+      listKnownHubs()
+        .then(setKnownHubs)
+        .catch(() => {});
     } catch (err) {
       setScanError(errorMessage(err));
     } finally {
@@ -1125,7 +1411,12 @@ function LinkedDevicesSection({
     setConnectingHost(phone.host);
     setActionError(null);
     try {
-      const status = await connectToPhone(phone.host, phone.port, phone.hub_id);
+      const status = await connectToPhone(
+        phone.host,
+        phone.port,
+        phone.hub_id,
+        phone.tunnel_ip,
+      );
       onConnectionChange(status);
     } catch (err) {
       // The command itself failed (no bridge, backend error) — report it
@@ -1133,6 +1424,61 @@ function LinkedDevicesSection({
       onConnectionChange({ state: "failed", error: errorMessage(err) });
     } finally {
       setConnectingHost(null);
+    }
+  };
+
+  // Connect to a known phone at its saved address — the remote case:
+  // no LAN host is passed, so the backend dials the stored address
+  // alone. Only offered when a saved address exists.
+  const handleKnownConnect = async (hub: KnownHub) => {
+    const tunnelIp = hub.tunnel_ip ?? null;
+    if (!tunnelIp) return;
+    setConnectingHubId(hub.hub_id);
+    setActionError(null);
+    try {
+      const status = await connectToPhone(
+        "",
+        DEFAULT_HUB_PORT,
+        hub.hub_id,
+        tunnelIp,
+      );
+      onConnectionChange(status);
+    } catch (err) {
+      onConnectionChange({ state: "failed", error: errorMessage(err) });
+    } finally {
+      setConnectingHubId(null);
+    }
+  };
+
+  // Connect to an address typed by hand — for a phone whose saved
+  // address changed, or a first-time remote connect with no stored
+  // hub. The port defaults to the hub port when left blank. When
+  // exactly one phone is known, its hub id rides along (the TLS pin
+  // is keyed by it); otherwise the hub is learned from `auth_ok` and
+  // the backend stores the address under it on success.
+  const handleManualConnect = async () => {
+    const host = manualHost.trim();
+    if (!host) {
+      setActionError("Enter an address to connect to.");
+      return;
+    }
+    const portText = manualPort.trim();
+    const port =
+      portText === "" ? DEFAULT_HUB_PORT : Number(portText);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      setActionError("The port must be a number between 1 and 65535.");
+      return;
+    }
+    const hubId = knownHubs.length === 1 ? knownHubs[0].hub_id : "";
+    setManualConnecting(true);
+    setActionError(null);
+    try {
+      const status = await connectToPhone("", port, hubId, host);
+      onConnectionChange(status);
+    } catch (err) {
+      onConnectionChange({ state: "failed", error: errorMessage(err) });
+    } finally {
+      setManualConnecting(false);
     }
   };
 
@@ -1192,7 +1538,12 @@ function LinkedDevicesSection({
     onConnectionChange({ state: "disconnected" });
   };
 
-  const busy = scanning || connectingHost !== null || connection.state === "connecting";
+  const busy =
+    scanning ||
+    connectingHost !== null ||
+    connectingHubId !== null ||
+    manualConnecting ||
+    connection.state === "connecting";
 
   return (
     <section className="settings-group">
@@ -1465,12 +1816,104 @@ function LinkedDevicesSection({
                   )}
                   {scanDone && !scanning && phones.length === 0 && !scanError && (
                     <p className="link-note">
-                      No phone found — make sure Relay is open on your phone
-                      and both are on the same Wi-Fi.
+                      {knownHubs.length > 0
+                        ? "No phone found on this network — the saved address below can still reach it."
+                        : "No phone found — make sure Relay is open on your phone and both are on the same Wi-Fi."}
                     </p>
                   )}
                 </>
               )}
+            </div>
+            {knownHubs.length > 0 && (
+              <div className="settings-row settings-row-stack">
+                <div className="settings-row-text">
+                  <span className="settings-row-title">Known phones</span>
+                  <span className="settings-row-subtitle">
+                    Phones this computer has connected to before — reachable
+                    at their saved address even when they aren&apos;t on this
+                    network.
+                  </span>
+                </div>
+                <div className="link-phone-list">
+                  {knownHubs.map((hub) => {
+                    const address = hub.tunnel_ip ?? hub.lan_host ?? null;
+                    const isCurrent =
+                      connection.state === "connected" &&
+                      connection.hub_id === hub.hub_id;
+                    const rowBusy =
+                      connectingHubId === hub.hub_id ||
+                      connection.state === "connecting";
+                    return (
+                      <button
+                        key={hub.hub_id}
+                        type="button"
+                        className="link-phone-row"
+                        onClick={() => handleKnownConnect(hub)}
+                        disabled={busy || !hub.tunnel_ip}
+                      >
+                        <span className="link-phone-text">
+                          <span className="link-phone-name">{hub.name}</span>
+                          <span className="link-phone-host">
+                            {address ?? "No saved address"}
+                            {hub.last_seen > 0 &&
+                              ` · Last seen ${formatLastSeen(hub.last_seen)}`}
+                          </span>
+                        </span>
+                        <span className="link-phone-action">
+                          {isCurrent
+                            ? "Connected"
+                            : rowBusy
+                              ? "Connecting…"
+                              : hub.tunnel_ip
+                                ? "Connect"
+                                : ""}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+            <div className="settings-row settings-row-stack">
+              <div className="settings-row-text">
+                <span className="settings-row-title">Connect to an address</span>
+                <span className="settings-row-subtitle">
+                  For a phone whose saved address changed, or a first
+                  connection when no phone is on this network.
+                </span>
+              </div>
+              <div className="link-manual-row">
+                <input
+                  className="settings-text-input link-manual-host"
+                  type="text"
+                  value={manualHost}
+                  placeholder="Address, e.g. 10.6.0.2"
+                  aria-label="Address to connect to"
+                  onChange={(e) => setManualHost(e.currentTarget.value)}
+                  disabled={busy}
+                />
+                <input
+                  className="settings-text-input link-manual-port"
+                  type="text"
+                  inputMode="numeric"
+                  value={manualPort}
+                  placeholder="47831"
+                  aria-label="Port"
+                  onChange={(e) => setManualPort(e.currentTarget.value)}
+                  disabled={busy}
+                />
+                <button
+                  type="button"
+                  className="link-scan-button"
+                  onClick={() => handleManualConnect()}
+                  disabled={busy || manualHost.trim() === ""}
+                >
+                  {manualConnecting ? "Connecting…" : "Connect"}
+                </button>
+              </div>
+              <p className="link-note">
+                The address is saved when the connection succeeds.
+              </p>
             </div>
           </>
         )}

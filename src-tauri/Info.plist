@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Microphone test (Settings → Advanced, "Test call audio"):
+	macOS ends the process the first time the mic is opened without
+	a usage description, so the mic test declares one. The first
+	test run shows the system prompt; the captured audio is never
+	recorded, stored, or sent anywhere — only a live level is
+	computed (see src/mic_test.rs). Tauri merges this file with
+	the values it generates for the bundle. -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Relay Desktop uses the microphone to test your call audio.</string>
+</dict>
+</plist>

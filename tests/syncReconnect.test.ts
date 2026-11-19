@@ -519,3 +519,100 @@ describe("hub change wipes the cache", () => {
     engine.dispose();
   });
 });
+
+describe("tunnel address reporting (sync_started / hub_status)", () => {
+  beforeEach(() => {
+    dbStub.resetSyncDb();
+    linkStub.resetSyncLink();
+    cacheHubStub.resetCacheHub();
+  });
+
+  test("sync_started reports the tunnel address for this hub", async () => {
+    const uiStates = [];
+    const engine = new SyncEngine(makeCallbacks(uiStates));
+    assert.equal(await engine.init(), true);
+    await engine.handleConnection({ state: "connected", hub_id: HUB_ID });
+    await linkStub.emitSyncMessage({
+      type: "sync_started",
+      mode: "full",
+      total_messages: 0,
+      hub_is_default_sms: true,
+      hub_tunnel_ip: "10.6.0.2",
+    });
+    assert.deepEqual(linkStub.getNoteHubTunnelIpCalls(), [
+      { hubId: HUB_ID, tunnelIp: "10.6.0.2" },
+    ]);
+    engine.dispose();
+  });
+
+  test("sync_started without the field reports nothing", async () => {
+    const uiStates = [];
+    const engine = new SyncEngine(makeCallbacks(uiStates));
+    assert.equal(await engine.init(), true);
+    await driveToLive(engine);
+    assert.deepEqual(linkStub.getNoteHubTunnelIpCalls(), []);
+    engine.dispose();
+  });
+
+  test("hub_status reports a mid-session tunnel address", async () => {
+    const uiStates = [];
+    const engine = new SyncEngine(makeCallbacks(uiStates));
+    assert.equal(await engine.init(), true);
+    await driveToLive(engine);
+    await linkStub.emitSyncMessage({
+      type: "hub_status",
+      is_default_sms: true,
+      tunnel_ip: "10.6.0.2",
+    });
+    assert.deepEqual(linkStub.getNoteHubTunnelIpCalls(), [
+      { hubId: HUB_ID, tunnelIp: "10.6.0.2" },
+    ]);
+    engine.dispose();
+  });
+
+  test("hub_status with only a tunnel address still reports it", async () => {
+    const uiStates = [];
+    const engine = new SyncEngine(makeCallbacks(uiStates));
+    assert.equal(await engine.init(), true);
+    await driveToLive(engine);
+    // No `is_default_sms` on the frame at all: the tunnel report is
+    // independent of the default-SMS field.
+    await linkStub.emitSyncMessage({
+      type: "hub_status",
+      tunnel_ip: "10.6.0.2",
+    });
+    assert.deepEqual(linkStub.getNoteHubTunnelIpCalls(), [
+      { hubId: HUB_ID, tunnelIp: "10.6.0.2" },
+    ]);
+    engine.dispose();
+  });
+
+  test("hub_status without a tunnel address reports nothing", async () => {
+    const uiStates = [];
+    const engine = new SyncEngine(makeCallbacks(uiStates));
+    assert.equal(await engine.init(), true);
+    await driveToLive(engine);
+    await linkStub.emitSyncMessage({
+      type: "hub_status",
+      is_default_sms: false,
+    });
+    assert.deepEqual(linkStub.getNoteHubTunnelIpCalls(), []);
+    engine.dispose();
+  });
+
+  test("no report before a hub is known", async () => {
+    const uiStates = [];
+    const engine = new SyncEngine(makeCallbacks(uiStates));
+    assert.equal(await engine.init(), true);
+    // A frame arriving before any connection: there is no hub id to
+    // key the report by, so nothing is reported.
+    await linkStub.emitSyncMessage({
+      type: "sync_started",
+      mode: "full",
+      total_messages: 0,
+      hub_tunnel_ip: "10.6.0.2",
+    });
+    assert.deepEqual(linkStub.getNoteHubTunnelIpCalls(), []);
+    engine.dispose();
+  });
+});

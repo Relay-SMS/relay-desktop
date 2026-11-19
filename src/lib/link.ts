@@ -66,6 +66,25 @@ export interface KnownHub {
 }
 
 /**
+ * Whether a stored hub counts as a "Known phone" for the Settings →
+ * Linked devices list: a hub this computer has actually connected to
+ * (`last_working` is set by a successful connect), or the linked
+ * phone — which may predate the store, so its first recorded connect
+ * may not be in it. A hub merely seen on the LAN (another Relay phone
+ * nearby, never linked) is not known, even when the store holds a
+ * sighting of it.
+ */
+export function isKnownPhone(
+  hub: KnownHub,
+  linkedHubId: string | null,
+): boolean {
+  return (
+    hub.last_working != null ||
+    (linkedHubId !== null && linkedHubId !== "" && hub.hub_id === linkedHubId)
+  );
+}
+
+/**
  * Short relative form of a known hub's `last_seen` (epoch seconds):
  * "Just now", "5 min ago", "3 h ago", "2 d ago", else the date. `now`
  * is epoch millis (injectable for tests).

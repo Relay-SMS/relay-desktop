@@ -119,8 +119,10 @@ from it get `unknown_device`.
   — creates/loads the device keypair; `pairing_url` is the `relay://pair`
   URL the frontend renders as a QR.
 - `scan_for_phones(timeout_secs) -> [{ name, host, port, hub_id, tunnel_ip? }]` —
-  one-shot mDNS browse for `timeout_secs` (default 5). Every sighting
-  also refreshes the last-known store (see "VPN / tunnel").
+  one-shot mDNS browse for `timeout_secs` (default 5). A sighting
+  also refreshes the last-known store for a hub already in it (see
+  "VPN / tunnel") — it never records a hub this computer has not
+  connected to.
 - `connect_to_phone(host, port, tunnel_ip?, hub_id) -> { state, hub_name?, hub_id?, error?, via? }`
   — TLS connect (TOFU pin, keyed by the expected hub id so two hubs on
   one network don't deadlock pairing), then hello/challenge/auth. The
@@ -131,8 +133,11 @@ from it get `unknown_device`.
   `via` ("lan" | "tunnel") records which address won — internal only,
   never rendered.
 - `list_known_hubs() -> [{ hub_id, name, tunnel_ip?, lan_host?, last_working?, last_seen }]` —
-  the hubs this computer has seen before, most recently seen first
-  (the "Known phones" list). `last_seen` is epoch seconds.
+  the hubs this computer has seen before, most recently seen first.
+  The frontend's "Known phones" list filters this to hubs actually
+  connected to (or the linked phone) — a hub merely seen on the LAN
+  is in the store but is not a known phone. `last_seen` is epoch
+  seconds.
 - `note_hub_tunnel_ip(hub_id, tunnel_ip?) -> ()` — record a tunnel
   address the phone reported over the wire (`sync_started` /
   `hub_status`); a null `tunnel_ip` is a no-op, never a clear. The JS
@@ -304,8 +309,9 @@ How the desktop learns the tunnel address (three channels):
   the stored value is never cleared on absent.
 - **Last-known store** — `known_hubs.json` in the app data dir
   (`src-tauri/src/known_hubs.rs`), keyed by hub id: name, tunnel IP,
-  LAN host, last-working kind, last seen. Updated on mDNS sightings,
-  wire reports, and every successful connect (which address won).
+  LAN host, last-working kind, last seen. Updated on mDNS sightings
+  of already-known hubs (a sighting never records a new hub), wire
+  reports, and every successful connect (which address won).
   mDNS cannot cross the tunnel, so the store is what the remote case
   dials. A malformed file reads as empty, never a crash.
 

@@ -9,8 +9,9 @@
 //! is never deleted — fresh information overwrites stale, and an
 //! absent value (no tunnel right now) never clears the stored one.
 //!
-//! Updated on: an mDNS sighting (TXT `tip` + resolved LAN host), a
-//! wire report (`sync_started` / `hub_status` tunnel fields, via the
+//! Updated on: an mDNS sighting of an already-known hub (TXT `tip` +
+//! resolved LAN host — a sighting never records a new hub), a wire
+//! report (`sync_started` / `hub_status` tunnel fields, via the
 //! `note_hub_tunnel_ip` command), and every successful connect (which
 //! address won). The file is tiny (one hub in practice); writes
 //! rewrite the whole file.
@@ -129,19 +130,25 @@ pub fn note_hub(data_dir: &Path, hub: KnownHub) -> Result<(), String> {
 /// that the stored address is wrong (the tunnel address is static
 /// per config, and the tunnel may return), so it never clears the
 /// stored value. `last_working` is untouched: a sighting says the
-/// phone is there, not which address wins. Returns the merged entry
-/// (for callers that also need it in memory).
+/// phone is there, not which address wins.
+///
+/// Only an already-known hub is updated: a sighting of an unknown hub
+/// is a no-op (returns `None`) — a phone merely seen on the LAN is
+/// not a known phone. Only a successful connect (`note_connected`) or
+/// a wire report on a live session (`note_tunnel_ip`) records a hub
+/// for the first time. Returns the merged entry, or `None` for an
+/// unknown hub (so the caller can tell the difference in its logs).
 pub fn note_sighting(
     data_dir: &Path,
     hub_id: &str,
     name: &str,
     lan_host: &str,
     tunnel_ip: Option<&str>,
-) -> Result<KnownHub, String> {
+) -> Result<Option<KnownHub>, String> {
     let mut hubs = load_known_hubs(data_dir);
-    let entry = hubs
-        .entry(hub_id.to_string())
-        .or_insert_with(|| KnownHub::new(hub_id.to_string(), name.to_string()));
+    let Some(entry) = hubs.get_mut(hub_id) else {
+        return Ok(None);
+    };
     entry.name = name.to_string();
     entry.lan_host = Some(lan_host.to_string());
     if let Some(tip) = tunnel_ip {
@@ -150,7 +157,7 @@ pub fn note_sighting(
     entry.last_seen = now_unix_secs();
     let merged = entry.clone();
     store_known_hubs(data_dir, &hubs)?;
-    Ok(merged)
+    Ok(Some(merged))
 }
 
 /// Merge a wire report (the `sync_started` / `hub_status` tunnel
@@ -283,10 +290,26 @@ mod tests {
         // A sighting with no TXT `tip` (tunnel down right now) updates
         // the LAN host but must not clear the stored tunnel address —
         // the tunnel may return with the same address.
-        let merged =
-            note_sighting(&dir, "hub-1", "Phone", "192.168.1.99", None).unwrap();
+        let merged = note_sighting(&dir, "hub-1", "Phone", "192.168.1.99", None)
+            .unwrap()
+            .expect("sighting of a known hub returns the merged entry");
         assert_eq!(merged.tunnel_ip.as_deref(), Some("10.6.0.2"));
         assert_eq!(merged.lan_host.as_deref(), Some("192.168.1.99"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sighting_of_an_unknown_hub_records_nothing() {
+        let dir = test_dir("unknown-sighting");
+        // A phone merely seen on the LAN — never linked, never
+        // connected — must not land in the store: the "Known phones"
+        // list is phones this computer has connected to, not phones
+        // that happen to be nearby.
+        assert_eq!(
+            note_sighting(&dir, "hub-9", "Pixel 7", "192.168.1.192", None).unwrap(),
+            None
+        );
+        assert!(load_known_hubs(&dir).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 

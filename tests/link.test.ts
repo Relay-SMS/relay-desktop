@@ -26,6 +26,7 @@ const {
   hfpSetMuted,
   hfpSetSpeakerMuted,
   hfpStatus,
+  isKnownPhone,
   isTauri,
   LinkUnavailableError,
   listKnownHubs,
@@ -273,5 +274,41 @@ describe("formatLastSeen", () => {
 
   test("a future timestamp is Just now, never negative", () => {
     assert.equal(formatLastSeen(NOW / 1000 + 3600, NOW), "Just now");
+  });
+});
+
+describe("isKnownPhone", () => {
+  const sightedOnly = {
+    hub_id: "hub-7",
+    name: "Pixel 7",
+    lan_host: "192.168.1.192",
+    last_working: null,
+    last_seen: 1794710000,
+  };
+  const connected = {
+    hub_id: "hub-8",
+    name: "Pixel 8",
+    tunnel_ip: "10.6.0.2",
+    lan_host: "192.168.1.194",
+    last_working: "tunnel",
+    last_seen: 1794710000,
+  };
+
+  test("a connected hub is known, whatever the linked id", () => {
+    assert.equal(isKnownPhone(connected, null), true);
+    assert.equal(isKnownPhone(connected, "hub-other"), true);
+  });
+
+  test("a merely sighted hub is not known", () => {
+    assert.equal(isKnownPhone(sightedOnly, null), false);
+    assert.equal(isKnownPhone(sightedOnly, "hub-other"), false);
+  });
+
+  test("the linked phone is known even without a recorded connect", () => {
+    assert.equal(isKnownPhone(sightedOnly, "hub-7"), true);
+  });
+
+  test("an empty linked id never matches", () => {
+    assert.equal(isKnownPhone(sightedOnly, ""), false);
   });
 });

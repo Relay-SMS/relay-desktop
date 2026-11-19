@@ -50,6 +50,7 @@ import {
   forgetPhone,
   formatLastSeen,
   getDeviceIdentity,
+  isKnownPhone,
   isTauri,
   isUnknownDevice,
   listKnownHubs,
@@ -1107,11 +1108,17 @@ function LinkedDevicesSection({
 
   // Known phones, loaded when the section opens. A failure leaves
   // the last list standing (an empty store is an empty list, not an
-  // error).
+  // error). The store holds every hub ever seen; the list shows only
+  // known phones — connected to before, or the linked phone.
+  const loadKnownPhones = async (): Promise<KnownHub[]> => {
+    const hubs = await listKnownHubs();
+    const linkedHubId = loadCacheHubId();
+    return hubs.filter((hub) => isKnownPhone(hub, linkedHubId));
+  };
   useEffect(() => {
     if (!available) return;
     let cancelled = false;
-    listKnownHubs()
+    loadKnownPhones()
       .then((value) => {
         if (!cancelled) setKnownHubs(value);
       })
@@ -1127,7 +1134,7 @@ function LinkedDevicesSection({
   useEffect(() => {
     if (!available || connection.state !== "connected") return;
     let cancelled = false;
-    listKnownHubs()
+    loadKnownPhones()
       .then((value) => {
         if (!cancelled) setKnownHubs(value);
       })
@@ -1397,7 +1404,7 @@ function LinkedDevicesSection({
       setScanDone(true);
       // A sighting refreshes the last-known store — reload so the
       // Known phones list shows the fresh addresses.
-      listKnownHubs()
+      loadKnownPhones()
         .then(setKnownHubs)
         .catch(() => {});
     } catch (err) {
@@ -1544,6 +1551,20 @@ function LinkedDevicesSection({
     connectingHubId !== null ||
     manualConnecting ||
     connection.state === "connecting";
+
+  // A connect started from this section (scan result, known phone,
+  // manual address) — the only thing that gates the Connect buttons.
+  // `busy` also covers a scan and the background watch's connecting
+  // state, and those must not lock the user out: the manual address
+  // exists for exactly when the scan can't find the phone, and the
+  // backend's connect stops any in-flight task first, so starting
+  // one from here supersedes the watch's attempt safely. The manual
+  // text inputs are never disabled — typing is harmless while a scan
+  // or connect runs, and the values are only read on Connect.
+  const connectBusy =
+    connectingHost !== null ||
+    connectingHubId !== null ||
+    manualConnecting;
 
   return (
     <section className="settings-group">
@@ -1792,7 +1813,7 @@ function LinkedDevicesSection({
                             type="button"
                             className="link-phone-row"
                             onClick={() => handleConnect(phone)}
-                            disabled={busy}
+                            disabled={connectBusy}
                           >
                             <span className="link-phone-text">
                               <span className="link-phone-name">
@@ -1849,7 +1870,7 @@ function LinkedDevicesSection({
                         type="button"
                         className="link-phone-row"
                         onClick={() => handleKnownConnect(hub)}
-                        disabled={busy || !hub.tunnel_ip}
+                        disabled={connectBusy || !hub.tunnel_ip}
                       >
                         <span className="link-phone-text">
                           <span className="link-phone-name">{hub.name}</span>
@@ -1890,7 +1911,6 @@ function LinkedDevicesSection({
                   placeholder="Address, e.g. 10.6.0.2"
                   aria-label="Address to connect to"
                   onChange={(e) => setManualHost(e.currentTarget.value)}
-                  disabled={busy}
                 />
                 <input
                   className="settings-text-input link-manual-port"
@@ -1900,13 +1920,12 @@ function LinkedDevicesSection({
                   placeholder="47831"
                   aria-label="Port"
                   onChange={(e) => setManualPort(e.currentTarget.value)}
-                  disabled={busy}
                 />
                 <button
                   type="button"
                   className="link-scan-button"
                   onClick={() => handleManualConnect()}
-                  disabled={busy || manualHost.trim() === ""}
+                  disabled={connectBusy || manualHost.trim() === ""}
                 >
                   {manualConnecting ? "Connecting…" : "Connect"}
                 </button>

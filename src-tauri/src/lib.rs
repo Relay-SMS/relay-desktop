@@ -61,10 +61,10 @@ fn get_device_identity(app: tauri::AppHandle) -> Result<DeviceIdentityResponse, 
 
 /// One-shot mDNS browse for hub phones on the LAN. `timeout_secs` of 0
 /// means the 5s default. An empty list means nothing answered, not an
-/// error. Every sighting refreshes the last-known store (name, LAN
-/// host, TXT tunnel address when present) — the store is what the
-/// remote case dials when no scan can reach the phone at all. A
-/// persistence failure is logged, never an error for the scan.
+/// error. A sighting refreshes the last-known store for a hub already
+/// in it (name, LAN host, TXT tunnel address when present) — it never
+/// records a hub this computer has not connected to. A persistence
+/// failure is logged, never an error for the scan.
 #[tauri::command]
 async fn scan_for_phones(
     app: tauri::AppHandle,
@@ -131,9 +131,12 @@ async fn connect_to_phone(
     Ok(manager.connect(target).await)
 }
 
-/// The hubs this computer has seen before, most recently seen first —
-/// the "Known phones" list. An empty list means no hub has ever been
-/// seen (or the store is unreadable — never an error).
+/// The hubs this computer has seen before, most recently seen first.
+/// The frontend's "Known phones" list filters this to hubs actually
+/// connected to (or the linked phone) — a hub merely seen on the LAN
+/// is in the store but is not a known phone. An empty list means no
+/// hub has ever been seen (or the store is unreadable — never an
+/// error).
 #[tauri::command]
 fn list_known_hubs(app: tauri::AppHandle) -> Result<Vec<KnownHub>, String> {
     let data_dir = app

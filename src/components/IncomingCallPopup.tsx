@@ -25,7 +25,11 @@ import {
 } from "../lib/hfp";
 import { Avatar } from "./Avatar";
 import { useDraggablePopup } from "./CallPopup";
-import { PhoneHangupIcon, PhoneSolidIcon } from "./icons";
+import {
+  BluetoothUnavailableIcon,
+  PhoneHangupIcon,
+  PhoneSolidIcon,
+} from "./icons";
 import "./CallPopup.css";
 
 export function IncomingCallPopup({
@@ -53,9 +57,7 @@ export function IncomingCallPopup({
   return createPortal(
     <div
       ref={drag.ref}
-      className={
-        closing ? "incoming-call-popup closing" : "incoming-call-popup"
-      }
+      className={`incoming-call-popup${hfpConnected ? "" : " no-hfp"}${closing ? " closing" : ""}`}
       style={drag.style}
       onPointerDown={drag.onPointerDown}
       onPointerMove={drag.onPointerMove}
@@ -74,13 +76,21 @@ export function IncomingCallPopup({
       <div className="incoming-call-text">
         <span className="incoming-call-name">{party.displayName}</span>
         <span className="incoming-call-label">Incoming call</span>
-        {!hfpConnected && (
-          <span className="incoming-call-note">
-            Bluetooth isn&apos;t connected — answer or decline on your
-            phone.
-          </span>
-        )}
       </div>
+      {/* With no Bluetooth the note gets its own section — the
+          unavailable icon + the two-line note — between the name
+          and the buttons (the mockup), instead of sitting under
+          the name in the text column. */}
+      {!hfpConnected && (
+        <div className="incoming-call-bluetooth">
+          <BluetoothUnavailableIcon size={24} />
+          <span className="incoming-call-note">
+            Bluetooth isn&apos;t connected –
+            <br />
+            answer or decline on your phone
+          </span>
+        </div>
+      )}
       <div className="incoming-call-actions">
         <button
           type="button"

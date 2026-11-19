@@ -400,6 +400,17 @@ impl HfpManager {
         let mut inner = self.lock_inner();
         inner.mic_id = mic_id.filter(|id| !id.is_empty());
         inner.speaker_id = speaker_id.filter(|id| !id.is_empty());
+        // The pick the next call will route from (device model
+        // names, not PII): without this line, an `aec mic: default
+        // source` at call start can't say whether no pick arrived
+        // or the pick didn't resolve.
+        let mic = inner.mic_id.as_deref().unwrap_or("default");
+        let speaker = inner.speaker_id.as_deref().unwrap_or("default");
+        crate::diag::log_line(
+            &self.app,
+            "hfp",
+            &format!("audio devices: mic={mic} speaker={speaker}"),
+        );
     }
 
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, HfpInner> {
@@ -967,11 +978,17 @@ impl HfpManager {
                 // `None` (never picked, or "system default") keeps
                 // the old behaviour.
                 let mic_id = self.lock_inner().mic_id.clone();
+                let mic_pick = mic_id.clone();
                 match run_aec_blocking(move || aec::engage(mic_id.as_deref())).await {
                     Some(Ok(session)) => {
-                        let mic_line = match session.mic_source() {
-                            Some(node) => format!("aec mic: {node}"),
-                            None => "aec mic: default source".to_string(),
+                        let mic_line = match (mic_pick.as_deref(), session.mic_source()) {
+                            (_, Some(node)) => format!("aec mic: {node}"),
+                            (None, None) => {
+                                "aec mic: default source (no pick stored)".to_string()
+                            }
+                            (Some(pick), None) => format!(
+                                "aec mic: default source (pick {pick:?} not found)"
+                            ),
                         };
                         self.lock_inner().aec = Some(session);
                         crate::diag::log_line(&self.app, "hfp", "aec engage ok");

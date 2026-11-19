@@ -376,10 +376,10 @@ describe("hfp bridge", () => {
     startOutgoingCall(MAYA);
     coreStub.resetInvokeCalls();
     assert.equal(await hangupActiveCall(), true);
-    // Hanging up while dialing ends the call, which stops the ringback.
+    // Hanging up while dialing ends the call (outgoing dials ring
+    // nothing, so no stop_ringtone here).
     assert.deepEqual(hfpInvokeCalls(), [
       { cmd: "hfp_hangup", args: undefined },
-      { cmd: "stop_ringtone", args: undefined },
     ]);
     assert.equal(callStore.getSnapshot().state, "ended");
   });
@@ -515,9 +515,9 @@ describe("hfp bridge", () => {
     startOutgoingCall(MAYA);
     coreStub.resetInvokeCalls();
     connectCall();
-    // Connecting stops the ringback, then routes the devices.
+    // Connecting routes the devices (outgoing dials ring nothing —
+    // no stop_ringtone here).
     assert.deepEqual(hfpInvokeCalls(), [
-      { cmd: "stop_ringtone", args: undefined },
       {
         cmd: "hfp_set_audio_devices",
         args: { micId: "USB Headset Mic", speakerId: null },
@@ -541,12 +541,29 @@ describe("hfp bridge", () => {
     ]);
   });
 
+  test("HFP connecting with no call routes the stored selection", () => {
+    // The pick happened while disconnected (routed nothing); the
+    // session comes up with no call active. The Rust side must
+    // hold the pick BEFORE the next call — routing only on the
+    // call-active transition raced the AEC setup, and the engage
+    // won with no pick stored.
+    setSelectedMic("USB Headset Mic");
+    coreStub.resetInvokeCalls();
+    eventStub.emitTauriEvent("hfp-status-changed", { ...CONNECTED });
+    assert.deepEqual(hfpInvokeCalls(), [
+      {
+        cmd: "hfp_set_audio_devices",
+        args: { micId: "USB Headset Mic", speakerId: null },
+      },
+    ]);
+  });
+
   test("a call UI opening re-queries hfp_status", () => {
     coreStub.resetInvokeCalls();
     startIncomingCall(MAYA);
     // The incoming transition starts the ring, then the UI re-queries status.
     assert.deepEqual(hfpInvokeCalls(), [
-      { cmd: "start_ringtone", args: { kind: "incoming" } },
+      { cmd: "start_ringtone", args: undefined },
       { cmd: "hfp_status", args: undefined },
     ]);
   });

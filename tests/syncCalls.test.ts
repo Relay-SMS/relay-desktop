@@ -448,10 +448,9 @@ describe("call frames", () => {
     assert.deepEqual(linkStub.getDialRequestCalls(), [
       { number: MAYA_NUMBER },
     ]);
-    // Entering `outgoing` starts the ringback.
-    assert.deepEqual(coreStub.getInvokeCalls(), [
-      { cmd: "start_ringtone", args: { kind: "outgoing" } },
-    ]);
+    // Entering `outgoing` rings nothing — the phone's dialing
+    // tone plays over Bluetooth.
+    assert.deepEqual(coreStub.getInvokeCalls(), []);
     assert.equal(callStore.getSnapshot().state, "outgoing");
     assert.equal(dialFailures.length, 0);
   });
@@ -464,9 +463,8 @@ describe("call frames", () => {
     assert.deepEqual(linkStub.getDialRequestCalls(), [
       { number: MAYA_NUMBER },
     ]);
-    // Entering `outgoing` starts the ringback before the HFP dial.
+    // Entering `outgoing` rings nothing; the HFP dial follows.
     assert.deepEqual(coreStub.getInvokeCalls(), [
-      { cmd: "start_ringtone", args: { kind: "outgoing" } },
       { cmd: "hfp_dial", args: { number: MAYA_NUMBER } },
     ]);
     assert.equal(callStore.getSnapshot().state, "outgoing");
@@ -476,12 +474,9 @@ describe("call frames", () => {
   test("dialCall fails when Wi-Fi fails and HFP is down", async () => {
     linkStub.failNextDialRequest();
     await engine.dialCall(MAYA_PARTY);
-    // The dial rings (outgoing) then fails (ended), so the ringback
-    // starts and stops.
-    assert.deepEqual(coreStub.getInvokeCalls(), [
-      { cmd: "start_ringtone", args: { kind: "outgoing" } },
-      { cmd: "stop_ringtone", args: undefined },
-    ]);
+    // The dial rings nothing (outgoing) and fails (ended), so no
+    // ringtone commands fire at all.
+    assert.deepEqual(coreStub.getInvokeCalls(), []);
     assert.equal(callStore.getSnapshot().state, "ended");
     assert.equal(dialFailures.length, 1);
     assert.match(dialFailures[0].message, /Couldn't place the call/);

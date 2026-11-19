@@ -3474,17 +3474,21 @@ button.list-banner {
   max-height: calc(100vh - 96px);
   display: flex;
   flex-direction: column;
-  padding: 16px 16px 24px;
-  /* The media stage's height, shared by the stage itself and the
-     runtime canvas's width formula (see `runtimeCanvasStyle`): 62vh
-     of media, capped so the card never exceeds its own max-height
-     (96px viewport margin + 40px card padding + ~90px of caption
-     and actions rows). Without a real stage height the card
-     collapsed to the caption/actions rows — the crossfade layers
-     are absolutely positioned and contribute no layout height —
-     while the media sized against the viewport and overflowed the
-     card entirely. */
-  --lightbox-stage-height: min(62vh, calc(100vh - 226px));
+  /* Even 24px padding all round: the caption (filename) gets the
+     breathing room the old 16px top did not give it, and the stage
+     sits the same distance from every card edge. */
+  padding: 24px;
+  /* The media stage's height, shared by the stage itself, the media
+     max-height (see `.lightbox-image`) and the runtime canvas's
+     width formula (see `runtimeCanvasStyle`): 62vh of media, capped
+     so the card never exceeds its own max-height (96px viewport
+     margin + 48px card padding + ~36px of caption + ~64px of
+     actions row). Without a real stage height the card collapsed
+     to the caption/actions rows — the crossfade layers are
+     absolutely positioned and contribute no layout height — while
+     the media sized against the viewport and overflowed the card
+     entirely. */
+  --lightbox-stage-height: min(62vh, calc(100vh - 244px));
 }
 
 .lightbox-media {
@@ -3495,6 +3499,13 @@ button.list-banner {
   align-items: center;
   justify-content: center;
   position: relative;
+  /* The black box: the stage itself is the black rounded rect the
+     media sits in (radius matches the dialog card's 16px), and it
+     clips — so no image or video can ever paint past the stage
+     onto the buttons below, whatever its aspect ratio. */
+  background: #000000;
+  border-radius: 16px;
+  overflow: hidden;
 }
 
 /* Prev/next is a two-layer crossfade, driven by state + the load
@@ -3518,6 +3529,7 @@ button.list-banner {
   display: flex;
   align-items: center;
   justify-content: center;
+  overflow: hidden;
   transition: opacity 280ms ease-out;
 }
 
@@ -3541,9 +3553,14 @@ button.list-banner {
 .lightbox-image,
 .lightbox-video {
   max-width: 100%;
-  /* Constrained by the STAGE (the layer fills it), not the viewport
-     — so the media can never overflow the card. */
-  max-height: 100%;
+  /* Constrained by the STAGE HEIGHT VARIABLE, not a percentage of
+     the layer: a tall image's `max-height: 100%` did not hold in
+     the webview (a phone screenshot rendered full-width and ran
+     past the buttons, over the card's bottom edge), while the
+     variable is a definite length that always caps the media at
+     the stage's height. The stage clips as well, so nothing can
+     escape it either way. */
+  max-height: var(--lightbox-stage-height);
   object-fit: contain;
   border-radius: 12px;
 }
@@ -3580,11 +3597,14 @@ button.list-banner {
      video dimensions scaled to fit the stage — a canvas's CSS box
      otherwise defaults to its backing-store size (176×144 renders
      at 176×144 px). max-height is only a backstop for a webview
-     that rejects the width calc; the formula already keeps the
-     canvas inside the stage (the controls overlay the video, so no
-     height is reserved for them below it). */
+     that rejects the width calc; like the image/video cap it reads
+     the stage-height variable (a percentage of the layer did not
+     hold for tall media — see `.lightbox-image`). The formula
+     already keeps the canvas inside the stage (the controls
+     overlay the video, so no height is reserved for them below
+     it). */
   max-width: 100%;
-  max-height: 100%;
+  max-height: var(--lightbox-stage-height);
   border-radius: 12px;
   background: #000000;
   display: block;
@@ -3718,6 +3738,11 @@ button.list-banner {
   height: 40px;
   border-radius: 50%;
   background: rgba(0, 0, 0, 0.45);
+  /* The faint light ring keeps the dark circle readable where it
+     sits on the black stage (and on a dark photo) — without it
+     the circle vanishes into the black and only the chevron
+     shows. */
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.18);
   color: #ffffff;
   display: flex;
   align-items: center;
@@ -3759,14 +3784,14 @@ button.list-banner {
 /* The filename + size, centred at the TOP of the card, above the
    media. It shares its row with the X (`.dialog-close`: 32px wide,
    12px from the card's right edge, so its left edge sits 44px in;
-   the card's own padding is 16px) — the 32px side padding keeps a
+   the card's own padding is 24px) — the 32px side padding keeps a
    long name's ellipsis clear of the X, and keeping both sides equal
-   keeps the centred text centred on the card. The 12px margin is
+   keeps the centred text centred on the card. The 16px margin is
    BELOW the caption now (it was above, when the caption sat under
-   the media) — the stack height is unchanged, so the stage-height
-   budget in `.dialog-card.lightbox-card` still holds. */
+   the media); the stage-height budget in
+   `.dialog-card.lightbox-card` accounts for it. */
 .lightbox-caption {
-  margin: 0 0 12px;
+  margin: 0 0 16px;
   padding: 0 32px;
   text-align: center;
   font-size: 13px;

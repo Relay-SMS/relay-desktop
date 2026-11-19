@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { mimeForAvatarBytes, readCachedFile } from "../lib/attachments";
+import { diag } from "../lib/diag";
 import { PersonSolidIcon } from "./icons";
 
 /** Circular avatar with initials on the brand tint, like the mobile app. */
@@ -63,12 +64,14 @@ export function Avatar({
   const [failed, setFailed] = useState(false);
   const blobUrlRef = useRef<string | null>(null);
   const fallbackTriedRef = useRef(false);
+  const loadedRef = useRef(false);
   const prevVersionRef = useRef<number | null>(null);
   const seenVersionRef = useRef(false);
 
   // A new photo (or a cleared one) resets the fallback state.
   useEffect(() => {
     fallbackTriedRef.current = false;
+    loadedRef.current = false;
     setFailed(false);
     setSrc(photoSrc);
   }, [photoSrc]);
@@ -120,6 +123,32 @@ export function Avatar({
     });
   }, [photoVersion, loadBlob]);
 
+  // An asset URL can HANG (neither load nor error — the Photos
+  // tiles proved it in this webview): the avatar would sit blank
+  // forever with no error to fall back on. After 5s with no load
+  // event, take the Blob-URL fallback anyway (the same path as
+  // onError). The effect re-runs on the new src, so a hung Blob
+  // URL gets 5s more and then degrades to initials — a photo that
+  // never loads shows initials, never a blank circle.
+  // TEMP-DIAG: the line carries no title (a name) — it only says
+  // a stall happened.
+  useEffect(() => {
+    if (src === null || failed) return;
+    const timer = window.setTimeout(() => {
+      if (loadedRef.current) return;
+      if (!fallbackTriedRef.current && photoPath !== null) {
+        diag("info", "avatar stall — blob fallback");
+        fallbackTriedRef.current = true;
+        void loadBlob().then((ok) => {
+          if (!ok) setFailed(true);
+        });
+      } else {
+        setFailed(true);
+      }
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [src, failed, photoPath, loadBlob]);
+
   // The asset URL didn't serve (whether the asset protocol serves
   // app-data files is a device check): read the bytes back and render
   // a Blob URL instead. When that fails too, the initials show — a
@@ -150,6 +179,9 @@ export function Avatar({
           src={src}
           alt=""
           draggable={false}
+          onLoad={() => {
+            loadedRef.current = true;
+          }}
           onError={() => void handleError()}
         />
       ) : (

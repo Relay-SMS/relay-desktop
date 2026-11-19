@@ -266,11 +266,11 @@ fn load_module(source_master: Option<&str>) -> Result<u32, String> {
 
 /// Resolve a picked mic (the picker's cpal device name, e.g.
 /// "WebMic HD Pro Analog Stereo") to its PipeWire source node name
-/// (`alsa_input.…`), for `source_master`. The match is on the
-/// source's Description (the ALSA card description — the same string
-/// cpal reports) or, failing that, on the node name itself. `None`
-/// when the mic isn't in the source list (unplugged, renamed) or
-/// the query fails — the caller falls back to the default source.
+/// (`alsa_input.…`), for `source_master`. The match is tiered (see
+/// `find_source_node`): the cpal name and the PipeWire Description
+/// need not be spelled identically. `None` when the mic isn't in
+/// the source list (unplugged, renamed) or the query fails — the
+/// caller falls back to the default source.
 fn resolve_source_node(mic_name: &str) -> Option<String> {
     let output = run("pactl", &["list", "sources"]).ok()?;
     let sources = parse_pactl_sources(&output);
@@ -306,9 +306,17 @@ fn parse_pactl_sources(output: &str) -> Vec<(String, String)> {
     sources
 }
 
-/// Find the node for a picked mic: exact Description match first
-/// (the cpal name is the ALSA description), then an exact node-name
-/// match (a stored id that already is a node name).
+/// Find the node for a picked mic. The pick is the picker's cpal
+/// device name and the Description is the same card's PipeWire
+/// description — but the two need not be spelled identically (the
+/// Description often adds the profile: "WebMic HD Pro" vs "WebMic
+/// HD Pro Analog Stereo"). So the match tiers down: exact
+/// Description, exact node name, then a normalized containment
+/// match (lowercased, non-alphanumerics stripped) against the
+/// Description and the node name, in either direction. A pick that
+/// normalizes to nothing matches nothing, and an empty normalized
+/// Description or node name never matches (every string contains
+/// the empty string).
 fn find_source_node(sources: &[(String, String)], mic_name: &str) -> Option<String> {
     sources
         .iter()
@@ -320,6 +328,31 @@ fn find_source_node(sources: &[(String, String)], mic_name: &str) -> Option<Stri
                 .find(|(name, _)| name == mic_name)
                 .map(|(name, _)| name.clone())
         })
+        .or_else(|| {
+            let pick = normalize_device_name(mic_name);
+            if pick.is_empty() {
+                return None;
+            }
+            sources
+                .iter()
+                .find(|(name, description)| {
+                    let desc = normalize_device_name(description);
+                    let node = normalize_device_name(name);
+                    (!desc.is_empty()
+                        && (desc.contains(&pick) || pick.contains(&desc)))
+                        || (!node.is_empty() && node.contains(&pick))
+                })
+                .map(|(name, _)| name.clone())
+        })
+}
+
+/// Normalize a device name for fuzzy matching: lowercase, only
+/// ASCII alphanumerics kept ("WebMic HD Pro" -> "webmichdpro").
+fn normalize_device_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
 }
 
 /// Wait for both virtual nodes to appear in the graph (the module
@@ -787,5 +820,41 @@ mod tests {
         // caller falls back to the default source.
         assert_eq!(find_source_node(&sources, "Gone Mic"), None);
         assert_eq!(find_source_node(&[], "WebMic HD Pro Analog Stereo"), None);
+    }
+
+    #[test]
+    fn source_node_matches_a_pick_without_the_profile_suffix() {
+        let sources = vec![
+            (
+                "alsa_input.usb-C-Media_Electronics_Inc._USB_Audio_Device-00.mono-fallback"
+                    .to_string(),
+                "USB Audio Device Mono".to_string(),
+            ),
+            (
+                "alsa_input.usb-WebMic_HD_Pro-00.analog-stereo".to_string(),
+                "WebMic HD Pro Analog Stereo".to_string(),
+            ),
+        ];
+        // The cpal name is the bare card name; the Description adds
+        // the profile. Normalized containment still finds it.
+        assert_eq!(
+            find_source_node(&sources, "WebMic HD Pro"),
+            Some("alsa_input.usb-WebMic_HD_Pro-00.analog-stereo".to_string())
+        );
+        // A pick with extra bits (an ALSA device suffix) matches
+        // the other way round.
+        assert_eq!(
+            find_source_node(&sources, "WebMic HD Pro Analog Stereo (hw:2,0)"),
+            Some("alsa_input.usb-WebMic_HD_Pro-00.analog-stereo".to_string())
+        );
+        // Case and punctuation don't matter.
+        assert_eq!(
+            find_source_node(&sources, "webmic-hd-pro"),
+            Some("alsa_input.usb-WebMic_HD_Pro-00.analog-stereo".to_string())
+        );
+        // A pick that normalizes to nothing matches nothing, and an
+        // unrelated pick still misses.
+        assert_eq!(find_source_node(&sources, "---"), None);
+        assert_eq!(find_source_node(&sources, "Gone Mic"), None);
     }
 }

@@ -203,6 +203,13 @@
   gap: 12px;
 }
 
+/* With no Bluetooth the popup widens for the note section (icon +
+ * two-line note) between the name and the buttons — 400px would
+ * squeeze the name to nothing. */
+.incoming-call-popup.no-hfp {
+  width: 560px;
+}
+
 .incoming-call-text {
   flex: 1;
   min-width: 0;
@@ -222,15 +229,26 @@
 
 .incoming-call-label {
   font-size: 13px;
-  color: var(--on-surface-variant);
+  /* White, not muted: the mockup's "Incoming call" reads at the
+     same weight as the name. */
+  color: #ffffff;
 }
 
-/* The no-Bluetooth note (display-only incoming call): small, muted,
- * wraps to two lines inside the text column. */
+/* The no-Bluetooth section (display-only incoming call): the
+   unavailable icon + the two-line note, its own flex section
+   between the name and the buttons. The #aeaeae grey is the
+   icon asset's own grey, shared by the note text. */
+.incoming-call-bluetooth {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #aeaeae;
+  flex-shrink: 0;
+}
+
 .incoming-call-note {
   font-size: 12px;
   line-height: 1.3;
-  color: var(--on-surface-variant);
 }
 
 .incoming-call-actions {

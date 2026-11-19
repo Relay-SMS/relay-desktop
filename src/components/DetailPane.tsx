@@ -281,10 +281,24 @@ export function DetailPane({
       <div className="detail-contact">
         {showAvatars && (
           <div className="detail-avatar-wrap">
+            {/* Keyed by conversation: the pane reuses ONE avatar
+                slot across conversations, and the Avatar keeps
+                instance state (its loaded/failed flags, the photo
+                version it last saw, in-flight Blob rebuilds) — a
+                failed load or a stale rebuild for one contact
+                leaked into the next contact's view as initials,
+                while the list (one Avatar instance per row) showed
+                the photo fine. A fresh instance per conversation
+                makes the pane behave like a row. */}
             {conversation.isGroup && groupMembers.length > 0 ? (
-              <GroupAvatar members={groupMembers} size={80} />
+              <GroupAvatar
+                key={conversation.id}
+                members={groupMembers}
+                size={80}
+              />
             ) : (
               <Avatar
+                key={conversation.id}
                 title={conversation.title}
                 size={80}
                 photoSrc={detailAvatar?.src ?? null}

@@ -43,9 +43,10 @@ import { videoBlobUrl } from "../lib/videoMime";
 import { Avatar } from "./Avatar";
 import {
   ArrowBackIcon,
+  ArrowForwardIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
-  CloudDownloadIcon,
+  DownloadIcon,
   VoicePauseIcon,
   VoicePlayIcon,
 } from "./icons";
@@ -1441,7 +1442,7 @@ export function MediaLightbox({
             <div className="lightbox-actions">
               <button
                 type="button"
-                className="dialog-button primary"
+                className="dialog-button primary has-icon"
                 disabled={
                   forwardDisabledReason !== null || forwardStatus !== null
                 }
@@ -1451,6 +1452,7 @@ export function MediaLightbox({
                   setForwardError(null);
                 }}
               >
+                <ArrowForwardIcon size={16} />
                 Forward
               </button>
               <button
@@ -1470,7 +1472,7 @@ export function MediaLightbox({
                   "Downloading…"
                 ) : (
                   <>
-                    <CloudDownloadIcon size={16} />
+                    <DownloadIcon size={16} />
                     Download
                   </>
                 )}

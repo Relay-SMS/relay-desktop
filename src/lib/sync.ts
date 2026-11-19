@@ -966,12 +966,16 @@ export class SyncEngine {
           );
         },
         onFailed: (attachmentId, messageId) => {
-          // A failed avatar degrades to initials, silently — no
-          // per-avatar retry UI. It retries on the next session, the
-          // next contact refresh, or a contact update for that number
-          // (the engine clears the failed state then — see
-          // `clearStaleAvatars`).
-          if (isAvatarId(attachmentId)) return;
+          // A failed avatar degrades to initials — no per-avatar
+          // retry UI. A render-time re-request retries it (see
+          // `requestAvatarInner`), and a contact update clears the
+          // failed state too. TEMP-DIAG: the id carries a phone
+          // number, so the line carries no id — it only says a
+          // failure happened.
+          if (isAvatarId(attachmentId)) {
+            diag("warn", "avatar download failed");
+            return;
+          }
           // TEMP-DIAG: failed for good (avatars filtered above).
           diag("warn", `download failed ${attachmentId}`);
           this.callbacks.onAttachmentFailed(attachmentId, messageId);
@@ -2184,6 +2188,15 @@ export class SyncEngine {
       return;
     }
     this.pendingAvatarRequests.delete(address);
+    // A failed download is sticky in the downloader (it refuses to
+    // re-ask a failed id) — and this request just deleted the
+    // address from the pending set, so no flush would clear it
+    // either. A render-time re-request is a fresh attempt: clear
+    // the failed state so the retry actually goes out. No storm
+    // risk: a failure fires no notify, so no effect re-fires
+    // without a navigation or a re-mount — one attempt per user
+    // action.
+    this.downloader.clearFailed(`${AVATAR_ID_PREFIX}${number}`);
     await this.downloader.requestAvatar(
       this.hubId,
       number,

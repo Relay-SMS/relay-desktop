@@ -1,8 +1,10 @@
 /**
  * node:test for the call ringtone trigger in `src/lib/calls.ts`:
  * the state machine starts the synthesized ring on entering
- * `incoming` / `outgoing` and stops it on every exit, exactly
- * once per call. The Rust side (`src-tauri/src/ringtone.rs` —
+ * `incoming` and stops it on every exit, exactly once per call.
+ * Outgoing dials ring nothing — the phone's own dialing tone
+ * comes through over Bluetooth, and the desktop's ringback
+ * didn't match it. The Rust side (`src-tauri/src/ringtone.rs` —
  * tone synthesis + the rodio player) is device-verified; here
  * the stubbed `invoke` (see `tests/stubs/tauri-api-core.mjs`)
  * records the `start_ringtone` / `stop_ringtone` commands the
@@ -46,16 +48,14 @@ const JORDAN: CallParty = {
   avatar: null,
 };
 
-/** The ringtone commands fired so far, as `start:incoming` / `stop`. */
+/** The ringtone commands fired so far, as `start` / `stop`. */
 function ringtoneCalls(): string[] {
   return getInvokeCalls()
     .filter(
       (call) =>
         call.cmd === "start_ringtone" || call.cmd === "stop_ringtone",
     )
-    .map((call) =>
-      call.cmd === "start_ringtone" ? `start:${call.args.kind}` : "stop",
-    );
+    .map((call) => (call.cmd === "start_ringtone" ? "start" : "stop"));
 }
 
 describe("call ringtone trigger", () => {
@@ -76,57 +76,58 @@ describe("call ringtone trigger", () => {
   test("incoming starts the incoming ring", () => {
     startIncomingCall(MAYA);
     assert.equal(callStore.getSnapshot().state, "incoming");
-    assert.deepEqual(ringtoneCalls(), ["start:incoming"]);
+    assert.deepEqual(ringtoneCalls(), ["start"]);
   });
 
-  test("outgoing starts the ringback", () => {
+  test("outgoing starts no ringtone — the phone's dialing tone plays instead", () => {
     startOutgoingCall(MAYA);
     assert.equal(callStore.getSnapshot().state, "outgoing");
-    assert.deepEqual(ringtoneCalls(), ["start:outgoing"]);
+    assert.deepEqual(ringtoneCalls(), []);
   });
 
   test("answer stops the ring", () => {
     startIncomingCall(MAYA);
     acceptCall();
     assert.equal(callStore.getSnapshot().state, "active");
-    assert.deepEqual(ringtoneCalls(), ["start:incoming", "stop"]);
+    assert.deepEqual(ringtoneCalls(), ["start", "stop"]);
   });
 
-  test("connect stops the ringback (the other side picked up)", () => {
+  test("connect from outgoing fires no ringtone command", () => {
     startOutgoingCall(MAYA);
     connectCall();
     assert.equal(callStore.getSnapshot().state, "active");
-    assert.deepEqual(ringtoneCalls(), ["start:outgoing", "stop"]);
+    assert.deepEqual(ringtoneCalls(), []);
   });
 
   test("decline stops the ring", () => {
     startIncomingCall(MAYA);
     declineCall();
     assert.equal(callStore.getSnapshot().state, "ended");
-    assert.deepEqual(ringtoneCalls(), ["start:incoming", "stop"]);
+    assert.deepEqual(ringtoneCalls(), ["start", "stop"]);
   });
 
-  test("hangup stops the ringback — the dial-failure path ends the same way", () => {
+  test("hangup from outgoing fires no ringtone command", () => {
     // `dialCall` and `onDialResult` (sync.ts) both end a failed
-    // dial with `hangupCall()`, so the ringback stops here too.
+    // dial with `hangupCall()` — nothing was ringing, so nothing
+    // stops either.
     startOutgoingCall(MAYA);
     hangupCall();
     assert.equal(callStore.getSnapshot().state, "ended");
-    assert.deepEqual(ringtoneCalls(), ["start:outgoing", "stop"]);
+    assert.deepEqual(ringtoneCalls(), []);
   });
 
   test("a remote end stops the ring from incoming (caller hung up)", () => {
     startIncomingCall(MAYA);
     remoteEndCall();
     assert.equal(callStore.getSnapshot().state, "ended");
-    assert.deepEqual(ringtoneCalls(), ["start:incoming", "stop"]);
+    assert.deepEqual(ringtoneCalls(), ["start", "stop"]);
   });
 
-  test("a remote end stops the ringback from outgoing (phone-side end)", () => {
+  test("a remote end from outgoing fires no ringtone command (phone-side end)", () => {
     startOutgoingCall(MAYA);
     remoteEndCall();
     assert.equal(callStore.getSnapshot().state, "ended");
-    assert.deepEqual(ringtoneCalls(), ["start:outgoing", "stop"]);
+    assert.deepEqual(ringtoneCalls(), []);
   });
 
   test("a repeat incoming frame does not re-trigger the ring", () => {
@@ -134,24 +135,24 @@ describe("call ringtone trigger", () => {
     startIncomingCall(JORDAN); // The same call reported twice.
     assert.equal(callStore.getSnapshot().state, "incoming");
     assert.equal(callStore.getSnapshot().party, MAYA);
-    assert.deepEqual(ringtoneCalls(), ["start:incoming"]);
+    assert.deepEqual(ringtoneCalls(), ["start"]);
   });
 
-  test("a repeat outgoing frame does not re-trigger the ringback", () => {
+  test("a repeat outgoing frame starts no ringtone either", () => {
     startOutgoingCall(MAYA);
     startOutgoingCall(JORDAN);
     assert.equal(callStore.getSnapshot().state, "outgoing");
-    assert.deepEqual(ringtoneCalls(), ["start:outgoing"]);
+    assert.deepEqual(ringtoneCalls(), []);
   });
 
   test("duplicate connects and ends do not re-stop", () => {
-    startOutgoingCall(MAYA);
-    connectCall();
+    startIncomingCall(MAYA);
+    acceptCall();
     connectCall(); // The second source saying the same thing.
-    assert.deepEqual(ringtoneCalls(), ["start:outgoing", "stop"]);
+    assert.deepEqual(ringtoneCalls(), ["start", "stop"]);
     remoteEndCall();
     remoteEndCall();
-    assert.deepEqual(ringtoneCalls(), ["start:outgoing", "stop"]);
+    assert.deepEqual(ringtoneCalls(), ["start", "stop"]);
   });
 
   test("a new call after the previous ended starts again", () => {
@@ -159,12 +160,8 @@ describe("call ringtone trigger", () => {
     declineCall();
     resetCall();
     assert.equal(callStore.getSnapshot().state, "idle");
-    startOutgoingCall(JORDAN);
-    assert.deepEqual(ringtoneCalls(), [
-      "start:incoming",
-      "stop",
-      "start:outgoing",
-    ]);
+    startIncomingCall(JORDAN);
+    assert.deepEqual(ringtoneCalls(), ["start", "stop", "start"]);
   });
 
   test("a new call starting from ended (before the auto-reset) rings too", () => {
@@ -172,26 +169,26 @@ describe("call ringtone trigger", () => {
     declineCall();
     assert.equal(callStore.getSnapshot().state, "ended");
     startIncomingCall(JORDAN);
-    assert.deepEqual(ringtoneCalls(), [
-      "start:incoming",
-      "stop",
-      "start:incoming",
-    ]);
+    assert.deepEqual(ringtoneCalls(), ["start", "stop", "start"]);
   });
 
   test("mute toggles neither start nor stop the ring", () => {
-    startOutgoingCall(MAYA);
+    // Mute toggles only apply to a live call — incoming ignores
+    // them — so accept first: the ring already stopped, and the
+    // toggle fires no ringtone command.
+    startIncomingCall(MAYA);
+    acceptCall();
     toggleCallMic();
     assert.equal(callStore.getSnapshot().micMuted, true);
-    assert.deepEqual(ringtoneCalls(), ["start:outgoing"]);
+    assert.deepEqual(ringtoneCalls(), ["start", "stop"]);
   });
 
   test("the ended → idle reset fires no ringtone command", () => {
     startIncomingCall(MAYA);
     declineCall();
-    assert.deepEqual(ringtoneCalls(), ["start:incoming", "stop"]);
+    assert.deepEqual(ringtoneCalls(), ["start", "stop"]);
     resetCall();
     assert.equal(callStore.getSnapshot().state, "idle");
-    assert.deepEqual(ringtoneCalls(), ["start:incoming", "stop"]);
+    assert.deepEqual(ringtoneCalls(), ["start", "stop"]);
   });
 });

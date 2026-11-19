@@ -68,7 +68,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use crate::devices::find_output_device_by_name;
-use crate::ringtone::{ringtone_source, RingtoneKind};
+use crate::ringtone::ringtone_source;
 use rodio::buffer::SamplesBuffer;
 use rodio::source::Source;
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink};
@@ -113,7 +113,7 @@ enum AudioCommand {
     /// Start the call ringtone (a second sink on this thread — see
     /// `ringtone.rs`). Fire-and-forget: no reply, a device-open
     /// failure is silent (no ring, no error to the frontend).
-    StartRingtone { kind: RingtoneKind },
+    StartRingtone,
     StopRingtone,
     /// Play the speaker-test beep on the selected speaker: `None`
     /// is the system default, `Some(name)` a device from
@@ -220,8 +220,8 @@ impl AudioPlayer {
 
     /// Start the call ringtone from Rust-internal code (same as
     /// `start_ringtone` — see `ringtone.rs`).
-    pub(crate) fn start_ringtone(&self, kind: RingtoneKind) {
-        let _ = self.send(AudioCommand::StartRingtone { kind });
+    pub(crate) fn start_ringtone(&self) {
+        let _ = self.send(AudioCommand::StartRingtone);
     }
 
     /// Stop the call ringtone from Rust-internal code (same as
@@ -439,7 +439,7 @@ fn handle_command(
             // after this resets the atomics to (0, true).
             *sink = None;
         }
-        AudioCommand::StartRingtone { kind } => {
+        AudioCommand::StartRingtone => {
             // A new ring replaces the old one (dropping its sink
             // stops its sounds) — a repeat start just restarts the
             // tone. Shares the voice player's output stream: the
@@ -457,7 +457,7 @@ fn handle_command(
                 return;
             };
             let new_sink = Sink::connect_new(&stream.mixer());
-            new_sink.append(ringtone_source(kind));
+            new_sink.append(ringtone_source());
             new_sink.play();
             *ringtone_sink = Some(new_sink);
         }

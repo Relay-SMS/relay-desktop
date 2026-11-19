@@ -291,4 +291,40 @@ describe("avatar cache-first load", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("a failed avatar download retries on the next render-time request", async () => {
+    seedReturningHub();
+    seedContact(null);
+    const contactsChanged = { count: 0 };
+    const engine = new SyncEngine(makeCallbacks(contactsChanged));
+    assert.equal(await engine.init(), true);
+    await engine.loadCache();
+    await engine.handleConnection({ state: "connected", hub_id: HUB_ID });
+    await tick();
+    // First request: the phone is asked.
+    await engine.requestAvatar(NUMBER);
+    await tick();
+    assert.deepEqual(linkStub.getRequestAvatarCalls(), [
+      { number: NUMBER },
+    ]);
+    // The phone refuses: the download fails, and the failure is
+    // sticky in the downloader.
+    await linkStub.emitSyncMessage({
+      type: "attachment_error",
+      attachment_id: `avatar:${NUMBER}`,
+    });
+    await tick();
+    // A render-time re-request (a navigation back to the
+    // conversation) retries: without the clearFailed, the
+    // downloader would refuse the failed id and the avatar would
+    // stay blank for the session — no flush would revive it either,
+    // because the address left the pending set before the download.
+    await engine.requestAvatar(NUMBER);
+    await tick();
+    assert.deepEqual(linkStub.getRequestAvatarCalls(), [
+      { number: NUMBER },
+      { number: NUMBER },
+    ]);
+    await shutDown(engine);
+  });
 });

@@ -369,12 +369,13 @@ function emit(): void {
  * `src-tauri/src/ringtone.rs`, no audio file). Fire-and-forget:
  * the invoke runs on a state transition, and a failure (no audio
  * device, no bridge in tests) must never break the call UI, so
- * the rejection is swallowed.
+ * the rejection is swallowed. Incoming calls only: an outgoing
+ * dial plays NO desktop ringback — the phone's own dialing tone
+ * comes through over Bluetooth, and the desktop's didn't match
+ * it (the switch from ours to the phone's sounded wrong).
  */
-type RingtoneKind = "incoming" | "outgoing";
-
-function startRingtone(kind: RingtoneKind): void {
-  void invoke("start_ringtone", { kind }).catch(() => {});
+function startRingtone(): void {
+  void invoke("start_ringtone").catch(() => {});
 }
 
 function stopRingtone(): void {
@@ -382,18 +383,19 @@ function stopRingtone(): void {
 }
 
 /**
- * Sync the ringtone with a state change: start on entering a
- * ringing state, stop on leaving one. Mute toggles change no
- * state, so they neither start nor stop the ring; the `ended` →
- * `idle` reset needs no stop (the ring already stopped on
- * entering `ended`). Called only from `dispatch`, after the
- * reducer's no-op check — a repeat incoming frame for the same
- * call never reaches here, so the ring starts exactly once.
+ * Sync the ringtone with a state change: start on entering
+ * `incoming`, stop on leaving it. Outgoing dials ring nothing
+ * (see above). Mute toggles change no state, so they neither
+ * start nor stop the ring; the `ended` → `idle` reset needs no
+ * stop (the ring already stopped on entering `ended`). Called
+ * only from `dispatch`, after the reducer's no-op check — a
+ * repeat incoming frame for the same call never reaches here,
+ * so the ring starts exactly once.
  */
 function syncRingtone(prev: CallState, next: CallState): void {
   if (prev === next) return;
-  if (prev === "incoming" || prev === "outgoing") stopRingtone();
-  if (next === "incoming" || next === "outgoing") startRingtone(next);
+  if (prev === "incoming") stopRingtone();
+  if (next === "incoming") startRingtone();
 }
 
 function dispatch(action: CallAction): void {
@@ -404,11 +406,9 @@ function dispatch(action: CallAction): void {
   syncRingtone(prev.state, next.state);
   // Dismiss changes no state, so `syncRingtone` above sees no
   // transition — stop the ring explicitly: a dismissed call must
-  // not keep ringing on the desktop.
-  if (
-    action.type === "dismiss" &&
-    (prev.state === "incoming" || prev.state === "outgoing")
-  )
+  // not keep ringing on the desktop. Outgoing dials ring nothing,
+  // so only an incoming dismiss stops anything.
+  if (action.type === "dismiss" && prev.state === "incoming")
     stopRingtone();
   emit();
   if (next.state === "ended") {

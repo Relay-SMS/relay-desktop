@@ -210,12 +210,16 @@ export async function initHfp(): Promise<() => void> {
         const wasConnected = getHfpStatus().connected;
         const normalized = normalizeStatus(next);
         setStatus(normalized);
-        // The session came up mid-call (after a selection made while
-        // disconnected, say): route the devices now — the
-        // call-active transition already passed.
+        // The session came up: route the stored devices NOW, whether
+        // or not a call is active. The Rust side only learns the
+        // pick from this invoke — it holds nothing across restarts
+        // — and the call's AEC setup reads the stored pick the
+        // moment the call goes active. Routing only on the
+        // call-active transition raced that setup (the engage won
+        // and the call used the default source), so the pick has
+        // to be in Rust before any call, not during one.
         if (!wasConnected && normalized.connected) {
-          const state = callStore.getSnapshot().state;
-          if (state === "active") void applyCallAudioDevices();
+          void applyCallAudioDevices();
         }
       }),
     );
@@ -264,6 +268,13 @@ export async function initHfp(): Promise<() => void> {
       void applyCallAudioDevices();
     }),
   );
+
+  // The session may already be connected (the phone linked before
+  // this app opened): route the stored selection at once, so the
+  // Rust side holds the pick before any call. A disconnected
+  // session is a no-op here — the connect handler above routes it
+  // when the session comes up.
+  void applyCallAudioDevices();
 
   return teardownFn;
 }

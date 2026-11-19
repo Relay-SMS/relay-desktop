@@ -19,7 +19,7 @@ import { Avatar } from "./Avatar";
 import { ConversationAvatar } from "./ConversationAvatar";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { Dialog } from "./Dialog";
-import { ArchiveIcon, CloseDrawerIcon, FilterIcon, ScheduleIcon, SearchIcon, VolumeMuteIcon } from "./icons";
+import { AlertCircleOutlineIcon, ArchiveIcon, CloseDrawerIcon, ConnectionLostIcon, FilterIcon, ScheduleIcon, SearchIcon, VolumeMuteIcon } from "./icons";
 
 export interface ConversationListActions {
   onTogglePin: (id: string) => void;
@@ -62,11 +62,21 @@ interface ConversationListProps {
   onCancelScheduled: (id: string) => void;
   /**
    * Connected, and the phone reports it is not the default SMS app:
-   * show the persistent live-sync warning above the search pill. It
+   * show the persistent live-sync warning below the search pill. It
    * has no dismiss — it clears on its own when the phone reports it
    * is the default again.
    */
   showDefaultSmsWarning: boolean;
+  /**
+   * A linked phone has been unreachable for a while (App holds the
+   * delay — the banner waits ~10s so a slow connect doesn't flash
+   * it): show the Connection lost banner above the live-sync one.
+   * Tapping it opens Settings → Linked devices (see
+   * `onOpenConnectionSettings`).
+   */
+  showConnectionLost: boolean;
+  /** Open Settings → Linked devices (the Connection lost tap). */
+  onOpenConnectionSettings: () => void;
   /**
    * Resolve a 1:1 address to its cached avatar (Slice 5) — null when
    * there is no contact, no photo, or no downloaded file yet.
@@ -129,6 +139,8 @@ export function ConversationList({
   scheduled,
   onCancelScheduled,
   showDefaultSmsWarning,
+  showConnectionLost,
+  onOpenConnectionSettings,
   avatarFor,
   onRequestAvatar,
   resolveContactName,
@@ -349,13 +361,6 @@ export function ConversationList({
 
   return (
     <div className="list-pane">
-      {showDefaultSmsWarning && (
-        <div className="default-sms-banner" role="alert">
-          Relay on your phone isn't your default messaging app, so new
-          messages won't reach this computer. Set Relay as the default
-          on your phone to turn on live sync.
-        </div>
-      )}
       <div className={`search-wrap${listView !== "conversations" ? " has-close" : ""}`}>
         <span className="search-icon" aria-hidden="true">
           <SearchIcon size={19} />
@@ -386,6 +391,42 @@ export function ConversationList({
           </button>
         )}
       </div>
+
+      {(showConnectionLost || showDefaultSmsWarning) && (
+        <div className="list-banners">
+          {showConnectionLost && (
+            <button
+              type="button"
+              className="list-banner list-banner-error"
+              onClick={onOpenConnectionSettings}
+            >
+              <ConnectionLostIcon size={27} />
+              <span className="list-banner-text">
+                <span className="list-banner-title">Connection lost</span>
+                <span className="list-banner-body">
+                  Unable to connect to your phone. Click to check your
+                  connection settings.
+                </span>
+              </span>
+            </button>
+          )}
+          {showDefaultSmsWarning && (
+            <div className="list-banner list-banner-warning" role="alert">
+              <AlertCircleOutlineIcon size={27} />
+              <span className="list-banner-text">
+                <span className="list-banner-title">
+                  Live sync unavailable
+                </span>
+                <span className="list-banner-body">
+                  Relay on your phone isn't your default messaging app,
+                  so new messages won't reach this computer. Set Relay as
+                  the default on your phone to turn on live sync.
+                </span>
+              </span>
+            </div>
+          )}
+        </div>
+      )}
 
       {multiSelected !== null && (
         <div className="bulk-bar" role="toolbar" aria-label="Bulk actions">

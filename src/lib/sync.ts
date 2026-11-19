@@ -69,6 +69,7 @@ import {
   deleteConversation,
   getMessageById,
   getSyncState,
+  hasOutgoingMessage,
   listAllMessages,
   listContactPhones,
   listConversations,
@@ -134,6 +135,7 @@ import type {
   Message,
   MessageAttachment,
   MessageStatus,
+  ScheduledMessage,
   SendFailureInfo,
   StagedItem,
   SyncAttachment,
@@ -1531,6 +1533,93 @@ export class SyncEngine {
   // -------------------------------------------------------------------------
 
   /**
+   * Restore the in-memory schedule maps from the persisted list
+   * (App's localStorage records) after a restart — the maps are
+   * session-only, so without this a schedule created before the
+   * restart can never match its fired message (neither the live push
+   * nor the batch check knows the key). A record with an acked
+   * `messageId` restores as confirmed, otherwise as pending. Records
+   * without a client key (legacy local-only entries) have nothing to
+   * match on and are skipped; keys already tracked (a live
+   * `scheduleMessage` this session) are left alone.
+   *
+   * Then REAP: a restored schedule whose send time is already past
+   * may have fired while the desktop was away — and the fired
+   * message may already sit in the cache, so no future batch will
+   * carry it. For each past-due restored schedule, the cache is
+   * checked for a matching outgoing message (same conversation, same
+   * body, sent within 24h of the send time — WorkManager fires are
+   * inexact under doze and can be hours late); a match clears the
+   * record via `onScheduleFired`, like a live fire. A false positive
+   * needs the same body sent to the same conversation within 24h of
+   * the send time while the schedule is still pending — the cost is
+   * only a lost desktop cancel (the phone still sends on time), so
+   * the window favours clearing the stale entry. Fail-soft per
+   * schedule: a DB error leaves that record for the batch check.
+   * (A proper `list_scheduled` protocol reconciliation would replace
+   * the reap; until then this is the interim answer.)
+   */
+  async restoreSchedules(records: ScheduledMessage[]): Promise<void> {
+    const now = Date.now();
+    const reap: {
+      key: string;
+      conversationId: string;
+      body: string;
+      sendAt: number;
+    }[] = [];
+    for (const record of records) {
+      const key = record.clientMessageId;
+      if (!key) continue;
+      if (
+        this.pendingSchedules.has(key) ||
+        this.confirmedSchedules.has(key)
+      ) {
+        continue;
+      }
+      if (record.messageId !== undefined) {
+        this.confirmedSchedules.set(key, {
+          conversationId: record.conversationId,
+          sendAt: record.sendAt,
+          messageId: record.messageId,
+        });
+      } else {
+        this.pendingSchedules.set(key, {
+          conversationId: record.conversationId,
+          body: record.body,
+          sendAt: record.sendAt,
+        });
+      }
+      if (record.sendAt <= now) {
+        reap.push({
+          key,
+          conversationId: record.conversationId,
+          body: record.body,
+          sendAt: record.sendAt,
+        });
+      }
+    }
+    for (const item of reap) {
+      let fired = false;
+      try {
+        fired = await hasOutgoingMessage(
+          item.conversationId,
+          item.body,
+          item.sendAt,
+          item.sendAt + 24 * 60 * 60 * 1000,
+        );
+      } catch {
+        // The batch check still covers this schedule if its fired
+        // message arrives later; a DB error just skips the reap.
+      }
+      if (!fired) continue;
+      this.pendingSchedules.delete(item.key);
+      this.confirmedSchedules.delete(item.key);
+      this.pendingCancels.delete(item.key);
+      this.callbacks.onScheduleFired(item.key);
+    }
+  }
+
+  /**
    * Schedule a text message through the hub phone: generate the UUID
    * v4 client key, record the pending entry, and invoke
    * `schedule_message`. The key returns to the caller so the local
@@ -2697,6 +2786,10 @@ export class SyncEngine {
     if (batch.length > 0) {
       await this.resolveQuotes(batch);
       await upsertMessages(batch);
+      // A batch can carry a fired scheduled message (the schedule
+      // fired while the desktop was away): clear its local record
+      // like the live push does.
+      this.noteFiredSchedules(batch);
       // A batch can carry the real row for an own-sent media message
       // (the sync refresh after a send): link its staged files instead
       // of re-downloading them.
@@ -2805,6 +2898,31 @@ export class SyncEngine {
     }
   }
 
+  /**
+   * A fired scheduled message clears its local Scheduled-view record:
+   * the message now lives in the thread. Matches on the client key
+   * the phone stamps on the produced message (`clientMessageId`).
+   * Shared by the live `message_new` path and the batch path, so a
+   * schedule that fires while the desktop is away clears when the
+   * sync batch lands — not only when the live push arrives.
+   */
+  private noteFiredSchedules(messages: Message[]): void {
+    for (const message of messages) {
+      if (
+        message.clientMessageId !== undefined &&
+        (this.pendingSchedules.has(message.clientMessageId) ||
+          this.confirmedSchedules.has(message.clientMessageId))
+      ) {
+        this.pendingSchedules.delete(message.clientMessageId);
+        this.confirmedSchedules.delete(message.clientMessageId);
+        // The schedule fired, so a cancel in flight for it is moot —
+        // a late `message_failed` must not surface as a cancel error.
+        this.pendingCancels.delete(message.clientMessageId);
+        this.callbacks.onScheduleFired(message.clientMessageId);
+      }
+    }
+  }
+
   private async onMessageNew(payload: Record<string, unknown>): Promise<void> {
     if (!isRecord(payload.message)) return;
     const conversationId = asString(payload.message.conversation_id, "");
@@ -2816,18 +2934,7 @@ export class SyncEngine {
     // record — the message now lives in the thread. Unlike a send
     // reconcile there is no optimistic row to replace, so the message
     // continues down the normal path below (cache + live push).
-    if (
-      message.clientMessageId !== undefined &&
-      (this.pendingSchedules.has(message.clientMessageId) ||
-        this.confirmedSchedules.has(message.clientMessageId))
-    ) {
-      this.pendingSchedules.delete(message.clientMessageId);
-      this.confirmedSchedules.delete(message.clientMessageId);
-      // The schedule fired, so a cancel in flight for it is moot —
-      // a late `message_failed` must not surface as a cancel error.
-      this.pendingCancels.delete(message.clientMessageId);
-      this.callbacks.onScheduleFired(message.clientMessageId);
-    }
+    this.noteFiredSchedules([message]);
     // A live push for a message this desktop sent: reconcile the
     // optimistic row instead of appending a second row. The reconcile
     // delivers the full row (signed body, server date) via

@@ -1,5 +1,5 @@
 import { useEffect, useMemo } from "react";
-import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
+import { formatPhoneNumberForDisplay, isNumberLike } from "../lib/phoneFormat";
 import type { AvatarSource, Conversation } from "../lib/types";
 import { Avatar } from "./Avatar";
 import { GroupAvatar } from "./GroupAvatar";
@@ -88,7 +88,23 @@ export function ConversationAvatar({
       photoSrc={avatar?.src ?? null}
       photoPath={avatar?.path ?? null}
       photoVersion={avatar?.version ?? null}
-      unknown={conversation.isContact === false}
+      // Unknown-ness follows the PHONE's rule (displayName == null
+      // means not a contact — the phone's stored name and title are
+      // computed together, so a null displayName is the reliable
+      // signal), NOT the desktop's derived `isContact`: the live
+      // directory can resolve a number the phone's stored row never
+      // named (a contact added after the conversation was created),
+      // and that disagreement rendered digit initials ("+6") for a
+      // number the phone shows the person glyph for. The number-like
+      // guard covers a contact named with its own number. Groups
+      // never take the person glyph here (a memberless group falls
+      // back to title initials, per the doc comment above); a cached
+      // photo still wins over the glyph, like the phone.
+      unknown={
+        !conversation.isGroup &&
+        (conversation.displayName == null ||
+          isNumberLike(conversation.displayName))
+      }
     />
   );
 }

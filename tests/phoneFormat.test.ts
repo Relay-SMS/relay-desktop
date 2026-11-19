@@ -9,7 +9,7 @@
  */
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { formatPhoneNumberForDisplay } from "../src/lib/phoneFormat.ts";
+import { formatPhoneNumberForDisplay, isNumberLike } from "../src/lib/phoneFormat.ts";
 
 describe("formatPhoneNumberForDisplay", () => {
   test("a +1 number formats with the country code", () => {
@@ -93,5 +93,23 @@ describe("formatPhoneNumberForDisplay", () => {
   test("an empty string stays empty", () => {
     assert.equal(formatPhoneNumberForDisplay(""), "");
     assert.equal(formatPhoneNumberForDisplay("   "), "");
+  });
+});
+
+describe("isNumberLike", () => {
+  test("international and NANP numbers are number-like", () => {
+    assert.equal(isNumberLike("+61412345678"), true);
+    assert.equal(isNumberLike("+1 (267) 267-4197"), true);
+    assert.equal(isNumberLike("267-267-4197"), true);
+    assert.equal(isNumberLike("267.267.4197"), true);
+    assert.equal(isNumberLike("911"), true);
+  });
+
+  test("names and labels are not number-like", () => {
+    assert.equal(isNumberLike("Maya Chen"), false);
+    assert.equal(isNumberLike("Apt 4"), false);
+    assert.equal(isNumberLike("Free"), false);
+    assert.equal(isNumberLike(""), false);
+    assert.equal(isNumberLike("---"), false);
   });
 });

@@ -127,6 +127,13 @@ interface SettingsViewProps {
   /** Forget the linked phone: disconnect, delete its pin, wipe the cache. */
   onForget: () => void;
   onBack: () => void;
+  /**
+   * Open straight into a sub-screen instead of the landing (the
+   * Connection lost banner opens Linked devices). Read once, at
+   * mount — leaving Settings unmounts the view, so a later open
+   * starts from whatever the caller passes then.
+   */
+  initialSection?: SettingsSectionId | null;
 }
 
 const TEXT_SCALE_OPTIONS: { value: TextScaleOption; label: string }[] = [
@@ -211,10 +218,14 @@ export function SettingsView({
   onResync,
   onForget,
   onBack,
+  initialSection,
 }: SettingsViewProps) {
   // null = the landing; otherwise the open sub-screen. Leaving Settings
-  // unmounts the view, so coming back always lands on the landing.
-  const [section, setSection] = useState<SettingsSectionId | null>(null);
+  // unmounts the view, so coming back always lands on the landing —
+  // unless the caller asked for a section (see `initialSection`).
+  const [section, setSection] = useState<SettingsSectionId | null>(
+    initialSection ?? null,
+  );
 
   return (
     <div className="settings-view">

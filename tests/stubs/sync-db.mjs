@@ -3,10 +3,13 @@
  * rows are real — tests drive resume behavior through them, one row per
  * hub — and the contact-phone rows are seedable (`setContactPhones`).
  * `wipeCache` records its calls and deletes that hub's sync-state row,
- * like the real one. Every other table is empty. No SQLite in node.
+ * like the real one. Messages are recorded by `upsertMessages` (and
+ * seedable via `setStoredMessages`) so `hasOutgoingMessage` answers
+ * like the real query. Every other table is empty. No SQLite in node.
  */
 let storedSyncStates = new Map();
 let storedContactPhones = [];
+let storedMessages = [];
 let wipeCacheCalls = [];
 
 export function setStoredSyncState(state) {
@@ -32,9 +35,15 @@ export function setContactPhones(rows) {
   storedContactPhones = rows.map((row) => ({ ...row }));
 }
 
+/** Seed the `messages` rows `hasOutgoingMessage` scans. */
+export function setStoredMessages(rows) {
+  storedMessages = rows.map((row) => ({ ...row }));
+}
+
 export function resetSyncDb() {
   storedSyncStates = new Map();
   storedContactPhones = [];
+  storedMessages = [];
   wipeCacheCalls = [];
 }
 
@@ -65,7 +74,25 @@ export async function listContactPhones() {
 
 export async function upsertConversations() {}
 
-export async function upsertMessages() {}
+export async function upsertMessages(messages) {
+  for (const message of messages ?? []) {
+    const at = storedMessages.findIndex((m) => m.id === message.id);
+    if (at >= 0) storedMessages[at] = { ...message };
+    else storedMessages.push({ ...message });
+  }
+}
+
+/** The real query's shape: an outgoing message with this body in this conversation within the window. */
+export async function hasOutgoingMessage(conversationId, body, fromTs, toTs) {
+  return storedMessages.some(
+    (m) =>
+      m.conversationId === conversationId &&
+      m.body === body &&
+      m.isOutgoing === true &&
+      m.timestamp >= fromTs &&
+      m.timestamp <= toTs,
+  );
+}
 
 export async function upsertContactPhones() {}
 

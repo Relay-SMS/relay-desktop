@@ -48,6 +48,7 @@ import {
   lightboxItems,
 } from "./lib/lightbox";
 import { MOCK_CONVERSATIONS, MOCK_MESSAGES } from "./lib/mockData";
+import type { SettingsSectionId } from "./lib/settingsSections";
 import { CATEGORY_ORDER, classifyConversation, type MessageCategory } from "./lib/categories";
 import {
   deleteConversation as deleteConversationFromDb,
@@ -311,6 +312,17 @@ function App() {
   const [, setChatColorVersion] = useState(0);
   const [systemDark, setSystemDark] = useState(systemPrefersDark);
   const [view, setView] = useState<View>("chat");
+  /**
+   * The Settings sub-screen to land on (`null` = the landing). The
+   * Connection lost banner opens Linked devices straight away; the
+   * sidebar gear and the thread header open the landing.
+   */
+  const [settingsSection, setSettingsSection] =
+    useState<SettingsSectionId | null>(null);
+  const openSettings = useCallback((section: SettingsSectionId | null) => {
+    setSettingsSection(section);
+    setView("settings");
+  }, []);
   const [listView, setListView] = useState<ListView>("conversations");
   // Real data comes from the synced cache (`relay.db`, loaded by the
   // sync engine on mount). Mock data is only the fallback when there is
@@ -1398,7 +1410,13 @@ function App() {
           // Empty or unreadable cache: stays empty until the first sync.
         })
         .finally(() => {
-          if (!cancelled) void engine.handleConnection(connectionRef.current);
+          if (cancelled) return;
+          // Restore the session-only schedule maps from the persisted
+          // list (and reap schedules that fired while away) before
+          // the first sync — the batch check then matches fired
+          // messages against the restored keys.
+          void engine.restoreSchedules(scheduledRef.current);
+          void engine.handleConnection(connectionRef.current);
         });
     });
     return () => {
@@ -1936,6 +1954,36 @@ function App() {
    * (the same reading the auto-connect watch uses).
    */
   const hasLinkedPhone = (loadCacheHubId() ?? "") !== "";
+
+  /**
+   * The Connection lost banner waits ~10s after the connection
+   * drops before showing: a connect takes a few seconds, and the
+   * banner must not flash on every slow handshake. The clock starts
+   * when the connection LEAVES "connected" and keeps running
+   * through the connecting/failed flapping of the reconnect watch —
+   * only a successful connect resets it. A phone that was never
+   * linked shows nothing (there is no connection to lose).
+   */
+  const [showConnectionLost, setShowConnectionLost] = useState(false);
+  const connectionDownSinceRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!hasLinkedPhone || connection.state === "connected") {
+      connectionDownSinceRef.current = null;
+      setShowConnectionLost(false);
+      return;
+    }
+    if (connectionDownSinceRef.current === null) {
+      connectionDownSinceRef.current = Date.now();
+    }
+    const remaining =
+      10_000 - (Date.now() - connectionDownSinceRef.current);
+    if (remaining <= 0) {
+      setShowConnectionLost(true);
+      return;
+    }
+    const timer = setTimeout(() => setShowConnectionLost(true), remaining);
+    return () => clearTimeout(timer);
+  }, [connection.state, hasLinkedPhone]);
 
   /**
    * Why the composer is disabled, if it is (Slice 3 refuses offline
@@ -2915,7 +2963,7 @@ function App() {
           onOpenArchived={() => setListView("archived")}
           scheduledCount={scheduled.length}
           archivedCount={archivedIds.length}
-          onOpenSettings={() => setView("settings")}
+          onOpenSettings={() => openSettings(null)}
         />
       </div>
 
@@ -2943,6 +2991,8 @@ function App() {
           showDefaultSmsWarning={
             connection.state === "connected" && syncUi.isDefaultSms === false
           }
+          showConnectionLost={showConnectionLost}
+          onOpenConnectionSettings={() => openSettings("linked-devices")}
           avatarFor={avatarFor}
           onRequestAvatar={requestAvatar}
           resolveContactName={resolveContactName}
@@ -2985,6 +3035,7 @@ function App() {
           onResync={handleResync}
           onForget={handleForget}
           onBack={() => setView("chat")}
+          initialSection={settingsSection}
         />
       ) : (
         <>
@@ -3029,7 +3080,7 @@ function App() {
             onReportSticker={onReportSticker}
             detailOpen={detailOpen}
             onToggleDetail={() => setDetailOpen((v) => !v)}
-            onOpenSettings={() => setView("settings")}
+            onOpenSettings={() => openSettings(null)}
             sendDisabledReason={sendDisabledReason}
             retryableIds={retryableIdSet}
             onRetrySend={retrySend}

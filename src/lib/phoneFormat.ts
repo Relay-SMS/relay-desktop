@@ -37,3 +37,19 @@ export function formatPhoneNumberForDisplay(value: string): string {
   }
   return trimmed;
 }
+
+/**
+ * Whether a string IS a phone number rather than a name: after
+ * stripping the usual separators (spaces, parens, dots, dashes) and
+ * one leading `+`, nothing is left but digits. The avatar guard: a
+ * contact whose display name is just their number would otherwise
+ * render digit initials ("+6") — the person glyph reads better.
+ * A name with any letter in it ("Apt 4") is not number-like.
+ */
+export function isNumberLike(value: string): boolean {
+  const normalized = value.replace(/[\s().-]/g, "");
+  const withoutPlus = normalized.startsWith("+")
+    ? normalized.slice(1)
+    : normalized;
+  return withoutPlus.length > 0 && /^\d+$/.test(withoutPlus);
+}

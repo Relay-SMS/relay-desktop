@@ -264,6 +264,14 @@ input {
 .sidebar-section-title {
   font-size: 13px;
   font-weight: 600;
+  /* A whole-pixel line-height: the inherited 1.45 makes this 18.85px,
+     and the Actions title's fractional height put the full panel's
+     actions 0.15px above the rail's — enough for the 17px Call icon
+     to round to a different pixel on collapse. At 19px the panel's
+     categories-to-actions gap is exactly 30+19+10 = 59px, the rail's
+     57+2. (The header title is centred in a fixed 36px row, so its
+     line-height is free here.) */
+  line-height: 19px;
   color: var(--on-surface-variant);
 }
 
@@ -399,6 +407,16 @@ input {
   flex-shrink: 0;
 }
 
+/* An icon wider than its 20px box (the 22px Settings gear) must NOT
+   flex-shrink to fit it: the gear rendered 20px in the full panel
+   and its full 22px in the rail, so it grew on collapse. With no
+   shrink it overflows 1px each side, centred — the 40px icon column
+   is untouched and the size matches the rail exactly. */
+.sidebar-action-icon svg,
+.sidebar-category-icon svg {
+  flex-shrink: 0;
+}
+
 /* The label takes the free space so a tally (Scheduled / Archived)
    sits at the row's right edge, like the category unread tallies. */
 .sidebar-action-label {
@@ -420,7 +438,7 @@ input {
    34px with 2px gaps (36px pitch, like the full rows), and the
    categories-to-actions spacing (57px margin + 2px gap = 59px)
    stands in for the full panel's Actions section title (30px top
-   margin + ~19px title + 10px bottom margin = 59px). With categories
+   margin + 19px title + 10px bottom margin = 59px). With categories
    hidden the actions start at 114px (55px margin + 4px padding),
    where the full panel's actions start without categories.
    Horizontally the buttons sit on the full panel's 40px icon column
@@ -520,23 +538,66 @@ input {
   min-height: 0;
 }
 
-/* Default-SMS warning, above the search pill: the phone app linked to
-   this computer is not the phone's default messaging app, so new
-   messages only reach it on app open or the periodic import — live
-   sync lags until the user makes it the default. Persistent and
-   non-dismissible by design: it clears on its own when the phone
-   reports it is the default again. Same pale BrandBlocked orange
-   treatment as the blocked rows. */
-.default-sms-banner {
-  margin: 12px 15px 0;
-  padding: 10px 12px;
-  background: rgba(230, 81, 0, 0.08);
-  border: 1px solid rgba(230, 81, 0, 0.45);
-  border-radius: 12px;
-  color: var(--on-surface);
-  font-size: 13px;
-  line-height: 1.4;
+/* Status banners between the search pill and the list (measured from
+   Kristin's mockup, 1:1 with CSS px): the Connection lost banner (red)
+   above the Live sync unavailable banner (yellow). Fixed colours in
+   both themes. The 8px top margin joins the search-wrap's 12px bottom
+   padding for the mockup's 20px search-to-banner gap; the 16px bottom
+   margin joins the group header's 14px top padding for its 33px
+   banner-to-header gap. */
+.list-banners {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 8px 15px 16px;
   flex-shrink: 0;
+}
+
+.list-banner {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  width: 100%;
+  padding: 16px 16px 16px 21px;
+  border-radius: 20px;
+  text-align: left;
+}
+
+button.list-banner {
+  border: none;
+  cursor: pointer;
+  font: inherit;
+}
+
+.list-banner > svg {
+  flex-shrink: 0;
+}
+
+.list-banner-error {
+  background: #d03c3c;
+  color: #fff;
+}
+
+.list-banner-warning {
+  background: #e7ff30;
+  color: #000;
+}
+
+.list-banner-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.list-banner-title {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+}
+
+.list-banner-body {
+  font-size: 11px;
+  line-height: 15px;
 }
 
 .search-wrap {

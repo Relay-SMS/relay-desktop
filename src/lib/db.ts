@@ -258,6 +258,27 @@ export async function countMessages(conversationId: string): Promise<number> {
 }
 
 /**
+ * Whether an outgoing message with this body exists in this
+ * conversation within the time window — the scheduled-message reap
+ * (see `SyncEngine.restoreSchedules`): the messages table carries no
+ * client key, so the match is conversation + body + send time.
+ */
+export async function hasOutgoingMessage(
+  conversationId: string,
+  body: string,
+  fromTs: number,
+  toTs: number,
+): Promise<boolean> {
+  const db = await getDb();
+  const rows = await db.select<{ n: number }[]>(
+    "SELECT 1 AS n FROM messages WHERE conversation_id = $1 AND body = $2 " +
+      "AND is_outgoing = 1 AND timestamp >= $3 AND timestamp <= $4 LIMIT 1",
+    [conversationId, body, fromTs, toTs],
+  );
+  return rows.length > 0;
+}
+
+/**
  * Every cached message, grouped by conversation — the launch load, in
  * two queries instead of one per conversation. Threads come back oldest
  * first.

@@ -140,8 +140,11 @@ export function SyncAttachmentView({
   const [thumbnail, setThumbnail] = useState<string | null>(null);
   // Off-screen video tiles capture nothing: the ref sits on the
   // video tile button (it mounts only once the download lands —
-  // the callback ref observes it when it appears).
-  const [tileRef, nearViewport] = useNearViewport<HTMLButtonElement>();
+  // the callback ref observes it when it appears). The id labels
+  // the hook's TEMP-DIAG rescue lines.
+  const [tileRef, nearViewport] = useNearViewport<HTMLButtonElement>(
+    attachment.id,
+  );
 
   const label = syncAttachmentLabel(attachment);
   const kind = mediaKind(attachment.mimeType);

@@ -39,6 +39,18 @@
  * for free (a repeat incoming frame never reaches the trigger) and
  * no exit path can leave the ring playing. Fire-and-forget: a
  * failed invoke must never break the call UI.
+ *
+ * Dismiss: with no Bluetooth the hangup button is disabled (only
+ * the default dialer or Bluetooth HFP can end a call on Android),
+ * so a live call would leave the large popup on screen with no way
+ * to get it off. The popup's close button hides the popup only —
+ * the call continues on the phone — by setting `dismissed` on the
+ * snapshot; the popups render only while `!dismissed`. Dismissing
+ * also stops the ringtone. `dismissed` survives accept / connect
+ * (the whole call stays hidden) and clears on a new call and on
+ * reset. Only the large popup has a close button — the incoming
+ * popup goes away on its own once the caller stops or the call is
+ * answered, and a close button there would look wrong.
  */
 import { invoke } from "@tauri-apps/api/core";
 import { useSyncExternalStore } from "react";
@@ -80,6 +92,12 @@ export interface CallSnapshot {
   micMuted: boolean;
   /** Speaker mute — same, via `toggleCallSpeakerRemote`. */
   speakerMuted: boolean;
+  /** The popup was hidden with the close button — the call is still
+   * live on the phone, only the popup is gone. Set by `dismiss`
+   * from any live state, preserved by accept / connected, cleared
+   * by a new call and by reset. The popups render only while this
+   * is false (see `dismissCall`). */
+  dismissed: boolean;
 }
 
 export const INITIAL_CALL_SNAPSHOT: CallSnapshot = {
@@ -88,6 +106,7 @@ export const INITIAL_CALL_SNAPSHOT: CallSnapshot = {
   direction: null,
   micMuted: false,
   speakerMuted: false,
+  dismissed: false,
 };
 
 export type CallAction =
@@ -100,6 +119,7 @@ export type CallAction =
   | { type: "remote-end" }
   | { type: "toggle-mic" }
   | { type: "toggle-speaker" }
+  | { type: "dismiss" }
   | { type: "reset" };
 
 /**
@@ -124,6 +144,9 @@ export function callReducer(
         direction: action.type,
         micMuted: false,
         speakerMuted: false,
+        // A new call shows its popup again, even when the previous
+        // call was dismissed.
+        dismissed: false,
       };
     case "accept":
       if (state.state !== "incoming") return state;
@@ -165,6 +188,20 @@ export function callReducer(
       if (state.state !== "outgoing" && state.state !== "active")
         return state;
       return { ...state, speakerMuted: !state.speakerMuted };
+    case "dismiss":
+      // Hide the popup only — the call itself is untouched (it
+      // continues on the phone). From any live state; a repeat
+      // dismiss no-ops, like every inapplicable action. Accept /
+      // connected spread the snapshot, so a dismissed call stays
+      // dismissed when it connects.
+      if (
+        state.dismissed ||
+        (state.state !== "incoming" &&
+          state.state !== "outgoing" &&
+          state.state !== "active")
+      )
+        return state;
+      return { ...state, dismissed: true };
     case "reset":
       if (state.state !== "ended") return state;
       return INITIAL_CALL_SNAPSHOT;
@@ -247,6 +284,47 @@ export function closingPopupKind(
   return null;
 }
 
+/**
+ * Which popup (if any) plays its exit slide when a dismiss lands.
+ * Dismiss changes no state — only the `dismissed` flag flips — so
+ * `closingPopupKind` sees nothing; this is the dismiss half of the
+ * same decision, checked alongside it in `useClosingCallPopup`.
+ * Only a false → true flip in a live state closes a popup; a
+ * repeat dismiss (already dismissed) closes nothing, and a flip
+ * outside a live state is not a popup at all.
+ */
+export function dismissedPopupKind(
+  prev: CallSnapshot,
+  next: CallSnapshot,
+): "incoming" | "active" | null {
+  if (prev.dismissed || !next.dismissed) return null;
+  if (prev.state === "incoming") return "incoming";
+  if (prev.state === "outgoing" || prev.state === "active")
+    return "active";
+  return null;
+}
+
+/**
+ * Whether the large popup shows its close button: only while the
+ * large popup is live (outgoing / active), only while it isn't
+ * dismissed, and only WITHOUT Bluetooth — with Bluetooth the red
+ * hangup button ends the call and closes the dialog, so the close
+ * button isn't needed. The incoming popup never has one (it goes
+ * away on its own once the caller stops or the call is answered).
+ * The gear stays right-aligned in its current spot when the close
+ * button is absent (see `CallPopup.css`).
+ */
+export function callCloseButtonVisible(
+  snapshot: CallSnapshot,
+  hfpConnected: boolean,
+): boolean {
+  return (
+    !hfpConnected &&
+    !snapshot.dismissed &&
+    (snapshot.state === "outgoing" || snapshot.state === "active")
+  );
+}
+
 let snapshot: CallSnapshot = INITIAL_CALL_SNAPSHOT;
 const listeners = new Set<() => void>();
 /**
@@ -299,6 +377,14 @@ function dispatch(action: CallAction): void {
   if (next === snapshot) return;
   snapshot = next;
   syncRingtone(prev.state, next.state);
+  // Dismiss changes no state, so `syncRingtone` above sees no
+  // transition — stop the ring explicitly: a dismissed call must
+  // not keep ringing on the desktop.
+  if (
+    action.type === "dismiss" &&
+    (prev.state === "incoming" || prev.state === "outgoing")
+  )
+    stopRingtone();
   emit();
   if (next.state === "ended") {
     // A new `ended` replaces any pending reset (there can only be
@@ -386,6 +472,17 @@ export function toggleCallMic(): void {
 /** Flip the speaker mute (the store half — `hfp.ts` routes it). */
 export function toggleCallSpeaker(): void {
   dispatch({ type: "toggle-speaker" });
+}
+
+/**
+ * Hide the popup for the live call — the call itself is untouched
+ * and continues on the phone. The large popup's close button (no
+ * Bluetooth only; with Bluetooth the hangup button ends the call
+ * instead). Stops the ringtone; the popup stays hidden if the call
+ * connects afterwards, and a new call shows its popup again.
+ */
+export function dismissCall(): void {
+  dispatch({ type: "dismiss" });
 }
 
 /**

@@ -766,8 +766,12 @@ export class SyncEngine {
   private snapshotContactNumbers = new Set<string>();
   /** Stored number → display URL for its cached avatar photo. */
   private avatarUrls = new Map<string, string>();
-  /** Avatar URL resolutions in flight (dedupes the async resolve). */
-  private avatarUrlPending = new Set<string>();
+  /**
+   * Avatar URL resolutions in flight, by number — a second caller
+   * awaits the SAME promise instead of starting (or skipping) a
+   * second resolve (see `resolveAvatarUrl`).
+   */
+  private avatarUrlPending = new Map<string, Promise<void>>();
   /**
    * Avatar requests that arrived before the engine could serve them
    * (no hub yet, or the number not in the directory — the list rows
@@ -1982,32 +1986,45 @@ export class SyncEngine {
 
   /**
    * Serve one cached avatar from the local file — no hub needed.
-   * True when the file is here and the display URL is ready (resolved
-   * here when missing, with a re-render so the photo shows at once):
-   * a render-time request for a cached photo must not depend on
-   * `loadCache` having resolved the URL — a missed resolve there used
-   * to leave the photo unrenderable, because the downloader's cache
-   * check returns silently, so no later request or flush could ever
-   * produce the URL and only a fresh download could. False when the
-   * file is gone or empty (a stale path — the caller falls through to
-   * the download path, which clears it and re-downloads when
-   * connected) or the URL still couldn't resolve (the caller falls
-   * through too — connected, the downloader's own cache check
-   * short-circuits; disconnected, the request stays remembered for
-   * the next flush to retry). One stat per call, the same cost the
-   * downloader's cache check already pays on every request.
+   * `served` when the file is here and the display URL is ready
+   * (resolved here when missing, with a re-render so the photo
+   * shows at once): a render-time request for a cached photo must
+   * not depend on `loadCache` having resolved the URL — a missed
+   * resolve there used to leave the photo unrenderable, because the
+   * downloader's cache check returns silently, so no later request
+   * or flush could ever produce the URL and only a fresh download
+   * could. `no-file` when the file is gone or empty (a stale path —
+   * the caller falls through to the download path, which clears it
+   * and re-downloads when connected). `no-url` when the file is
+   * here but its display URL still couldn't resolve — the caller
+   * must NOT fall through to the downloader (its own cache check
+   * short-circuits silently on the cached file, dropping the
+   * request with no notify and no retry — the detail pane's big
+   * avatar stayed blank until a navigation re-requested it); the
+   * request stays remembered for the next flush to retry instead.
+   * One stat per call, the same cost the downloader's cache check
+   * already pays on every request.
    */
   private async serveCachedAvatar(
     number: string,
     localPath: string,
-  ): Promise<boolean> {
-    if (!(await cachedAvatarOk(localPath))) return false;
+  ): Promise<"served" | "no-file" | "no-url"> {
+    if (!(await cachedAvatarOk(localPath))) return "no-file";
     if (!this.avatarUrls.has(number)) {
       await this.resolveAvatarUrl(number, localPath);
-      if (!this.avatarUrls.has(number)) return false;
+      if (!this.avatarUrls.has(number)) {
+        // TEMP-DIAG: the strand — a cached file whose display URL
+        // didn't resolve (the resolve failed, or the path moved
+        // mid-resolve). No number, no path in the line.
+        diag(
+          "info",
+          "serveCachedAvatar: cached file but no display URL after resolve — request remembered for the next flush",
+        );
+        return "no-url";
+      }
       this.notifyContactsChanged();
     }
-    return true;
+    return "served";
   }
 
   /** The `requestAvatar` core: serve from the cache, then ask the downloader. */
@@ -2025,14 +2042,30 @@ export class SyncEngine {
       if (
         cachedEntry !== null &&
         cachedEntry.hasPhoto &&
-        cachedEntry.avatarLocalPath !== null &&
-        (await this.serveCachedAvatar(number, cachedEntry.avatarLocalPath))
+        cachedEntry.avatarLocalPath !== null
       ) {
-        this.pendingAvatarRequests.delete(address);
-        return;
+        const served = await this.serveCachedAvatar(
+          number,
+          cachedEntry.avatarLocalPath,
+        );
+        if (served === "served") {
+          this.pendingAvatarRequests.delete(address);
+          return;
+        }
+        if (served === "no-url") {
+          // The file is cached but its display URL didn't resolve —
+          // the downloader would silent-return on the cached file
+          // (no onReady, no notify), dropping the request with no
+          // retry, so the photo stays blank until something
+          // re-requests it. Keep it remembered instead: the next
+          // flush re-asks it (and the TEMP-DIAG line in
+          // serveCachedAvatar says it happened).
+          this.pendingAvatarRequests.add(address);
+          return;
+        }
+        // "no-file" (a stale path): fall through to the download
+        // path below, which clears it and re-downloads.
       }
-      // Not served (no cached file, a stale path, or an unresolvable
-      // URL): fall through to the download path below.
     }
     if (!this.hubId) {
       this.pendingAvatarRequests.add(address);
@@ -3203,22 +3236,49 @@ export class SyncEngine {
    * is an `asset://` URL from `convertFileSrc`; the Blob-URL fallback
    * lives in the Avatar component, for when the asset protocol
    * doesn't serve app-data files on a given platform.
+   *
+   * A caller arriving while another resolve for the same number is
+   * in flight AWAITS it instead of returning at once: the old early
+   * return left `serveCachedAvatar` checking for a URL that wasn't
+   * set yet, so it gave up and fell through to a downloader call
+   * that silent-returns on the cached file — the avatar stranded
+   * with no URL and no notify until something re-requested it (the
+   * detail pane's big avatar, blank until a navigation). Awaiting
+   * the in-flight promise is the same dedupe `displayUrlFor` uses.
+   * The URL only publishes when the directory still points at this
+   * path — a new photo version landing mid-resolve must not leave
+   * the old photo's URL pinned in the map.
    */
   private async resolveAvatarUrl(
     number: string,
     localPath: string,
   ): Promise<void> {
-    if (this.avatarUrls.has(number) || this.avatarUrlPending.has(number)) {
+    if (this.avatarUrls.has(number)) return;
+    const pending = this.avatarUrlPending.get(number);
+    if (pending !== undefined) {
+      await pending;
       return;
     }
-    this.avatarUrlPending.add(number);
+    const resolving = (async () => {
+      try {
+        const url = await displayUrlFor(localPath);
+        if (this.directory.get(number)?.avatarLocalPath === localPath) {
+          this.avatarUrls.set(number, url);
+        }
+      } catch {
+        // No display URL (no Tauri bridge in the preview) — initials.
+      }
+    })();
+    this.avatarUrlPending.set(number, resolving);
     try {
-      const url = await displayUrlFor(localPath);
-      this.avatarUrls.set(number, url);
-    } catch {
-      // No display URL (no Tauri bridge in the preview) — initials.
+      await resolving;
     } finally {
-      this.avatarUrlPending.delete(number);
+      // Delete only this resolve's entry: a wipe (`clear`) between
+      // the resolve starting and finishing must not let this
+      // finally drop a NEWER resolve's entry.
+      if (this.avatarUrlPending.get(number) === resolving) {
+        this.avatarUrlPending.delete(number);
+      }
     }
   }
 

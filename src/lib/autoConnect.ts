@@ -148,3 +148,49 @@ export function shouldWatch(gate: AutoConnectGate): boolean {
 export function clearsSuppression(state: AutoConnectState): boolean {
   return state === "connecting" || state === "connected";
 }
+
+/**
+ * What the thread pane's empty state shows below the brand mark:
+ * - `select` — "Select a conversation to start messaging." (only
+ *   once connected; before that it tells the user to do something
+ *   they can't do yet).
+ * - `connecting` — the spinner + "Connecting to your phone..." (the
+ *   app is reaching the phone it already knows).
+ * - `link` — the "Link your phone..." hint + Link device button
+ *   (the path back to Settings → Connect).
+ */
+export type ThreadEmptyState = "select" | "connecting" | "link";
+
+/** Everything the empty-state decision needs, as plain values. */
+export interface ThreadEmptyStateInput {
+  /** True when the cache owner record holds a hub id — a phone was
+   * linked before. `""` (wiped) and `null` (never recorded) both
+   * count as never linked, the same reading the watch uses. */
+  linkedBefore: boolean;
+  /** The live connection state. */
+  state: AutoConnectState;
+  /** True after the user deliberately disconnected this session. */
+  suppressed: boolean;
+  /** The live status error, when any (revocation arrives here). */
+  error?: string;
+}
+
+/**
+ * Which empty-state variant shows. Connected → the select line. A
+ * deliberate disconnect, a never-linked install, or a revocation
+ * (nothing is trying to connect then — the watch stays off and only
+ * a fresh pairing links again) → the Link prompt. Everything else
+ * is a linked phone the app is actively reaching: `connecting`,
+ * `failed` (the backend retry task owns the retries), or
+ * `disconnected` (the watch is scanning for the known hub) → the
+ * spinner. The Link prompt never shows for a linked phone the app
+ * is still trying to reach — at launch that would flash "Link your
+ * phone" for a phone that is already linked.
+ */
+export function threadEmptyState(input: ThreadEmptyStateInput): ThreadEmptyState {
+  if (input.state === "connected") return "select";
+  if (input.suppressed) return "link";
+  if (!input.linkedBefore) return "link";
+  if (isRevokedError(input.error)) return "link";
+  return "connecting";
+}

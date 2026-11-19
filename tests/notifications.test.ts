@@ -29,6 +29,7 @@ import {
   previewShowsText,
   registerCallNotificationRoute,
   registerNotificationRoute,
+  resolveNotificationIcon,
   sendCallNotification,
   sendMessageNotification,
   shouldNotify,
@@ -859,6 +860,51 @@ describe("avatarFileUri (Notification avatars)", () => {
     assert.equal(
       avatarFileUri("/home/first last/app/avatars/hub/abc.jpg"),
       "file:///home/first%20last/app/avatars/hub/abc.jpg",
+    );
+  });
+});
+
+describe("resolveNotificationIcon (Notification avatars)", () => {
+  const RELATIVE = "avatars/hub/abc.jpg";
+  const ABSOLUTE = "/home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg";
+
+  test("a cached avatar with a resolved path is resolved with a file:// URI", () => {
+    const outcome = resolveNotificationIcon(RELATIVE, ABSOLUTE);
+    assert.equal(outcome.reason, "resolved");
+    assert.equal(
+      outcome.icon,
+      "file:///home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
+    );
+  });
+
+  test("no cached avatar is no-avatar, with no icon", () => {
+    const outcome = resolveNotificationIcon(null, null);
+    assert.equal(outcome.reason, "no-avatar");
+    assert.equal(outcome.icon, undefined);
+    // The absolute path is never consulted without a cached avatar.
+    assert.equal(resolveNotificationIcon(null, ABSOLUTE).reason, "no-avatar");
+  });
+
+  test("a cached avatar whose path never resolves is path-failed, with no icon", () => {
+    for (const absolute of [null, undefined, ""]) {
+      const outcome = resolveNotificationIcon(RELATIVE, absolute);
+      assert.equal(outcome.reason, "path-failed");
+      assert.equal(outcome.icon, undefined);
+    }
+  });
+
+  test("the reason names the step that dropped the icon (TEMP-DIAG)", () => {
+    // The three reasons are distinct, so the diagnostics line tells
+    // the lookup apart from the path resolution apart from a
+    // resolved icon the server won't render.
+    assert.equal(resolveNotificationIcon(null, null).reason, "no-avatar");
+    assert.equal(
+      resolveNotificationIcon(RELATIVE, null).reason,
+      "path-failed",
+    );
+    assert.equal(
+      resolveNotificationIcon(RELATIVE, ABSOLUTE).reason,
+      "resolved",
     );
   });
 });

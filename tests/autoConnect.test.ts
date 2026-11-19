@@ -16,7 +16,10 @@ import {
   isRevokedError,
   nextScanDelayMs,
   shouldWatch,
+  threadEmptyState,
   type AutoConnectGate,
+  type AutoConnectState,
+  type ThreadEmptyStateInput,
 } from "../src/lib/autoConnect.ts";
 
 describe("nextScanDelayMs", () => {
@@ -199,5 +202,96 @@ describe("clearsSuppression", () => {
   test("disconnected and failed leave the suppression alone", () => {
     assert.equal(clearsSuppression("disconnected"), false);
     assert.equal(clearsSuppression("failed"), false);
+  });
+});
+
+describe("threadEmptyState", () => {
+  const REVOKED =
+    "revoked: this device was removed from the hub phone — re-pair to link it again";
+
+  test("connected shows the select line, whatever else holds", () => {
+    for (const linkedBefore of [true, false]) {
+      for (const suppressed of [true, false]) {
+        assert.equal(
+          threadEmptyState({ linkedBefore, state: "connected", suppressed }),
+          "select",
+        );
+      }
+    }
+  });
+
+  test("a linked phone being reached shows the spinner", () => {
+    // Connecting: the connect is in flight.
+    assert.equal(
+      threadEmptyState({
+        linkedBefore: true,
+        state: "connecting",
+        suppressed: false,
+      }),
+      "connecting",
+    );
+    // Failed: the backend retry task is still trying.
+    assert.equal(
+      threadEmptyState({
+        linkedBefore: true,
+        state: "failed",
+        suppressed: false,
+      }),
+      "connecting",
+    );
+    // Disconnected: the watch is scanning for the known hub.
+    assert.equal(
+      threadEmptyState({
+        linkedBefore: true,
+        state: "disconnected",
+        suppressed: false,
+      }),
+      "connecting",
+    );
+  });
+
+  test("a deliberate disconnect shows the Link prompt, never the spinner", () => {
+    for (const state of [
+      "disconnected",
+      "connecting",
+      "failed",
+    ] as AutoConnectState[]) {
+      assert.equal(
+        threadEmptyState({ linkedBefore: true, state, suppressed: true }),
+        "link",
+      );
+    }
+  });
+
+  test("a never-linked install shows the Link prompt in every state", () => {
+    for (const state of [
+      "disconnected",
+      "connecting",
+      "failed",
+    ] as AutoConnectState[]) {
+      for (const suppressed of [true, false]) {
+        assert.equal(
+          threadEmptyState({ linkedBefore: false, state, suppressed }),
+          "link",
+        );
+      }
+    }
+  });
+
+  test("a revocation shows the Link prompt — nothing is trying to connect", () => {
+    const input: ThreadEmptyStateInput = {
+      linkedBefore: true,
+      state: "disconnected",
+      suppressed: false,
+      error: REVOKED,
+    };
+    assert.equal(threadEmptyState(input), "link");
+    // Any other error text leaves the spinner alone (the watch is
+    // still scanning / the retry task is still trying).
+    assert.equal(
+      threadEmptyState({ ...input, error: "cannot reach the hub" }),
+      "connecting",
+    );
+    assert.equal(threadEmptyState({ ...input, error: undefined }), "connecting");
   });
 });

@@ -565,6 +565,24 @@ export function CloseCircleIcon(props: IconProps) {
 }
 
 /**
+ * Close circle (filled) — Kristin's own icon
+ * (`close-circle-2.svg`, 29x29 viewBox): a filled circle with the
+ * X cut out (Ionicons close-circle style). Path data copied
+ * verbatim; the white fill becomes `currentColor`, like the gear
+ * icon — the call site tints it from the theme. The large call
+ * popup's dismiss button (no Bluetooth only), beside the gear.
+ * Differs from CloseCircleIcon (outline strokes, the pinned
+ * banner's unpin button).
+ */
+export function CloseCircleFilledIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 29 29">
+      <path d="M14.25 2.67188C7.86589 2.67188 2.67188 7.86589 2.67188 14.25C2.67188 20.6341 7.86589 25.8281 14.25 25.8281C20.6341 25.8281 25.8281 20.6341 25.8281 14.25C25.8281 7.86589 20.6341 2.67188 14.25 2.67188ZM18.4421 17.1829C18.5282 17.2648 18.5972 17.3631 18.6448 17.4721C18.6924 17.581 18.7177 17.6984 18.7192 17.8172C18.7207 17.9361 18.6984 18.0541 18.6536 18.1642C18.6088 18.2743 18.5424 18.3743 18.4584 18.4584C18.3743 18.5424 18.2743 18.6088 18.1642 18.6536C18.0541 18.6984 17.9361 18.7207 17.8172 18.7192C17.6984 18.7177 17.581 18.6924 17.4721 18.6448C17.3631 18.5972 17.2648 18.5282 17.1829 18.4421L14.25 15.5097L11.3171 18.4421C11.1487 18.602 10.9245 18.6899 10.6922 18.6869C10.46 18.684 10.2381 18.5904 10.0739 18.4261C9.90962 18.2619 9.81604 18.04 9.81307 17.8078C9.8101 17.5755 9.89797 17.3513 10.0579 17.1829L12.9903 14.25L10.0579 11.3171C9.89797 11.1487 9.8101 10.9245 9.81307 10.6922C9.81604 10.46 9.90962 10.2381 10.0739 10.0739C10.2381 9.90962 10.46 9.81604 10.6922 9.81307C10.9245 9.8101 11.1487 9.89797 11.3171 10.0579L14.25 12.9903L17.1829 10.0579C17.3513 9.89797 17.5755 9.8101 17.8078 9.81307C18.04 9.81604 18.2619 9.90962 18.4261 10.0739C18.5904 10.2381 18.684 10.46 18.6869 10.6922C18.6899 10.9245 18.602 11.1487 18.4421 11.3171L15.5097 14.25L18.4421 17.1829Z" />
+    </Base>
+  );
+}
+
+/**
  * Chevron up / down — simple stroke chevrons (24x24 viewBox), drawn for
  * the picker drawer's expand handle. No source drawable: a chevron is
  * two line segments, so these are written directly.

@@ -30,7 +30,11 @@
  * ended, and shows a note saying so. Without HFP the mute AND
  * hangup buttons are disabled (there is no desktop audio to mute,
  * and Wi-Fi cannot end a call) with a note below the buttons to
- * end it on the phone.
+ * end it on the phone. Without HFP the popup also shows a close
+ * button next to the gear (Kristin's filled close-circle icon) —
+ * it hides the popup only, the call continues on the phone; with
+ * HFP the hangup button ends the call, so no close button renders
+ * and the gear stays in its current spot.
  * The message button navigates to the thread (App-owned) — it
  * disables when that thread is already open.
  */
@@ -44,8 +48,10 @@ import {
 import { createPortal } from "react-dom";
 import {
   CALL_SLIDE_MS,
+  callCloseButtonVisible,
   callStatusText,
   closingPopupKind,
+  dismissedPopupKind,
   type CallParty,
   type CallSnapshot,
 } from "../lib/calls";
@@ -60,6 +66,7 @@ import { Avatar } from "./Avatar";
 import { CallDevicePicker } from "./CallDevicePicker";
 import {
   ChatbubbleSolidIcon,
+  CloseCircleFilledIcon,
   MicFilledIcon,
   MicOffIcon,
   PhoneHangupIcon,
@@ -179,7 +186,14 @@ export function useClosingCallPopup(call: CallSnapshot): {
   useLayoutEffect(() => {
     const prev = prevRef.current;
     prevRef.current = call;
-    const kind = closingPopupKind(prev.state, call.state);
+    // A dismissed popup was already hidden — nothing on screen to
+    // slide out, so no closing popup for any later transition
+    // (including the call ending: a hidden popup must not pop back
+    // in to slide away).
+    if (prev.dismissed) return;
+    const kind =
+      closingPopupKind(prev.state, call.state) ??
+      dismissedPopupKind(prev, call);
     if (kind === null || prefersReducedMotion()) return;
     setClosing({ kind, snapshot: prev });
   }, [call]);
@@ -203,6 +217,7 @@ export function CallPopup({
   closing = false,
   messageDisabled = false,
   onMessage,
+  onDismiss,
 }: {
   /** The call snapshot — rendered only for `outgoing` / `active`. */
   snapshot: CallSnapshot;
@@ -223,6 +238,12 @@ export function CallPopup({
   messageDisabled?: boolean;
   /** Open the party's thread (existing, or a fresh 1:1). App-owned. */
   onMessage: (party: CallParty) => void;
+  /** Hide the popup only — the call continues on the phone
+   * (App-owned, `dismissCall`). The close button that calls it
+   * renders only without Bluetooth (see
+   * `callCloseButtonVisible`); a closing popup takes no clicks, so
+   * it never fires from the exit slide. */
+  onDismiss: () => void;
 }) {
   // All hooks before the early return below (React #310: a render
   // that returns early must still run every hook).
@@ -261,15 +282,36 @@ export function CallPopup({
       role="dialog"
       aria-label={`Call with ${party.displayName}`}
     >
-      <button
-        type="button"
-        className="call-popup-gear"
-        onClick={() => setPickerOpen(true)}
-        aria-label="Audio devices"
-        title="Audio devices"
-      >
-        <SettingsGearIcon size={24} />
-      </button>
+      <div className="call-popup-top-actions">
+        <button
+          type="button"
+          className="call-popup-gear"
+          onClick={() => setPickerOpen(true)}
+          aria-label="Audio devices"
+          title="Audio devices"
+        >
+          <SettingsGearIcon size={24} />
+        </button>
+        {/* The close button, next to the gear (Kristin's mockup):
+            only without Bluetooth — with Bluetooth the hangup button
+            ends the call, so the gear sits alone in its current
+            spot. Hides the popup only; the call continues on the
+            phone (the tooltip says so honestly). The dismiss slides
+            out through the same closing path as every other exit
+            (`useClosingCallPopup` + `dismissedPopupKind`), never a
+            snap. The incoming popup has no close button at all. */}
+        {callCloseButtonVisible(snapshot, hfpConnected) && (
+          <button
+            type="button"
+            className="call-popup-close"
+            onClick={onDismiss}
+            aria-label="Hide this popup"
+            title="Hide this popup — the call continues on your phone"
+          >
+            <CloseCircleFilledIcon size={24} />
+          </button>
+        )}
+      </div>
       <Avatar
         title={party.displayName}
         size={140}

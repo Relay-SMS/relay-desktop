@@ -216,4 +216,79 @@ describe("avatar cache-first load", () => {
     ]);
     await shutDown(engine);
   });
+
+  test("concurrent requests for the same cached avatar both serve, no wire", async () => {
+    // The detail pane and a list row can ask for the same photo at
+    // once (a thread open while the list mounts). Both must see the
+    // URL, nothing goes on the wire, and serving an already-resolved
+    // avatar notifies nobody (no spurious re-render).
+    //
+    // NOTE: this pins the end state, not the resolve race itself.
+    // In node the race can't trigger: loadCache pre-resolves the URL
+    // here, and even without that, the first caller's whole resolve
+    // chain is microtasks, which drain before the second caller's
+    // stat callback runs — so the second caller always finds the URL
+    // set. The race fix (`resolveAvatarUrl` awaiting an in-flight
+    // resolve) is verified by inspection + the TEMP-DIAG strand line
+    // in serveCachedAvatar on device.
+    const dir = await mkdtemp(join(tmpdir(), "relay-avatar-cache-"));
+    try {
+      setFsRoot(dir);
+      await mkdir(join(dir, "avatars", HUB_ID), { recursive: true });
+      await writeFile(join(dir, AVATAR_PATH), new Uint8Array([0xff, 0xd8, 0xff]));
+      seedReturningHub();
+      seedContact(AVATAR_PATH);
+      const contactsChanged = { count: 0 };
+      const engine = new SyncEngine(makeCallbacks(contactsChanged));
+      assert.equal(await engine.init(), true);
+      await engine.loadCache();
+      assert.notEqual(engine.avatarFor(NUMBER)?.src, null);
+      const notified = contactsChanged.count;
+      await Promise.all([
+        engine.requestAvatar(NUMBER),
+        engine.requestAvatar(NUMBER),
+      ]);
+      assert.notEqual(engine.avatarFor(NUMBER)?.src, null);
+      assert.deepEqual(linkStub.getRequestAvatarCalls(), []);
+      assert.equal(contactsChanged.count, notified);
+      await shutDown(engine);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a stale cached path still falls through to a re-download", async () => {
+    // The directory holds a path whose file is gone (deleted out
+    // from under the cache): serveCachedAvatar reports no-file, and
+    // the request must fall through to the download path — not get
+    // remembered as a no-url miss. (This pins the branch the
+    // no-url-remember restructure shares the code with.)
+    const dir = await mkdtemp(join(tmpdir(), "relay-avatar-cache-"));
+    try {
+      setFsRoot(dir);
+      // No file written: the stored path is stale.
+      seedReturningHub();
+      seedContact(AVATAR_PATH);
+      const contactsChanged = { count: 0 };
+      const engine = new SyncEngine(makeCallbacks(contactsChanged));
+      assert.equal(await engine.init(), true);
+      await engine.loadCache();
+      // Disconnected: remembered, nothing on the wire.
+      await engine.requestAvatar(NUMBER);
+      assert.deepEqual(linkStub.getRequestAvatarCalls(), []);
+      // Connect: the flush re-asks, the downloader clears the stale
+      // path and starts a fresh download.
+      await engine.handleConnection({ state: "connected", hub_id: HUB_ID });
+      await tick();
+      assert.deepEqual(linkStub.getRequestAvatarCalls(), [
+        { number: NUMBER },
+      ]);
+      // The stale path cleared (the avatar shows initials until the
+      // fresh download lands).
+      assert.equal(engine.avatarFor(NUMBER), null);
+      await shutDown(engine);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

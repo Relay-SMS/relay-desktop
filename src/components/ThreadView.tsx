@@ -34,6 +34,10 @@ import { SyncAttachmentView, syncAttachmentLabel } from "./SyncAttachmentView";
 import { PickerDrawer, type PickerTab } from "./PickerDrawer";
 import { hoverActionsFor } from "../lib/bubbleHover";
 import {
+  threadEmptyState,
+  type AutoConnectState,
+} from "../lib/autoConnect";
+import {
   AddCircleIcon,
   ArrowBackIcon,
   CloseCircleIcon,
@@ -58,12 +62,37 @@ interface ThreadViewProps {
   /** Settings → Conversations: hide avatars in the thread header and forward picker when off. */
   showAvatars: boolean;
   /**
-   * True only while the phone is connected right now. The empty state
-   * hides its "Link your phone" hint and Link device button when true.
-   * A linked-but-disconnected phone still shows the prompt — the
-   * button is how the user gets back to Settings to reconnect.
+   * True only while the phone is connected right now. Passed down to
+   * the attachment views (they only request bytes while connected).
+   * The empty state does NOT use this — it uses `connectionState` +
+   * `hasLinkedPhone` + `autoConnectSuppressed` via
+   * `threadEmptyState`, so a linked-but-reconnecting phone shows a
+   * spinner instead of the Link prompt.
    */
   isConnected: boolean;
+  /**
+   * The live connection state — what the empty state decides on
+   * (see `threadEmptyState` in `autoConnect.ts`).
+   */
+  connectionState: AutoConnectState;
+  /** The live connection error, when any — a revocation means
+   * nothing is trying to connect, so the empty state shows the Link
+   * prompt (re-pairing is the only way back). */
+  connectionError?: string;
+  /**
+   * True when a phone was linked before (the cache owner record
+   * holds a hub id — App reads `relay.cacheHubId`). Decides whether
+   * the empty state shows "Connecting..." or the Link prompt while
+   * disconnected: a linked phone is being reached, a never-linked
+   * install has nothing to reach.
+   */
+  hasLinkedPhone: boolean;
+  /**
+   * True after the user deliberately disconnected this session —
+   * the app is disconnected BY CHOICE then, so the empty state
+   * shows the Link prompt ("Connecting..." would be a lie).
+   */
+  autoConnectSuppressed: boolean;
   /**
    * Send a text message. `replyToMessageId` is the quoted message's
    * phone id (for the wire); `replyTo` is the quote snapshot for the
@@ -304,6 +333,10 @@ export function ThreadView({
   conversations,
   showAvatars,
   isConnected,
+  connectionState,
+  connectionError,
+  hasLinkedPhone,
+  autoConnectSuppressed,
   onSend,
   onSendMedia,
   attachmentProgress,
@@ -911,6 +944,18 @@ export function ThreadView({
   // white screen on first tap (2026-11-13). Everything below sees a
   // non-null conversation; everything above is null-safe.
   if (!conversation) {
+    // Which empty-state variant shows (see `threadEmptyState`):
+    // connected → the select line; a linked phone being reached →
+    // the spinner; never-linked / deliberately disconnected /
+    // revoked → the Link prompt. The select line hides until
+    // connected — before that it tells the user to do something
+    // they can't do yet.
+    const emptyState = threadEmptyState({
+      linkedBefore: hasLinkedPhone,
+      state: connectionState,
+      suppressed: autoConnectSuppressed,
+      error: connectionError,
+    });
     return (
       <div className="thread-pane thread-empty">
         <div className="thread-empty-brand">
@@ -918,12 +963,16 @@ export function ThreadView({
             <RelayLogo size={96} />
           </span>
           <p className="thread-empty-name">Relay Desktop</p>
-          <p className="thread-empty-line">Select a conversation to start messaging.</p>
-          {/* Only hide the link prompt while the phone is connected
-              right now. When disconnected — even if the phone was
-              linked before — the hint and button stay, so the user
-              can get back to Settings and reconnect. */}
-          {!isConnected && (
+          {emptyState === "select" && (
+            <p className="thread-empty-line">Select a conversation to start messaging.</p>
+          )}
+          {emptyState === "connecting" && (
+            <div className="thread-empty-connecting">
+              <span className="sync-spinner" />
+              <p className="thread-empty-hint">Connecting to your phone...</p>
+            </div>
+          )}
+          {emptyState === "link" && (
             <>
               <p className="thread-empty-hint">
                 Link your phone to see your messages here.

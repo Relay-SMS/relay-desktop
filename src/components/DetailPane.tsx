@@ -761,7 +761,10 @@ function MediaTile({
   const loadedRef = useRef(false);
   // Off-screen tiles stay placeholders: no download request, no URL
   // resolution, no image decode until the tile is near the viewport.
-  const [tileRef, nearViewport] = useNearViewport<HTMLDivElement>();
+  // The id labels the hook's TEMP-DIAG rescue lines.
+  const [tileRef, nearViewport] = useNearViewport<HTMLDivElement>(
+    attachment.id,
+  );
   // Idle retries spent (the effect below): a dropped first request
   // gets two more chances, then the tile gives up until a remount.
   const [photoRetries, setPhotoRetries] = useState(0);
@@ -1125,7 +1128,10 @@ function FileRow({
   // tab with hundreds of entries doesn't mount hundreds of rows. The
   // ref only ever sits on the placeholder: once the row is near, the
   // observer has fired and disconnected, and the full row needs no ref.
-  const [rowRef, nearViewport] = useNearViewport<HTMLDivElement>();
+  // The id labels the hook's TEMP-DIAG rescue lines.
+  const [rowRef, nearViewport] = useNearViewport<HTMLDivElement>(
+    attachment.id,
+  );
 
   // The hooks above must run before this return (React rule: no early
   // return before all hooks).

@@ -113,10 +113,22 @@
   gap: 0;
 }
 
-.call-popup-gear {
+/* The top-right actions (gear, and the close button when there is
+ * no Bluetooth): one row anchored at the gear's old spot, so with
+ * Bluetooth — close button absent — the gear sits exactly where it
+ * always did, and without Bluetooth the close button joins it on
+ * the right (Kristin's mockup: gear left, white X-circle right). */
+.call-popup-top-actions {
   position: absolute;
   top: 16px;
   right: 16px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.call-popup-gear,
+.call-popup-close {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -130,7 +142,8 @@
   cursor: pointer;
 }
 
-.call-popup-gear:hover {
+.call-popup-gear:hover,
+.call-popup-close:hover {
   background: rgba(127, 127, 127, 0.18);
   color: var(--on-surface);
 }

@@ -7,11 +7,16 @@
  * and the IntersectionObserver can miss the first intersection
  * when tiles mount while the detail pane is mid-transition
  * (`.detail-wrap` animating width 0 → 315px, overflow hidden) —
- * with no recovery until a remount. The fix is threefold:
+ * with no recovery until a remount. The fix is fourfold:
  *
- * - `useNearViewport` falls back to a rect check past the
- *   transition (600ms, then 2s), so a missed observer delivery
- *   still wakes the tile (`isRectNearViewport`, tested below);
+ * - `useNearViewport` checks the rect synchronously in a layout
+ *   effect on mount: a tile mounting into settled layout flips
+ *   near before its first paint, with no observer delivery and no
+ *   timer to reset — added after the timer fallback alone did NOT
+ *   rescue the tiles on device (2026-11-18, second report);
+ * - the hook still falls back to a rect check past the transition
+ *   (600ms, then 2s), so a missed observer delivery still wakes
+ *   the tile (`isRectNearViewport`, tested below);
  * - the tile re-fires a dropped download request on a bounded
  *   backoff while it sits idle (`shouldRequestPhotoDownload`,
  *   tested below — the gate both the initial request and the
@@ -20,6 +25,11 @@
  * - a failed display-URL resolve retries once (a React effect —
  *   not unit-testable here; the URL cache itself is covered by
  *   tests/attachments.test.ts).
+ *
+ * The hook itself (observer + layout effect + timers) has no DOM
+ * harness in this repo, so its behavior is device-verified; the
+ * tests below pin the pure geometry and the rescue classification
+ * (`classifyNearViewportRescue`) it decides on.
  *
  * This is NOT the video-thumbnail session-cache poisoning
  * (`getVideoThumbnail` caches a failed capture as null for the
@@ -46,6 +56,7 @@ import {
 } from "../src/lib/attachments.ts";
 import type { SyncAttachment } from "../src/lib/types.ts";
 import {
+  classifyNearViewportRescue,
   isRectNearViewport,
   NEAR_VIEWPORT_MARGIN_PX,
 } from "../src/lib/useNearViewport.ts";
@@ -210,6 +221,81 @@ describe("isRectNearViewport (the observer fallback's geometry)", () => {
         0,
       ),
       false,
+    );
+  });
+});
+
+describe("classifyNearViewportRescue (the timer check's decision)", () => {
+  test("a rect in the viewport is rescued", () => {
+    assert.equal(
+      classifyNearViewportRescue(
+        { top: 100, bottom: 200, left: 100, right: 200 },
+        VIEWPORT_WIDTH,
+        VIEWPORT_HEIGHT,
+      ),
+      "rescued",
+    );
+    // Within the margin counts too — the same geometry as the
+    // observer's rootMargin.
+    assert.equal(
+      classifyNearViewportRescue(
+        {
+          top: VIEWPORT_HEIGHT + 100,
+          bottom: VIEWPORT_HEIGHT + 200,
+          left: 100,
+          right: 200,
+        },
+        VIEWPORT_WIDTH,
+        VIEWPORT_HEIGHT,
+      ),
+      "rescued",
+    );
+  });
+
+  test("a zero-area rect is zero-rect, never rescued", () => {
+    // A clipped mount (the pane mid-transition) or a display:none
+    // element: no layout, so the tile can't be near yet.
+    assert.equal(
+      classifyNearViewportRescue(
+        { top: 100, bottom: 100, left: 100, right: 200 },
+        VIEWPORT_WIDTH,
+        VIEWPORT_HEIGHT,
+      ),
+      "zero-rect",
+    );
+    assert.equal(
+      classifyNearViewportRescue(
+        { top: 100, bottom: 200, left: 100, right: 100 },
+        VIEWPORT_WIDTH,
+        VIEWPORT_HEIGHT,
+      ),
+      "zero-rect",
+    );
+    assert.equal(
+      classifyNearViewportRescue(
+        { top: 0, bottom: 0, left: 0, right: 0 },
+        VIEWPORT_WIDTH,
+        VIEWPORT_HEIGHT,
+      ),
+      "zero-rect",
+    );
+  });
+
+  test("a real rect far outside the viewport is offscreen (silent)", () => {
+    // A tile below the fold is legitimately not near — the hook
+    // stays silent for these, or a long grid would flood the log.
+    assert.equal(
+      classifyNearViewportRescue(
+        {
+          top: VIEWPORT_HEIGHT + MARGIN + 1,
+          bottom: VIEWPORT_HEIGHT + MARGIN + 101,
+          left: 100,
+          right: 200,
+        },
+        VIEWPORT_WIDTH,
+        VIEWPORT_HEIGHT,
+      ),
+      "offscreen",
     );
   });
 });

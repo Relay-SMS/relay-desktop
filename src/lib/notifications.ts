@@ -281,6 +281,55 @@ export function avatarFileUri(
   return encodeURI(`file://${absolutePath}`);
 }
 
+/**
+ * Why a notification carries an icon — or doesn't (TEMP-DIAG: the
+ * device test that decides whether the avatar lookup or the
+ * notification server drops the icon — see App's `onIncomingCall` /
+ * `onMessageNew`, which log this reason with every notification):
+ * - `resolved` — a cached avatar resolved to a `file://` URI; the
+ *   icon IS passed to the plugin, so a missing avatar in the popup
+ *   is the notification server not rendering it.
+ * - `no-avatar` — no cached avatar for the address at notification
+ *   time (`avatarFor` found no contact, no photo, or no downloaded
+ *   file yet).
+ * - `path-failed` — a cached avatar exists but its absolute path
+ *   didn't resolve to a URI (`absolutePathFor` threw, or the URI
+ *   came back empty).
+ */
+export type NotificationIconReason =
+  | "resolved"
+  | "no-avatar"
+  | "path-failed";
+
+/** The resolved icon plus its reason (see above). */
+export interface NotificationIconOutcome {
+  icon: string | undefined;
+  reason: NotificationIconReason;
+}
+
+/**
+ * Classify one notification-icon resolution: the cached avatar's
+ * relative path (null when `avatarFor` found nothing) and its
+ * absolute path (null when the caller never resolved one —
+ * `absolutePathFor` itself returns a string or throws). The icon is
+ * the `file://` URI from `avatarFileUri`; the reason names the step
+ * that dropped it, so the diagnostics log can tell the lookup apart
+ * from the notification server.
+ */
+export function resolveNotificationIcon(
+  avatarPath: string | null,
+  absolutePath: string | null | undefined,
+): NotificationIconOutcome {
+  if (avatarPath === null) {
+    return { icon: undefined, reason: "no-avatar" };
+  }
+  const icon = avatarFileUri(absolutePath);
+  if (icon === undefined) {
+    return { icon: undefined, reason: "path-failed" };
+  }
+  return { icon, reason: "resolved" };
+}
+
 // ---- Click routing: notification id -> conversation id ----
 
 const notificationRoutes = new Map<number, string>();

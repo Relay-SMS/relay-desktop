@@ -69,17 +69,19 @@ import {
   type SyncUiState,
 } from "./lib/sync";
 import {
-  avatarFileUri,
   listenForNotificationClicks,
   notificationAvatarAddress,
+  resolveNotificationIcon,
   sendCallNotification,
   sendMessageNotification,
   shouldNotify,
   shouldNotifyCall,
   syncBadgeCount,
+  type NotificationIconReason,
 } from "./lib/notifications";
 import { diag } from "./lib/diag"; // Error log (local-only, see src/lib/diag.ts)
 import {
+  dismissCall,
   isPartyThreadOpen,
   startOutgoingCall,
   useCallState,
@@ -810,6 +812,12 @@ function App() {
         // this exactly once per call (see `onIncomingCall` in
         // sync.ts), so a long ring never repeats the popup.
         if (!isTauri()) return;
+        // A caller with no conversation yet never had their avatar
+        // requested (no list row asked for it), so no icon can
+        // resolve for THIS call — ask now, fire-and-forget, so the
+        // next call from them can show it. Never blocks the
+        // notification; a no-op for unknown or photo-less numbers.
+        void engineRef.current?.requestAvatar(party.phoneNumber);
         void (async () => {
           const conversation = conversationsRef.current.find(
             (c) =>
@@ -841,15 +849,27 @@ function App() {
           // any failure resolving the path, just means no icon —
           // the popup itself always shows.
           let icon: string | undefined;
+          let iconReason: NotificationIconReason = "no-avatar";
           try {
             const avatarPath =
               engineRef.current?.avatarFor(party.phoneNumber)?.path ?? null;
             const absolute =
               avatarPath === null ? null : await absolutePathFor(avatarPath);
-            icon = avatarFileUri(absolute);
+            const outcome = resolveNotificationIcon(avatarPath, absolute);
+            icon = outcome.icon;
+            iconReason = outcome.reason;
           } catch {
+            // absolutePathFor threw (no app data dir) — the popup
+            // still shows, without an icon.
             icon = undefined;
+            iconReason = "path-failed";
           }
+          // TEMP-DIAG (notification avatars): whether this call
+          // popup carries an icon, and why not when it doesn't —
+          // the device test that decides whether the avatar lookup
+          // or the notification server drops the icon. Reasons only,
+          // no addresses or paths.
+          diag("info", `notification icon: call ${iconReason}`);
           sendCallNotification(
             party,
             conversation ? conversation.id : null,
@@ -933,6 +953,7 @@ function App() {
             // the path, just means no icon — the popup itself always
             // shows.
             let icon: string | undefined;
+            let iconReason: NotificationIconReason = "no-avatar";
             try {
               const avatarAddress = notificationAvatarAddress(
                 message,
@@ -948,10 +969,21 @@ function App() {
                 avatarPath === null
                   ? null
                   : await absolutePathFor(avatarPath);
-              icon = avatarFileUri(absolute);
+              const outcome = resolveNotificationIcon(avatarPath, absolute);
+              icon = outcome.icon;
+              iconReason = outcome.reason;
             } catch {
+              // absolutePathFor threw (no app data dir) — the popup
+              // still shows, without an icon.
               icon = undefined;
+              iconReason = "path-failed";
             }
+            // TEMP-DIAG (notification avatars): whether this message
+            // popup carries an icon, and why not when it doesn't —
+            // the device test that decides whether the avatar lookup
+            // or the notification server drops the icon. Reasons
+            // only, no addresses or paths.
+            diag("info", `notification icon: message ${iconReason}`);
             sendMessageNotification(
               message,
               conversation,
@@ -1843,12 +1875,22 @@ function App() {
   }, [exportData]);
 
   /**
-   * The empty state hides its "Link your phone" prompt only while the
-   * phone is connected right now. A phone that was linked before but
-   * is currently disconnected still needs the Link device button —
-   * that is how the user gets back to Settings to reconnect.
+   * True only while the phone is connected right now. (The thread
+   * empty state does NOT use this — it decides from the connection
+   * state + linked record + suppression via `threadEmptyState`, so a
+   * linked-but-reconnecting phone shows a spinner instead of the
+   * Link prompt.)
    */
   const isConnected = connection.state === "connected";
+
+  /**
+   * Whether a phone was linked before, for the thread empty state:
+   * the cache owner record (`relay.cacheHubId`) holds the hub id
+   * once a sync request has gone out, `""` after a wipe, `null`
+   * when never recorded — only a real id counts as linked before
+   * (the same reading the auto-connect watch uses).
+   */
+  const hasLinkedPhone = (loadCacheHubId() ?? "") !== "";
 
   /**
    * Why the composer is disabled, if it is (Slice 3 refuses offline
@@ -2910,6 +2952,10 @@ function App() {
             conversations={conversations.filter((c) => !archivedSet.has(c.id))}
             showAvatars={showAvatars}
             isConnected={isConnected}
+            connectionState={connection.state}
+            connectionError={connection.error}
+            hasLinkedPhone={hasLinkedPhone}
+            autoConnectSuppressed={autoConnectSuppressed}
             onSend={sendMessage}
             onSendMedia={sendMediaMessage}
             attachmentProgress={attachmentProgress}
@@ -3118,12 +3164,22 @@ function App() {
           popup is display-only and the large popup's mutes and
           hangup disable. The large popup's message button disables
           when the party's thread is already open
-          (`isPartyThreadOpen`). */}
-      {call.state === "incoming" && call.party !== null && (
-        <IncomingCallPopup snapshot={call} hfpConnected={hfp.connected} />
-      )}
+          (`isPartyThreadOpen`). A dismissed call (`dismissCall`,
+          the large popup's close button, no Bluetooth only) hides
+          the popup while the call continues on the phone — the
+          live popups render only while `!dismissed`, and the
+          dismiss slides out through the same closing path. */}
+      {call.state === "incoming" &&
+        call.party !== null &&
+        !call.dismissed && (
+          <IncomingCallPopup
+            snapshot={call}
+            hfpConnected={hfp.connected}
+          />
+        )}
       {(call.state === "outgoing" || call.state === "active") &&
-        call.party !== null && (
+        call.party !== null &&
+        !call.dismissed && (
           <CallPopup
             snapshot={call}
             hfpConnected={hfp.connected}
@@ -3133,6 +3189,7 @@ function App() {
               isPartyThreadOpen(call.party, selectedId)
             }
             onMessage={openCallThread}
+            onDismiss={dismissCall}
           />
         )}
       {closingCall !== null && closingCall.kind === "incoming" && (
@@ -3152,6 +3209,7 @@ function App() {
             isPartyThreadOpen(closingCall.snapshot.party, selectedId)
           }
           onMessage={openCallThread}
+          onDismiss={dismissCall}
           closing
         />
       )}

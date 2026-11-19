@@ -2704,6 +2704,18 @@ input {
   line-height: 1.5;
 }
 
+/* The auto-connect loading state: the app's spinner above
+ * "Connecting to your phone...", replacing the Link prompt while
+ * the app reaches the phone it already knows (see
+ * `threadEmptyState` in autoConnect.ts). */
+.thread-empty-connecting {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  margin-top: 10px;
+}
+
 .link-device-button {
   height: 44px;
   padding: 0 28px;

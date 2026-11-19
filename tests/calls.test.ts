@@ -17,6 +17,8 @@ import {
   closingPopupKind,
   connectCall,
   declineCall,
+  dismissCall,
+  dismissedPopupKind,
   hangupCall,
   remoteEndCall,
   resetCall,
@@ -54,6 +56,7 @@ describe("callReducer", () => {
     assert.equal(INITIAL_CALL_SNAPSHOT.direction, null);
     assert.equal(INITIAL_CALL_SNAPSHOT.micMuted, false);
     assert.equal(INITIAL_CALL_SNAPSHOT.speakerMuted, false);
+    assert.equal(INITIAL_CALL_SNAPSHOT.dismissed, false);
   });
 
   test("incoming from idle sets the party", () => {
@@ -307,6 +310,87 @@ describe("callReducer", () => {
     assert.equal(next.micMuted, false);
     assert.equal(next.speakerMuted, false);
   });
+
+  test("dismiss hides the popup from each live state, call untouched", () => {
+    const incoming = step(INITIAL_CALL_SNAPSHOT, {
+      type: "incoming",
+      party: MAYA,
+    });
+    const dismissedIncoming = step(incoming, { type: "dismiss" });
+    assert.equal(dismissedIncoming.state, "incoming");
+    assert.equal(dismissedIncoming.party, MAYA);
+    assert.equal(dismissedIncoming.dismissed, true);
+    const outgoing = step(INITIAL_CALL_SNAPSHOT, {
+      type: "outgoing",
+      party: MAYA,
+    });
+    const dismissedOutgoing = step(outgoing, { type: "dismiss" });
+    assert.equal(dismissedOutgoing.state, "outgoing");
+    assert.equal(dismissedOutgoing.dismissed, true);
+    const active = step(incoming, { type: "accept" });
+    const dismissedActive = step(active, { type: "dismiss" });
+    assert.equal(dismissedActive.state, "active");
+    assert.equal(dismissedActive.dismissed, true);
+  });
+
+  test("dismiss outside a live call is a no-op, and a repeat dismiss is too", () => {
+    assert.equal(step(INITIAL_CALL_SNAPSHOT, { type: "dismiss" }),
+      INITIAL_CALL_SNAPSHOT);
+    const ended = step(
+      step(INITIAL_CALL_SNAPSHOT, { type: "outgoing", party: MAYA }),
+      { type: "hangup" },
+    );
+    assert.equal(step(ended, { type: "dismiss" }), ended);
+    const dismissed = step(
+      step(INITIAL_CALL_SNAPSHOT, { type: "outgoing", party: MAYA }),
+      { type: "dismiss" },
+    );
+    assert.equal(step(dismissed, { type: "dismiss" }), dismissed);
+  });
+
+  test("dismiss survives accept and connected (the whole call stays hidden)", () => {
+    const dismissedIncoming = step(
+      step(INITIAL_CALL_SNAPSHOT, { type: "incoming", party: MAYA }),
+      { type: "dismiss" },
+    );
+    const accepted = step(dismissedIncoming, { type: "accept" });
+    assert.equal(accepted.state, "active");
+    assert.equal(accepted.dismissed, true);
+    const dismissedOutgoing = step(
+      step(INITIAL_CALL_SNAPSHOT, { type: "outgoing", party: MAYA }),
+      { type: "dismiss" },
+    );
+    const connected = step(dismissedOutgoing, { type: "connected" });
+    assert.equal(connected.state, "active");
+    assert.equal(connected.dismissed, true);
+  });
+
+  test("a dismissed call still ends normally, and reset clears dismissed", () => {
+    const dismissed = step(
+      step(
+        step(INITIAL_CALL_SNAPSHOT, { type: "incoming", party: MAYA }),
+        { type: "accept" },
+      ),
+      { type: "dismiss" },
+    );
+    const ended = step(dismissed, { type: "hangup" });
+    assert.equal(ended.state, "ended");
+    assert.equal(step(ended, { type: "reset" }), INITIAL_CALL_SNAPSHOT);
+  });
+
+  test("a new call after a dismissed one shows its popup again", () => {
+    const ended = step(
+      step(
+        step(INITIAL_CALL_SNAPSHOT, { type: "outgoing", party: MAYA }),
+        { type: "dismiss" },
+      ),
+      { type: "hangup" },
+    );
+    assert.equal(ended.dismissed, true);
+    const next = step(ended, { type: "incoming", party: JORDAN });
+    assert.equal(next.state, "incoming");
+    assert.equal(next.dismissed, false);
+  });
 });
 
 describe("callStatusText", () => {
@@ -379,6 +463,53 @@ describe("closingPopupKind", () => {
     assert.equal(closingPopupKind("idle", "outgoing"), null);
     assert.equal(closingPopupKind("ended", "idle"), null);
     assert.equal(closingPopupKind("ended", "incoming"), null);
+  });
+});
+
+describe("dismissedPopupKind", () => {
+  test("a dismiss flip slides the matching popup out", () => {
+    const incoming = step(INITIAL_CALL_SNAPSHOT, {
+      type: "incoming",
+      party: MAYA,
+    });
+    assert.equal(
+      dismissedPopupKind(incoming, step(incoming, { type: "dismiss" })),
+      "incoming",
+    );
+    const outgoing = step(INITIAL_CALL_SNAPSHOT, {
+      type: "outgoing",
+      party: MAYA,
+    });
+    assert.equal(
+      dismissedPopupKind(outgoing, step(outgoing, { type: "dismiss" })),
+      "active",
+    );
+    const active = step(incoming, { type: "accept" });
+    assert.equal(
+      dismissedPopupKind(active, step(active, { type: "dismiss" })),
+      "active",
+    );
+  });
+
+  test("no flip, or a flip outside a live state, closes nothing", () => {
+    const active = step(
+      step(INITIAL_CALL_SNAPSHOT, { type: "incoming", party: MAYA }),
+      { type: "accept" },
+    );
+    // Same snapshot twice: no flip.
+    assert.equal(dismissedPopupKind(active, active), null);
+    // Already dismissed: the repeat is a no-op, no second exit.
+    const dismissed = step(active, { type: "dismiss" });
+    assert.equal(dismissedPopupKind(dismissed, dismissed), null);
+    // A flip on idle/ended is not a popup (the reducer never makes
+    // one, but the helper must not invent an exit either).
+    assert.equal(
+      dismissedPopupKind(INITIAL_CALL_SNAPSHOT, {
+        ...INITIAL_CALL_SNAPSHOT,
+        dismissed: true,
+      }),
+      null,
+    );
   });
 });
 
@@ -519,5 +650,36 @@ describe("callStore", () => {
     startIncomingCall(MAYA);
     remoteEndCall();
     assert.equal(callStore.getSnapshot().state, "ended");
+  });
+
+  test("dismissCall hides the popup through the store, call stays live", () => {
+    let notified = 0;
+    const unsubscribe = callStore.subscribe(() => {
+      notified++;
+    });
+    try {
+      startOutgoingCall(MAYA);
+      dismissCall();
+      const snapshot = callStore.getSnapshot();
+      assert.equal(snapshot.state, "outgoing");
+      assert.equal(snapshot.party, MAYA);
+      assert.equal(snapshot.dismissed, true);
+      assert.equal(notified, 2);
+      // A repeat dismiss is a no-op — no second notify, no
+      // re-triggered exit slide.
+      dismissCall();
+      assert.equal(notified, 2);
+      // The call still connects and ends normally while dismissed.
+      connectCall();
+      assert.equal(callStore.getSnapshot().state, "active");
+      assert.equal(callStore.getSnapshot().dismissed, true);
+      hangupCall();
+      assert.equal(callStore.getSnapshot().state, "ended");
+      resetCall();
+      assert.equal(callStore.getSnapshot().state, "idle");
+      assert.equal(callStore.getSnapshot().dismissed, false);
+    } finally {
+      unsubscribe();
+    }
   });
 });

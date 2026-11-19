@@ -204,10 +204,20 @@
 }
 
 /* With no Bluetooth the popup widens for the note section (icon +
- * two-line note) between the name and the buttons — 400px would
- * squeeze the name to nothing. */
+ * two-line note) between the name and the buttons — and it hugs its
+ * content (`max-content`) instead of stretching to a fixed width:
+ * with a fixed width the name column (flex: 1) absorbed the
+ * leftover, leaving a wide empty stretch between the name and the
+ * Bluetooth section while the buttons sat 12px from the note. The
+ * name caps at 180px (about what the connected popup gives it) so
+ * a long name truncates instead of blowing the popup up. */
 .incoming-call-popup.no-hfp {
-  width: 560px;
+  width: max-content;
+}
+
+.incoming-call-popup.no-hfp .incoming-call-text {
+  flex: 0 1 auto;
+  max-width: 180px;
 }
 
 .incoming-call-text {

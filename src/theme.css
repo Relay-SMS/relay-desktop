@@ -3499,12 +3499,11 @@ button.list-banner {
   align-items: center;
   justify-content: center;
   position: relative;
-  /* The black box: the stage itself is the black rounded rect the
-     media sits in (radius matches the dialog card's 16px), and it
-     clips — so no image or video can ever paint past the stage
-     onto the buttons below, whatever its aspect ratio. */
-  background: #000000;
-  border-radius: 16px;
+  /* No background: the stage is transparent (the black box in the
+     reference was the MAX-WIDTH guide for the media, not a
+     background to add). It still clips, so no media can ever paint
+     past the stage onto the buttons below, whatever its aspect
+     ratio. */
   overflow: hidden;
 }
 
@@ -3552,7 +3551,12 @@ button.list-banner {
 
 .lightbox-image,
 .lightbox-video {
-  max-width: 100%;
+  /* The width stops at the reference box: 72px in from each stage
+     edge — the 40px nav arrows sit 8px in (48px of arrow zone) and
+     the media stops 24px clear of them, so the arrows never land
+     on top of a wide image. (Measured from the reference: the box
+     sat 75px/70px in from the stage edges; evened to 72px.) */
+  max-width: calc(100% - 144px);
   /* Constrained by the STAGE HEIGHT VARIABLE, not a percentage of
      the layer: a tall image's `max-height: 100%` did not hold in
      the webview (a phone screenshot rendered full-width and ran
@@ -3602,8 +3606,10 @@ button.list-banner {
      hold for tall media — see `.lightbox-image`). The formula
      already keeps the canvas inside the stage (the controls
      overlay the video, so no height is reserved for them below
-     it). */
-  max-width: 100%;
+     it). The width stops at the same reference box as the image
+     (72px in per side — see `.lightbox-image`), so the canvas
+     never runs under the nav arrows either. */
+  max-width: calc(100% - 144px);
   max-height: var(--lightbox-stage-height);
   border-radius: 12px;
   background: #000000;

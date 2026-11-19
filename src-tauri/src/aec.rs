@@ -317,7 +317,21 @@ fn parse_pactl_sources(output: &str) -> Vec<(String, String)> {
 /// normalizes to nothing matches nothing, and an empty normalized
 /// Description or node name never matches (every string contains
 /// the empty string).
+///
+/// Monitor sources (`.monitor` nodes) are excluded from EVERY tier:
+/// a monitor is an output's loopback — it captures what is PLAYED
+/// to that output, not what its mic hears — and its Description
+/// contains the card's name ("Monitor of WebMic HD Pro Analog
+/// Stereo"), so the containment tier matched one before the real
+/// input (pactl lists it first) and the call mastered from silence:
+/// nothing plays through the WebMic's speaker side, so the far end
+/// heard nothing while every other step (pick delivery, engage,
+/// SCO routing) was fine. A monitor is never a mic.
 fn find_source_node(sources: &[(String, String)], mic_name: &str) -> Option<String> {
+    let sources: Vec<&(String, String)> = sources
+        .iter()
+        .filter(|(name, _)| !name.ends_with(".monitor"))
+        .collect();
     sources
         .iter()
         .find(|(_, description)| description == mic_name)
@@ -856,5 +870,37 @@ mod tests {
         // unrelated pick still misses.
         assert_eq!(find_source_node(&sources, "---"), None);
         assert_eq!(find_source_node(&sources, "Gone Mic"), None);
+    }
+
+    #[test]
+    fn source_node_never_matches_a_monitor_source() {
+        // The real WebMic nodes from the device log: pactl lists
+        // the monitor first, and its Description contains the
+        // card name — before the monitor exclusion the containment
+        // tier grabbed it, the echo-cancel module mastered from a
+        // silent loopback, and the far end heard nothing.
+        let sources = vec![
+            (
+                "alsa_output.usb-JIAYZMicro_WebMic_HD_Pro_iAP_Interface-00.analog-stereo.monitor"
+                    .to_string(),
+                "Monitor of WebMic HD Pro Analog Stereo".to_string(),
+            ),
+            (
+                "alsa_input.usb-JIAYZMicro_WebMic_HD_Pro_iAP_Interface-00.analog-stereo"
+                    .to_string(),
+                "WebMic HD Pro Analog Stereo".to_string(),
+            ),
+        ];
+        assert_eq!(
+            find_source_node(&sources, "WebMic HD Pro"),
+            Some(
+                "alsa_input.usb-JIAYZMicro_WebMic_HD_Pro_iAP_Interface-00.analog-stereo"
+                    .to_string()
+            )
+        );
+        // A monitor on its own is not a match — the caller falls
+        // back to the default source rather than mastering from
+        // a loopback.
+        assert_eq!(find_source_node(&sources[..1], "WebMic HD Pro"), None);
     }
 }

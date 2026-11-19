@@ -130,7 +130,7 @@ impl AecSession {
 /// Run one CLI command, capturing stdout. `Err` on spawn failure,
 /// non-zero exit, or non-UTF-8 output — the caller treats every
 /// failure the same (fail soft).
-fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
+pub(crate) fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
     let output = Command::new(cmd)
         .args(args)
         .output()
@@ -148,7 +148,7 @@ fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
 /// ("Default Sink: ..." / "Default Source: ..."). `None` when a
 /// side has no default (no device) or the query fails — the caller
 /// treats a missing default as "nothing to restore".
-fn current_defaults() -> (Option<String>, Option<String>) {
+pub(crate) fn current_defaults() -> (Option<String>, Option<String>) {
     match run("pactl", &["info"]) {
         Ok(info) => parse_pactl_info(&info),
         Err(_) => (None, None),
@@ -271,10 +271,22 @@ fn load_module(source_master: Option<&str>) -> Result<u32, String> {
 /// need not be spelled identically. `None` when the mic isn't in
 /// the source list (unplugged, renamed) or the query fails — the
 /// caller falls back to the default source.
-fn resolve_source_node(mic_name: &str) -> Option<String> {
+pub(crate) fn resolve_source_node(mic_name: &str) -> Option<String> {
     let output = run("pactl", &["list", "sources"]).ok()?;
     let sources = parse_pactl_sources(&output);
     find_source_node(&sources, mic_name)
+}
+
+/// The sink half of `resolve_source_node`: a stored speaker pick
+/// (a cpal name from before the PipeWire enumeration, or a node
+/// name) to its PipeWire sink node. Same tiered match — a sink's
+/// Description carries its card name the same way a source's does
+/// (sinks have no `.monitor` nodes; the filter in
+/// `find_source_node` is harmless there).
+pub(crate) fn resolve_sink_node(speaker_name: &str) -> Option<String> {
+    let output = run("pactl", &["list", "sinks"]).ok()?;
+    let sinks = parse_pactl_nodes(&output, "Sink #");
+    find_source_node(&sinks, speaker_name)
 }
 
 /// Parse `pactl list sources` into (node name, description) pairs,
@@ -282,6 +294,14 @@ fn resolve_source_node(mic_name: &str) -> Option<String> {
 /// `Source #N` and carries `Name:` and `Description:` lines. A block
 /// missing either is skipped.
 fn parse_pactl_sources(output: &str) -> Vec<(String, String)> {
+    parse_pactl_nodes(output, "Source #")
+}
+
+/// The block parser behind `parse_pactl_sources`, generalized over
+/// the block header — `pactl list sinks` has the same shape
+/// (`Sink #N` blocks with `Name:`/`Description:` lines), so the
+/// device enumeration shares it.
+pub(crate) fn parse_pactl_nodes(output: &str, header: &str) -> Vec<(String, String)> {
     let mut sources = Vec::new();
     let mut name: Option<String> = None;
     let mut description: Option<String> = None;
@@ -294,7 +314,7 @@ fn parse_pactl_sources(output: &str) -> Vec<(String, String)> {
     };
     for line in output.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("Source #") {
+        if trimmed.starts_with(header) {
             flush(&mut name, &mut description);
         } else if let Some(value) = trimmed.strip_prefix("Name: ") {
             name = Some(value.trim().to_string());

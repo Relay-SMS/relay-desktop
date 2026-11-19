@@ -1,6 +1,6 @@
 [package]
 name = "relay-desktop"
-version = "0.1.0"
+version = "1.0.0"
 description = "Relay Desktop — send and receive SMS/MMS from your computer, via your Android phone"
 authors = ["Relay"]
 edition = "2024"

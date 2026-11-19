@@ -16,6 +16,7 @@ const {
   audioDeviceOptions,
   callDeviceStore,
   listAudioDevices,
+  migrateStoredSelection,
   resetCallDeviceSelectionCache,
   setSelectedMic,
   setSelectedSpeaker,
@@ -200,6 +201,103 @@ describe("listAudioDevices", () => {
     });
     assert.deepEqual(coreStub.getInvokeCalls(), [
       { cmd: "list_audio_devices", args: undefined },
+    ]);
+  });
+});
+
+describe("migrateStoredSelection", () => {
+  const WEBMIC_NODE =
+    "alsa_input.usb-JIAYZMicro_WebMic_HD_Pro_iAP_Interface-00.analog-stereo";
+  const PIPEWIRE_LIST = {
+    inputs: [
+      {
+        id: WEBMIC_NODE,
+        name: "WebMic HD Pro Analog Stereo",
+        isDefault: false,
+      },
+      {
+        id: "alsa_input.usb-C-Media_Electronics_Inc._USB_Audio_Device-00.mono-fallback",
+        name: "USB Audio Device Mono",
+        isDefault: true,
+      },
+    ],
+    outputs: [
+      {
+        id: "alsa_output.usb-C-Media_Electronics_Inc._USB_Audio_Device-00.analog-stereo",
+        name: "USB Audio Device Analog Stereo",
+        isDefault: true,
+      },
+    ],
+  };
+
+  /** Fake storage + the Tauri bridge marker (the resolve invoke
+   * needs the bridge; plain `installFakeStorage` has none). */
+  function installBridgeStorage(initial: Record<string, string> = {}) {
+    const store = installFakeStorage(initial);
+    (globalThis.window as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    return store;
+  }
+
+  beforeEach(() => {
+    coreStub.resetInvokeCalls();
+    coreStub.resetInvokeImpl();
+    resetCallDeviceSelectionCache();
+  });
+
+  afterEach(() => {
+    coreStub.resetInvokeImpl();
+    removeFakeWindow();
+  });
+
+  test("adopts the resolved node for a stored cpal pick not in the list", async () => {
+    const store = installBridgeStorage({
+      "relay.call.micId": '"WebMic HD Pro"',
+    });
+    resetCallDeviceSelectionCache();
+    coreStub.setInvokeImpl(() => WEBMIC_NODE);
+    await migrateStoredSelection(PIPEWIRE_LIST);
+    assert.equal(callDeviceStore.getSnapshot().micId, WEBMIC_NODE);
+    assert.equal(store.get("relay.call.micId"), `"${WEBMIC_NODE}"`);
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      {
+        cmd: "resolve_audio_pick",
+        args: { name: "WebMic HD Pro", input: true },
+      },
+    ]);
+  });
+
+  test("leaves an unresolvable pick alone", async () => {
+    installBridgeStorage({ "relay.call.micId": '"Gone Mic"' });
+    resetCallDeviceSelectionCache();
+    coreStub.setInvokeImpl(() => null);
+    await migrateStoredSelection(PIPEWIRE_LIST);
+    assert.equal(callDeviceStore.getSnapshot().micId, "Gone Mic");
+  });
+
+  test("never resolves a pick that is already in the list", async () => {
+    installBridgeStorage({ "relay.call.micId": `"${WEBMIC_NODE}"` });
+    resetCallDeviceSelectionCache();
+    await migrateStoredSelection(PIPEWIRE_LIST);
+    assert.deepEqual(coreStub.getInvokeCalls(), []);
+  });
+
+  test("migrates the speaker side with input:false", async () => {
+    installBridgeStorage({ "relay.call.speakerId": '"USB Audio Device"' });
+    resetCallDeviceSelectionCache();
+    coreStub.setInvokeImpl(
+      () =>
+        "alsa_output.usb-C-Media_Electronics_Inc._USB_Audio_Device-00.analog-stereo",
+    );
+    await migrateStoredSelection(PIPEWIRE_LIST);
+    assert.equal(
+      callDeviceStore.getSnapshot().speakerId,
+      "alsa_output.usb-C-Media_Electronics_Inc._USB_Audio_Device-00.analog-stereo",
+    );
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      {
+        cmd: "resolve_audio_pick",
+        args: { name: "USB Audio Device", input: false },
+      },
     ]);
   });
 });

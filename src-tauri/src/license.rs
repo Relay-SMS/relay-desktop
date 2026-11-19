@@ -1,4 +1,4 @@
-//! License check stub (scaffold).
+//! License check stub.
 //!
 //! The desktop app will eventually refuse to run without a valid active
 //! license. Enforcement is NOT built yet: [`check_license`] currently

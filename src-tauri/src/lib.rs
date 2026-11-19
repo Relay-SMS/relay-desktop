@@ -850,6 +850,7 @@ pub fn run() {
             ringtone::stop_ringtone,
             // Call audio devices (cpal enumeration — see `devices.rs`).
             devices::list_audio_devices,
+            devices::resolve_audio_pick,
             // Call audio test (Settings → Advanced — the speaker
             // beep in `audio.rs`, the mic level meter in
             // `mic_test.rs`).

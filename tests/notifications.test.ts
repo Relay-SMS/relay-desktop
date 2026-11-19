@@ -847,19 +847,19 @@ describe("avatarIconPath (Notification avatars)", () => {
     assert.equal(avatarIconPath(""), undefined);
   });
 
-  test("an absolute path passes through unchanged", () => {
+  test("an absolute path becomes its file:// URI (the spec form for app_icon)", () => {
     assert.equal(
       avatarIconPath(
         "/home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
       ),
-      "/home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
+      "file:///home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
     );
   });
 
-  test("spaces in the path stay as spaces (the server reads the path literally)", () => {
+  test("spaces in the path are percent-encoded in the URI", () => {
     assert.equal(
       avatarIconPath("/home/first last/app/avatars/hub/abc.jpg"),
-      "/home/first last/app/avatars/hub/abc.jpg",
+      "file:///home/first%20last/app/avatars/hub/abc.jpg",
     );
   });
 });
@@ -868,12 +868,12 @@ describe("resolveNotificationIcon (Notification avatars)", () => {
   const RELATIVE = "avatars/hub/abc.jpg";
   const ABSOLUTE = "/home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg";
 
-  test("a cached avatar with a resolved path is resolved with the absolute path", () => {
+  test("a cached avatar with a resolved path is resolved with the file:// URI", () => {
     const outcome = resolveNotificationIcon(RELATIVE, ABSOLUTE);
     assert.equal(outcome.reason, "resolved");
     assert.equal(
       outcome.icon,
-      "/home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
+      "file:///home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
     );
   });
 

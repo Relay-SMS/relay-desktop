@@ -48,10 +48,10 @@ const MAX_FRAME_CHARS = 90;
  * messages at 500 chars, so the cut lands the same either way). */
 const MAX_ERROR_LOG_CHARS = 500;
 
-let enabled = loadJson<boolean>(DIAG_ENABLED_KEY, true);
+let enabled = loadJson<boolean>(DIAG_ENABLED_KEY, false);
 let initialized = false;
 
-/** Whether diagnostics logging is on (the Settings toggle, default ON). */
+/** Whether diagnostics logging is on (the Settings toggle, default OFF). */
 export function isDiagnosticsEnabled(): boolean {
   return enabled;
 }

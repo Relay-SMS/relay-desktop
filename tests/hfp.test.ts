@@ -41,6 +41,7 @@ const {
   setSelectedMic,
   setSelectedSpeaker,
 } = await import("../src/lib/callDevices.ts");
+const { setDiagnosticsEnabled } = await import("../src/lib/diag.ts");
 const coreStub = await import("./stubs/tauri-api-core.mjs");
 const eventStub = await import("./stubs/tauri-api-event.mjs");
 
@@ -113,6 +114,9 @@ describe("hfp bridge", () => {
 
   before(async () => {
     installFakeWindow();
+    // Diagnostics default OFF since 1.0.0 — these tests exercise
+    // the logging paths, so opt in explicitly.
+    setDiagnosticsEnabled(true);
     cannedStatus = { ...CONNECTED };
     coreStub.setInvokeImpl((cmd) => {
       if (cmd === "hfp_status") return { ...cannedStatus };

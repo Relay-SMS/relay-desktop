@@ -87,29 +87,34 @@ export function clampLightboxIndex(index: number, count: number): number {
 }
 
 /**
- * The CSS size for a runtime video's canvas, from the probe's video
- * dimensions. A canvas's CSS box defaults to its backing-store size
- * (a 176×144 clip renders at 176×144 px), and max-width/max-height
- * only constrain — so the box is sized UP to fill the stage like
- * the `<video>` element: the full stage height times the aspect
- * ratio, aspect preserved. The stage height is the
- * `--lightbox-stage-height` custom property on the card, so the
- * canvas and the stage can never disagree (a short viewport caps
- * both together). The controls bar overlays the video's bottom
- * edge, so no height is reserved for it below the video.
+ * The CSS size for a runtime video's STAGE, from the probe's video
+ * dimensions (the canvas fills the stage exactly). A canvas's CSS
+ * box defaults to its backing-store size (a 176×144 clip renders
+ * at 176×144 px), and max-width/max-height only constrain — so the
+ * box is sized UP to fill the stage like the `<video>` element:
+ * the full stage height times the aspect ratio, aspect preserved.
+ * The stage height is the `--lightbox-stage-height` custom
+ * property on the card, so the canvas and the stage can never
+ * disagree (a short viewport caps both together). The controls bar
+ * overlays the video's bottom edge, so no height is reserved for
+ * it below the video.
  *
  * The width is a plain `calc(...)`, NOT `min(100%, ...)` — the
- * stage is an inline-block that shrink-wraps the canvas, so a
- * percentage width is circular: the stage sizes to the canvas's
- * intrinsic width and the canvas sizes to the stage, and a low-res
- * clip renders tiny (proven 2026-11-18: a 3GP showed at native
- * size in the middle of the lightbox). A definite calc length
- * breaks the circle — the stage shrink-wraps to it — and the
- * `.lightbox-canvas` CSS (`max-width`/`max-height: 100%`) is the
- * clamp when the video is wider than the viewport. Upscaling a
- * tiny source looks soft — inherent to the source resolution,
- * not a bug; nothing here sharpens it. Invalid dimensions return
- * no style (the CSS fallback sizes the canvas instead).
+ * size is explicit on the stage (see `.lightbox-runtime-stage` in
+ * theme.css): shrink-wrapping the stage around the canvas did NOT
+ * hold in the webview (the stage came out full-width, a portrait
+ * video sat off to its left, and the controls bar stretched across
+ * the whole stage — proven 2026-11-19), and a percentage width on
+ * the canvas would be circular against a shrink-wrapped stage (a
+ * low-res clip renders tiny — proven 2026-11-18: a 3GP showed at
+ * native size in the middle of the lightbox). A definite calc
+ * length breaks the circle, and the stage's CSS (`max-width:
+ * calc(100% - 144px)` / `max-height: var(--lightbox-stage-height)`)
+ * is the clamp when the video is wider than the viewport.
+ * Upscaling a tiny source looks soft — inherent to the source
+ * resolution, not a bug; nothing here sharpens it. Invalid
+ * dimensions return no style (the stage collapses; the runtime
+ * errors out and the system-player fallback shows instead).
  */
 export function runtimeCanvasStyle(
   videoWidth: number,

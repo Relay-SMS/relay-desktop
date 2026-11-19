@@ -45,21 +45,28 @@
 // touches the voice sink or the playhead atomics.
 //
 // The speaker test (Settings → Advanced, "Test call audio") also
-// runs here (`TestSpeaker`), but on its OWN stream and sink: the
-// test plays on the SELECTED speaker, which may not be the default
-// device the voice stream is on, so it opens a second stream from
-// the chosen device (`OutputStreamBuilder::from_device`) and keeps
-// it for repeat tests on the same device. The beep is a 1 s 880 Hz
-// sine, pre-rendered into a `SamplesBuffer` like the ringtone
-// (never a chained source — rodio 0.21 has no `Source` impl for
-// `std::iter::Chain`). A repeat test restarts the beep; a device
-// that can't be opened is a plain `Err` to the frontend, which
-// shows it in the section.
+// runs here (`TestSpeaker`): the test plays on the SELECTED
+// speaker, which may not be the default device the voice stream is
+// on. On macOS/Windows it opens its OWN rodio stream and sink from
+// the chosen cpal device (`OutputStreamBuilder::from_device`) and
+// keeps it for repeat tests on the same device; on Linux the pick
+// is a PipeWire sink node name, which rodio cannot open, so the
+// beep goes through `pw-play` instead (see
+// `test_speaker_pw_play`). The beep is a 1 s 880 Hz sine,
+// pre-rendered (into a `SamplesBuffer` like the ringtone on the
+// rodio path — never a chained source, rodio 0.21 has no `Source`
+// impl for `std::iter::Chain`; into raw s16 samples for `pw-play`).
+// A repeat test restarts the beep; a device that can't be opened
+// is a plain `Err` to the frontend, which shows it in the section.
 //
 // No network, no telemetry — local playback only.
 
 use std::f32::consts::TAU;
 use std::io::Cursor;
+#[cfg(target_os = "linux")]
+use std::io::Write;
+#[cfg(target_os = "linux")]
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -67,6 +74,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+#[cfg(not(target_os = "linux"))]
 use crate::devices::find_output_device_by_name;
 use crate::ringtone::ringtone_source;
 use rodio::buffer::SamplesBuffer;
@@ -264,6 +272,7 @@ const TEST_BEEP_HZ: f32 = 880.0;
 const TEST_BEEP_MS: u32 = 1000;
 const TEST_BEEP_VOLUME: f32 = 0.4;
 
+#[cfg(not(target_os = "linux"))]
 fn test_beep_source() -> SamplesBuffer {
     let n = (TEST_BEEP_MS as usize * TEST_BEEP_SAMPLE_RATE as usize) / 1000;
     let samples: Vec<f32> = (0..n)
@@ -273,6 +282,62 @@ fn test_beep_source() -> SamplesBuffer {
         })
         .collect();
     SamplesBuffer::new(1, TEST_BEEP_SAMPLE_RATE, samples)
+}
+
+/// The same beep as raw s16le mono samples (Linux): `pw-play`
+/// reads raw audio from stdin, so the tone is rendered as integers
+/// instead of rodio's f32 buffer. Same 1 s / 880 Hz / volume, same
+/// zero crossings at both ends.
+#[cfg(target_os = "linux")]
+fn test_beep_samples() -> Vec<i16> {
+    let n = (TEST_BEEP_MS as usize * TEST_BEEP_SAMPLE_RATE as usize) / 1000;
+    (0..n)
+        .map(|i| {
+            let t = i as f32 / TEST_BEEP_SAMPLE_RATE as f32;
+            ((TAU * TEST_BEEP_HZ * t).sin() * TEST_BEEP_VOLUME * i16::MAX as f32)
+                as i16
+        })
+        .collect()
+}
+
+/// Play the speaker-test beep through `pw-play` (Linux): the pick
+/// is a PipeWire sink node name (see `devices.rs`), and rodio
+/// cannot open a PipeWire node — so the rendered tone is piped as
+/// raw s16le mono to `pw-play --raw --format=s16 --rate=48000
+/// --channels=1 --target=<sink> -` (`None` omits `--target` and
+/// plays on the default sink). The write runs on a detached thread
+/// so the audio thread never blocks on playback; the thread waits
+/// for the child afterwards, so no zombie is left. `Ok` once the
+/// child spawned — the beep plays from there.
+#[cfg(target_os = "linux")]
+fn test_speaker_pw_play(speaker_id: Option<String>) -> Result<(), String> {
+    let mut cmd = Command::new("pw-play");
+    cmd.args(["--raw", "--format=s16", "--rate=48000", "--channels=1"]);
+    if let Some(node) = speaker_id.as_deref().filter(|name| !name.is_empty()) {
+        cmd.arg(format!("--target={node}"));
+    }
+    cmd.arg("-").stdin(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(|_| {
+        "the speaker test needs PipeWire (pw-play was not found)".to_string()
+    })?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "cannot play on that speaker".to_string())?;
+    let samples = test_beep_samples();
+    std::thread::Builder::new()
+        .name("relay-speaker-test".to_string())
+        .spawn(move || {
+            let mut bytes = Vec::with_capacity(samples.len() * 2);
+            for sample in samples {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            let _ = stdin.write_all(&bytes);
+            drop(stdin);
+            let _ = child.wait();
+        })
+        .map_err(|_| "cannot play on that speaker".to_string())?;
+    Ok(())
 }
 
 /// The audio thread's main loop: the ONLY place rodio types exist.
@@ -466,6 +531,17 @@ fn handle_command(
             *ringtone_sink = None;
         }
         AudioCommand::TestSpeaker { speaker_id, reply } => {
+            // Linux: the pick is a PipeWire sink node name, which
+            // rodio cannot open — the beep goes through `pw-play`
+            // (see `test_speaker_pw_play`). A repeat test spawns a
+            // second beep; the old one keeps playing to its end
+            // (1 s), which is the same behaviour as the rodio path
+            // restarting its sink.
+            #[cfg(target_os = "linux")]
+            {
+                let _ = reply.send(test_speaker_pw_play(speaker_id));
+                return;
+            }
             // A repeat test restarts the beep (dropping its sink
             // stops its sounds). The stream is reused when it was
             // opened on this same device; a different pick reopens.

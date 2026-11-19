@@ -3588,29 +3588,33 @@ button.list-banner {
   height: 100%;
 }
 
-/* Shrink-wraps the block canvas (an inline-block in the centred
-   flex parent), so the spinner and the controls position against
-   the video rect, not the stage. */
+/* The stage carries the video's size (the inline style from
+   `runtimeCanvasStyle`: width from the video dimensions scaled to
+   fit the stage height, aspect-ratio from the probe) and the canvas
+   fills it exactly — so the spinner centres on the video and the
+   controls bar overlays the video's bottom edge, whatever the
+   aspect ratio. Sizing the stage by shrink-wrap around the canvas
+   did NOT hold in the webview (the stage came out full-width, a
+   portrait video sat off to its left, and the bar stretched across
+   the whole stage), so the size is explicit now. The caps live here
+   too: the width stops at the same reference box as the image (72px
+   in per side — see `.lightbox-image`), so the video never runs
+   under the nav arrows, and the height at the stage-height variable
+   (a percentage of the layer did not hold for tall media). */
 .lightbox-runtime-stage {
   position: relative;
-  display: inline-block;
+  max-width: calc(100% - 144px);
+  max-height: var(--lightbox-stage-height);
+  min-width: 0;
+  min-height: 0;
 }
 
 .lightbox-canvas {
-  /* The inline style (`runtimeCanvasStyle`) sets the width from the
-     video dimensions scaled to fit the stage — a canvas's CSS box
-     otherwise defaults to its backing-store size (176×144 renders
-     at 176×144 px). max-height is only a backstop for a webview
-     that rejects the width calc; like the image/video cap it reads
-     the stage-height variable (a percentage of the layer did not
-     hold for tall media — see `.lightbox-image`). The formula
-     already keeps the canvas inside the stage (the controls
-     overlay the video, so no height is reserved for them below
-     it). The width stops at the same reference box as the image
-     (72px in per side — see `.lightbox-image`), so the canvas
-     never runs under the nav arrows either. */
-  max-width: calc(100% - 144px);
-  max-height: var(--lightbox-stage-height);
+  /* Fills the stage exactly (the stage carries the size — see
+     above). A canvas's CSS box otherwise defaults to its
+     backing-store size (176×144 renders at 176×144 px). */
+  width: 100%;
+  height: 100%;
   border-radius: 12px;
   background: #000000;
   display: block;

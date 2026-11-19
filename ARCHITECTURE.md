@@ -1,4 +1,4 @@
-# Relay Desktop — Architecture (scaffold)
+# Relay Desktop — Architecture
 
 Relay Desktop is the computer companion for Relay. The phone with the SIM
 card is the hub: it sends and receives the actual SMS/MMS through the
@@ -282,8 +282,8 @@ version stays 1 until a breaking change needs it.
 
 Later, a cloud relay lets linked devices work away from home. The relay
 carries the same paired-key traffic and cannot read message content; the
-LAN path stays the default offline path. No cloud dependency exists in this
-scaffold — nothing here talks to any server.
+LAN path stays the default offline path. No cloud dependency exists —
+nothing here talks to any server.
 
 ## VPN / tunnel
 
@@ -1031,7 +1031,7 @@ photos in the messaging UI, not as a destination of its own).
 ## Licensing (stub — not enforced yet)
 
 The desktop app will eventually refuse to run without a valid active
-license. Enforcement is NOT built in this scaffold: `check_license()` in
+license. Enforcement is NOT built yet: `check_license()` in
 `src-tauri/src/license.rs` always passes, and `run()` in `lib.rs` already
 calls it at startup and aborts launch on anything but `Valid`. When the
 licensing service (website + license checks) is ready, real verification

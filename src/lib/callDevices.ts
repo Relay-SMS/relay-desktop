@@ -1,8 +1,20 @@
 /**
  * Call audio devices: enumeration (via the `list_audio_devices`
- * Tauri command, cpal through rodio) + the selected mic/speaker
- * store, shared by the call popup's device picker and the Settings →
- * Advanced audio section.
+ * Tauri command) + the selected mic/speaker store, shared by the
+ * call popup's device picker and the Settings → Advanced audio
+ * section.
+ *
+ * On a PipeWire/PulseAudio system the list comes from `pactl` —
+ * the real input sources and output sinks, ids are PipeWire node
+ * names — because the call itself routes via PipeWire, so the
+ * dropdown and the call share one namespace: what you pick is what
+ * the call uses. Elsewhere (macOS, Windows, bare ALSA) the list
+ * comes from cpal (through rodio) and ids are cpal device names.
+ * A stored pick from the older cpal namespace is migrated by
+ * `migrateStoredSelection` (via the `resolve_audio_pick` command,
+ * the same tiered matcher the call uses) the first time the list
+ * loads — so it shows as the connected device instead of
+ * stranding as "not connected".
  *
  * Selection is persisted in localStorage ("" = the system default
  * device). The selection ROUTES: `hfp.ts` subscribes to this store
@@ -22,9 +34,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { isTauri } from "./link";
 import { loadJson, saveJson } from "./prefs";
 
-/** One input or output device, as the Rust side reports it. `id` is
- * the device name — cpal's device ids have no stable string form,
- * and names are unique per host in practice. */
+/** One input or output device, as the Rust side reports it. `id`
+ * is a PipeWire node name on a PipeWire/PulseAudio system and a
+ * cpal device name elsewhere — either way the stable pick value;
+ * `name` is the display name (the PipeWire Description, or the
+ * cpal name). */
 export interface AudioDevice {
   id: string;
   name: string;
@@ -192,8 +206,64 @@ export function resetCallDeviceSelectionCache(): void {
 }
 
 /**
+ * Resolve a stored pick from an older device namespace (a cpal
+ * device name from before the PipeWire enumeration) to the
+ * PipeWire node it means now — the Rust side runs the same tiered
+ * matcher the call uses. `null` when it matches nothing or the
+ * bridge is unavailable. Never throws.
+ */
+async function resolveAudioPick(
+  id: string,
+  input: boolean,
+): Promise<string | null> {
+  if (!isTauri()) return null;
+  try {
+    const resolved = await invoke<string | null>("resolve_audio_pick", {
+      name: id,
+      input,
+    });
+    return typeof resolved === "string" && resolved !== "" ? resolved : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Migrate stored picks from an older device namespace: a pick that
+ * isn't in the current list (a cpal name from before the PipeWire
+ * enumeration) is resolved to the PipeWire node it means now and
+ * adopted, so it shows as the connected device instead of
+ * stranding as "not connected". A pick that matches nothing is
+ * left alone — the device really is gone. Idempotent: an adopted
+ * pick is in the list, so later loads no-op. Runs after the list
+ * loads; the store notifications re-render the pickers (and
+ * re-route the pick to the HFP session) with the adopted value.
+ */
+export async function migrateStoredSelection(
+  list: AudioDeviceList,
+): Promise<void> {
+  const selection = getSelection();
+  if (
+    selection.micId !== "" &&
+    !list.inputs.some((device) => device.id === selection.micId)
+  ) {
+    const resolved = await resolveAudioPick(selection.micId, true);
+    if (resolved !== null) setSelectedMic(resolved);
+  }
+  if (
+    selection.speakerId !== "" &&
+    !list.outputs.some((device) => device.id === selection.speakerId)
+  ) {
+    const resolved = await resolveAudioPick(selection.speakerId, false);
+    if (resolved !== null) setSelectedSpeaker(resolved);
+  }
+}
+
+/**
  * Load the device list once (on mount). While loading, the lists
- * are empty and the pickers show only "System default".
+ * are empty and the pickers show only "System default". Once the
+ * list lands, stored picks from an older namespace are migrated
+ * (see `migrateStoredSelection`).
  */
 export function useAudioDevices(): {
   devices: AudioDeviceList;
@@ -210,6 +280,7 @@ export function useAudioDevices(): {
       if (!cancelled) {
         setDevices(list);
         setLoading(false);
+        void migrateStoredSelection(list);
       }
     });
     return () => {

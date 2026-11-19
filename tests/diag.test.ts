@@ -6,12 +6,16 @@
  *
  *   node --test --import ./tests/register-hooks.mjs tests/diag.test.ts
  */
-import { describe, test } from "node:test";
+import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  diag,
   formatErrorForLog,
+  isDiagnosticsEnabled,
   sanitizeAttachmentId,
+  setDiagnosticsEnabled,
 } from "../src/lib/diag.ts";
+const coreStub = await import("./stubs/tauri-api-core.mjs");
 
 describe("formatErrorForLog", () => {
   test("a plain string logs as-is", () => {
@@ -113,5 +117,63 @@ describe("sanitizeAttachmentId", () => {
 
   test("an opaque attachment id passes through", () => {
     assert.equal(sanitizeAttachmentId("12345"), "12345");
+  });
+});
+
+describe("diagnostics toggle", () => {
+  /** In-memory localStorage + the Tauri bridge marker, on a fake window. */
+  before(() => {
+    const store = new Map();
+    globalThis.window = {
+      __TAURI_INTERNALS__: {},
+      localStorage: {
+        getItem: (key) => store.get(key) ?? null,
+        setItem: (key, value) => {
+          store.set(key, String(value));
+        },
+        removeItem: (key) => {
+          store.delete(key);
+        },
+        clear: () => {
+          store.clear();
+        },
+      },
+    };
+  });
+
+  after(() => {
+    coreStub.resetInvokeCalls();
+    delete globalThis.window;
+  });
+
+  function loggedDiagCalls() {
+    return coreStub
+      .getInvokeCalls()
+      .filter((call) => call.cmd === "log_diag");
+  }
+
+  test("diagnostics are off by default with no stored preference", () => {
+    // The module loaded before the fake window existed, so no stored
+    // preference was found — the default is what this asserts.
+    assert.equal(isDiagnosticsEnabled(), false);
+  });
+
+  test("enabling diagnostics lets diag lines through", () => {
+    setDiagnosticsEnabled(true);
+    assert.equal(isDiagnosticsEnabled(), true);
+    coreStub.resetInvokeCalls(); // drop the "diagnostics enabled" line
+    diag("info", "hello from the test");
+    const logged = loggedDiagCalls();
+    assert.equal(logged.length, 1);
+    assert.equal(logged[0].args.message, "hello from the test");
+  });
+
+  test("disabling diagnostics silences diag lines", () => {
+    setDiagnosticsEnabled(true);
+    setDiagnosticsEnabled(false);
+    assert.equal(isDiagnosticsEnabled(), false);
+    coreStub.resetInvokeCalls(); // drop the "diagnostics disabled" line
+    diag("error", "this must not be logged");
+    assert.equal(loggedDiagCalls().length, 0);
   });
 });

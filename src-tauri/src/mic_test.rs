@@ -1,30 +1,38 @@
 // Microphone test — a live level meter for the selected mic
 // (Settings → Advanced, "Test call audio").
 //
-// The frontend's "Test microphone" button starts a cpal input
-// stream on the stored mic pick (`start_mic_test`); a background
-// thread computes the RMS of each captured buffer and emits a
-// `mic-test-level` event (20 Hz, `level` 0.0–1.0) the frontend
-// renders as a moving bar. "Stop" (`stop_mic_test`) drops the
-// stream. A stream error (the device failed or was unplugged
-// mid-test) ends the test on its own with a `mic-test-ended`
-// event carrying the reason, so the section can say so instead of
-// leaving a frozen meter.
+// The frontend's "Test microphone" button starts capture on the
+// stored mic pick (`start_mic_test`); a background thread computes
+// the RMS of each captured buffer and emits a `mic-test-level`
+// event (20 Hz, `level` 0.0–1.0) the frontend renders as a moving
+// bar. "Stop" (`stop_mic_test`) drops the capture. A capture error
+// (the device failed or was unplugged mid-test) ends the test on
+// its own with a `mic-test-ended` event carrying the reason, so
+// the section can say so instead of leaving a frozen meter.
 //
-// Thread ownership: the cpal `Stream` lives on ONE dedicated
-// thread ("relay-mic-test"), like the rodio stream on the audio
-// thread in `audio.rs` — no cpal type ever crosses a thread
-// boundary. The capture callbacks run on cpal's own thread and
-// only send plain f32 RMS values over an mpsc channel; the
-// mic-test thread smooths them and emits the events (the
-// `AppHandle` it holds is `Send + Sync`, so emitting from any
-// thread is fine).
+// TWO capture backends, one meter: on Linux the pick is a PipeWire
+// node name (see `devices.rs`), and cpal cannot open a PipeWire
+// node — so Linux captures through `pw-record` (raw s16le mono
+// 48 kHz on stdout, `--target` set to the picked node), read by a
+// small reader thread that sends RMS values to the meter thread.
+// macOS/Windows keep the plain cpal input stream (the pick there
+// is a cpal device name). The meter thread, the smoothing, and the
+// events are identical on both — only the capture differs.
+//
+// Thread ownership: the capture lives on ONE dedicated thread
+// ("relay-mic-test"), like the rodio stream on the audio thread in
+// `audio.rs` — no cpal type ever crosses a thread boundary. The
+// cpal callbacks (macOS/Windows) run on cpal's own thread and only
+// send plain f32 RMS values over an mpsc channel; the Linux reader
+// thread does the same from `pw-record`'s stdout. The meter thread
+// smooths them and emits the events (the `AppHandle` it holds is
+// `Send + Sync`, so emitting from any thread is fine).
 //
 // Cross-platform where cpal allows: the input stream is plain
-// cpal, no host-specific code (on Linux cpal talks to ALSA /
-// PipeWire through the same abstraction). The stream is built
-// from the device's default input config, in whichever sample
-// format the device reports (f32 / i16 / u16 — each branch
+// cpal, no host-specific code (on macOS/Windows cpal talks to the
+// OS audio stack through the same abstraction). The stream is
+// built from the device's default input config, in whichever
+// sample format the device reports (f32 / i16 / u16 — each branch
 // converts its samples to an RMS in -1.0..=1.0 before sending).
 //
 // macOS needs `NSMicrophoneUsageDescription` in the bundle's
@@ -43,11 +51,19 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::process::{Child, ChildStdout, Command, Stdio};
+
+#[cfg(not(target_os = "linux"))]
 use rodio::cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+#[cfg(not(target_os = "linux"))]
 use rodio::cpal::{InputCallbackInfo, SampleFormat, Stream, StreamError};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
+#[cfg(not(target_os = "linux"))]
 use crate::devices::find_input_device_by_name;
 
 /// How often the mic-test thread emits a level while a test runs.
@@ -163,14 +179,40 @@ impl MicTestManager {
     }
 }
 
-/// The live test: the input stream plus the channels its callbacks
-/// feed. Dropping it stops capture (the stream stops when dropped).
+/// The live test: the capture plus the channels it feeds. Dropping
+/// it stops capture (the stream stops when dropped; the `pw-record`
+/// child is killed — see `PwRecordChild`).
+#[cfg(not(target_os = "linux"))]
 struct MicTestSession {
     _stream: Stream,
     /// RMS values from the capture callback, one per buffer.
     level_rx: Receiver<f32>,
     /// Fired once by the error callback when the stream fails.
     error_rx: Receiver<()>,
+}
+
+#[cfg(target_os = "linux")]
+struct MicTestSession {
+    _child: PwRecordChild,
+    /// RMS values from the `pw-record` reader thread, one per chunk.
+    level_rx: Receiver<f32>,
+    /// Fired once by the reader thread when capture ends early.
+    error_rx: Receiver<()>,
+}
+
+/// A `pw-record` child that is killed when its session ends — a
+/// dropped `Child` does NOT stop the process on its own, so
+/// without this a stopped test would leave `pw-record` capturing
+/// forever (and holding the mic open).
+#[cfg(target_os = "linux")]
+struct PwRecordChild(Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for PwRecordChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 /// The mic-test thread's main loop: the ONLY place cpal types
@@ -250,6 +292,7 @@ fn mic_test_thread(app: AppHandle, rx: Receiver<MicTestCommand>) {
 /// default) and store it as the live session. A restart replaces
 /// the old test first — a repeat start just restarts the meter on
 /// the newly picked device.
+#[cfg(not(target_os = "linux"))]
 fn start_session(
     session: &mut Option<MicTestSession>,
     mic_id: Option<String>,
@@ -279,12 +322,121 @@ fn start_session(
     Ok(())
 }
 
+/// How long `start_session` (Linux) waits after spawning
+/// `pw-record` before trusting it: a bad target (or no PipeWire
+/// server) kills `pw-record` at once, and catching it here fails
+/// the start with the friendly message instead of starting a meter
+/// that ends a tick later. Inside the 5 s start timeout.
+#[cfg(target_os = "linux")]
+const PW_RECORD_START_CHECK: Duration = Duration::from_millis(300);
+
+/// Open the meter on `mic_id` via `pw-record` (Linux) and store it
+/// as the live session. The pick is a PipeWire node name (see
+/// `devices.rs`) — cpal cannot open a PipeWire node, so the
+/// capture is `pw-record --raw --format=s16 --rate=48000
+/// --channels=1 --target=<node> -`, raw s16le mono on stdout,
+/// read by a small reader thread that sends RMS values to the
+/// meter thread. `None` (the system default) omits `--target` and
+/// records the default source. A restart replaces the old test
+/// first.
+#[cfg(target_os = "linux")]
+fn start_session(
+    session: &mut Option<MicTestSession>,
+    mic_id: Option<String>,
+) -> Result<(), String> {
+    *session = None;
+    let mut cmd = Command::new("pw-record");
+    cmd.args(["--raw", "--format=s16", "--rate=48000", "--channels=1"]);
+    if let Some(node) = mic_id.as_deref().filter(|name| !name.is_empty()) {
+        cmd.arg(format!("--target={node}"));
+    }
+    cmd.arg("-").stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(|_| {
+        "the microphone test needs PipeWire (pw-record was not found)".to_string()
+    })?;
+    std::thread::sleep(PW_RECORD_START_CHECK);
+    if let Ok(Some(_)) = child.try_wait() {
+        return Err("that microphone isn't connected anymore".to_string());
+    }
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "cannot read the microphone".to_string())?;
+    let (level_tx, level_rx) = mpsc::channel::<f32>();
+    let (error_tx, error_rx) = mpsc::channel::<()>();
+    std::thread::Builder::new()
+        .name("relay-mic-test-reader".to_string())
+        .spawn(move || pw_record_reader(stdout, level_tx, error_tx))
+        .map_err(|_| "cannot start the microphone test".to_string())?;
+    *session = Some(MicTestSession {
+        _child: PwRecordChild(child),
+        level_rx,
+        error_rx,
+    });
+    Ok(())
+}
+
+/// Read raw s16le mono 48 kHz samples from `pw-record`'s stdout
+/// and send one RMS per chunk. A read can split a sample across
+/// chunks, so a trailing odd byte carries over. EOF (the child was
+/// killed on stop, or died mid-test) and read errors poke
+/// `error_tx` once — the stop path drops the session (and the
+/// receivers) before the kill lands, so a stop never surfaces as
+/// an error, while a mid-test death ends the test with the
+/// "stopped responding" message.
+#[cfg(target_os = "linux")]
+fn pw_record_reader(
+    mut stdout: ChildStdout,
+    level_tx: Sender<f32>,
+    error_tx: Sender<()>,
+) {
+    let mut buf = [0u8; 4096];
+    let mut carry: Option<u8> = None;
+    let mut samples: Vec<i16> = Vec::with_capacity(2048);
+    loop {
+        match stdout.read(&mut buf) {
+            Ok(0) => {
+                let _ = error_tx.send(());
+                break;
+            }
+            Ok(n) => {
+                samples.clear();
+                let mut bytes = &buf[..n];
+                if let Some(first) = carry.take() {
+                    match bytes.split_first() {
+                        Some((&second, rest)) => {
+                            samples.push(i16::from_le_bytes([first, second]));
+                            bytes = rest;
+                        }
+                        None => carry = Some(first),
+                    }
+                }
+                let mut chunks = bytes.chunks_exact(2);
+                for pair in &mut chunks {
+                    samples.push(i16::from_le_bytes([pair[0], pair[1]]));
+                }
+                if let Some(&odd) = chunks.remainder().first() {
+                    carry = Some(odd);
+                }
+                if level_tx.send(rms_i16(&samples)).is_err() {
+                    break;
+                }
+            }
+            Err(_) => {
+                let _ = error_tx.send(());
+                break;
+            }
+        }
+    }
+}
+
 /// Build the input stream for the device's default config, in
 /// whichever sample format the device reports. Each branch
 /// converts its samples to an RMS in 0.0–1.0 and sends one float
 /// per buffer; the error callback reports a failure once (the
 /// thread ends the test from it). A failed send is ignored — the
 /// thread dropped the session already.
+#[cfg(not(target_os = "linux"))]
 fn build_input_stream(
     device: &rodio::cpal::Device,
     config: &rodio::cpal::SupportedStreamConfig,
@@ -331,6 +483,7 @@ fn build_input_stream(
 
 /// The stream error callback: log the failure and poke the thread
 /// once — the thread ends the test and tells the frontend.
+#[cfg(not(target_os = "linux"))]
 fn stream_error_callback(
     error_tx: Sender<()>,
 ) -> impl FnMut(StreamError) + Send + 'static {
@@ -341,6 +494,7 @@ fn stream_error_callback(
 }
 
 /// RMS of f32 samples in -1.0..=1.0. Empty input is silence (0.0).
+#[cfg(not(target_os = "linux"))]
 fn rms_f32(data: &[f32]) -> f32 {
     if data.is_empty() {
         return 0.0;
@@ -365,6 +519,7 @@ fn rms_i16(data: &[i16]) -> f32 {
 }
 
 /// RMS of u16 samples, centered and scaled to -1.0..=1.0 first.
+#[cfg(not(target_os = "linux"))]
 fn rms_u16(data: &[u16]) -> f32 {
     if data.is_empty() {
         return 0.0;
@@ -415,18 +570,26 @@ mod tests {
 
     #[test]
     fn silence_has_zero_rms_in_every_format() {
-        assert_eq!(rms_f32(&[]), 0.0);
-        assert_eq!(rms_f32(&[0.0, 0.0, 0.0]), 0.0);
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(rms_f32(&[]), 0.0);
+            assert_eq!(rms_f32(&[0.0, 0.0, 0.0]), 0.0);
+        }
         assert_eq!(rms_i16(&[]), 0.0);
         assert_eq!(rms_i16(&[0, 0]), 0.0);
-        assert_eq!(rms_u16(&[]), 0.0);
-        assert_eq!(rms_u16(&[32768, 32768]), 0.0);
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(rms_u16(&[]), 0.0);
+            assert_eq!(rms_u16(&[32768, 32768]), 0.0);
+        }
     }
 
     #[test]
     fn constant_samples_have_their_magnitude_as_rms() {
+        #[cfg(not(target_os = "linux"))]
         assert!((rms_f32(&[0.5, 0.5, -0.5, -0.5]) - 0.5).abs() < 0.0001);
         assert!((rms_i16(&[16384, -16384]) - 0.5).abs() < 0.001);
+        #[cfg(not(target_os = "linux"))]
         assert!((rms_u16(&[49152, 16384]) - 0.5).abs() < 0.001);
     }
 

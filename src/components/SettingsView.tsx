@@ -68,7 +68,7 @@ import {
   type TextScaleOption,
   type ThemePreference,
 } from "../lib/types";
-import { ArrowBackIcon, ChevronRightIcon } from "./icons";
+import { ArrowBackIcon, ChevronRightIcon, LockIcon } from "./icons";
 import {
   SETTINGS_SECTIONS,
   settingsSectionTitle,
@@ -477,8 +477,8 @@ export function SettingsView({
           </>
         ) : section === "about" ? (
           <div className="settings-card">
-            <SettingRow title="Relay Desktop" subtitle="Version 0.1.0 — scaffold build" />
-            <SettingRow title="License" subtitle="License checks arrive in a later phase" />
+            <SettingRow title="Relay Desktop" subtitle="Version 1.0.0" />
+            <SettingRow title="License" subtitle="Proprietary — © 2026 Relay. All rights reserved." />
             <SettingRow
               title="Privacy"
               subtitle="No ads, no trackers, no analytics, no Google services"
@@ -970,13 +970,26 @@ function SettingRow({
   title,
   subtitle,
   control,
+  icon,
 }: {
   title: string;
   subtitle?: string;
   control?: React.ReactNode;
+  icon?: React.ReactNode;
 }) {
   return (
     <div className="settings-row">
+      {icon && (
+        <span
+          style={{
+            display: "flex",
+            flexShrink: 0,
+            color: "var(--on-surface-variant)",
+          }}
+        >
+          {icon}
+        </span>
+      )}
       <div className="settings-row-text">
         <span className="settings-row-title">{title}</span>
         {subtitle && <span className="settings-row-subtitle">{subtitle}</span>}
@@ -1622,6 +1635,11 @@ function LinkedDevicesSection({
                   </button>
                 ) : undefined
               }
+            />
+            <SettingRow
+              title="End-to-end encrypted"
+              subtitle="Sync between your devices uses TLS with a pinned certificate and Ed25519 device keys."
+              icon={<LockIcon size={20} />}
             />
             {connection.state === "connected" && !contactsAvailable && (
               <SettingRow

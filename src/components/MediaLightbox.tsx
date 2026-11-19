@@ -1205,20 +1205,29 @@ export function MediaLightbox({
                 ) : isVideo ? (
                   runtimePlan !== null ? (
                     <div className="lightbox-runtime">
-                      {/* The stage hugs the canvas exactly (it shrink-
-                          wraps the block canvas), so the spinner
-                          centres on the video and the controls bar
-                          overlays the video's bottom edge — not the
-                          stage's — whatever the aspect ratio. */}
-                      <div className="lightbox-runtime-stage">
+                      {/* The stage carries the size (the same formula
+                          the canvas used to): it is sized
+                          deterministically from the video
+                          dimensions, and the canvas fills it exactly
+                          — so the spinner centres on the video and
+                          the controls bar overlays the video's bottom
+                          edge, not the stage's, whatever the aspect
+                          ratio. Sizing the stage by shrink-wrap
+                          around the canvas did NOT hold in the
+                          webview: the stage came out full-width, the
+                          portrait video sat off to its left, and the
+                          bar stretched across the whole stage. */}
+                      <div
+                        className="lightbox-runtime-stage"
+                        style={runtimeCanvasStyle(
+                          runtimePlan.width,
+                          runtimePlan.height,
+                        )}
+                      >
                         <canvas
                           key={attachment.id}
                           ref={canvasRef}
                           className="lightbox-canvas"
-                          style={runtimeCanvasStyle(
-                            runtimePlan.width,
-                            runtimePlan.height,
-                          )}
                           aria-label={attachment.fileName ?? "Video"}
                         />
                         {runtimeState === "loading" && (

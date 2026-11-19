@@ -28,11 +28,13 @@
  * Avatars (Notification avatars): the popup carries the sender's
  * photo as the plugin's `icon` when one is cached — the contact's
  * photo in a 1:1, the sender's in a group. Only Linux shows it: the
- * plugin passes `icon` as the freedesktop `app_icon`, while macOS
- * and Windows silently ignore it (notify-rust only reads `icon` on
- * XDG; the image on macOS/Windows comes from `image_path`, which the
- * plugin does not expose). No photo means no `icon` field at all —
- * the popup then shows the app icon, exactly as before.
+ * plugin passes `icon` as the freedesktop `app_icon`, as a `file://`
+ * URI — the spec form (a plain path is treated as a theme name and
+ * renders nothing) — while macOS and Windows silently ignore it
+ * (notify-rust only reads `icon` on XDG; the image on macOS/Windows
+ * comes from `image_path`, which the plugin does not expose). No
+ * photo means no `icon` field at all — the popup then shows the app
+ * icon, exactly as before.
  */
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -264,15 +266,19 @@ export function notificationAvatarAddress(
 
 /**
  * Notification avatars: the plugin `icon` value for a cached avatar's
- * absolute path — the path itself, unchanged. The freedesktop
- * `app_icon` accepts a themed name, an absolute path, or a `file://`
- * URI, but servers differ on the URI form: some load the literal
- * string as a path (`file:///home/...` exists nowhere) and show no
- * icon, while the plain absolute path is the form every server
- * loads. The `resolved` diagnostics proved the icon reaches the
- * plugin, so a missing avatar in the popup was the server not
- * rendering the URI form — hence the plain path. Null/empty means
- * no icon.
+ * absolute path — the `file://` URI for it. The freedesktop spec
+ * says `app_icon` "should be either an URI (file:// is the only URI
+ * schema supported right now) or a name in a freedesktop.org
+ * compliant icon theme" — a plain absolute path is NEITHER, and
+ * GNOME's notification daemon treats it as a theme name, looks it
+ * up, finds nothing, and shows no icon (proven 2026-11-19: the
+ * lookup resolved and the path was right, but the popup showed no
+ * avatar). The `file://` form is what GNOME parses (via
+ * Gio.File.new_for_uri), and it is the spec form every server
+ * understands. The URI is built with the URL parser so spaces and
+ * non-ASCII in the path are percent-encoded; if parsing throws,
+ * the raw concatenation is used instead of dropping the icon.
+ * Null/empty means no icon.
  */
 export function avatarIconPath(
   absolutePath: string | null | undefined,
@@ -284,7 +290,11 @@ export function avatarIconPath(
   ) {
     return undefined;
   }
-  return absolutePath;
+  try {
+    return new URL(`file://${absolutePath}`).href;
+  } catch {
+    return `file://${absolutePath}`;
+  }
 }
 
 /**
@@ -318,7 +328,7 @@ export interface NotificationIconOutcome {
  * relative path (null when `avatarFor` found nothing) and its
  * absolute path (null when the caller never resolved one —
  * `absolutePathFor` itself returns a string or throws). The icon is
- * the absolute path from `avatarIconPath`; the reason names the step
+ * the `file://` URI from `avatarIconPath`; the reason names the step
  * that dropped it, so the diagnostics log can tell the lookup apart
  * from the notification server.
  */
@@ -465,8 +475,8 @@ export function callNotificationRouteCount(): number {
 /**
  * Show the popup for one message. Registers the click route first so
  * a fast click still routes, then shows the popup — silent (no
- * `sound` field). The optional `icon` is the sender's avatar as an
- * absolute path (see `avatarIconPath`); when it is undefined the
+ * `sound` field). The optional `icon` is the sender's avatar as a
+ * `file://` URI (see `avatarIconPath`); when it is undefined the
  * `icon` key is absent entirely and the popup shows the app icon.
  * Returns the notification id, or null when the popup couldn't be
  * shown (the route is dropped in that case).
@@ -508,8 +518,8 @@ export function sendMessageNotification(
  * a fast click still routes, then the popup shows — silent (no
  * `sound` field). `conversationId` is the caller's 1:1 thread when
  * one exists, else null (the click then just brings the app
- * forward). The optional `icon` is the caller's avatar as an
- * absolute path (see `avatarIconPath`); when it is undefined the
+ * forward). The optional `icon` is the caller's avatar as a
+ * `file://` URI (see `avatarIconPath`); when it is undefined the
  * `icon` key is absent entirely and the popup shows the app icon.
  * Returns the notification id, or null when the popup couldn't be
  * shown (the route is dropped in that case).

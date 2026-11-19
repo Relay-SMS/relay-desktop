@@ -77,6 +77,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 #[cfg(not(target_os = "linux"))]
 use crate::devices::find_output_device_by_name;
 use crate::ringtone::ringtone_source;
+#[cfg(not(target_os = "linux"))]
 use rodio::buffer::SamplesBuffer;
 use rodio::source::Source;
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink};
@@ -539,49 +540,61 @@ fn handle_command(
             // restarting its sink.
             #[cfg(target_os = "linux")]
             {
+                // The rodio test stream/sink are unused on Linux
+                // (pw-play owns playback) — the refs keep the
+                // `handle_command` params live.
+                let _ = (test_stream, test_sink);
                 let _ = reply.send(test_speaker_pw_play(speaker_id));
-                return;
             }
-            // A repeat test restarts the beep (dropping its sink
-            // stops its sounds). The stream is reused when it was
-            // opened on this same device; a different pick reopens.
-            *test_sink = None;
-            let reuse = matches!(test_stream.as_ref(), Some((id, _)) if *id == speaker_id);
-            if !reuse {
-                *test_stream = None;
-                let opened = match speaker_id.as_deref() {
-                    Some(name) => match find_output_device_by_name(name) {
-                        Some(device) => OutputStreamBuilder::from_device(device)
-                            .and_then(|builder| builder.open_stream_or_fallback())
-                            .map_err(|e| format!("cannot open that speaker: {e}")),
-                        None => Err(
-                            "that speaker isn't connected anymore".to_string()
-                        ),
-                    },
-                    None => OutputStreamBuilder::open_default_stream()
-                        .map_err(|e| format!("cannot open the audio device: {e}")),
-                };
-                match opened {
-                    Ok(new_stream) => *test_stream = Some((speaker_id, new_stream)),
-                    Err(message) => {
-                        let _ = reply.send(Err(message));
-                        return;
+            // The rodio path (macOS/Windows only — it must be
+            // cfg-gated OUT on Linux, not just unreachable past a
+            // Linux early return: rustc still type-checks
+            // unreachable code, and `find_output_device_by_name`
+            // / `test_beep_source` do not exist on Linux. A repeat
+            // test restarts the beep (dropping its sink stops its
+            // sounds). The stream is reused when it was opened on
+            // this same device; a different pick reopens.
+            #[cfg(not(target_os = "linux"))]
+            {
+                *test_sink = None;
+                let reuse =
+                    matches!(test_stream.as_ref(), Some((id, _)) if *id == speaker_id);
+                if !reuse {
+                    *test_stream = None;
+                    let opened = match speaker_id.as_deref() {
+                        Some(name) => match find_output_device_by_name(name) {
+                            Some(device) => OutputStreamBuilder::from_device(device)
+                                .and_then(|builder| builder.open_stream_or_fallback())
+                                .map_err(|e| format!("cannot open that speaker: {e}")),
+                            None => Err(
+                                "that speaker isn't connected anymore".to_string()
+                            ),
+                        },
+                        None => OutputStreamBuilder::open_default_stream()
+                            .map_err(|e| format!("cannot open the audio device: {e}")),
+                    };
+                    match opened {
+                        Ok(new_stream) => *test_stream = Some((speaker_id, new_stream)),
+                        Err(message) => {
+                            let _ = reply.send(Err(message));
+                            return;
+                        }
                     }
                 }
+                let Some((_, stream)) = test_stream.as_ref() else {
+                    let _ = reply.send(Err("cannot open the audio device".to_string()));
+                    return;
+                };
+                let new_sink = Sink::connect_new(&stream.mixer());
+                new_sink.append(test_beep_source());
+                new_sink.play();
+                *test_sink = Some(new_sink);
+                // The reply lands once the beep is playing, not when it
+                // ends — the frontend re-enables the button on its own
+                // timer. The finished sink stays until the next test
+                // (dropping it early would cut the beep short).
+                let _ = reply.send(Ok(()));
             }
-            let Some((_, stream)) = test_stream.as_ref() else {
-                let _ = reply.send(Err("cannot open the audio device".to_string()));
-                return;
-            };
-            let new_sink = Sink::connect_new(&stream.mixer());
-            new_sink.append(test_beep_source());
-            new_sink.play();
-            *test_sink = Some(new_sink);
-            // The reply lands once the beep is playing, not when it
-            // ends — the frontend re-enables the button on its own
-            // timer. The finished sink stays until the next test
-            // (dropping it early would cut the beep short).
-            let _ = reply.send(Ok(()));
         }
     }
 }

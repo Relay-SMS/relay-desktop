@@ -1108,6 +1108,52 @@ fn pick_gateway(backend: Backend, modems: Vec<(OwnedObjectPath, Props)>) -> Opti
     }
 }
 
+/// A dict reply (`a{oa{sv}}`) as a sorted list — a `HashMap`
+/// iterates in arbitrary order, and the gateway pick must not
+/// flip between probes.
+#[cfg(target_os = "linux")]
+fn sorted_list(dict: HashMap<OwnedObjectPath, Props>) -> Vec<(OwnedObjectPath, Props)> {
+    let mut list: Vec<(OwnedObjectPath, Props)> = dict.into_iter().collect();
+    list.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+    list
+}
+
+/// Call a list method (`GetModems` / `GetCalls`) on `proxy`,
+/// accepting both reply shapes. PipeWire's telephony service
+/// returns a DICT keyed by object path (`a{oa{sv}}`); oFono
+/// returns the spec's ARRAY of (path, properties) structs
+/// (`a(oa{sv})`). The backend's own shape is tried first and the
+/// other on failure, so a shape change in either backend costs
+/// one extra bus call instead of a dead probe. (The dict shape is
+/// proven on PipeWire 1.6.8: the probe failed every second with
+/// "Signature mismatch: got `a{oa{sv}}`, expected `a(oa{sv})`"
+/// until this landed — the whole reason the app never saw the
+/// paired phone.)
+#[cfg(target_os = "linux")]
+async fn call_object_list(
+    proxy: &zbus::Proxy<'_>,
+    backend: Backend,
+    method: &str,
+) -> Result<Vec<(OwnedObjectPath, Props)>, String> {
+    if backend == Backend::PipeWire {
+        let dict: Result<HashMap<OwnedObjectPath, Props>, _> =
+            proxy.call(method, &()).await;
+        if let Ok(dict) = dict {
+            return Ok(sorted_list(dict));
+        }
+        let array: Result<Vec<(OwnedObjectPath, Props)>, _> =
+            proxy.call(method, &()).await;
+        return array.map_err(|e| format!("{}: {method} failed: {e}", backend.name()));
+    }
+    let array: Result<Vec<(OwnedObjectPath, Props)>, _> = proxy.call(method, &()).await;
+    if let Ok(array) = array {
+        return Ok(array);
+    }
+    let dict: Result<HashMap<OwnedObjectPath, Props>, _> = proxy.call(method, &()).await;
+    dict.map(sorted_list)
+        .map_err(|e| format!("{}: {method} failed: {e}", backend.name()))
+}
+
 /// List one gateway's live calls with their oFono `State` strings
 /// (`"incoming"` / `"waiting"` / `"dialing"` / `"alerting"` /
 /// `"active"` / `"held"` / `"disconnected"`). A call with no `State`
@@ -1127,10 +1173,7 @@ async fn get_calls(
     )
     .await
     .map_err(|e| format!("cannot reach the phone: {e}"))?;
-    let calls: Vec<(OwnedObjectPath, Props)> = proxy
-        .call("GetCalls", &())
-        .await
-        .map_err(|e| format!("cannot list calls: {e}"))?;
+    let calls = call_object_list(&proxy, backend, "GetCalls").await?;
     Ok(calls
         .into_iter()
         .map(|(path, props)| {
@@ -1211,14 +1254,9 @@ async fn probe_backend(backend: Backend) -> BackendProbe {
             ))
         }
     };
-    let modems: Vec<(OwnedObjectPath, Props)> = match proxy.call("GetModems", &()).await {
+    let modems = match call_object_list(&proxy, backend, "GetModems").await {
         Ok(modems) => modems,
-        Err(e) => {
-            return failed_probe(format!(
-                "{}: GetModems failed: {e}",
-                backend.name()
-            ))
-        }
+        Err(e) => return failed_probe(e),
     };
     let mut probe = BackendProbe {
         reachable: true,

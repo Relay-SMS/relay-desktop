@@ -507,7 +507,19 @@ fn extract_frame_attempt(
     deadline: Instant,
 ) -> Option<Vec<u8>> {
     let at_arg = format!("{at_secs:.3}");
-    let scale_arg = format!("scale={THUMBNAIL_MAX_DIM}:-2");
+    // `format=rgb24` after the scale is load-bearing, not cosmetic:
+    // the minimal ffmpeg's scaler CORRUPTS a resize whose output is
+    // a YUV format (proven 2026-11-18 by A/B against the system
+    // ffmpeg on an H.263 3GP — scaled yuv420p/yuvj420p output came
+    // out magenta with chopped horizontal bands, mean error ~100,
+    // while scaled RGBA output was byte-identical and unscaled
+    // mjpeg was byte-identical). Forcing the scale to output RGB
+    // sidesteps the broken path; the rgb24 -> yuvj420p conversion
+    // the mjpeg encoder then needs is a no-resize step, which the
+    // same A/B proved correct (0.0 error). Without this, every
+    // 3GP thumbnail is a pink chopped mess while playback (which
+    // decodes straight to RGBA, no scale filter) stays fine.
+    let scale_arg = format!("scale={THUMBNAIL_MAX_DIM}:-2,format=rgb24");
     let mut cmd = Command::new(ffmpeg);
     cmd.args([
         "-v",

@@ -8,8 +8,9 @@
  * the small wrappers below; node tests stub the plugin out (see
  * `tests/ts-resolve-hooks.mjs` + `tests/stubs/tauri-notification.mjs`).
  *
- * Routing: the plugin's notification `id` (a 32-bit int) is the
- * routing key. The module keeps a JS-side map from that id to the
+ * Routing: the notification `id` (a 32-bit int) is the routing
+ * key — the same id the plugin popup and the Rust avatar popup
+ * both carry. The module keeps a JS-side map from that id to the
  * conversation id — the `extra` payload is NOT relied on, since
  * desktop notification servers don't round-trip it on click. Call
  * popups have their own map (id → the caller's 1:1 conversation id,
@@ -26,17 +27,28 @@
  * once per call, never on a repeat frame while it rings.
  *
  * Avatars (Notification avatars): the popup carries the sender's
- * photo as the plugin's `icon` when one is cached — the contact's
- * photo in a 1:1, the sender's in a group. Only Linux shows it: the
- * plugin passes `icon` as the freedesktop `app_icon`, as a `file://`
- * URI — the spec form (a plain path is treated as a theme name and
- * renders nothing) — while macOS and Windows silently ignore it
- * (notify-rust only reads `icon` on XDG; the image on macOS/Windows
- * comes from `image_path`, which the plugin does not expose). No
- * photo means no `icon` field at all — the popup then shows the app
- * icon, exactly as before.
+ * photo when one is cached — the contact's photo in a 1:1, the
+ * sender's in a group. It does NOT go through the plugin: the
+ * plugin passes `icon` as the freedesktop `app_icon`, and GNOME
+ * never renders it here — a plain path is treated as a theme name
+ * (proven 2026-11-19) and the spec-correct `file://` URI renders
+ * nothing either (proven 2026-11-19). So a popup WITH an avatar
+ * goes through the Rust `show_notification_with_avatar` command
+ * (`src-tauri/src/notifications.rs`), which sends it via
+ * notify-rust's `image_path` hint — the hint GNOME loads via
+ * Gio.File.new_for_path (a plain absolute path, not a URI) and
+ * prefers over `app_icon`. Clicks on those popups arrive as the
+ * Rust `notification-clicked` event, routed through the same maps
+ * (the ids come from one shared counter). A popup WITHOUT an
+ * avatar still uses the plugin (it works — don't churn it), and
+ * so does an avatar popup when the Rust command fails (not Linux,
+ * or the server refused it): the fallback reuses the same id, so
+ * the route still holds. macOS and Windows never render the
+ * avatar either way — the Rust command errors there and the
+ * plugin popup shows without one, as before.
  */
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   onAction,
   sendNotification as pluginSendNotification,
@@ -266,19 +278,20 @@ export function notificationAvatarAddress(
 
 /**
  * Notification avatars: the plugin `icon` value for a cached avatar's
- * absolute path — the `file://` URI for it. The freedesktop spec
- * says `app_icon` "should be either an URI (file:// is the only URI
- * schema supported right now) or a name in a freedesktop.org
- * compliant icon theme" — a plain absolute path is NEITHER, and
- * GNOME's notification daemon treats it as a theme name, looks it
- * up, finds nothing, and shows no icon (proven 2026-11-19: the
- * lookup resolved and the path was right, but the popup showed no
- * avatar). The `file://` form is what GNOME parses (via
- * Gio.File.new_for_uri), and it is the spec form every server
- * understands. The URI is built with the URL parser so spaces and
- * non-ASCII in the path are percent-encoded; if parsing throws,
- * the raw concatenation is used instead of dropping the icon.
- * Null/empty means no icon.
+ * absolute path — the `file://` URI for it. Only used by the plugin
+ * fallback (an avatar popup whose Rust command failed): the
+ * freedesktop spec says `app_icon` "should be either an URI (file://
+ * is the only URI schema supported right now) or a name in a
+ * freedesktop.org compliant icon theme" — a plain absolute path is
+ * NEITHER, and GNOME's notification daemon treats it as a theme
+ * name, looks it up, finds nothing, and shows no icon (proven
+ * 2026-11-19: the lookup resolved and the path was right, but the
+ * popup showed no avatar). The Rust path does NOT use this — the
+ * `image-path` hint takes the plain absolute path, not a URI. The
+ * URI is built with the URL parser so spaces and non-ASCII in the
+ * path are percent-encoded; if parsing throws, the raw
+ * concatenation is used instead of dropping the icon. Null/empty
+ * means no icon.
  */
 export function avatarIconPath(
   absolutePath: string | null | undefined,
@@ -303,21 +316,26 @@ export function avatarIconPath(
  * notification server drops the icon — see App's `onIncomingCall` /
  * `onMessageNew`, which log this reason with every notification):
  * - `resolved` — a cached avatar resolved to an absolute path; the
- *   icon IS passed to the plugin, so a missing avatar in the popup
- *   is the notification server not rendering it.
+ *   icon IS passed to the Rust command, so a missing avatar in the
+ *   popup is the notification server not rendering it.
  * - `no-avatar` — no cached avatar for the address at notification
  *   time (`avatarFor` found no contact, no photo, or no downloaded
  *   file yet).
  * - `path-failed` — a cached avatar exists but its absolute path
- *   didn't resolve to a URI (`absolutePathFor` threw, or the URI
- *   came back empty).
+ *   didn't resolve (`absolutePathFor` threw, or the path came back
+ *   empty).
  */
 export type NotificationIconReason =
   | "resolved"
   | "no-avatar"
   | "path-failed";
 
-/** The resolved icon plus its reason (see above). */
+/**
+ * The resolved icon plus its reason (see above). The icon is the
+ * avatar file's ABSOLUTE path, plain — the Rust command takes it
+ * as-is for the `image-path` hint; only the plugin fallback turns
+ * it into a `file://` URI (via `avatarIconPath`).
+ */
 export interface NotificationIconOutcome {
   icon: string | undefined;
   reason: NotificationIconReason;
@@ -327,9 +345,9 @@ export interface NotificationIconOutcome {
  * Classify one notification-icon resolution: the cached avatar's
  * relative path (null when `avatarFor` found nothing) and its
  * absolute path (null when the caller never resolved one —
- * `absolutePathFor` itself returns a string or throws). The icon is
- * the `file://` URI from `avatarIconPath`; the reason names the step
- * that dropped it, so the diagnostics log can tell the lookup apart
+ * `absolutePathFor` itself returns a string or throws). The icon
+ * is the absolute path itself; the reason names the step that
+ * dropped it, so the diagnostics log can tell the lookup apart
  * from the notification server.
  */
 export function resolveNotificationIcon(
@@ -339,11 +357,14 @@ export function resolveNotificationIcon(
   if (avatarPath === null) {
     return { icon: undefined, reason: "no-avatar" };
   }
-  const icon = avatarIconPath(absolutePath);
-  if (icon === undefined) {
+  if (
+    absolutePath === null ||
+    absolutePath === undefined ||
+    absolutePath === ""
+  ) {
     return { icon: undefined, reason: "path-failed" };
   }
-  return { icon, reason: "resolved" };
+  return { icon: absolutePath, reason: "resolved" };
 }
 
 // ---- Click routing: notification id -> conversation id ----
@@ -473,13 +494,70 @@ export function callNotificationRouteCount(): number {
 // ---- Tauri wrappers ----
 
 /**
+ * Show one avatar popup through the Rust notify-rust command (see
+ * `src-tauri/src/notifications.rs`): the `image-path` hint GNOME
+ * actually renders. Resolves once the popup is shown (the click
+ * wait runs on a Rust thread); rejects when the command is missing
+ * or the server refuses the popup — the caller falls back to the
+ * plugin then. The invoke arg keys are camelCase (the Tauri v2
+ * rule); the Rust params are the snake_case twins.
+ */
+async function showAvatarNotification(
+  notificationId: number,
+  title: string,
+  body: string,
+  avatarPath: string,
+): Promise<void> {
+  await invoke("show_notification_with_avatar", {
+    notificationId,
+    title,
+    body,
+    avatarPath,
+  });
+}
+
+/**
+ * The plugin fallback for an avatar popup whose Rust command failed:
+ * the same popup, same id (so the already-registered route still
+ * holds), with the avatar as the plugin's `icon` — the `file://`
+ * URI form (see `avatarIconPath`). The avatar won't render on
+ * GNOME (that's why the Rust path exists), but the message still
+ * notifies. Returns false when even the plugin popup couldn't be
+ * shown, so the caller can drop the route.
+ */
+function showPluginNotification(
+  id: number,
+  title: string,
+  body: string,
+  icon?: string,
+): boolean {
+  try {
+    // Notification avatars: only when a photo was resolved — the
+    // key must be absent entirely otherwise (the popup then shows
+    // the app icon, exactly as before).
+    const pluginIcon =
+      icon !== undefined ? avatarIconPath(icon) : undefined;
+    pluginSendNotification({
+      id,
+      title,
+      body,
+      ...(pluginIcon !== undefined ? { icon: pluginIcon } : {}),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Show the popup for one message. Registers the click route first so
  * a fast click still routes, then shows the popup — silent (no
- * `sound` field). The optional `icon` is the sender's avatar as a
- * `file://` URI (see `avatarIconPath`); when it is undefined the
- * `icon` key is absent entirely and the popup shows the app icon.
- * Returns the notification id, or null when the popup couldn't be
- * shown (the route is dropped in that case).
+ * `sound` field). The optional `icon` is the sender's avatar as an
+ * ABSOLUTE path (see `resolveNotificationIcon`): with one, the
+ * popup goes through the Rust notify-rust command; without one, or
+ * when the Rust command fails, it goes through the plugin. Returns
+ * the notification id, or null when the popup couldn't be shown
+ * (the route is dropped in that case).
  */
 export function sendMessageNotification(
   message: Message,
@@ -496,16 +574,24 @@ export function sendMessageNotification(
   );
   const id = allocateNotificationId();
   registerNotificationRoute(id, message.conversationId);
-  try {
-    pluginSendNotification({
-      id,
-      title: content.title,
-      body: content.body,
-      // Notification avatars: only when a photo was resolved — the
-      // key must be absent entirely otherwise (see above).
-      ...(icon !== undefined ? { icon } : {}),
-    });
-  } catch {
+  if (icon !== undefined) {
+    // Notification avatars: the Rust path. The invoke is async;
+    // the route is already registered, so a fast click still
+    // routes. A rejected invoke (not Linux, or the server refused
+    // it) falls back to the plugin popup with the same id — the
+    // message still notifies, just without the avatar.
+    void showAvatarNotification(id, content.title, content.body, icon).catch(
+      () => {
+        if (
+          !showPluginNotification(id, content.title, content.body, icon)
+        ) {
+          removeNotificationRoute(id);
+        }
+      },
+    );
+    return id;
+  }
+  if (!showPluginNotification(id, content.title, content.body)) {
     removeNotificationRoute(id);
     return null;
   }
@@ -518,11 +604,12 @@ export function sendMessageNotification(
  * a fast click still routes, then the popup shows — silent (no
  * `sound` field). `conversationId` is the caller's 1:1 thread when
  * one exists, else null (the click then just brings the app
- * forward). The optional `icon` is the caller's avatar as a
- * `file://` URI (see `avatarIconPath`); when it is undefined the
- * `icon` key is absent entirely and the popup shows the app icon.
- * Returns the notification id, or null when the popup couldn't be
- * shown (the route is dropped in that case).
+ * forward). The optional `icon` is the caller's avatar as an
+ * ABSOLUTE path: with one, the popup goes through the Rust
+ * notify-rust command; without one, or when the Rust command
+ * fails, it goes through the plugin. Returns the notification id,
+ * or null when the popup couldn't be shown (the route is dropped in
+ * that case).
  */
 export function sendCallNotification(
   party: CallParty,
@@ -532,16 +619,21 @@ export function sendCallNotification(
   const content = buildCallNotificationContent(party);
   const id = allocateNotificationId();
   registerCallNotificationRoute(id, conversationId);
-  try {
-    pluginSendNotification({
-      id,
-      title: content.title,
-      body: content.body,
-      // Notification avatars: only when a photo was resolved — the
-      // key must be absent entirely otherwise (see above).
-      ...(icon !== undefined ? { icon } : {}),
-    });
-  } catch {
+  if (icon !== undefined) {
+    // Notification avatars: the Rust path (see
+    // `sendMessageNotification` — same fallback).
+    void showAvatarNotification(id, content.title, content.body, icon).catch(
+      () => {
+        if (
+          !showPluginNotification(id, content.title, content.body, icon)
+        ) {
+          removeCallNotificationRoute(id);
+        }
+      },
+    );
+    return id;
+  }
+  if (!showPluginNotification(id, content.title, content.body)) {
     removeCallNotificationRoute(id);
     return null;
   }
@@ -550,23 +642,24 @@ export function sendCallNotification(
 
 /**
  * Listen for notification clicks, once, for the app's lifetime. A
- * click (`tap`) looks its notification id up in the route maps and
- * calls `onOpenConversation` with the conversation id — or, for a
- * call popup, `onOpenCall` with the caller's 1:1 conversation id
- * (null when there is no thread yet). An unknown id (a popup from
- * before this launch, or an already-routed one) is ignored. Returns
- * an unlisten function for cleanup.
+ * click looks its notification id up in the route maps and calls
+ * `onOpenConversation` with the conversation id — or, for a call
+ * popup, `onOpenCall` with the caller's 1:1 conversation id (null
+ * when there is no thread yet). An unknown id (a popup from before
+ * this launch, or an already-routed one) is ignored. Two sources
+ * feed the one lookup: the plugin's `onAction` (`tap` on a plugin
+ * popup) and the Rust `notification-clicked` event (a click on a
+ * notify-rust avatar popup) — the routing ids come from one shared
+ * counter, so one lookup covers message and call popups from
+ * either path. Returns an unlisten function for cleanup.
  */
 export async function listenForNotificationClicks(
   onOpenConversation: (conversationId: string) => void,
   onOpenCall?: (conversationId: string | null) => void,
 ): Promise<() => void> {
-  const listener = await onAction((event: ActionPerformed) => {
-    // Desktop reports a click on the notification itself as `tap`;
-    // no action types are registered, so anything else is ignored.
-    if (event.actionId !== "tap") return;
-    const id = event.notification?.id;
-    if (id === undefined) return;
+  // One lookup for both popup paths: the message map first, then
+  // the call map. A click routes exactly once (the route is taken).
+  const routeClick = (id: number): void => {
     const conversationId = takeNotificationRoute(id);
     if (conversationId !== undefined) {
       onOpenConversation(conversationId);
@@ -576,9 +669,30 @@ export async function listenForNotificationClicks(
     const callRoute = takeCallNotificationRoute(id);
     if (callRoute === undefined) return;
     onOpenCall(callRoute);
+  };
+  const listener = await onAction((event: ActionPerformed) => {
+    // Desktop reports a click on the notification itself as `tap`;
+    // no action types are registered, so anything else is ignored.
+    if (event.actionId !== "tap") return;
+    const id = event.notification?.id;
+    if (id === undefined) return;
+    routeClick(id);
   });
+  // The Rust notify-rust path (avatar popups) reports its clicks as
+  // a `notification-clicked` event carrying the routing id — same
+  // maps, same lookup. A malformed payload is ignored, never a
+  // crash.
+  const unlistenRust = await listen<{ notificationId: number }>(
+    "notification-clicked",
+    (event) => {
+      const id = event.payload?.notificationId;
+      if (typeof id !== "number") return;
+      routeClick(id);
+    },
+  );
   return () => {
     void listener.unregister();
+    unlistenRust();
   };
 }
 

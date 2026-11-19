@@ -248,13 +248,17 @@
 /* The no-Bluetooth section (display-only incoming call): the
    unavailable icon + the two-line note, its own flex section
    between the name and the buttons. The #aeaeae grey is the
-   icon asset's own grey, shared by the note text. */
+   icon asset's own grey, shared by the note text. The side
+   margins are the mockup's air around this section — measured
+   off the design (32px from the name, 45px to the buttons),
+   minus the popup's 12px flex gap, which also applies. */
 .incoming-call-bluetooth {
   display: flex;
   align-items: center;
   gap: 10px;
   color: #aeaeae;
   flex-shrink: 0;
+  margin: 0 33px 0 20px;
 }
 
 .incoming-call-note {

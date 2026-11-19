@@ -229,7 +229,7 @@ export function callReducer(
 }
 
 /**
- * The popup's status line. Outgoing shows "Calling • (555)
+ * The popup's status line. Outgoing shows "Calling (555)
  * 014-2343"; once the person answers the word becomes "Connected"
  * and the number stays. The number is formatted the way the phone
  * formats it (NANP only — other numbers show as typed).
@@ -241,9 +241,9 @@ export function callStatusText(snapshot: CallSnapshot): string {
     case "incoming":
       return "Incoming call";
     case "outgoing":
-      return `Calling • ${formatPhoneNumberForDisplay(snapshot.party?.phoneNumber ?? "")}`;
+      return `Calling ${formatPhoneNumberForDisplay(snapshot.party?.phoneNumber ?? "")}`;
     case "active":
-      return `Connected • ${formatPhoneNumberForDisplay(snapshot.party?.phoneNumber ?? "")}`;
+      return `Connected ${formatPhoneNumberForDisplay(snapshot.party?.phoneNumber ?? "")}`;
     case "ended":
       return "Call ended";
   }

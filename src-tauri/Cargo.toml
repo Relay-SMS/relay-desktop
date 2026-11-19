@@ -60,6 +60,17 @@ futures-util = { version = "0.3", features = ["sink"] }
 rodio = "0.21"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Notification avatars — the notify-rust fallback (see
+# `src/notifications.rs`): the Tauri notification plugin's
+# `app_icon` never renders on GNOME, so avatar popups go through
+# notify-rust's `image_path` hint instead. Same major version the
+# notification plugin pins (4.18) — one version in the tree.
+# Default features (the zbus backend, same as the plugin's) — the
+# `zbus` feature alone is NOT enough (the backend also needs the
+# `serde` + `async` features the `z` default bundles). No `images`
+# feature: `image_path` passes the path straight through, no
+# decoding, no image crate.
+notify-rust = "4"
 # Bluetooth HFP hands-free calling (Linux only — see `src/hfp.rs`):
 # the D-Bus client for PipeWire's telephony API (primary) and oFono
 # (fallback). Pure Rust — no system libraries, so no CI workflow

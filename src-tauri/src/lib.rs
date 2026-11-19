@@ -17,6 +17,7 @@ mod known_hubs;
 mod license;
 mod media;
 mod mic_test;
+mod notifications;
 mod ringtone;
 mod sync;
 
@@ -879,7 +880,12 @@ pub fn run() {
             diag::read_diagnostics,
             diag::clear_diagnostics,
             // App-icon unread badge (see `badge.rs`).
-            badge::set_badge_count
+            badge::set_badge_count,
+            // Notification avatars — the notify-rust fallback (see
+            // `notifications.rs`): avatar popups go through the
+            // `image-path` hint, which GNOME renders where the
+            // plugin's `app_icon` never did.
+            notifications::show_notification_with_avatar
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

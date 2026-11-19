@@ -1,6 +1,6 @@
 /**
  * The LARGE call popup (Call_answered.png): big avatar, name,
- * "Calling • (555) 014-2343" — "Connected" once the person answers
+ * "Calling (555) 014-2343" — "Connected" once the person answers
  * — and the button row: mic, hangup (red), message (green),
  * speaker, plus the gear (top-right) for audio devices. Used for
  * both `outgoing` and `active`; only the status word changes.

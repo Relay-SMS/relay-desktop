@@ -232,10 +232,14 @@ export async function initHfp(): Promise<() => void> {
       await onHfpCallState((event) => {
         // `ringing` carries no number — the Wi-Fi `incoming_call`
         // frame is what shows the popup, so HFP ringing alone does
-        // nothing. Active / ended drive the same transitions as the
-        // Wi-Fi `call_state` frames, and the reducer no-ops the
-        // duplicates when both sources report the same change. A
-        // malformed event is ignored, never a crash.
+        // nothing. `dialing` likewise does nothing — the popup
+        // already says "Calling" from its own dial action, and the
+        // HFP `active` event is what flips it to "Connected" once
+        // the person answers. Active / ended drive the same
+        // transitions as the Wi-Fi `call_state` frames, and the
+        // reducer no-ops the duplicates when both sources report
+        // the same change. A malformed event is ignored, never a
+        // crash.
         if (event?.state === "active") connectCall();
         else if (event?.state === "ended") remoteEndCall();
       }),

@@ -42,6 +42,7 @@
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use serde::Serialize;
 
+#[cfg(target_os = "linux")]
 use crate::aec::{
     current_defaults, parse_pactl_nodes, resolve_sink_node, resolve_source_node,
     run as run_command, AEC_SINK_NAME, AEC_SOURCE_NAME,
@@ -117,6 +118,7 @@ pub(crate) fn find_input_device_by_name(name: &str) -> Option<rodio::cpal::Devic
 /// see `aec.rs`) and never our own echo-cancel nodes (picking the
 /// virtual source the call creates would route the call's mic to
 /// itself).
+#[cfg(target_os = "linux")]
 fn is_offered_node(node: &str) -> bool {
     !node.ends_with(".monitor")
         && node != AEC_SOURCE_NAME
@@ -126,6 +128,7 @@ fn is_offered_node(node: &str) -> bool {
 /// Map `pactl list` (node, description) pairs to dropdown entries,
 /// dropping the nodes the dropdown must never offer. `default` is
 /// the default node name for the side, if known.
+#[cfg(target_os = "linux")]
 fn pipewire_devices(
     nodes: Vec<(String, String)>,
     default: &Option<String>,
@@ -149,6 +152,7 @@ fn pipewire_devices(
 /// to cpal. The defaults come from `pactl info` and are best
 /// effort: without them no device is flagged default, but the
 /// lists still stand.
+#[cfg(target_os = "linux")]
 fn list_pipewire_devices() -> Option<AudioDevicesResponse> {
     let sources = run_command("pactl", &["list", "sources"]).ok()?;
     let sinks = run_command("pactl", &["list", "sinks"]).ok()?;
@@ -171,6 +175,7 @@ fn list_pipewire_devices() -> Option<AudioDevicesResponse> {
 /// enumeration failed) — not an error.
 #[tauri::command]
 pub fn list_audio_devices() -> Result<AudioDevicesResponse, String> {
+    #[cfg(target_os = "linux")]
     if let Some(devices) = list_pipewire_devices() {
         return Ok(devices);
     }
@@ -199,14 +204,27 @@ pub fn list_audio_devices() -> Result<AudioDevicesResponse, String> {
 /// connected", truthfully.
 #[tauri::command]
 pub fn resolve_audio_pick(name: String, input: bool) -> Option<String> {
-    if input {
-        resolve_source_node(&name)
-    } else {
-        resolve_sink_node(&name)
+    #[cfg(target_os = "linux")]
+    {
+        if input {
+            resolve_source_node(&name)
+        } else {
+            resolve_sink_node(&name)
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // macOS/Windows enumerate via cpal, so a stored pick is
+        // already in the enumeration's namespace — a pick missing
+        // from the list is genuinely gone, and there is nothing to
+        // migrate it to.
+        let _ = (name, input);
+        None
     }
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 mod tests {
     use super::*;
 

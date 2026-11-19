@@ -61,7 +61,7 @@ import {
   type StaleAvatar,
 } from "./contacts";
 import { diag } from "./diag"; // Error log (local-only, see src/lib/diag.ts)
-import { dialViaHfp } from "./hfp";
+import { dialViaHfp, getHfpStatus } from "./hfp";
 import {
   countMessages,
   clearLocalAvatar,
@@ -3152,20 +3152,33 @@ export class SyncEngine {
    * `ringing` changes nothing — an outgoing call is already
    * "Calling" and an incoming one is already on screen. `active`
    * connects the call on screen (the other person picked up, or an
-   * answer from the phone itself); `ended` ends it. The HFP
+   * answer from the phone itself); `ended` ends it. `dialing` is
+   * the phone going off-hook on an outgoing call — Android reports
+   * no answer moment for a dialed call (off-hook covers dialing
+   * and talking alike), so with Bluetooth the true answer comes
+   * from the HFP `active` event and `dialing` changes nothing;
+   * without Bluetooth there is no answer signal at all, so the
+   * dial is treated as connected (the best available — the popup
+   * says "Connected" from the dial, as before). The HFP
    * `hfp-call-state` event drives the same transitions, and the
    * reducer no-ops the duplicates when both sources agree.
    */
   private onCallState(payload: Record<string, unknown>): void {
     const state = asString(payload.state, "");
-    if (state !== "active" && state !== "ended") return;
+    if (state !== "active" && state !== "ended" && state !== "dialing")
+      return;
     if (!this.callIsFor(asString(payload.number, ""))) {
       // No PII in the log — the number never appears.
       diag("info", `call_state ${state} ignored (not the live call)`);
       return;
     }
     if (state === "active") connectCall();
-    else remoteEndCall();
+    else if (state === "ended") remoteEndCall();
+    else if (
+      callStore.getSnapshot().state === "outgoing" &&
+      !getHfpStatus().connected
+    )
+      connectCall();
   }
 
   /**

@@ -196,6 +196,7 @@ const DEFAULT_OFONO_SPEAKER_VOLUME: u8 = 80;
 #[allow(dead_code)] // Non-Linux never constructs a variant (no monitor).
 enum CallState {
     Ringing,
+    Dialing,
     Active,
 }
 
@@ -242,9 +243,11 @@ impl HfpStatus {
     }
 }
 
-/// The `hfp-call-state` event payload: `"ringing"` | `"active"` |
-/// `"ended"`. `ringing` carries no number — the Wi-Fi `incoming_call`
-/// frame is what shows the popup.
+/// The `hfp-call-state` event payload: `"ringing"` | `"dialing"` |
+/// `"active"` | `"ended"`. `ringing` carries no number — the Wi-Fi
+/// `incoming_call` frame is what shows the popup. `dialing` is an
+/// outgoing call still ringing out — the TS side ignores it (the
+/// popup already says "Calling") until `active` arrives.
 #[derive(Debug, Clone, Serialize)]
 #[allow(dead_code)] // Non-Linux has no monitor to emit it.
 struct HfpCallStateEvent {
@@ -799,8 +802,10 @@ impl HfpManager {
             let call_event = match (old_call, new_call) {
                 (None, None)
                 | (Some(CallState::Ringing), Some(CallState::Ringing))
+                | (Some(CallState::Dialing), Some(CallState::Dialing))
                 | (Some(CallState::Active), Some(CallState::Active)) => None,
                 (_, Some(CallState::Ringing)) => Some("ringing"),
+                (_, Some(CallState::Dialing)) => Some("dialing"),
                 (_, Some(CallState::Active)) => Some("active"),
                 (Some(_), None) => Some("ended"),
             };
@@ -1592,11 +1597,13 @@ fn require_gateway(probe: &Probe) -> Result<(Backend, OwnedObjectPath), String> 
 /// Derive the contract call state from the live calls. `disconnected`
 /// calls are ignored (the object is about to be destroyed — the call
 /// is already over). Any incoming/waiting call means ringing, even
-/// beside an active one (call waiting); anything else live means
-/// active — including `dialing` / `alerting` (an outgoing call in
-/// progress: the contract has no "outgoing", and the TS side already
-/// shows "Calling" from its own dial action) and unknown states (a
-/// call object exists, so fail open to "active", never to silence).
+/// beside an active one (call waiting). An outgoing call being
+/// dialed or ringing out (`dialing` / `alerting`) is dialing — NOT
+/// active: the popup must say "Calling" until the person answers,
+/// and only the true `active` state flips it to "Connected".
+/// Anything else live means active — including `held` and unknown
+/// states (a call object exists, so fail open to "active", never
+/// to silence). An answered call wins over a dialing one.
 #[cfg(target_os = "linux")]
 fn derive_call_state(calls: &[(OwnedObjectPath, String)]) -> Option<CallState> {
     let live: Vec<&str> = calls
@@ -1610,7 +1617,13 @@ fn derive_call_state(calls: &[(OwnedObjectPath, String)]) -> Option<CallState> {
     if live.contains(&"incoming") || live.contains(&"waiting") {
         return Some(CallState::Ringing);
     }
-    Some(CallState::Active)
+    if live
+        .iter()
+        .any(|state| !matches!(*state, "dialing" | "alerting"))
+    {
+        return Some(CallState::Active);
+    }
+    Some(CallState::Dialing)
 }
 
 /// Validate a dial number. The oFono format is `[+][0-9*#]{1,80}`;
@@ -1981,11 +1994,19 @@ mod tests {
         );
         assert_eq!(
             derive_call_state(&calls(&["dialing"])),
-            Some(CallState::Active)
+            Some(CallState::Dialing)
         );
         assert_eq!(
             derive_call_state(&calls(&["alerting"])),
+            Some(CallState::Dialing)
+        );
+        assert_eq!(
+            derive_call_state(&calls(&["dialing", "active"])),
             Some(CallState::Active)
+        );
+        assert_eq!(
+            derive_call_state(&calls(&["dialing", "incoming"])),
+            Some(CallState::Ringing)
         );
         assert_eq!(
             derive_call_state(&calls(&["held"])),

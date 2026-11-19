@@ -3,9 +3,11 @@
  * the preview-mode mapping, the media-only labels, the
  * notification-avatar resolution (Notification avatars), and the
  * click-routing map (including a full send → click round-trip through
- * the plugin stub). Run with plain node (no test framework in
- * package.json) — the resolve hooks redirect the Tauri plugin to its
- * stub (see `tests/ts-resolve-hooks.mjs`):
+ * the plugin stub, and through the Rust notify-rust path — the
+ * `notification-clicked` event — for avatar popups). Run with plain
+ * node (no test framework in package.json) — the resolve hooks
+ * redirect the Tauri plugin to its stub (see
+ * `tests/ts-resolve-hooks.mjs`):
  *
  *   node --test --import ./tests/register-hooks.mjs tests/notifications.test.ts
  */
@@ -38,10 +40,29 @@ import {
   takeNotificationRoute,
 } from "../src/lib/notifications.ts";
 import {
+  getInvokeCalls,
+  resetInvokeCalls,
+  resetInvokeImpl,
+  setInvokeImpl,
+} from "./stubs/tauri-api-core.mjs";
+import {
+  emitTauriEvent,
+  resetTauriEventListeners,
+} from "./stubs/tauri-api-event.mjs";
+import {
   resetNotificationStub,
   sentNotifications,
   simulateNotificationAction,
 } from "./stubs/tauri-notification.mjs";
+
+/** Let pending promise callbacks (the Rust-invoke fallback) run. */
+function flush() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+/** One cached avatar's absolute path (the Rust command's input). */
+const AVATAR_ABSOLUTE =
+  "/home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg";
 
 function makeMessage(overrides = {}) {
   return {
@@ -110,6 +131,9 @@ function baseDecision(overrides = {}) {
 beforeEach(() => {
   clearNotificationRoutes();
   resetNotificationStub();
+  resetInvokeCalls();
+  resetInvokeImpl();
+  resetTauriEventListeners();
 });
 
 describe("shouldNotify", () => {
@@ -567,20 +591,38 @@ describe("send + click end to end (plugin stub)", () => {
     assert.equal(lookupNotificationRoute(id), "c1");
   });
 
-  test("an icon is passed through to the popup when provided", () => {
+  test("a failed Rust invoke falls back to the plugin popup with the file:// icon", async () => {
     const id = sendMessageNotification(
       makeMessage(),
       makeConversation(),
       "always",
       false,
-      "/home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
+      AVATAR_ABSOLUTE,
     );
     assert.notEqual(id, null);
+    // The Rust command was attempted first (and rejected — no
+    // bridge in node), with the plain absolute path.
+    assert.deepEqual(getInvokeCalls(), [
+      {
+        cmd: "show_notification_with_avatar",
+        args: {
+          notificationId: id,
+          title: "Marie",
+          body: "Hello there",
+          avatarPath: AVATAR_ABSOLUTE,
+        },
+      },
+    ]);
+    await flush();
+    // The fallback popup carries the same id and the icon as the
+    // plugin's `file://` URI — the message still notifies.
     assert.equal(sentNotifications.length, 1);
+    assert.equal(sentNotifications[0].id, id);
     assert.equal(
       sentNotifications[0].icon,
-      "/home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
+      "file:///home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
     );
+    assert.equal(lookupNotificationRoute(id), "c1");
   });
 
   test("a click opens the routed conversation", async () => {
@@ -701,18 +743,32 @@ describe("sendCallNotification + click end to end (plugin stub)", () => {
     assert.equal(lookupCallNotificationRoute(id), null);
   });
 
-  test("an icon is passed through to the popup when provided", () => {
-    const id = sendCallNotification(
-      makeParty(),
-      "c1",
-      "/home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
-    );
+  test("a failed Rust invoke falls back to the plugin popup with the file:// icon", async () => {
+    const id = sendCallNotification(makeParty(), "c1", AVATAR_ABSOLUTE);
     assert.notEqual(id, null);
+    // The Rust command was attempted first (and rejected — no
+    // bridge in node), with the plain absolute path.
+    assert.deepEqual(getInvokeCalls(), [
+      {
+        cmd: "show_notification_with_avatar",
+        args: {
+          notificationId: id,
+          title: "Maya Chen",
+          body: "Incoming call",
+          avatarPath: AVATAR_ABSOLUTE,
+        },
+      },
+    ]);
+    await flush();
+    // The fallback popup carries the same id and the icon as the
+    // plugin's `file://` URI — the call still notifies.
     assert.equal(sentNotifications.length, 1);
+    assert.equal(sentNotifications[0].id, id);
     assert.equal(
       sentNotifications[0].icon,
-      "/home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
+      "file:///home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
     );
+    assert.equal(lookupCallNotificationRoute(id), "c1");
   });
 
   test("a click opens the caller's thread via onOpenCall, not onOpenConversation", async () => {
@@ -801,6 +857,186 @@ describe("sendCallNotification + click end to end (plugin stub)", () => {
   });
 });
 
+describe("Rust avatar path (notify-rust fallback)", () => {
+  test("a resolved Rust invoke shows no plugin popup (message)", async () => {
+    setInvokeImpl(() => undefined);
+    const id = sendMessageNotification(
+      makeMessage(),
+      makeConversation(),
+      "always",
+      false,
+      AVATAR_ABSOLUTE,
+    );
+    assert.notEqual(id, null);
+    await flush();
+    // The Rust command showed it — the plugin never fires, so the
+    // popup is not shown twice.
+    assert.equal(sentNotifications.length, 0);
+    assert.equal(getInvokeCalls().length, 1);
+    assert.equal(getInvokeCalls()[0].cmd, "show_notification_with_avatar");
+    assert.equal(lookupNotificationRoute(id), "c1");
+  });
+
+  test("a resolved Rust invoke shows no plugin popup (call)", async () => {
+    setInvokeImpl(() => undefined);
+    const id = sendCallNotification(makeParty(), "c1", AVATAR_ABSOLUTE);
+    assert.notEqual(id, null);
+    await flush();
+    assert.equal(sentNotifications.length, 0);
+    assert.equal(getInvokeCalls().length, 1);
+    assert.deepEqual(getInvokeCalls()[0].args, {
+      notificationId: id,
+      title: "Maya Chen",
+      body: "Incoming call",
+      avatarPath: AVATAR_ABSOLUTE,
+    });
+    assert.equal(lookupCallNotificationRoute(id), "c1");
+  });
+
+  test("without an avatar, no Rust invoke happens at all", async () => {
+    const messageId = sendMessageNotification(
+      makeMessage(),
+      makeConversation(),
+      "always",
+      false,
+    );
+    const callId = sendCallNotification(makeParty(), "c1");
+    assert.notEqual(messageId, null);
+    assert.notEqual(callId, null);
+    await flush();
+    assert.deepEqual(getInvokeCalls(), []);
+    assert.equal(sentNotifications.length, 2);
+  });
+});
+
+describe("Rust click event routing (notification-clicked)", () => {
+  test("a Rust click opens the routed conversation", async () => {
+    setInvokeImpl(() => undefined);
+    const opened = [];
+    const unlisten = await listenForNotificationClicks((id) =>
+      opened.push(id),
+    );
+    const id = sendMessageNotification(
+      makeMessage(),
+      makeConversation(),
+      "always",
+      false,
+      AVATAR_ABSOLUTE,
+    );
+    emitTauriEvent("notification-clicked", { notificationId: id });
+    assert.deepEqual(opened, ["c1"]);
+    // The route is consumed: a second click for the same id is ignored.
+    emitTauriEvent("notification-clicked", { notificationId: id });
+    assert.deepEqual(opened, ["c1"]);
+    unlisten();
+  });
+
+  test("a Rust call click reaches onOpenCall, not onOpenConversation", async () => {
+    setInvokeImpl(() => undefined);
+    const openedConversations = [];
+    const openedCalls = [];
+    const unlisten = await listenForNotificationClicks(
+      (id) => openedConversations.push(id),
+      (id) => openedCalls.push(id),
+    );
+    const id = sendCallNotification(makeParty(), "c1", AVATAR_ABSOLUTE);
+    emitTauriEvent("notification-clicked", { notificationId: id });
+    assert.deepEqual(openedCalls, ["c1"]);
+    assert.deepEqual(openedConversations, []);
+    unlisten();
+  });
+
+  test("a Rust call click with no thread calls onOpenCall with null", async () => {
+    setInvokeImpl(() => undefined);
+    const openedCalls = [];
+    const unlisten = await listenForNotificationClicks(
+      () => {},
+      (id) => openedCalls.push(id),
+    );
+    const id = sendCallNotification(makeParty(), null, AVATAR_ABSOLUTE);
+    emitTauriEvent("notification-clicked", { notificationId: id });
+    assert.deepEqual(openedCalls, [null]);
+    unlisten();
+  });
+
+  test("a Rust click for an unknown id is ignored", async () => {
+    const opened = [];
+    const unlisten = await listenForNotificationClicks((id) =>
+      opened.push(id),
+    );
+    emitTauriEvent("notification-clicked", { notificationId: 424242 });
+    assert.deepEqual(opened, []);
+    unlisten();
+  });
+
+  test("a malformed Rust click payload is ignored", async () => {
+    setInvokeImpl(() => undefined);
+    const opened = [];
+    const unlisten = await listenForNotificationClicks((id) =>
+      opened.push(id),
+    );
+    const id = sendMessageNotification(
+      makeMessage(),
+      makeConversation(),
+      "always",
+      false,
+      AVATAR_ABSOLUTE,
+    );
+    emitTauriEvent("notification-clicked", {});
+    emitTauriEvent("notification-clicked", { notificationId: "not-a-number" });
+    assert.deepEqual(opened, []);
+    // The route survives the malformed events — a real click still routes.
+    emitTauriEvent("notification-clicked", { notificationId: id });
+    assert.deepEqual(opened, ["c1"]);
+    unlisten();
+  });
+
+  test("after unlisten, Rust clicks no longer route", async () => {
+    setInvokeImpl(() => undefined);
+    const opened = [];
+    const unlisten = await listenForNotificationClicks((id) =>
+      opened.push(id),
+    );
+    const id = sendMessageNotification(
+      makeMessage(),
+      makeConversation(),
+      "always",
+      false,
+      AVATAR_ABSOLUTE,
+    );
+    unlisten();
+    emitTauriEvent("notification-clicked", { notificationId: id });
+    assert.deepEqual(opened, []);
+  });
+
+  test("a plugin click and a Rust click each reach their handler", async () => {
+    setInvokeImpl(() => undefined);
+    const openedConversations = [];
+    const openedCalls = [];
+    const unlisten = await listenForNotificationClicks(
+      (id) => openedConversations.push(id),
+      (id) => openedCalls.push(id),
+    );
+    // Icon-less message → plugin path; avatar call → Rust path.
+    const messageId = sendMessageNotification(
+      makeMessage(),
+      makeConversation(),
+      "always",
+      false,
+    );
+    const callId = sendCallNotification(makeParty(), "c1", AVATAR_ABSOLUTE);
+    simulateNotificationAction({
+      actionId: "tap",
+      inputValue: null,
+      notification: { id: messageId, title: "Marie" },
+    });
+    emitTauriEvent("notification-clicked", { notificationId: callId });
+    assert.deepEqual(openedConversations, ["c1"]);
+    assert.deepEqual(openedCalls, ["c1"]);
+    unlisten();
+  });
+});
+
 describe("notificationAvatarAddress (Notification avatars)", () => {
   test("a 1:1 uses the conversation's phone number", () => {
     assert.equal(
@@ -868,13 +1104,13 @@ describe("resolveNotificationIcon (Notification avatars)", () => {
   const RELATIVE = "avatars/hub/abc.jpg";
   const ABSOLUTE = "/home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg";
 
-  test("a cached avatar with a resolved path is resolved with the file:// URI", () => {
+  test("a cached avatar with a resolved path is resolved with the absolute path itself", () => {
     const outcome = resolveNotificationIcon(RELATIVE, ABSOLUTE);
     assert.equal(outcome.reason, "resolved");
-    assert.equal(
-      outcome.icon,
-      "file:///home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
-    );
+    // The Rust command takes the plain absolute path for the
+    // `image-path` hint — only the plugin fallback builds the
+    // `file://` URI from it (see `avatarIconPath`).
+    assert.equal(outcome.icon, ABSOLUTE);
   });
 
   test("no cached avatar is no-avatar, with no icon", () => {

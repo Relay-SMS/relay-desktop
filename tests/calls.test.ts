@@ -449,7 +449,7 @@ describe("callStatusText", () => {
       type: "outgoing",
       party: MAYA,
     });
-    assert.equal(callStatusText(outgoing), "Calling • (555) 014-2343");
+    assert.equal(callStatusText(outgoing), "Calling (555) 014-2343");
   });
 
   test("active shows 'Connected' with the same number", () => {
@@ -457,7 +457,7 @@ describe("callStatusText", () => {
       step(INITIAL_CALL_SNAPSHOT, { type: "incoming", party: MAYA }),
       { type: "accept" },
     );
-    assert.equal(callStatusText(active), "Connected • (555) 014-2343");
+    assert.equal(callStatusText(active), "Connected (555) 014-2343");
   });
 
   test("a non-NANP number shows as typed", () => {
@@ -465,7 +465,7 @@ describe("callStatusText", () => {
       type: "outgoing",
       party: JORDAN,
     });
-    assert.equal(callStatusText(outgoing), "Calling • +442079460958");
+    assert.equal(callStatusText(outgoing), "Calling +442079460958");
   });
 
   test("ended shows 'Call ended'", () => {
@@ -617,7 +617,7 @@ describe("callStore", () => {
     assert.equal(callStore.getSnapshot().state, "active");
     assert.equal(
       callStatusText(callStore.getSnapshot()),
-      "Connected • (555) 014-2343",
+      "Connected (555) 014-2343",
     );
     toggleCallMic();
     assert.equal(callStore.getSnapshot().micMuted, true);
@@ -659,7 +659,7 @@ describe("callStore", () => {
     assert.equal(callStore.getSnapshot().state, "active");
     assert.equal(
       callStatusText(callStore.getSnapshot()),
-      "Connected • (555) 014-2343",
+      "Connected (555) 014-2343",
     );
   });
 

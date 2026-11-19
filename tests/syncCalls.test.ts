@@ -305,6 +305,46 @@ describe("call frames", () => {
     assert.equal(callStore.getSnapshot().state, "outgoing");
   });
 
+  test("call_state dialing changes nothing while Bluetooth is connected", async () => {
+    // The phone went off-hook on our dial — but with Bluetooth the
+    // true answer comes from the HFP `active` event, so the popup
+    // stays "Calling" until the person picks up.
+    setHfpStatusForTests({ available: true, connected: true, aec: false });
+    startOutgoingCall(MAYA_PARTY);
+    await linkStub.emitSyncMessage({
+      type: "call_state",
+      state: "dialing",
+      number: "",
+    });
+    assert.equal(callStore.getSnapshot().state, "outgoing");
+  });
+
+  test("call_state dialing connects the outgoing call without Bluetooth", async () => {
+    // No answer signal exists without Bluetooth — the dial is the
+    // best available, so the popup says "Connected" from the dial.
+    startOutgoingCall(MAYA_PARTY);
+    await linkStub.emitSyncMessage({
+      type: "call_state",
+      state: "dialing",
+      number: "",
+    });
+    assert.equal(callStore.getSnapshot().state, "active");
+  });
+
+  test("call_state dialing is ignored for an incoming call", async () => {
+    await linkStub.emitSyncMessage({
+      type: "incoming_call",
+      number: MAYA_NUMBER,
+      timestamp: Date.now(),
+    });
+    await linkStub.emitSyncMessage({
+      type: "call_state",
+      state: "dialing",
+      number: MAYA_NUMBER,
+    });
+    assert.equal(callStore.getSnapshot().state, "incoming");
+  });
+
   test("call_state for another number is ignored (stale frame)", async () => {
     startOutgoingCall(MAYA_PARTY);
     await linkStub.emitSyncMessage({

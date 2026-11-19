@@ -2,8 +2,18 @@
 //
 // Why no file: the GitHub push path is UTF-8-only and cannot carry
 // a binary asset, and a synthesized tone has no licensing question
-// either. rodio's `SineWave` + `Zero` (silence) build the classic
-// cadences, looped with `repeat_infinite`.
+// either. One cadence cycle is pre-rendered into a `SamplesBuffer`
+// and looped with `repeat_infinite`.
+//
+// Why pre-rendered, not chained: rodio 0.21 has no `Source` impl
+// for `std::iter::Chain`, so tone/silence segments built from
+// `SineWave` / `Zero` cannot be `.chain()`ed and repeated — the
+// chained type is not a `Source` and `repeat_infinite` refuses it
+// (E0599, proven by the CI failure on 3fd4a755). Rendering the
+// cycle into one buffer sidesteps the combinators entirely. Every
+// tone segment is an exact whole number of cycles at its
+// frequency, so each segment starts and ends at a zero crossing
+// and the loop is click-free.
 //
 // The sound plays on the desktop's own speakers through the shared
 // rodio output stream — the same "relay-audio" thread that plays
@@ -29,9 +39,10 @@
 // no error to the frontend — a failed ringtone must never break
 // the call UI.
 
-use std::time::Duration;
+use std::f32::consts::TAU;
 
-use rodio::source::{SineWave, Source, Zero};
+use rodio::buffer::SamplesBuffer;
+use rodio::source::Source;
 use serde::Deserialize;
 
 use crate::audio::AudioPlayer;
@@ -49,47 +60,55 @@ pub enum RingtoneKind {
 /// without startling.
 const RINGTONE_VOLUME: f32 = 0.4;
 
-/// The sample rate `SineWave` uses (rodio 0.21: 48 kHz mono) — the
-/// silence segments must match it for the chain.
+/// The sample rate the cycle is rendered at (48 kHz mono).
 const SAMPLE_RATE: u32 = 48_000;
 
-/// Build the looping tone for `kind`: tone segments chained with
-/// silence into one cadence cycle, repeated forever. Boxed: the
-/// two kinds build different concrete source types, so the shared
-/// return type is the trait object.
-pub(crate) fn ringtone_source(kind: RingtoneKind) -> Box<dyn Source<Item = f32> + Send> {
-    match kind {
-        RingtoneKind::Incoming => {
-            // Two tones mixed sum to 2× amplitude — halve back
-            // before the master volume so the ring peaks at the
-            // same level as the single-tone ringback.
-            let ring = || {
-                SineWave::new(440.0)
-                    .mix(SineWave::new(480.0))
-                    .amplify(0.5)
-                    .take_duration(Duration::from_millis(400))
-            };
-            let gap = Zero::new(1, SAMPLE_RATE).take_duration(Duration::from_millis(200));
-            let pause = Zero::new(1, SAMPLE_RATE).take_duration(Duration::from_millis(2000));
-            Box::new(
-                ring()
-                    .chain(gap)
-                    .chain(ring())
-                    .chain(pause)
-                    .repeat_infinite()
-                    .amplify(RINGTONE_VOLUME),
-            )
-        }
-        RingtoneKind::Outgoing => {
-            let ring = SineWave::new(440.0).take_duration(Duration::from_secs(2));
-            let pause = Zero::new(1, SAMPLE_RATE).take_duration(Duration::from_secs(4));
-            Box::new(
-                ring.chain(pause)
-                    .repeat_infinite()
-                    .amplify(RINGTONE_VOLUME),
-            )
+/// The tone sets: two tones mixed sum to 2× amplitude, so the
+/// render divides by the tone count — the dual-tone ring peaks at
+/// the same level as the single-tone ringback.
+const DUAL_TONE: &[f32] = &[440.0, 480.0];
+const SINGLE_TONE: &[f32] = &[440.0];
+const SILENCE: &[f32] = &[];
+
+/// Render one cadence cycle into mono f32 samples at
+/// `SAMPLE_RATE`. Each segment is (frequencies, duration_ms); an
+/// empty frequency list is silence. The phase restarts per
+/// segment, which is seamless because every tone segment below is
+/// an exact whole number of cycles (400 ms at 440 Hz = 176 cycles,
+/// at 480 Hz = 192; 2 s at 440 Hz = 880).
+fn render_cycle(segments: &[(&[f32], u32)]) -> Vec<f32> {
+    let mut samples = Vec::new();
+    for (freqs, millis) in segments {
+        let n = (*millis as usize * SAMPLE_RATE as usize) / 1000;
+        for i in 0..n {
+            let t = i as f32 / SAMPLE_RATE as f32;
+            let mut value = 0.0;
+            for freq in freqs.iter() {
+                value += (TAU * freq * t).sin();
+            }
+            if !freqs.is_empty() {
+                value /= freqs.len() as f32;
+            }
+            samples.push(value * RINGTONE_VOLUME);
         }
     }
+    samples
+}
+
+/// Build the looping tone for `kind`: one cadence cycle rendered
+/// into a buffer, repeated forever. Boxed: the two kinds share
+/// the return type, and the sink takes a trait object.
+pub(crate) fn ringtone_source(kind: RingtoneKind) -> Box<dyn Source<Item = f32> + Send> {
+    let samples = match kind {
+        RingtoneKind::Incoming => render_cycle(&[
+            (DUAL_TONE, 400),
+            (SILENCE, 200),
+            (DUAL_TONE, 400),
+            (SILENCE, 2000),
+        ]),
+        RingtoneKind::Outgoing => render_cycle(&[(SINGLE_TONE, 2000), (SILENCE, 4000)]),
+    };
+    Box::new(SamplesBuffer::new(1, SAMPLE_RATE, samples).repeat_infinite())
 }
 
 /// Start the ringtone for `kind` — `incoming` while the

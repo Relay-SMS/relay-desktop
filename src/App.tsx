@@ -27,6 +27,14 @@ import {
   readCachedFile,
 } from "./lib/attachments";
 import { useAttachmentSave } from "./lib/attachmentSave";
+import {
+  AUTO_CONNECT_SCAN_TIMEOUT_SECS,
+  clearsSuppression,
+  findKnownHub,
+  nextScanDelayMs,
+  shouldWatch,
+} from "./lib/autoConnect";
+import { loadCacheHubId } from "./lib/cacheHub";
 import { getChatColor } from "./lib/chatColors";
 import { prepareContactPhoto } from "./lib/contactPhoto";
 import { DIALOG_EXIT_MS, prefersReducedMotion } from "./lib/dialogExit";
@@ -46,10 +54,13 @@ import {
   type ConversationFlags,
 } from "./lib/db";
 import {
+  connectToPhone,
   getConnectionStatus,
   isTauri,
   onConnectionState,
+  scanForPhones,
   type ConnectionStatus,
+  type DiscoveredPhone,
 } from "./lib/link";
 import {
   DELTA_SYNC_DIALOG_DELAY_MS,
@@ -61,12 +72,15 @@ import {
   avatarFileUri,
   listenForNotificationClicks,
   notificationAvatarAddress,
+  sendCallNotification,
   sendMessageNotification,
   shouldNotify,
+  shouldNotifyCall,
   syncBadgeCount,
 } from "./lib/notifications";
 import { diag } from "./lib/diag"; // Error log (local-only, see src/lib/diag.ts)
 import {
+  isPartyThreadOpen,
   startOutgoingCall,
   useCallState,
   type CallParty,
@@ -438,6 +452,17 @@ function App() {
   const [connection, setConnection] = useState<ConnectionStatus>({
     state: "disconnected",
   });
+  // Explicit-disconnect suppression (auto-connect): set when the user
+  // deliberately disconnects in Settings → Linked devices, and read by
+  // the background watch below and by the Settings QR auto-link loop —
+  // while set, neither reconnects on its own. Session-only state, not
+  // localStorage: a restart starts unsuppressed. Cleared by any
+  // connect in flight (a manual Connect tap) — see the effect below.
+  // Only the Disconnect button sets it: the auto-link loop's own
+  // cleanup disconnect (leaving Settings mid-pairing) must NOT, or
+  // walking away from the pairing screen would silence the watch for
+  // the whole session.
+  const [autoConnectSuppressed, setAutoConnectSuppressed] = useState(false);
   // Mirror for the engine mount effect (which runs once and needs the
   // latest connection without re-subscribing).
   const connectionRef = useRef(connection);
@@ -774,6 +799,63 @@ function App() {
           title: "Couldn't place the call",
           body: info.message,
         });
+      },
+      onIncomingCall: (party) => {
+        // An incoming call → desktop popup, next to the in-app one.
+        // Same gating as messages (see `onMessageNew`): the master
+        // switch, the caller's muted 1:1 (when one exists), and the
+        // muted categories — except focus: the in-app popup spans
+        // the whole window, so a focused window already shows the
+        // call and needs no OS popup on top of it. The engine fires
+        // this exactly once per call (see `onIncomingCall` in
+        // sync.ts), so a long ring never repeats the popup.
+        if (!isTauri()) return;
+        void (async () => {
+          const conversation = conversationsRef.current.find(
+            (c) =>
+              !c.isGroup &&
+              c.phoneNumber !== undefined &&
+              samePhoneNumber(c.phoneNumber, party.phoneNumber),
+          );
+          const focused = await getCurrentWindow()
+            .isFocused()
+            .catch(() => false);
+          if (
+            !shouldNotifyCall({
+              notificationsEnabled: notificationsEnabledRef.current,
+              conversationMuted: conversation
+                ? mutedIdsRef.current.includes(conversation.id)
+                : false,
+              category: conversation
+                ? classifyConversation(conversation)
+                : null,
+              mutedCategories: mutedCategoriesRef.current,
+              windowFocused: focused,
+            })
+          ) {
+            return;
+          }
+          // Notification avatars: same as messages — the caller's
+          // photo when one is cached (Linux renders it; macOS and
+          // Windows ignore the `icon` field). A missing photo, or
+          // any failure resolving the path, just means no icon —
+          // the popup itself always shows.
+          let icon: string | undefined;
+          try {
+            const avatarPath =
+              engineRef.current?.avatarFor(party.phoneNumber)?.path ?? null;
+            const absolute =
+              avatarPath === null ? null : await absolutePathFor(avatarPath);
+            icon = avatarFileUri(absolute);
+          } catch {
+            icon = undefined;
+          }
+          sendCallNotification(
+            party,
+            conversation ? conversation.id : null,
+            icon,
+          );
+        })();
       },
       onMessageNew: (message) => {
         setMessagesById((prev) => {
@@ -1310,24 +1392,40 @@ function App() {
   // exist while a popup is shown for its click to be reported. A click
   // resolves to its conversation id (see `notifications.ts`), then the
   // window is restored — unminimize, show, focus, in that order — and
-  // the conversation opens (which also marks it read).
+  // the conversation opens (which also marks it read). A call click
+  // restores the window the same way and opens the caller's thread
+  // when one exists; with no thread it just restores the window, and
+  // the incoming-call popup is already on screen there.
   useEffect(() => {
     if (!isTauri()) return;
     let cancelled = false;
     let unlisten: (() => void) | undefined;
-    listenForNotificationClicks((conversationId) => {
+    const restoreWindow = async () => {
       const win = getCurrentWindow();
-      void (async () => {
-        try {
-          await win.unminimize();
-          await win.show();
-          await win.setFocus();
-        } catch {
-          // The window may already be visible — open the thread anyway.
-        }
-        selectConversationRef.current(conversationId);
-      })();
-    })
+      try {
+        await win.unminimize();
+        await win.show();
+        await win.setFocus();
+      } catch {
+        // The window may already be visible — open the thread anyway.
+      }
+    };
+    listenForNotificationClicks(
+      (conversationId) => {
+        void (async () => {
+          await restoreWindow();
+          selectConversationRef.current(conversationId);
+        })();
+      },
+      (conversationId) => {
+        void (async () => {
+          await restoreWindow();
+          if (conversationId !== null) {
+            selectConversationRef.current(conversationId);
+          }
+        })();
+      },
+    )
       .then((fn) => {
         if (cancelled) fn();
         else unlisten = fn;
@@ -1373,6 +1471,101 @@ function App() {
       unlisten?.();
     };
   }, []);
+
+  // Auto-connect: the background watch. When a phone was previously
+  // linked and the app is disconnected, scan for that hub (by its
+  // stable hub id, at whatever address it answers from now) and
+  // connect on its own — at startup, and whenever the phone comes
+  // back onto the Wi-Fi while the app runs. The loop only has to get
+  // ONE connect started: the backend's retry task owns the connection
+  // from there (it keeps retrying after any failure and re-discovers
+  // the hub at a new address), so the watch never scans while the
+  // state is connecting, connected, or failed — see `shouldWatch` in
+  // `src/lib/autoConnect.ts`. No UI of its own: the Settings
+  // Connection row already shows "Connecting…" while it runs, and a
+  // background connect flows through the same connection-state event
+  // as a manual one, so the engine's delta sync runs exactly as if
+  // the user had tapped Connect.
+  const autoConnectWatchActive = shouldWatch({
+    available: isTauri(),
+    linkedHubId: loadCacheHubId(),
+    state: connection.state,
+    error: connection.error,
+    userDisconnected: autoConnectSuppressed,
+  });
+
+  useEffect(() => {
+    if (!autoConnectWatchActive) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ms);
+      });
+    const run = async () => {
+      let failedScans = 0;
+      while (!cancelled) {
+        // The linked hub is re-read every cycle: a forget clears the
+        // record, and the loop must stop instead of dialling a hub
+        // the user just unlinked. (The connection change from the
+        // forget normally restarts this effect first; this is the
+        // backstop.)
+        const linkedHubId = loadCacheHubId();
+        if (!linkedHubId) return;
+        let phones: DiscoveredPhone[];
+        try {
+          phones = await scanForPhones(AUTO_CONNECT_SCAN_TIMEOUT_SECS);
+        } catch {
+          if (cancelled) return;
+          failedScans += 1;
+          await sleep(nextScanDelayMs(failedScans));
+          continue;
+        }
+        if (cancelled) return;
+        const known = findKnownHub(phones, linkedHubId);
+        if (!known) {
+          failedScans += 1;
+          await sleep(nextScanDelayMs(failedScans));
+          continue;
+        }
+        // Found the known hub at its CURRENT address — connect once
+        // and stop. Any returned status means the backend owns it now
+        // (connected, connecting, or failed-with-retry-task), so the
+        // loop ends either way; a throw means no task started, so
+        // the loop backs off and tries again.
+        try {
+          const status = await connectToPhone(
+            known.host,
+            known.port,
+            known.hub_id,
+          );
+          if (cancelled) return;
+          setConnection(status);
+        } catch {
+          if (cancelled) return;
+          failedScans += 1;
+          await sleep(nextScanDelayMs(failedScans));
+          continue;
+        }
+        return;
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [autoConnectWatchActive]);
+
+  // A connect in flight lifts the explicit-disconnect suppression:
+  // the user tapped Connect (or the watch connected on its own —
+  // moot then, since the watch only runs unsuppressed). A later
+  // deliberate disconnect sets it again.
+  useEffect(() => {
+    if (clearsSuppression(connection.state)) {
+      setAutoConnectSuppressed(false);
+    }
+  }, [connection.state]);
 
   // Every connection change goes to the engine: connect starts (or
   // resumes) the sync, disconnect pauses it. On a (re)connect with a
@@ -2685,6 +2878,8 @@ function App() {
           onToggleMutedCategory={toggleMutedCategory}
           connection={connection}
           onConnectionChange={setConnection}
+          autoConnectSuppressed={autoConnectSuppressed}
+          onUserDisconnect={() => setAutoConnectSuppressed(true)}
           contactsAvailable={syncUi.contactsAvailable}
           contactsError={syncUi.contactsError}
           onRetryContacts={retryContacts}
@@ -2920,8 +3115,10 @@ function App() {
           Mounted at the App root (not inside the chat branch) so a
           call shows even while Settings is open. Both popups read
           the HFP session state: without Bluetooth the incoming
-          popup is display-only and the large popup's mutes
-          disable. */}
+          popup is display-only and the large popup's mutes and
+          hangup disable. The large popup's message button disables
+          when the party's thread is already open
+          (`isPartyThreadOpen`). */}
       {call.state === "incoming" && call.party !== null && (
         <IncomingCallPopup snapshot={call} hfpConnected={hfp.connected} />
       )}
@@ -2931,6 +3128,10 @@ function App() {
             snapshot={call}
             hfpConnected={hfp.connected}
             echoCancelled={hfp.aec}
+            messageDisabled={
+              view === "chat" &&
+              isPartyThreadOpen(call.party, selectedId)
+            }
             onMessage={openCallThread}
           />
         )}
@@ -2946,6 +3147,10 @@ function App() {
           snapshot={closingCall.snapshot}
           hfpConnected={hfp.connected}
           echoCancelled={hfp.aec}
+          messageDisabled={
+            view === "chat" &&
+            isPartyThreadOpen(closingCall.snapshot.party, selectedId)
+          }
           onMessage={openCallThread}
           closing
         />

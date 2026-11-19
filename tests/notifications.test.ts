@@ -13,19 +13,27 @@ import { describe, test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import {
   GENERIC_NOTIFICATION_BODY,
+  INCOMING_CALL_BODY,
   allocateNotificationId,
   avatarFileUri,
+  buildCallNotificationContent,
   buildNotificationContent,
+  callNotificationRouteCount,
   clearNotificationRoutes,
   listenForNotificationClicks,
+  lookupCallNotificationRoute,
   lookupNotificationRoute,
   mediaOnlyLabel,
   notificationAvatarAddress,
   notificationRouteCount,
   previewShowsText,
+  registerCallNotificationRoute,
   registerNotificationRoute,
+  sendCallNotification,
   sendMessageNotification,
   shouldNotify,
+  shouldNotifyCall,
+  takeCallNotificationRoute,
   takeNotificationRoute,
 } from "../src/lib/notifications.ts";
 import {
@@ -55,6 +63,16 @@ function makeConversation(overrides = {}) {
     lastMessage: "Hello there",
     lastMessageAt: 1_700_000_000_000,
     unread: 1,
+    ...overrides,
+  };
+}
+
+function makeParty(overrides = {}) {
+  return {
+    conversationId: null,
+    displayName: "Maya Chen",
+    phoneNumber: "+15550142343",
+    avatar: null,
     ...overrides,
   };
 }
@@ -168,6 +186,70 @@ describe("shouldNotify", () => {
   });
 });
 
+/** The base call decision input: every gate open, so it notifies. */
+function baseCallDecision(overrides = {}) {
+  const input = {
+    notificationsEnabled: true,
+    conversationMuted: false,
+    category: "personal",
+    mutedCategories: [],
+    windowFocused: false,
+    ...overrides,
+  };
+  return input;
+}
+
+describe("shouldNotifyCall", () => {
+  test("notifies for an incoming call when every gate is open", () => {
+    assert.equal(shouldNotifyCall(baseCallDecision()), true);
+  });
+
+  test("never notifies when the master switch is off", () => {
+    assert.equal(
+      shouldNotifyCall(baseCallDecision({ notificationsEnabled: false })),
+      false,
+    );
+  });
+
+  test("never notifies when the caller's 1:1 is muted", () => {
+    assert.equal(
+      shouldNotifyCall(baseCallDecision({ conversationMuted: true })),
+      false,
+    );
+  });
+
+  test("never notifies when the caller's category is muted", () => {
+    assert.equal(
+      shouldNotifyCall(
+        baseCallDecision({
+          category: "promotional",
+          mutedCategories: ["promotional"],
+        }),
+      ),
+      false,
+    );
+  });
+
+  test("notifies with no thread (no category) even when categories are muted", () => {
+    assert.equal(
+      shouldNotifyCall(
+        baseCallDecision({
+          category: null,
+          mutedCategories: ["promotional", "otp", "personal"],
+        }),
+      ),
+      true,
+    );
+  });
+
+  test("never notifies when the window is focused (the popup is visible)", () => {
+    assert.equal(
+      shouldNotifyCall(baseCallDecision({ windowFocused: true })),
+      false,
+    );
+  });
+});
+
 describe("previewShowsText", () => {
   test("always shows the text, focused or not", () => {
     assert.equal(previewShowsText("always", true), true);
@@ -250,6 +332,24 @@ describe("buildNotificationContent", () => {
       true,
     );
     assert.deepEqual(content, { title: "Marie", body: "Hello there" });
+  });
+});
+
+describe("buildCallNotificationContent", () => {
+  test("title is the caller's name, body is 'Incoming call'", () => {
+    assert.deepEqual(buildCallNotificationContent(makeParty()), {
+      title: "Maya Chen",
+      body: INCOMING_CALL_BODY,
+    });
+  });
+
+  test("an unknown caller shows the formatted number as the title", () => {
+    assert.deepEqual(
+      buildCallNotificationContent(
+        makeParty({ displayName: "+1 (555) 014-2343" }),
+      ),
+      { title: "+1 (555) 014-2343", body: "Incoming call" },
+    );
   });
 });
 
@@ -399,6 +499,53 @@ describe("click routing", () => {
   });
 });
 
+describe("call click routing", () => {
+  test("id → conversation id round-trips through the call map", () => {
+    const id = allocateNotificationId();
+    registerCallNotificationRoute(id, "c9");
+    assert.equal(lookupCallNotificationRoute(id), "c9");
+  });
+
+  test("a no-thread route looks up as null, not undefined", () => {
+    const id = allocateNotificationId();
+    registerCallNotificationRoute(id, null);
+    assert.equal(lookupCallNotificationRoute(id), null);
+  });
+
+  test("an unknown id looks up as undefined", () => {
+    assert.equal(lookupCallNotificationRoute(424242), undefined);
+  });
+
+  test("take consumes the route: a click routes exactly once", () => {
+    const id = allocateNotificationId();
+    registerCallNotificationRoute(id, null);
+    assert.equal(takeCallNotificationRoute(id), null);
+    assert.equal(takeCallNotificationRoute(id), undefined);
+    assert.equal(lookupCallNotificationRoute(id), undefined);
+  });
+
+  test("the call map caps at 256 routes, evicting the oldest", () => {
+    const first = allocateNotificationId();
+    registerCallNotificationRoute(first, "c-first");
+    for (let i = 0; i < 256; i++) {
+      registerCallNotificationRoute(allocateNotificationId(), `c-${i}`);
+    }
+    assert.equal(callNotificationRouteCount(), 256);
+    assert.equal(lookupCallNotificationRoute(first), undefined);
+  });
+
+  test("message and call routes do not interfere", () => {
+    const messageId = allocateNotificationId();
+    const callId = allocateNotificationId();
+    registerNotificationRoute(messageId, "c-message");
+    registerCallNotificationRoute(callId, "c-call");
+    assert.equal(lookupNotificationRoute(callId), undefined);
+    assert.equal(lookupCallNotificationRoute(messageId), undefined);
+    assert.equal(takeNotificationRoute(messageId), "c-message");
+    assert.equal(lookupCallNotificationRoute(callId), "c-call");
+  });
+});
+
 describe("send + click end to end (plugin stub)", () => {
   test("sending records a silent popup and registers its route", () => {
     const id = sendMessageNotification(
@@ -528,6 +675,128 @@ describe("send + click end to end (plugin stub)", () => {
       notification: { id, title: "Marie" },
     });
     assert.deepEqual(opened, []);
+  });
+});
+
+describe("sendCallNotification + click end to end (plugin stub)", () => {
+  test("sending records a silent popup and registers its route", () => {
+    const id = sendCallNotification(makeParty(), "c1");
+    assert.notEqual(id, null);
+    assert.equal(sentNotifications.length, 1);
+    assert.deepEqual(sentNotifications[0], {
+      id,
+      title: "Maya Chen",
+      body: "Incoming call",
+    });
+    // Silent: no `sound` field on the popup.
+    assert.ok(!("sound" in sentNotifications[0]));
+    assert.equal(lookupCallNotificationRoute(id), "c1");
+  });
+
+  test("sending with no thread registers a null route", () => {
+    const id = sendCallNotification(makeParty(), null);
+    assert.notEqual(id, null);
+    assert.equal(sentNotifications.length, 1);
+    assert.equal(lookupCallNotificationRoute(id), null);
+  });
+
+  test("an icon is passed through to the popup when provided", () => {
+    const id = sendCallNotification(
+      makeParty(),
+      "c1",
+      "file:///home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
+    );
+    assert.notEqual(id, null);
+    assert.equal(sentNotifications.length, 1);
+    assert.equal(
+      sentNotifications[0].icon,
+      "file:///home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
+    );
+  });
+
+  test("a click opens the caller's thread via onOpenCall, not onOpenConversation", async () => {
+    const openedConversations = [];
+    const openedCalls = [];
+    const unlisten = await listenForNotificationClicks(
+      (id) => openedConversations.push(id),
+      (id) => openedCalls.push(id),
+    );
+    const id = sendCallNotification(makeParty(), "c1");
+    simulateNotificationAction({
+      actionId: "tap",
+      inputValue: null,
+      notification: { id, title: "Maya Chen", body: "Incoming call" },
+    });
+    assert.deepEqual(openedCalls, ["c1"]);
+    assert.deepEqual(openedConversations, []);
+    // The route is consumed: a second click for the same id is ignored.
+    simulateNotificationAction({
+      actionId: "tap",
+      inputValue: null,
+      notification: { id, title: "Maya Chen", body: "Incoming call" },
+    });
+    assert.deepEqual(openedCalls, ["c1"]);
+    unlisten();
+  });
+
+  test("a click with no thread calls onOpenCall with null", async () => {
+    const openedCalls = [];
+    const unlisten = await listenForNotificationClicks(
+      () => {},
+      (id) => openedCalls.push(id),
+    );
+    const id = sendCallNotification(makeParty(), null);
+    simulateNotificationAction({
+      actionId: "tap",
+      inputValue: null,
+      notification: { id, title: "Maya Chen", body: "Incoming call" },
+    });
+    assert.deepEqual(openedCalls, [null]);
+    unlisten();
+  });
+
+  test("a message click and a call click each reach their own handler", async () => {
+    const openedConversations = [];
+    const openedCalls = [];
+    const unlisten = await listenForNotificationClicks(
+      (id) => openedConversations.push(id),
+      (id) => openedCalls.push(id),
+    );
+    const messageId = sendMessageNotification(
+      makeMessage(),
+      makeConversation(),
+      "always",
+      false,
+    );
+    const callId = sendCallNotification(makeParty(), "c1");
+    simulateNotificationAction({
+      actionId: "tap",
+      inputValue: null,
+      notification: { id: messageId, title: "Marie" },
+    });
+    simulateNotificationAction({
+      actionId: "tap",
+      inputValue: null,
+      notification: { id: callId, title: "Maya Chen" },
+    });
+    assert.deepEqual(openedConversations, ["c1"]);
+    assert.deepEqual(openedCalls, ["c1"]);
+    unlisten();
+  });
+
+  test("a call click with no onOpenCall registered is ignored", async () => {
+    const openedConversations = [];
+    const unlisten = await listenForNotificationClicks((id) =>
+      openedConversations.push(id),
+    );
+    const id = sendCallNotification(makeParty(), "c1");
+    simulateNotificationAction({
+      actionId: "tap",
+      inputValue: null,
+      notification: { id, title: "Maya Chen", body: "Incoming call" },
+    });
+    assert.deepEqual(openedConversations, []);
+    unlisten();
   });
 });
 

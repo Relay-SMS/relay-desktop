@@ -483,6 +483,38 @@ interface ActiveDownload {
 }
 
 /**
+ * Whether a photo tile may (re-)request its download — the wiring gate
+ * the detail pane's MediaTile shares between its initial request and
+ * its idle retry: the attachment must be a photo (videos wait for a
+ * tap — there is no frame to show until the file is on disk), its
+ * bytes must be missing, the download must not have failed for good
+ * (a failed download waits for an explicit tap-to-retry) nor be
+ * already running, the phone must be connected, and the tile must be
+ * near the viewport (off-screen tiles request nothing, so opening the
+ * tab doesn't queue hundreds of downloads). A queued download has no
+ * progress row yet, so `downloading` can't see it — the manager
+ * itself dedupes active/queued ids, so a re-fire that races a start
+ * is a no-op.
+ */
+export function shouldRequestPhotoDownload(args: {
+  isVideo: boolean;
+  downloaded: boolean;
+  failed: boolean;
+  downloading: boolean;
+  isConnected: boolean;
+  nearViewport: boolean;
+}): boolean {
+  return (
+    !args.isVideo &&
+    !args.downloaded &&
+    !args.failed &&
+    !args.downloading &&
+    args.isConnected &&
+    args.nearViewport
+  );
+}
+
+/**
  * The download manager: FIFO queue, max 3 concurrent, in-flight /
  * interrupted / failed sets, offset-checked chunk accumulation, size +
  * SHA-256 verification, write-to-`.part` + rename. An interrupted

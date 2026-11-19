@@ -11,13 +11,19 @@
  * Routing: the plugin's notification `id` (a 32-bit int) is the
  * routing key. The module keeps a JS-side map from that id to the
  * conversation id — the `extra` payload is NOT relied on, since
- * desktop notification servers don't round-trip it on click. Ids come
- * from a counter that wraps at the largest signed 32-bit int.
+ * desktop notification servers don't round-trip it on click. Call
+ * popups have their own map (id → the caller's 1:1 conversation id,
+ * or null when there is no thread yet — the click then just brings
+ * the app forward, where the incoming-call popup is already on
+ * screen). Ids come from a counter that wraps at the largest signed
+ * 32-bit int.
  *
  * Popups are silent: no `sound` field is ever set (sound is a later
  * setting). Only live inbound messages notify — the caller (App.tsx,
  * the `onMessageNew` engine callback) runs the decision on the live
- * path only, never on bulk/initial sync inserts.
+ * path only, never on bulk/initial sync inserts. Incoming calls
+ * notify the same way, via the `onIncomingCall` engine callback —
+ * once per call, never on a repeat frame while it rings.
  *
  * Avatars (Notification avatars): the popup carries the sender's
  * photo as the plugin's `icon` when one is cached — the contact's
@@ -34,6 +40,7 @@ import {
   sendNotification as pluginSendNotification,
   type ActionPerformed,
 } from "@tauri-apps/plugin-notification";
+import type { CallParty } from "./calls";
 import type { MessageCategory } from "./categories";
 import type {
   Conversation,
@@ -44,6 +51,9 @@ import type {
 
 /** Generic body when the preview mode hides the message text. */
 export const GENERIC_NOTIFICATION_BODY = "New message";
+
+/** Body for an incoming-call popup — the title names the caller. */
+export const INCOMING_CALL_BODY = "Incoming call";
 
 /** Largest signed 32-bit int — the counter wraps here. */
 const MAX_NOTIFICATION_ID = 2 ** 31 - 1;
@@ -87,6 +97,44 @@ export function shouldNotify(input: NotifyDecisionInput): boolean {
     !input.conversationMuted &&
     !input.mutedCategories.includes(input.category) &&
     !(input.windowFocused && input.conversationSelected)
+  );
+}
+
+export interface NotifyCallDecisionInput {
+  /** The master switch (Settings → Notifications). */
+  notificationsEnabled: boolean;
+  /** True when the caller's 1:1 conversation is muted — false when
+   * there is no 1:1 thread for the caller yet. */
+  conversationMuted: boolean;
+  /** The caller's 1:1 conversation's category, or null when there is
+   * no 1:1 thread — no category gate then. */
+  category: MessageCategory | null;
+  /** Categories the user muted in Settings → Notifications. */
+  mutedCategories: readonly MessageCategory[];
+  /**
+   * True when the desktop window currently has focus. A call has no
+   * thread to be "selected", and the in-app popup spans the whole
+   * window — so focus alone means the user can already see the call
+   * and needs no OS popup on top of it.
+   */
+  windowFocused: boolean;
+}
+
+/**
+ * The call twin of `shouldNotify`: notify only when the master
+ * switch is on, the caller's 1:1 (when one exists) isn't muted, its
+ * category isn't muted, and the window isn't focused. There is no
+ * incoming check — only incoming calls reach this decision — and no
+ * preview-mode input: the caller's name is the title, and titles
+ * are never hidden (same as message titles).
+ */
+export function shouldNotifyCall(input: NotifyCallDecisionInput): boolean {
+  return (
+    input.notificationsEnabled &&
+    !input.conversationMuted &&
+    (input.category === null ||
+      !input.mutedCategories.includes(input.category)) &&
+    !input.windowFocused
   );
 }
 
@@ -187,6 +235,20 @@ export function buildNotificationContent(
 }
 
 /**
+ * Title + body for an incoming-call popup. The title is the caller's
+ * name — or the formatted number when the caller isn't a contact
+ * (the engine resolves that before the party is built). The body is
+ * the fixed "Incoming call", the same status line the in-app popup
+ * shows. The preview mode never applies: the name is the title, and
+ * titles are never hidden.
+ */
+export function buildCallNotificationContent(
+  party: CallParty,
+): NotificationContent {
+  return { title: party.displayName, body: INCOMING_CALL_BODY };
+}
+
+/**
  * Notification avatars: whose photo the popup shows. A 1:1 shows the
  * contact's photo (the conversation's `phoneNumber`); a group shows
  * the SENDER's photo (`message.address`), not the group's. Null when
@@ -222,6 +284,13 @@ export function avatarFileUri(
 // ---- Click routing: notification id -> conversation id ----
 
 const notificationRoutes = new Map<number, string>();
+/**
+ * Call popups route separately: the value is the caller's 1:1
+ * conversation id, or null when there is no thread yet (the click
+ * then just brings the app forward). Kept apart from the message
+ * map so a null can never be mistaken for a conversation id.
+ */
+const callNotificationRoutes = new Map<number, string | null>();
 let nextId = 1;
 
 /** Next routing id: a counter, wrapping at the 32-bit bound. */
@@ -231,21 +300,40 @@ export function allocateNotificationId(): number {
   return id;
 }
 
+/**
+ * Remember a route in either map, evicting the oldest past the cap
+ * (Map iterates in insertion order) so unclicked popups can't grow
+ * a map without bound.
+ */
+function registerRoute<T>(
+  routes: Map<number, T>,
+  notificationId: number,
+  value: T,
+): void {
+  if (!routes.has(notificationId) && routes.size >= MAX_NOTIFICATION_ROUTES) {
+    const oldest = routes.keys().next().value;
+    if (oldest !== undefined) routes.delete(oldest);
+  }
+  routes.set(notificationId, value);
+}
+
 /** Remember which conversation a notification id opens. */
 export function registerNotificationRoute(
   notificationId: number,
   conversationId: string,
 ): void {
-  // Evict the oldest route past the cap (Map iterates in insertion
-  // order) so unclicked popups can't grow the map without bound.
-  if (
-    !notificationRoutes.has(notificationId) &&
-    notificationRoutes.size >= MAX_NOTIFICATION_ROUTES
-  ) {
-    const oldest = notificationRoutes.keys().next().value;
-    if (oldest !== undefined) notificationRoutes.delete(oldest);
-  }
-  notificationRoutes.set(notificationId, conversationId);
+  registerRoute(notificationRoutes, notificationId, conversationId);
+}
+
+/**
+ * Remember which conversation a call notification id opens — null
+ * when the caller has no 1:1 thread yet.
+ */
+export function registerCallNotificationRoute(
+  notificationId: number,
+  conversationId: string | null,
+): void {
+  registerRoute(callNotificationRoutes, notificationId, conversationId);
 }
 
 /** Peek at a route without consuming it. */
@@ -266,19 +354,55 @@ export function takeNotificationRoute(
   return conversationId;
 }
 
+/**
+ * Peek at a call route without consuming it. Null means the route
+ * exists but the caller has no thread; undefined means no route.
+ */
+export function lookupCallNotificationRoute(
+  notificationId: number,
+): string | null | undefined {
+  return callNotificationRoutes.get(notificationId);
+}
+
+/**
+ * Take a call route (lookup + delete): a click routes exactly once.
+ * Null means the route existed but the caller has no thread;
+ * undefined means no route.
+ */
+export function takeCallNotificationRoute(
+  notificationId: number,
+): string | null | undefined {
+  const conversationId = callNotificationRoutes.get(notificationId);
+  if (conversationId !== undefined) {
+    callNotificationRoutes.delete(notificationId);
+  }
+  return conversationId;
+}
+
 /** Drop a route without routing (a popup that failed to show). */
 export function removeNotificationRoute(notificationId: number): void {
   notificationRoutes.delete(notificationId);
 }
 
+/** Drop a call route without routing (a popup that failed to show). */
+export function removeCallNotificationRoute(notificationId: number): void {
+  callNotificationRoutes.delete(notificationId);
+}
+
 /** Forget every route (tests; nothing in the app calls this). */
 export function clearNotificationRoutes(): void {
   notificationRoutes.clear();
+  callNotificationRoutes.clear();
 }
 
 /** How many routes are remembered (tests assert the cap with this). */
 export function notificationRouteCount(): number {
   return notificationRoutes.size;
+}
+
+/** How many call routes are remembered (tests assert the cap). */
+export function callNotificationRouteCount(): number {
+  return callNotificationRoutes.size;
 }
 
 // ---- Tauri wrappers ----
@@ -324,14 +448,53 @@ export function sendMessageNotification(
 }
 
 /**
+ * Show the popup for one incoming call. Mirrors
+ * `sendMessageNotification`: the click route is registered first so
+ * a fast click still routes, then the popup shows — silent (no
+ * `sound` field). `conversationId` is the caller's 1:1 thread when
+ * one exists, else null (the click then just brings the app
+ * forward). The optional `icon` is the caller's avatar as a
+ * `file://` URI (see `avatarFileUri`); when it is undefined the
+ * `icon` key is absent entirely and the popup shows the app icon.
+ * Returns the notification id, or null when the popup couldn't be
+ * shown (the route is dropped in that case).
+ */
+export function sendCallNotification(
+  party: CallParty,
+  conversationId: string | null,
+  icon?: string,
+): number | null {
+  const content = buildCallNotificationContent(party);
+  const id = allocateNotificationId();
+  registerCallNotificationRoute(id, conversationId);
+  try {
+    pluginSendNotification({
+      id,
+      title: content.title,
+      body: content.body,
+      // Notification avatars: only when a photo was resolved — the
+      // key must be absent entirely otherwise (see above).
+      ...(icon !== undefined ? { icon } : {}),
+    });
+  } catch {
+    removeCallNotificationRoute(id);
+    return null;
+  }
+  return id;
+}
+
+/**
  * Listen for notification clicks, once, for the app's lifetime. A
- * click (`tap`) looks its notification id up in the route map and
- * calls `onOpenConversation` with the conversation id; an unknown id
- * (a popup from before this launch, or an already-routed one) is
- * ignored. Returns an unlisten function for cleanup.
+ * click (`tap`) looks its notification id up in the route maps and
+ * calls `onOpenConversation` with the conversation id — or, for a
+ * call popup, `onOpenCall` with the caller's 1:1 conversation id
+ * (null when there is no thread yet). An unknown id (a popup from
+ * before this launch, or an already-routed one) is ignored. Returns
+ * an unlisten function for cleanup.
  */
 export async function listenForNotificationClicks(
   onOpenConversation: (conversationId: string) => void,
+  onOpenCall?: (conversationId: string | null) => void,
 ): Promise<() => void> {
   const listener = await onAction((event: ActionPerformed) => {
     // Desktop reports a click on the notification itself as `tap`;
@@ -340,8 +503,14 @@ export async function listenForNotificationClicks(
     const id = event.notification?.id;
     if (id === undefined) return;
     const conversationId = takeNotificationRoute(id);
-    if (conversationId === undefined) return;
-    onOpenConversation(conversationId);
+    if (conversationId !== undefined) {
+      onOpenConversation(conversationId);
+      return;
+    }
+    if (onOpenCall === undefined) return;
+    const callRoute = takeCallNotificationRoute(id);
+    if (callRoute === undefined) return;
+    onOpenCall(callRoute);
   });
   return () => {
     void listener.unregister();

@@ -67,6 +67,18 @@ function connectHfp() {
   setHfpStatusForTests({ ...CONNECTED });
 }
 
+/**
+ * Invoke calls minus the diagnostics traffic: the HFP action tests
+ * assert on the commands sent, and `refreshHfpStatus` logs every
+ * query to `log_diag` (see `hfp.ts`), which would otherwise pollute
+ * the exact-match assertions.
+ */
+function hfpInvokeCalls() {
+  return coreStub
+    .getInvokeCalls()
+    .filter((call) => call.cmd !== "log_diag");
+}
+
 /** In-memory localStorage + the Tauri bridge marker, on a fake window. */
 function installFakeWindow() {
   const store = new Map();
@@ -150,6 +162,38 @@ describe("hfp bridge", () => {
     try {
       await refreshHfpStatus();
       assert.deepEqual(getHfpStatus(), HFP_DISCONNECTED);
+    } finally {
+      coreStub.setInvokeImpl((cmd) => {
+        if (cmd === "hfp_status") return { ...cannedStatus };
+        return undefined;
+      });
+    }
+  });
+
+  test("refreshHfpStatus logs the queried status to diagnostics", async () => {
+    cannedStatus = { ...CONNECTED };
+    await refreshHfpStatus();
+    const logged = coreStub
+      .getInvokeCalls()
+      .filter((call) => call.cmd === "log_diag");
+    assert.equal(logged.length, 1);
+    assert.equal(logged[0].args.level, "info");
+    assert.match(logged[0].args.message, /available=true connected=true/);
+  });
+
+  test("a failed hfp_status query logs the failure to diagnostics", async () => {
+    coreStub.setInvokeImpl((cmd) => {
+      if (cmd === "hfp_status") throw new Error("no hfp backend");
+      return undefined;
+    });
+    try {
+      await refreshHfpStatus();
+      const logged = coreStub
+        .getInvokeCalls()
+        .filter((call) => call.cmd === "log_diag");
+      assert.equal(logged.length, 1);
+      assert.equal(logged[0].args.level, "error");
+      assert.match(logged[0].args.message, /hfp status query failed/);
     } finally {
       coreStub.setInvokeImpl((cmd) => {
         if (cmd === "hfp_status") return { ...cannedStatus };
@@ -253,10 +297,11 @@ describe("hfp bridge", () => {
     startIncomingCall(MAYA);
     coreStub.resetInvokeCalls();
     assert.equal(await answerIncomingCall(), true);
-    // Answering connects the call, and the call-active transition
-    // routes the (default) audio devices.
-    assert.deepEqual(coreStub.getInvokeCalls(), [
+    // Answering connects the call, stops the incoming ring, and the
+    // call-active transition routes the (default) audio devices.
+    assert.deepEqual(hfpInvokeCalls(), [
       { cmd: "hfp_answer", args: undefined },
+      { cmd: "stop_ringtone", args: undefined },
       {
         cmd: "hfp_set_audio_devices",
         args: { micId: null, speakerId: null },
@@ -269,7 +314,7 @@ describe("hfp bridge", () => {
     startIncomingCall(MAYA);
     coreStub.resetInvokeCalls();
     assert.equal(await answerIncomingCall(), false);
-    assert.deepEqual(coreStub.getInvokeCalls(), []);
+    assert.deepEqual(hfpInvokeCalls(), []);
     assert.equal(callStore.getSnapshot().state, "incoming");
   });
 
@@ -298,8 +343,10 @@ describe("hfp bridge", () => {
     startIncomingCall(MAYA);
     coreStub.resetInvokeCalls();
     await declineIncomingCall();
-    assert.deepEqual(coreStub.getInvokeCalls(), [
+    // Declining ends the call, which stops the incoming ring.
+    assert.deepEqual(hfpInvokeCalls(), [
       { cmd: "hfp_hangup", args: undefined },
+      { cmd: "stop_ringtone", args: undefined },
     ]);
     assert.equal(callStore.getSnapshot().state, "ended");
   });
@@ -308,7 +355,7 @@ describe("hfp bridge", () => {
     startIncomingCall(MAYA);
     coreStub.resetInvokeCalls();
     await declineIncomingCall();
-    assert.deepEqual(coreStub.getInvokeCalls(), []);
+    assert.deepEqual(hfpInvokeCalls(), []);
     assert.equal(callStore.getSnapshot().state, "incoming");
   });
 
@@ -317,11 +364,32 @@ describe("hfp bridge", () => {
     startOutgoingCall(MAYA);
     connectCall();
     coreStub.resetInvokeCalls();
-    await hangupActiveCall();
-    assert.deepEqual(coreStub.getInvokeCalls(), [
+    assert.equal(await hangupActiveCall(), true);
+    assert.deepEqual(hfpInvokeCalls(), [
       { cmd: "hfp_hangup", args: undefined },
     ]);
     assert.equal(callStore.getSnapshot().state, "ended");
+  });
+
+  test("hangup: dialing (not yet active) still invokes hfp_hangup", async () => {
+    connectHfp();
+    startOutgoingCall(MAYA);
+    coreStub.resetInvokeCalls();
+    assert.equal(await hangupActiveCall(), true);
+    // Hanging up while dialing ends the call, which stops the ringback.
+    assert.deepEqual(hfpInvokeCalls(), [
+      { cmd: "hfp_hangup", args: undefined },
+      { cmd: "stop_ringtone", args: undefined },
+    ]);
+    assert.equal(callStore.getSnapshot().state, "ended");
+  });
+
+  test("hangup: not connected returns false and invokes nothing", async () => {
+    startOutgoingCall(MAYA);
+    coreStub.resetInvokeCalls();
+    assert.equal(await hangupActiveCall(), false);
+    assert.deepEqual(hfpInvokeCalls(), []);
+    assert.equal(callStore.getSnapshot().state, "outgoing");
   });
 
   test("hangup: a failed hfp_hangup leaves the call up", async () => {
@@ -335,7 +403,9 @@ describe("hfp bridge", () => {
     });
     try {
       coreStub.resetInvokeCalls();
-      await hangupActiveCall();
+      // The failure is reported (false), not swallowed — the popup
+      // shows a note so the user knows the tap registered.
+      assert.equal(await hangupActiveCall(), false);
       assert.equal(callStore.getSnapshot().state, "active");
     } finally {
       coreStub.setInvokeImpl((cmd) => {
@@ -350,13 +420,13 @@ describe("hfp bridge", () => {
     startOutgoingCall(MAYA);
     coreStub.resetInvokeCalls();
     await toggleCallMicRemote();
-    assert.deepEqual(coreStub.getInvokeCalls(), [
+    assert.deepEqual(hfpInvokeCalls(), [
       { cmd: "hfp_set_muted", args: { muted: true } },
     ]);
     assert.equal(callStore.getSnapshot().micMuted, true);
     await toggleCallMicRemote();
     assert.equal(callStore.getSnapshot().micMuted, false);
-    assert.deepEqual(coreStub.getInvokeCalls()[1], {
+    assert.deepEqual(hfpInvokeCalls()[1], {
       cmd: "hfp_set_muted",
       args: { muted: false },
     });
@@ -366,7 +436,7 @@ describe("hfp bridge", () => {
     startOutgoingCall(MAYA);
     coreStub.resetInvokeCalls();
     await toggleCallMicRemote();
-    assert.deepEqual(coreStub.getInvokeCalls(), []);
+    assert.deepEqual(hfpInvokeCalls(), []);
     assert.equal(callStore.getSnapshot().micMuted, false);
   });
 
@@ -394,7 +464,7 @@ describe("hfp bridge", () => {
     startOutgoingCall(MAYA);
     coreStub.resetInvokeCalls();
     await Promise.all([toggleCallMicRemote(), toggleCallMicRemote()]);
-    assert.deepEqual(coreStub.getInvokeCalls(), [
+    assert.deepEqual(hfpInvokeCalls(), [
       { cmd: "hfp_set_muted", args: { muted: true } },
       { cmd: "hfp_set_muted", args: { muted: false } },
     ]);
@@ -406,7 +476,7 @@ describe("hfp bridge", () => {
     startOutgoingCall(MAYA);
     coreStub.resetInvokeCalls();
     await toggleCallSpeakerRemote();
-    assert.deepEqual(coreStub.getInvokeCalls(), [
+    assert.deepEqual(hfpInvokeCalls(), [
       { cmd: "hfp_set_speaker_muted", args: { muted: true } },
     ]);
     assert.equal(callStore.getSnapshot().speakerMuted, true);
@@ -417,7 +487,7 @@ describe("hfp bridge", () => {
     coreStub.resetInvokeCalls();
     setSelectedMic("USB Headset Mic");
     // The selection subscription invokes synchronously on emit.
-    assert.deepEqual(coreStub.getInvokeCalls(), [
+    assert.deepEqual(hfpInvokeCalls(), [
       {
         cmd: "hfp_set_audio_devices",
         args: { micId: "USB Headset Mic", speakerId: null },
@@ -425,7 +495,7 @@ describe("hfp bridge", () => {
     ]);
     coreStub.resetInvokeCalls();
     setSelectedSpeaker("USB Headset");
-    assert.deepEqual(coreStub.getInvokeCalls(), [
+    assert.deepEqual(hfpInvokeCalls(), [
       {
         cmd: "hfp_set_audio_devices",
         args: { micId: "USB Headset Mic", speakerId: "USB Headset" },
@@ -436,7 +506,7 @@ describe("hfp bridge", () => {
   test("a device pick while disconnected routes nothing", () => {
     coreStub.resetInvokeCalls();
     setSelectedMic("USB Headset Mic");
-    assert.deepEqual(coreStub.getInvokeCalls(), []);
+    assert.deepEqual(hfpInvokeCalls(), []);
   });
 
   test("a call becoming active routes the current selection", () => {
@@ -445,7 +515,9 @@ describe("hfp bridge", () => {
     startOutgoingCall(MAYA);
     coreStub.resetInvokeCalls();
     connectCall();
-    assert.deepEqual(coreStub.getInvokeCalls(), [
+    // Connecting stops the ringback, then routes the devices.
+    assert.deepEqual(hfpInvokeCalls(), [
+      { cmd: "stop_ringtone", args: undefined },
       {
         cmd: "hfp_set_audio_devices",
         args: { micId: "USB Headset Mic", speakerId: null },
@@ -461,7 +533,7 @@ describe("hfp bridge", () => {
     connectCall();
     coreStub.resetInvokeCalls();
     eventStub.emitTauriEvent("hfp-status-changed", { ...CONNECTED });
-    assert.deepEqual(coreStub.getInvokeCalls(), [
+    assert.deepEqual(hfpInvokeCalls(), [
       {
         cmd: "hfp_set_audio_devices",
         args: { micId: "USB Headset Mic", speakerId: null },
@@ -472,7 +544,9 @@ describe("hfp bridge", () => {
   test("a call UI opening re-queries hfp_status", () => {
     coreStub.resetInvokeCalls();
     startIncomingCall(MAYA);
-    assert.deepEqual(coreStub.getInvokeCalls(), [
+    // The incoming transition starts the ring, then the UI re-queries status.
+    assert.deepEqual(hfpInvokeCalls(), [
+      { cmd: "start_ringtone", args: { kind: "incoming" } },
       { cmd: "hfp_status", args: undefined },
     ]);
   });
@@ -482,7 +556,7 @@ describe("hfp bridge", () => {
     try {
       coreStub.resetInvokeCalls();
       await applyCallAudioDevices();
-      assert.deepEqual(coreStub.getInvokeCalls(), []);
+      assert.deepEqual(hfpInvokeCalls(), []);
       assert.equal(await answerIncomingCall(), false);
     } finally {
       installFakeWindow();

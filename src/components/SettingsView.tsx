@@ -12,11 +12,13 @@ import {
   addErrorLine,
   autoLinkStatusLine,
   classifyConnectFailure,
+  hasLiveRetryTask,
   initialAutoLinkState,
   nextCycleDelayMs,
   orderPhonesForCycle,
   type AutoLinkViewState,
 } from "../lib/autoLink";
+import { loadCacheHubId } from "../lib/cacheHub";
 import { CATEGORY_LABELS, CATEGORY_ORDER, type MessageCategory } from "../lib/categories";
 import {
   audioDeviceOptions,
@@ -86,6 +88,17 @@ interface SettingsViewProps {
   onToggleMutedCategory: (category: MessageCategory) => void;
   connection: ConnectionStatus;
   onConnectionChange: (status: ConnectionStatus) => void;
+  /**
+   * True after the user deliberately disconnected (the Disconnect
+   * button): the QR auto-link loop stays off until they reconnect
+   * manually or restart — otherwise opening Linked devices would undo
+   * the disconnect on its own (the section mounts with the QR open
+   * whenever disconnected). First-time pairing never sets this:
+   * there is no connection to disconnect from yet.
+   */
+  autoConnectSuppressed: boolean;
+  /** The user deliberately disconnected — App suppresses auto-connect. */
+  onUserDisconnect: () => void;
   /**
    * False after a `contacts_error` — the Linked devices section shows
    * the reason with a Retry. Message sync is unaffected.
@@ -175,6 +188,8 @@ export function SettingsView({
   onToggleMutedCategory,
   connection,
   onConnectionChange,
+  autoConnectSuppressed,
+  onUserDisconnect,
   contactsAvailable,
   contactsError,
   onRetryContacts,
@@ -225,6 +240,8 @@ export function SettingsView({
           <LinkedDevicesSection
             connection={connection}
             onConnectionChange={onConnectionChange}
+            autoConnectSuppressed={autoConnectSuppressed}
+            onUserDisconnect={onUserDisconnect}
             contactsAvailable={contactsAvailable}
             contactsError={contactsError}
             onRetryContacts={onRetryContacts}
@@ -763,6 +780,8 @@ function connectionStatusText(status: ConnectionStatus): string {
 function LinkedDevicesSection({
   connection,
   onConnectionChange,
+  autoConnectSuppressed,
+  onUserDisconnect,
   contactsAvailable,
   contactsError,
   onRetryContacts,
@@ -771,6 +790,8 @@ function LinkedDevicesSection({
 }: {
   connection: ConnectionStatus;
   onConnectionChange: (status: ConnectionStatus) => void;
+  autoConnectSuppressed: boolean;
+  onUserDisconnect: () => void;
   contactsAvailable: boolean;
   contactsError: { code: string; message: string } | null;
   onRetryContacts: () => void;
@@ -800,9 +821,15 @@ function LinkedDevicesSection({
   // Auto-link: while the pairing QR is open and the device isn't
   // connected, the section links itself — no "Find your phone" tap,
   // no "Connect" tap. The manual section below stays for the QR-closed
-  // case (re-connecting an already-paired phone).
+  // case (re-connecting an already-paired phone). After a deliberate
+  // disconnect the loop stays off too (see `autoConnectSuppressed` in
+  // the props above): without that, opening this section would undo
+  // the disconnect on its own, since the QR starts open.
   const autoLinkActive =
-    available && qrOpen && connection.state !== "connected";
+    available &&
+    qrOpen &&
+    connection.state !== "connected" &&
+    !autoConnectSuppressed;
   const [autoLink, setAutoLink] = useState<AutoLinkViewState>(() =>
     initialAutoLinkState(),
   );
@@ -931,6 +958,10 @@ function LinkedDevicesSection({
           continue;
         }
         const ordered = orderPhonesForCycle(phones, lastTriedHubRef.current);
+        // The linked hub, for the retry-task skip below: the
+        // auto-connect watch starts a task for it at startup, before
+        // this section opens, and the loop must not abort it.
+        const linkedHubId = loadCacheHubId();
         let sawWait = false;
         let lastWaitError: string | undefined;
         let cycleErrors: string[] = [];
@@ -938,6 +969,41 @@ function LinkedDevicesSection({
         for (const phone of ordered) {
           if (cancelled) return;
           if (isConnected()) break;
+          if (
+            hasLiveRetryTask(
+              phone.hub_id,
+              lastTriedHubRef.current,
+              linkedHubId,
+              connectionRef.current.state,
+            )
+          ) {
+            // A backend retry task is already running for this phone
+            // (the loop's own from an earlier cycle, or the
+            // auto-connect watch's) — re-dialling would abort it and
+            // reset its backoff and re-discovery counters, so let it
+            // run. Fold the live outcome into this cycle's result
+            // instead, and give the next phone its turn.
+            const live = connectionRef.current;
+            if (live.state === "connecting") {
+              setAutoLink((s) => ({
+                ...s,
+                phase: "connecting",
+                phoneName: phone.name,
+              }));
+            } else if (
+              live.state === "failed" &&
+              classifyConnectFailure(live.error) === "wait"
+            ) {
+              sawWait = true;
+              lastWaitError = live.error;
+            } else if (live.state === "failed") {
+              cycleErrors = addErrorLine(
+                cycleErrors,
+                live.error ?? "Couldn't connect.",
+              );
+            }
+            continue;
+          }
           setAutoLink((s) => ({
             ...s,
             phase: "connecting",
@@ -1075,6 +1141,11 @@ function LinkedDevicesSection({
     try {
       await disconnectFromPhone();
       onConnectionChange({ state: "disconnected" });
+      // Deliberate: App suppresses the background watch (and this
+      // section's auto-link loop) until a manual reconnect or a
+      // restart. Only this button sets it — the loop's own cleanup
+      // disconnect must not.
+      onUserDisconnect();
     } catch (err) {
       setActionError(errorMessage(err));
     }

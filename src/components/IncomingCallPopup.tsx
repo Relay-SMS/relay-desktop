@@ -92,7 +92,7 @@ export function IncomingCallPopup({
             hfpConnected ? "Decline" : "Bluetooth isn't connected"
           }
         >
-          <PhoneHangupIcon size={24} />
+          <PhoneHangupIcon size={31} />
         </button>
         <button
           type="button"
@@ -102,7 +102,7 @@ export function IncomingCallPopup({
           aria-label="Accept call"
           title={hfpConnected ? "Accept" : "Bluetooth isn't connected"}
         >
-          <PhoneSolidIcon size={22} />
+          <PhoneSolidIcon size={20} />
         </button>
       </div>
     </div>,

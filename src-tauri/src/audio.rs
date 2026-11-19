@@ -39,6 +39,11 @@
 // length, so the decoder is built with the byte length and
 // `seekable` set (rodio 0.21: `Decoder::builder()`).
 //
+// The call ringtone (`ringtone.rs`) shares this thread and output
+// stream through a second sink (`StartRingtone` / `StopRingtone`):
+// the same thread-ownership rule applies, and the ringtone never
+// touches the voice sink or the playhead atomics.
+//
 // No network, no telemetry — local playback only.
 
 use std::io::Cursor;
@@ -49,6 +54,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use crate::ringtone::{ringtone_source, RingtoneKind};
 use rodio::source::Source;
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink};
 use serde::Serialize;
@@ -89,6 +95,11 @@ enum AudioCommand {
         reply: Sender<Result<(), String>>,
     },
     Stop,
+    /// Start the call ringtone (a second sink on this thread — see
+    /// `ringtone.rs`). Fire-and-forget: no reply, a device-open
+    /// failure is silent (no ring, no error to the frontend).
+    StartRingtone { kind: RingtoneKind },
+    StopRingtone,
 }
 
 /// The one voice player for the whole app (managed state).
@@ -183,6 +194,18 @@ impl AudioPlayer {
     pub(crate) fn stop(&self) {
         let _ = self.send(AudioCommand::Stop);
     }
+
+    /// Start the call ringtone from Rust-internal code (same as
+    /// `start_ringtone` — see `ringtone.rs`).
+    pub(crate) fn start_ringtone(&self, kind: RingtoneKind) {
+        let _ = self.send(AudioCommand::StartRingtone { kind });
+    }
+
+    /// Stop the call ringtone from Rust-internal code (same as
+    /// `stop_ringtone`).
+    pub(crate) fn stop_ringtone(&self) {
+        let _ = self.send(AudioCommand::StopRingtone);
+    }
 }
 
 /// The audio thread's main loop: the ONLY place rodio types exist.
@@ -198,10 +221,22 @@ fn audio_thread(
 ) {
     let mut stream: Option<OutputStream> = None;
     let mut sink: Option<Sink> = None;
+    // The call ringtone's sink (see `ringtone.rs`): separate from
+    // the voice sink, so a ringing call never cuts off a playing
+    // voice message, and the playhead tick only ever reads the
+    // voice sink.
+    let mut ringtone_sink: Option<Sink> = None;
     loop {
         match rx.recv_timeout(TICK_INTERVAL) {
             Ok(cmd) => {
-                handle_command(cmd, &mut stream, &mut sink, &position_ms, &ended);
+                handle_command(
+                    cmd,
+                    &mut stream,
+                    &mut sink,
+                    &mut ringtone_sink,
+                    &position_ms,
+                    &ended,
+                );
                 tick(&sink, &position_ms, &ended);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -238,6 +273,7 @@ fn handle_command(
     cmd: AudioCommand,
     stream: &mut Option<OutputStream>,
     sink: &mut Option<Sink>,
+    ringtone_sink: &mut Option<Sink>,
     position_ms: &AtomicU64,
     ended: &AtomicBool,
 ) {
@@ -325,6 +361,32 @@ fn handle_command(
             // Dropping the sink stops its sounds; the tick right
             // after this resets the atomics to (0, true).
             *sink = None;
+        }
+        AudioCommand::StartRingtone { kind } => {
+            // A new ring replaces the old one (dropping its sink
+            // stops its sounds) — a repeat start just restarts the
+            // tone. Shares the voice player's output stream: the
+            // device opens lazily here too, and a failure is
+            // silent — no ring, no error to the frontend — a failed
+            // ringtone must never break the call UI.
+            *ringtone_sink = None;
+            if stream.is_none() {
+                match OutputStreamBuilder::open_default_stream() {
+                    Ok(new_stream) => *stream = Some(new_stream),
+                    Err(_) => return,
+                }
+            }
+            let Some(stream) = stream.as_ref() else {
+                return;
+            };
+            let new_sink = Sink::connect_new(&stream.mixer());
+            new_sink.append(ringtone_source(kind));
+            new_sink.play();
+            *ringtone_sink = Some(new_sink);
+        }
+        AudioCommand::StopRingtone => {
+            // Dropping the sink stops its sounds.
+            *ringtone_sink = None;
         }
     }
 }

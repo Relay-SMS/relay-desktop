@@ -1,0 +1,203 @@
+/**
+ * node:test for the auto-connect pure logic in `src/lib/autoConnect.ts`
+ * — the watch gate (state gating, linked-hub matching, explicit-
+ * disconnect and revocation suppression), the scan backoff, and the
+ * suppression clearing. The loop itself (scan/connect invokes,
+ * cancellation) lives in App and isn't unit-testable here. Run with
+ * plain node (no test framework in package.json):
+ *
+ *   node --test --import ./tests/register-hooks.mjs tests/autoConnect.test.ts
+ */
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  clearsSuppression,
+  findKnownHub,
+  isRevokedError,
+  nextScanDelayMs,
+  shouldWatch,
+  type AutoConnectGate,
+} from "../src/lib/autoConnect.ts";
+
+describe("nextScanDelayMs", () => {
+  test("backs off 30s, 45s, then caps at 60s", () => {
+    assert.equal(nextScanDelayMs(1), 30_000);
+    assert.equal(nextScanDelayMs(2), 45_000);
+    assert.equal(nextScanDelayMs(3), 60_000);
+    assert.equal(nextScanDelayMs(4), 60_000);
+    assert.equal(nextScanDelayMs(100), 60_000);
+  });
+
+  test("clamps non-positive counts to the first delay", () => {
+    assert.equal(nextScanDelayMs(0), 30_000);
+    assert.equal(nextScanDelayMs(-3), 30_000);
+  });
+});
+
+describe("isRevokedError", () => {
+  test("the backend's revocation string is revoked", () => {
+    assert.equal(
+      isRevokedError(
+        "revoked: this device was removed from the hub phone — re-pair to link it again",
+      ),
+      true,
+    );
+  });
+
+  test("the reason code matches case-insensitively", () => {
+    assert.equal(isRevokedError("Revoked: removed"), true);
+    assert.equal(isRevokedError("REVOKED: removed"), true);
+  });
+
+  test("other failures are not revocations", () => {
+    assert.equal(
+      isRevokedError(
+        "unknown_device: this device isn't paired on the hub phone yet — scan the pairing QR first",
+      ),
+      false,
+    );
+    assert.equal(
+      isRevokedError("cannot reach the hub: connection refused"),
+      false,
+    );
+    assert.equal(isRevokedError("TLS error: handshake failed"), false);
+  });
+
+  test("a missing or empty error is not a revocation", () => {
+    assert.equal(isRevokedError(undefined), false);
+    assert.equal(isRevokedError(""), false);
+  });
+
+  test("'revoked' inside another message is not a revocation", () => {
+    assert.equal(
+      isRevokedError("the hub says the certificate was revoked"),
+      false,
+    );
+  });
+});
+
+describe("findKnownHub", () => {
+  const phones = [
+    { hub_id: "hub-a", name: "Phone A", host: "192.168.1.5", port: 47831 },
+    { hub_id: "hub-b", name: "Phone B", host: "192.168.1.9", port: 47831 },
+  ];
+
+  test("finds the known hub among several phones", () => {
+    assert.deepEqual(findKnownHub(phones, "hub-b"), phones[1]);
+  });
+
+  test("an unknown hub is ignored", () => {
+    assert.equal(findKnownHub(phones, "hub-c"), null);
+  });
+
+  test("no linked hub matches nothing", () => {
+    assert.equal(findKnownHub(phones, null), null);
+    assert.equal(findKnownHub(phones, ""), null);
+  });
+
+  test("an empty scan finds nothing", () => {
+    assert.equal(findKnownHub([], "hub-a"), null);
+  });
+
+  test("matches by hub id, not by name or address", () => {
+    // Same name, same address as the known hub — a different hub id
+    // must not match (two hubs can share a name; the id is stable).
+    const impostor = [
+      { hub_id: "hub-other", name: "Phone A", host: "192.168.1.5", port: 47831 },
+    ];
+    assert.equal(findKnownHub(impostor, "hub-a"), null);
+  });
+
+  test("does not mutate the input", () => {
+    const copy = [...phones];
+    findKnownHub(phones, "hub-a");
+    assert.deepEqual(phones, copy);
+  });
+});
+
+describe("shouldWatch", () => {
+  const base: AutoConnectGate = {
+    available: true,
+    linkedHubId: "hub-a",
+    state: "disconnected",
+    error: undefined,
+    userDisconnected: false,
+  };
+
+  test("watches when linked, disconnected, and inside the desktop app", () => {
+    assert.equal(shouldWatch(base), true);
+  });
+
+  test("never watches outside the desktop app", () => {
+    assert.equal(shouldWatch({ ...base, available: false }), false);
+  });
+
+  test("never watches with no linked hub (fresh install)", () => {
+    assert.equal(shouldWatch({ ...base, linkedHubId: null }), false);
+  });
+
+  test("never watches after a wipe or forget (empty record)", () => {
+    assert.equal(shouldWatch({ ...base, linkedHubId: "" }), false);
+  });
+
+  test("never watches while connecting", () => {
+    assert.equal(shouldWatch({ ...base, state: "connecting" }), false);
+  });
+
+  test("never watches while connected", () => {
+    assert.equal(shouldWatch({ ...base, state: "connected" }), false);
+  });
+
+  test("never watches while failed — the backend retry task owns it", () => {
+    // A failed status means the backend's run loop is already
+    // retrying (with its own re-discovery); another connect would
+    // abort that task and reset its counters.
+    assert.equal(
+      shouldWatch({
+        ...base,
+        state: "failed",
+        error: "cannot reach the hub: connection refused",
+      }),
+      false,
+    );
+  });
+
+  test("stays off after an explicit disconnect", () => {
+    assert.equal(
+      shouldWatch({ ...base, userDisconnected: true }),
+      false,
+    );
+  });
+
+  test("stays off after a revocation", () => {
+    assert.equal(
+      shouldWatch({
+        ...base,
+        error:
+          "revoked: this device was removed from the hub phone — re-pair to link it again",
+      }),
+      false,
+    );
+  });
+
+  test("a non-revocation error while disconnected does not suppress", () => {
+    // Only revocation suppresses via the error: any other stale
+    // failure text must not keep the watch off.
+    assert.equal(
+      shouldWatch({ ...base, error: "cannot reach the hub" }),
+      true,
+    );
+  });
+});
+
+describe("clearsSuppression", () => {
+  test("a connect in flight clears the suppression", () => {
+    assert.equal(clearsSuppression("connecting"), true);
+    assert.equal(clearsSuppression("connected"), true);
+  });
+
+  test("disconnected and failed leave the suppression alone", () => {
+    assert.equal(clearsSuppression("disconnected"), false);
+    assert.equal(clearsSuppression("failed"), false);
+  });
+});

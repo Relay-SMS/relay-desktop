@@ -15,6 +15,7 @@ mod hfp;
 mod keys;
 mod license;
 mod media;
+mod ringtone;
 mod sync;
 
 use std::sync::Arc;
@@ -761,6 +762,9 @@ pub fn run() {
             audio::audio_seek,
             audio::audio_stop,
             audio::audio_position,
+            // Call ringtone (synthesized, no audio file — see `ringtone.rs`).
+            ringtone::start_ringtone,
+            ringtone::stop_ringtone,
             // Call audio devices (cpal enumeration — see `devices.rs`).
             devices::list_audio_devices,
             // Bluetooth HFP hands-free calling (Linux only — see

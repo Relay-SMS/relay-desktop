@@ -278,6 +278,12 @@ struct HfpInner {
     /// setup failed.
     #[cfg(target_os = "linux")]
     aec: Option<AecSession>,
+    /// The last probe failure logged (see `apply_probe`): the probe
+    /// runs every second, so a failure is logged once, when it
+    /// appears, and "probe ok" once, when it clears — never one
+    /// line per tick.
+    #[cfg(target_os = "linux")]
+    last_probe_failure: Option<String>,
 }
 
 impl HfpInner {
@@ -294,6 +300,8 @@ impl HfpInner {
             speaker_id: None,
             #[cfg(target_os = "linux")]
             aec: None,
+            #[cfg(target_os = "linux")]
+            last_probe_failure: None,
         }
     }
 }
@@ -695,7 +703,10 @@ impl HfpManager {
     /// Apply one monitor probe: refresh the cached status, emit
     /// `hfp-status-changed` / `hfp-call-state` on change, and — on
     /// the ended transition — restore any muted volumes (a mute
-    /// never survives its call; see `HfpInner`). Runs the AEC step
+    /// never survives its call; see `HfpInner`). Status transitions
+    /// and probe failures are logged to the diagnostics log (`[hfp]`
+    /// lines), on change only — the probe runs every second, so an
+    /// unthrottled log would flood the file. Runs the AEC step
     /// last (engage / verify / disengage — see `step_aec`).
     #[cfg(target_os = "linux")]
     async fn apply_probe(&self, probe: Probe) {
@@ -711,7 +722,7 @@ impl HfpManager {
         // call state, and the mute-restore snapshot move together,
         // so a mute tap racing the ended transition cannot lose a
         // saved volume.
-        let (status_changed, call_event, restore, old_call, new_call) = {
+        let (status_changed, call_event, restore, old_call, new_call, failure_note) = {
             let mut inner = self.lock_inner();
             new_status.aec = inner
                 .aec
@@ -721,6 +732,18 @@ impl HfpManager {
             let status_changed = inner.status.available != new_status.available
                 || inner.status.connected != new_status.connected
                 || inner.status.aec != new_status.aec;
+            // The probe failure, logged on change only: a dead
+            // telephony service is one line, not one per second —
+            // and the recovery line proves the probe runs at all.
+            let failure_note = if inner.last_probe_failure != probe.failure {
+                inner.last_probe_failure = probe.failure.clone();
+                Some(match &probe.failure {
+                    Some(f) => format!("probe failed: {f}"),
+                    None => "probe ok".to_string(),
+                })
+            } else {
+                None
+            };
             inner.status = new_status;
             let old_call = inner.call;
             inner.call = new_call;
@@ -748,8 +771,11 @@ impl HfpManager {
             } else {
                 None
             };
-            (status_changed, call_event, restore, old_call, new_call)
+            (status_changed, call_event, restore, old_call, new_call, failure_note)
         };
+        if let Some(note) = failure_note {
+            crate::diag::log_line(&self.app, "hfp", &note);
+        }
         if status_changed {
             let status = self.status();
             let _ = self.app.emit(
@@ -759,6 +785,16 @@ impl HfpManager {
                     available: status.available,
                     aec: status.aec,
                 },
+            );
+            crate::diag::log_line(
+                &self.app,
+                "hfp",
+                &format!(
+                    "status: available={} connected={} backend={}",
+                    status.available,
+                    status.connected,
+                    status.backend.as_deref().unwrap_or("none")
+                ),
             );
         }
         if let Some(state) = call_event {
@@ -1011,6 +1047,13 @@ struct Probe {
     gateway: Option<OwnedObjectPath>,
     calls: Vec<(OwnedObjectPath, String)>,
     codec: Option<String>,
+    /// Why the PipeWire probe failed, if it did (`None` when it
+    /// answered — a reachable backend has no failure). Only the
+    /// PipeWire failure is surfaced: oFono is usually absent, and
+    /// its absence is not news. Logged on change only (see
+    /// `apply_probe`), so a dead telephony service is one line,
+    /// not one per second.
+    failure: Option<String>,
 }
 
 /// One backend's probe result, before the preference rule in
@@ -1023,6 +1066,9 @@ struct BackendProbe {
     gateway: Option<OwnedObjectPath>,
     calls: Vec<(OwnedObjectPath, String)>,
     codec: Option<String>,
+    /// Why this backend's probe failed (`None` when GetModems
+    /// answered).
+    failure: Option<String>,
 }
 
 /// Open the backend's bus: PipeWire's telephony service lives on the
@@ -1120,20 +1166,34 @@ async fn get_codec(conn: &zbus::Connection, gateway: &OwnedObjectPath) -> Option
     }
 }
 
+/// A probe that failed before GetModems answered, with the reason
+/// attached (logged on change in `apply_probe` — without the
+/// reason, a silent probe failure and a missing phone are
+/// indistinguishable from the log).
+#[cfg(target_os = "linux")]
+fn failed_probe(failure: String) -> BackendProbe {
+    BackendProbe {
+        reachable: false,
+        gateway: None,
+        calls: Vec::new(),
+        codec: None,
+        failure: Some(failure),
+    }
+}
+
 /// Probe one backend: connect, GetModems, pick the gateway, GetCalls,
 /// read the codec. Any failure yields an unreachable probe — never an
 /// error — so a missing backend is just "not this one".
 #[cfg(target_os = "linux")]
 async fn probe_backend(backend: Backend) -> BackendProbe {
-    let absent = BackendProbe {
-        reachable: false,
-        gateway: None,
-        calls: Vec::new(),
-        codec: None,
-    };
     let conn = match connect(backend).await {
         Ok(conn) => conn,
-        Err(_) => return absent,
+        Err(e) => {
+            return failed_probe(format!(
+                "{}: cannot reach the bus: {e}",
+                backend.name()
+            ))
+        }
     };
     let proxy = match zbus::Proxy::new(
         &conn,
@@ -1144,17 +1204,28 @@ async fn probe_backend(backend: Backend) -> BackendProbe {
     .await
     {
         Ok(proxy) => proxy,
-        Err(_) => return absent,
+        Err(e) => {
+            return failed_probe(format!(
+                "{}: cannot open the telephony proxy: {e}",
+                backend.name()
+            ))
+        }
     };
     let modems: Vec<(OwnedObjectPath, Props)> = match proxy.call("GetModems", &()).await {
         Ok(modems) => modems,
-        Err(_) => return absent,
+        Err(e) => {
+            return failed_probe(format!(
+                "{}: GetModems failed: {e}",
+                backend.name()
+            ))
+        }
     };
     let mut probe = BackendProbe {
         reachable: true,
         gateway: pick_gateway(backend, modems),
         calls: Vec::new(),
         codec: None,
+        failure: None,
     };
     if let Some(gateway) = probe.gateway.clone() {
         probe.calls = get_calls(&conn, backend, &gateway).await.unwrap_or_default();
@@ -1174,6 +1245,10 @@ async fn probe_backend(backend: Backend) -> BackendProbe {
 async fn probe() -> Probe {
     let pipewire = probe_backend(Backend::PipeWire).await;
     let ofono = probe_backend(Backend::Ofono).await;
+    // The PipeWire failure rides every branch (see `Probe::failure`):
+    // it is `None` whenever PipeWire answered, and the reason
+    // whenever it did not — including when oFono won.
+    let pipewire_failure = pipewire.failure.clone();
     if pipewire.gateway.is_some() {
         return Probe {
             available: true,
@@ -1181,6 +1256,7 @@ async fn probe() -> Probe {
             gateway: pipewire.gateway,
             calls: pipewire.calls,
             codec: pipewire.codec,
+            failure: pipewire_failure,
         };
     }
     if ofono.gateway.is_some() {
@@ -1190,6 +1266,7 @@ async fn probe() -> Probe {
             gateway: ofono.gateway,
             calls: ofono.calls,
             codec: None,
+            failure: pipewire_failure,
         };
     }
     if pipewire.reachable {
@@ -1199,6 +1276,7 @@ async fn probe() -> Probe {
             gateway: None,
             calls: Vec::new(),
             codec: None,
+            failure: pipewire_failure,
         };
     }
     if ofono.reachable {
@@ -1208,6 +1286,7 @@ async fn probe() -> Probe {
             gateway: None,
             calls: Vec::new(),
             codec: None,
+            failure: pipewire_failure,
         };
     }
     Probe {
@@ -1216,6 +1295,7 @@ async fn probe() -> Probe {
         gateway: None,
         calls: Vec::new(),
         codec: None,
+        failure: pipewire_failure,
     }
 }
 
@@ -1304,14 +1384,25 @@ where
 /// events). A timed-out probe is logged and skipped — the next tick
 /// retries; the loop never exits on a D-Bus error, so a telephony
 /// service that restarts mid-session is picked up within a second.
+/// The timeout is logged once per stall, not once per tick.
 #[cfg(target_os = "linux")]
 async fn monitor(manager: Arc<HfpManager>) {
     let mut ticker = tokio::time::interval(PROBE_INTERVAL);
+    let mut timed_out = false;
     loop {
         ticker.tick().await;
         match tokio::time::timeout(PROBE_TIMEOUT, probe()).await {
-            Ok(probe) => manager.apply_probe(probe).await,
-            Err(_) => eprintln!("hfp: probe timed out, retrying"),
+            Ok(probe) => {
+                timed_out = false;
+                manager.apply_probe(probe).await;
+            }
+            Err(_) => {
+                if !timed_out {
+                    eprintln!("hfp: probe timed out, retrying");
+                    crate::diag::log_line(&manager.app, "hfp", "probe timed out, retrying");
+                }
+                timed_out = true;
+            }
         }
     }
 }

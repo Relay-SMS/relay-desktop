@@ -161,7 +161,7 @@ export function Sidebar({
         <div className="sidebar-section-title sidebar-section">Actions</div>
         <div className="sidebar-actions">
           <SidebarAction
-            icon={<PhoneIcon size={20} />}
+            icon={<PhoneIcon size={17} />}
             label="Call"
             onClick={onStartCall}
           />
@@ -280,7 +280,7 @@ export function Sidebar({
           <RailButton
             label="Call"
             onClick={onStartCall}
-            icon={<PhoneIcon size={20} />}
+            icon={<PhoneIcon size={17} />}
           />
           <RailButton
             label="Message"

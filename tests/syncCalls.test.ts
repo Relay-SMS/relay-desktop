@@ -1,12 +1,13 @@
 /**
  * node:test for the live-calling frames in `src/lib/sync.ts`: the
  * `incoming_call` / `call_state` / `dial_result` frames drive the
- * call store, and `dialCall` dials over Wi-Fi first with the HFP
- * fallback. The engine runs against in-memory `./db` / `./link`
- * stubs (see `tests/sync-reconnect-hooks.mjs`, registered below —
- * the shared hook file is untouched), and the HFP side is driven
- * through the test-only status setter + the stubbed `invoke`. Run
- * with plain node:
+ * call store, `onIncomingCall` fires exactly once per incoming call
+ * (the OS-notification hook), and `dialCall` dials over Wi-Fi first
+ * with the HFP fallback. The engine runs against in-memory `./db` /
+ * `./link` stubs (see `tests/sync-reconnect-hooks.mjs`, registered
+ * below — the shared hook file is untouched), and the HFP side is
+ * driven through the test-only status setter + the stubbed `invoke`.
+ * Run with plain node:
  *
  *   node --test --import ./tests/register-hooks.mjs tests/syncCalls.test.ts
  */
@@ -43,7 +44,7 @@ const MAYA_PARTY = {
   avatar: null,
 };
 
-function makeCallbacks(dialFailures) {
+function makeCallbacks(dialFailures, incomingCalls) {
   const noop = () => {};
   return {
     onSyncUi: noop,
@@ -73,6 +74,7 @@ function makeCallbacks(dialFailures) {
     onContactsChanged: noop,
     onContactPhotoFailed: noop,
     onContactPhotoSaved: noop,
+    onIncomingCall: (party) => incomingCalls.push(party),
     onCallDialFailed: (info) => dialFailures.push(info),
   };
 }
@@ -115,6 +117,7 @@ function resetCallStore() {
 describe("call frames", () => {
   let engine;
   let dialFailures;
+  let incomingCalls;
 
   beforeEach(async () => {
     dbStub.resetSyncDb();
@@ -127,7 +130,8 @@ describe("call frames", () => {
     // engine paths under test never touch the bridge themselves.
     globalThis.window = { __TAURI_INTERNALS__: {} };
     dialFailures = [];
-    engine = new SyncEngine(makeCallbacks(dialFailures));
+    incomingCalls = [];
+    engine = new SyncEngine(makeCallbacks(dialFailures, incomingCalls));
     await engine.init();
     await driveToLive(engine);
   });
@@ -191,6 +195,80 @@ describe("call frames", () => {
     });
     assert.equal(callStore.getSnapshot().state, "incoming");
     assert.equal(callStore.getSnapshot().party.phoneNumber, MAYA_NUMBER);
+  });
+
+  test("incoming_call fires onIncomingCall once with the resolved party", async () => {
+    await seedMayaContact();
+    await linkStub.emitSyncMessage({
+      type: "incoming_call",
+      number: MAYA_NUMBER,
+      timestamp: Date.now(),
+    });
+    assert.equal(incomingCalls.length, 1);
+    assert.equal(incomingCalls[0].displayName, "Maya Chen");
+    assert.equal(incomingCalls[0].phoneNumber, MAYA_NUMBER);
+    assert.equal(incomingCalls[0].conversationId, null);
+  });
+
+  test("a repeat incoming_call frame does not fire onIncomingCall again", async () => {
+    await linkStub.emitSyncMessage({
+      type: "incoming_call",
+      number: MAYA_NUMBER,
+      timestamp: Date.now(),
+    });
+    await linkStub.emitSyncMessage({
+      type: "incoming_call",
+      number: MAYA_NUMBER,
+      timestamp: Date.now(),
+    });
+    assert.equal(incomingCalls.length, 1);
+  });
+
+  test("a second incoming call while one is live does not fire onIncomingCall", async () => {
+    await linkStub.emitSyncMessage({
+      type: "incoming_call",
+      number: MAYA_NUMBER,
+      timestamp: Date.now(),
+    });
+    await linkStub.emitSyncMessage({
+      type: "incoming_call",
+      number: JORDAN_NUMBER,
+      timestamp: Date.now(),
+    });
+    assert.equal(incomingCalls.length, 1);
+    assert.equal(incomingCalls[0].phoneNumber, MAYA_NUMBER);
+  });
+
+  test("incoming_call with no number does not fire onIncomingCall", async () => {
+    await linkStub.emitSyncMessage({
+      type: "incoming_call",
+      number: "",
+      timestamp: Date.now(),
+    });
+    assert.equal(incomingCalls.length, 0);
+  });
+
+  test("a new call after the first ends fires onIncomingCall again", async () => {
+    await linkStub.emitSyncMessage({
+      type: "incoming_call",
+      number: MAYA_NUMBER,
+      timestamp: Date.now(),
+    });
+    await linkStub.emitSyncMessage({
+      type: "call_state",
+      state: "ended",
+      number: MAYA_NUMBER,
+    });
+    assert.equal(callStore.getSnapshot().state, "ended");
+    resetCall();
+    assert.equal(callStore.getSnapshot().state, "idle");
+    await linkStub.emitSyncMessage({
+      type: "incoming_call",
+      number: JORDAN_NUMBER,
+      timestamp: Date.now(),
+    });
+    assert.equal(incomingCalls.length, 2);
+    assert.equal(incomingCalls[1].phoneNumber, JORDAN_NUMBER);
   });
 
   test("call_state active connects the incoming call", async () => {
@@ -370,7 +448,10 @@ describe("call frames", () => {
     assert.deepEqual(linkStub.getDialRequestCalls(), [
       { number: MAYA_NUMBER },
     ]);
-    assert.deepEqual(coreStub.getInvokeCalls(), []);
+    // Entering `outgoing` starts the ringback.
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      { cmd: "start_ringtone", args: { kind: "outgoing" } },
+    ]);
     assert.equal(callStore.getSnapshot().state, "outgoing");
     assert.equal(dialFailures.length, 0);
   });
@@ -383,7 +464,9 @@ describe("call frames", () => {
     assert.deepEqual(linkStub.getDialRequestCalls(), [
       { number: MAYA_NUMBER },
     ]);
+    // Entering `outgoing` starts the ringback before the HFP dial.
     assert.deepEqual(coreStub.getInvokeCalls(), [
+      { cmd: "start_ringtone", args: { kind: "outgoing" } },
       { cmd: "hfp_dial", args: { number: MAYA_NUMBER } },
     ]);
     assert.equal(callStore.getSnapshot().state, "outgoing");
@@ -393,7 +476,12 @@ describe("call frames", () => {
   test("dialCall fails when Wi-Fi fails and HFP is down", async () => {
     linkStub.failNextDialRequest();
     await engine.dialCall(MAYA_PARTY);
-    assert.deepEqual(coreStub.getInvokeCalls(), []);
+    // The dial rings (outgoing) then fails (ended), so the ringback
+    // starts and stops.
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      { cmd: "start_ringtone", args: { kind: "outgoing" } },
+      { cmd: "stop_ringtone", args: undefined },
+    ]);
     assert.equal(callStore.getSnapshot().state, "ended");
     assert.equal(dialFailures.length, 1);
     assert.match(dialFailures[0].message, /Couldn't place the call/);

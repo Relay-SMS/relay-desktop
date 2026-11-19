@@ -56,6 +56,7 @@ function makeCallbacks(uiStates) {
     onContactsChanged: noop,
     onContactPhotoFailed: noop,
     onContactPhotoSaved: noop,
+    onIncomingCall: noop,
   };
 }
 

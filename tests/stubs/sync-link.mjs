@@ -11,6 +11,8 @@ const startSyncCalls = [];
 let failNextStartSyncCount = 0;
 const dialRequestCalls = [];
 let failNextDialRequestCount = 0;
+/** `requestAvatar` calls, in order — the avatar-cache tests assert on them. */
+const requestAvatarCalls = [];
 
 export function resetSyncLink() {
   syncMessageHandler = null;
@@ -18,6 +20,12 @@ export function resetSyncLink() {
   failNextStartSyncCount = 0;
   dialRequestCalls.length = 0;
   failNextDialRequestCount = 0;
+  requestAvatarCalls.length = 0;
+}
+
+/** Numbers `requestAvatar` was called with, in order. */
+export function getRequestAvatarCalls() {
+  return requestAvatarCalls.map((call) => ({ ...call }));
 }
 
 export function getStartSyncCalls() {
@@ -86,7 +94,9 @@ export async function requestMessages() {}
 
 export async function requestAttachment() {}
 
-export async function requestAvatar() {}
+export async function requestAvatar(number) {
+  requestAvatarCalls.push({ number });
+}
 
 export async function requestContacts() {}
 

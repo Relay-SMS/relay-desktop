@@ -6,6 +6,7 @@ import {
   cachedDisplayUrl,
   displayUrlFor,
   readCachedFile,
+  shouldRequestPhotoDownload,
 } from "../lib/attachments";
 import { GROUP_ORDER, groupFor, type DateGroup } from "../lib/dateGroups";
 import { diag } from "../lib/diag";
@@ -675,7 +676,11 @@ function DetailMediaContent({
  * One photo or video tile. Photos download as soon as the tile
  * renders (like the thread) and show the image; videos wait for a
  * tap — there is no frame to show until the file is on disk, so
- * downloading one unasked would be invisible work. A tap opens the
+ * downloading one unasked would be invisible work. A photo tile
+ * whose first request was dropped (or whose URL resolve failed)
+ * retries on its own — an idle tile re-fires twice, a failed URL
+ * resolve retries once — so a missed first attempt heals without
+ * a tab switch. A tap opens the
  * in-app lightbox in ANY state — the lightbox downloads first when
  * the file isn't cached yet and shows progress there, so an
  * undownloaded tile no longer needs a tap to download and a second
@@ -757,11 +762,64 @@ function MediaTile({
   // Off-screen tiles stay placeholders: no download request, no URL
   // resolution, no image decode until the tile is near the viewport.
   const [tileRef, nearViewport] = useNearViewport<HTMLDivElement>();
+  // Idle retries spent (the effect below): a dropped first request
+  // gets two more chances, then the tile gives up until a remount.
+  const [photoRetries, setPhotoRetries] = useState(0);
 
   useEffect(() => {
-    if (!nearViewport || isVideo || downloaded || !isConnected) return;
+    if (
+      !shouldRequestPhotoDownload({
+        isVideo,
+        downloaded,
+        failed,
+        downloading,
+        isConnected,
+        nearViewport,
+      })
+    ) {
+      return;
+    }
     onRequestAttachment(attachment.id, attachment.messageId);
-  }, [nearViewport, isVideo, downloaded, isConnected, attachment.id, attachment.messageId, onRequestAttachment]);
+  }, [nearViewport, isVideo, downloaded, failed, downloading, isConnected, attachment.id, attachment.messageId, onRequestAttachment]);
+
+  // A download request the first attempt dropped (the invoke failed
+  // while connected, or the download parked itself interrupted with
+  // no reconnect coming) leaves the tile idle — undownloaded, not
+  // failed, no progress — with nothing to re-fire the one-shot
+  // request above. While the tile sits in that state, re-fire on a
+  // bounded backoff (5s, then 15s more): the downloader dedupes
+  // active/queued ids, so a re-fire during a legitimate queue wait
+  // is a no-op, and a dropped request gets two more chances before
+  // the tile gives up until a remount.
+  useEffect(() => {
+    if (
+      !shouldRequestPhotoDownload({
+        isVideo,
+        downloaded,
+        failed,
+        downloading,
+        isConnected,
+        nearViewport,
+      })
+    ) {
+      return;
+    }
+    if (photoRetries >= 2) return;
+    const delay = photoRetries === 0 ? 5000 : 15000;
+    const timer = window.setTimeout(() => {
+      onRequestAttachment(attachment.id, attachment.messageId);
+      setPhotoRetries((n) => n + 1);
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [nearViewport, isVideo, downloaded, failed, downloading, isConnected, attachment.id, attachment.messageId, onRequestAttachment, photoRetries]);
+
+  // A landed download resets the retry budget — a later stall (a
+  // stale path cleared, the download starting over) gets its own
+  // two chances. Setting the same value bails out, so this never
+  // loops.
+  useEffect(() => {
+    if (downloaded) setPhotoRetries(0);
+  }, [downloaded]);
 
   // Resolve the display URL when the cached path lands (or changes) —
   // the same convertFileSrc + Blob-URL fallback as SyncAttachmentView.
@@ -771,9 +829,15 @@ function MediaTile({
   // memoized per path, so a remount re-resolves at once; while the
   // tile is off-screen the effect keeps a CACHED url (a remount —
   // no placeholder flash) and a first mount stays null until the
-  // observer fires, so off-screen tiles still load lazily.
+  // observer fires, so off-screen tiles still load lazily. A
+  // transient resolve failure gets one retry after 1.5s: the old
+  // code stranded `src` at null with nothing to retry it (the stall
+  // timer below only guards a non-null src), so a first mount that
+  // missed its resolve showed the placeholder until a remount.
   useEffect(() => {
     let cancelled = false;
+    let retryTimer: number | null = null;
+    let attempts = 0;
     fallbackTriedRef.current = false;
     if (localPath === null || isVideo) {
       setSrc(null);
@@ -783,15 +847,27 @@ function MediaTile({
       setSrc(cachedDisplayUrl(localPath));
       return;
     }
-    displayUrlFor(localPath)
-      .then((url) => {
-        if (!cancelled) setSrc(url);
-      })
-      .catch(() => {
-        if (!cancelled) setSrc(null);
-      });
+    const resolve = () => {
+      displayUrlFor(localPath)
+        .then((url) => {
+          if (!cancelled) setSrc(url);
+        })
+        .catch(() => {
+          if (cancelled) return;
+          if (attempts < 1) {
+            attempts += 1;
+            retryTimer = window.setTimeout(() => {
+              if (!cancelled) resolve();
+            }, 1500);
+          } else {
+            setSrc(null);
+          }
+        });
+    };
+    resolve();
     return () => {
       cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
     };
   }, [localPath, nearViewport, isVideo]);
 

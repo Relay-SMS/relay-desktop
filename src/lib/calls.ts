@@ -30,7 +30,17 @@
  * `useSyncExternalStore`. Dispatchers import the action helpers
  * directly (the sync engine, the HFP bridge, the popups); App
  * subscribes once and mounts the popups from the snapshot.
+ *
+ * The ringtone: entering `incoming` / `outgoing` starts the
+ * synthesized ring (Rust, `src-tauri/src/ringtone.rs` — no audio
+ * file), and every exit — accept / connect (→ active), decline /
+ * hangup / remote-end (→ ended) — stops it. The trigger lives in
+ * `dispatch`, so the reducer's no-op rule gives exactly-once start
+ * for free (a repeat incoming frame never reaches the trigger) and
+ * no exit path can leave the ring playing. Fire-and-forget: a
+ * failed invoke must never break the call UI.
  */
+import { invoke } from "@tauri-apps/api/core";
 import { useSyncExternalStore } from "react";
 import { formatPhoneNumberForDisplay } from "./phoneFormat";
 import type { AvatarSource } from "./types";
@@ -182,6 +192,25 @@ export function callStatusText(snapshot: CallSnapshot): string {
   }
 }
 
+/**
+ * Whether the call party's 1:1 thread is the conversation already
+ * open in the thread pane — the large popup's message button
+ * disables then (navigating to the thread you're already in is a
+ * visible no-op). False when there is no thread yet for the party
+ * (`conversationId` null) — the button opens a fresh 1:1 then,
+ * which is real work — and false when no conversation is open.
+ */
+export function isPartyThreadOpen(
+  party: CallParty | null,
+  openConversationId: string | null,
+): boolean {
+  return (
+    party !== null &&
+    party.conversationId !== null &&
+    party.conversationId === openConversationId
+  );
+}
+
 /** How long `ended` lingers before the store resets to `idle`. */
 export const CALL_ENDED_MS = 900;
 
@@ -232,10 +261,44 @@ function emit(): void {
   for (const listener of listeners) listener();
 }
 
+/**
+ * The call ringtone (synthesized in Rust — see
+ * `src-tauri/src/ringtone.rs`, no audio file). Fire-and-forget:
+ * the invoke runs on a state transition, and a failure (no audio
+ * device, no bridge in tests) must never break the call UI, so
+ * the rejection is swallowed.
+ */
+type RingtoneKind = "incoming" | "outgoing";
+
+function startRingtone(kind: RingtoneKind): void {
+  void invoke("start_ringtone", { kind }).catch(() => {});
+}
+
+function stopRingtone(): void {
+  void invoke("stop_ringtone").catch(() => {});
+}
+
+/**
+ * Sync the ringtone with a state change: start on entering a
+ * ringing state, stop on leaving one. Mute toggles change no
+ * state, so they neither start nor stop the ring; the `ended` →
+ * `idle` reset needs no stop (the ring already stopped on
+ * entering `ended`). Called only from `dispatch`, after the
+ * reducer's no-op check — a repeat incoming frame for the same
+ * call never reaches here, so the ring starts exactly once.
+ */
+function syncRingtone(prev: CallState, next: CallState): void {
+  if (prev === next) return;
+  if (prev === "incoming" || prev === "outgoing") stopRingtone();
+  if (next === "incoming" || next === "outgoing") startRingtone(next);
+}
+
 function dispatch(action: CallAction): void {
+  const prev = snapshot;
   const next = callReducer(snapshot, action);
   if (next === snapshot) return;
   snapshot = next;
+  syncRingtone(prev.state, next.state);
   emit();
   if (next.state === "ended") {
     // A new `ended` replaces any pending reset (there can only be

@@ -720,8 +720,8 @@ export async function listContactPhones(): Promise<
     avatarLocalPath: row.avatar_local_path,
     // A persisted local override (a photo picked here — the
     // directory restores it in `load`, so the picked photo survives
-    // a restart). `local_avatar` is 0/1, NULL on rows written before
-    // migration 4 (treated as no override).
+    // a restart). `local_avatar` is 0/1 (NOT NULL since migration
+    // 4 — pre-migration rows took the DEFAULT 0).
     localAvatar: row.local_avatar === 1,
     localAvatarBaseline: row.local_avatar_baseline,
   }));
@@ -733,8 +733,6 @@ const CONTACT_PHONE_COLUMNS = [
   "has_photo",
   "photo_updated_at",
   "avatar_local_path",
-  "local_avatar",
-  "local_avatar_baseline",
 ];
 
 /**
@@ -743,12 +741,17 @@ const CONTACT_PHONE_COLUMNS = [
  * is downloaded, later snapshot refreshes keep the stored path — the
  * engine clears it explicitly (via `setContactAvatarPath`) when the
  * photo version changes. Same COALESCE shape as `upsertAttachments`.
+ *
  * The local-override columns (`local_avatar`,
- * `local_avatar_baseline`) are preserved the same way: wire rows
+ * `local_avatar_baseline`) are NOT in this upsert at all: wire rows
  * never carry them (the phone knows nothing of a photo picked here),
- * so a snapshot upsert passes NULL and the stored override stands —
- * the engine clears it explicitly (via `clearLocalAvatar`) when the
- * phone's photo version moves and replaces the local choice.
+ * and the upsert's only honest value for them would be NULL — which
+ * the INSERT cannot take, because `local_avatar` is NOT NULL
+ * (migration 4; the ON CONFLICT COALESCE only guarded the conflict
+ * path, so every new row failed with error 1299). New rows take the
+ * schema defaults instead (`local_avatar` 0, baseline NULL), and a
+ * re-upsert leaves a stored override standing. The override is
+ * written only by `setLocalAvatar` / `clearLocalAvatar`.
  */
 export async function upsertContactPhones(
   rows: (ContactEntry & { number: string })[],
@@ -759,11 +762,7 @@ export async function upsertContactPhones(
     .map((c) =>
       c === "avatar_local_path"
         ? "avatar_local_path = COALESCE(excluded.avatar_local_path, contact_phones.avatar_local_path)"
-        : c === "local_avatar"
-          ? "local_avatar = COALESCE(excluded.local_avatar, contact_phones.local_avatar)"
-          : c === "local_avatar_baseline"
-            ? "local_avatar_baseline = COALESCE(excluded.local_avatar_baseline, contact_phones.local_avatar_baseline)"
-            : `${c} = excluded.${c}`,
+        : `${c} = excluded.${c}`,
     )
     .join(", ");
   for (let i = 0; i < rows.length; i += 100) {
@@ -776,10 +775,6 @@ export async function upsertContactPhones(
         row.hasPhoto ? 1 : 0,
         row.photoUpdatedAt,
         row.avatarLocalPath,
-        // Wire rows carry no override: NULL preserves the stored
-        // columns (see the COALESCE above).
-        row.localAvatar === undefined ? null : row.localAvatar ? 1 : 0,
-        row.localAvatarBaseline ?? null,
       );
     }
     await db.execute(

@@ -1,0 +1,219 @@
+/**
+ * node:test for the avatar cache-first load in `src/lib/sync.ts`: a
+ * contact photo already on disk must show without the phone, and the
+ * list's mount-time requests (which land while still disconnected —
+ * the desktop does not auto-connect on app open) must be re-asked
+ * when the phone connects.
+ *
+ * Two gaps, both fixed in the engine:
+ * - `requestAvatar` used to need the hub before doing anything, and
+ *   the downloader's cache check returns silently for a cached file
+ *   (no `onReady`, no display-URL resolve, no re-render) — so a
+ *   cached avatar whose display URL was missing could never render
+ *   until a fresh download landed. It now serves from the local file
+ *   first, with no hub needed.
+ * - The first connect of a session never flushed the remembered
+ *   requests (only the same-hub reconnect path and the
+ *   snapshot-final flush did), so an uncached avatar waited on the
+ *   snapshot — or, when the snapshot never settled it, on a thread
+ *   open to ask directly. The first connect flushes now, like a
+ *   reconnect.
+ *
+ * The engine runs against in-memory `./db` / `./link` stubs (see
+ * `tests/sync-reconnect-hooks.mjs`, registered below — the shared
+ * hook file is untouched). Run with plain node:
+ *
+ *   node --test --import ./tests/register-hooks.mjs tests/syncAvatarCache.test.ts
+ */
+import { register } from "node:module";
+
+register("./sync-reconnect-hooks.mjs", import.meta.url);
+
+import { beforeEach, describe, test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const { SyncEngine } = await import("../src/lib/sync.ts");
+const dbStub = await import("./stubs/sync-db.mjs");
+const linkStub = await import("./stubs/sync-link.mjs");
+const cacheHubStub = await import("./stubs/sync-cache-hub.mjs");
+const { setFsRoot } = await import("./stubs/root.mjs");
+
+// The downloader's stall timer uses `window.setTimeout` — in node the
+// global object stands in (it has setTimeout/clearTimeout).
+(globalThis as unknown as { window: unknown }).window = globalThis;
+
+const HUB_ID = "hub-1";
+const NUMBER = "+15551234567";
+const UNKNOWN_NUMBER = "+15559998888";
+const AVATAR_PATH = `avatars/${HUB_ID}/abc.jpg`;
+
+/** Let a `void`-fired flush (or frame dispatch) finish. */
+async function tick(ms = 25): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function makeCallbacks(contactsChanged: { count: number }) {
+  const noop = () => {};
+  return {
+    onSyncUi: noop,
+    onConversations: noop,
+    onMessages: noop,
+    onThreadMessages: noop,
+    onConversationUpsert: noop,
+    onConversationDeleted: noop,
+    onConversationCreated: noop,
+    onConversationCreateFailed: noop,
+    onMessageNew: noop,
+    onMessageUpdated: noop,
+    onConversationRead: noop,
+    onOptimisticMessage: noop,
+    onSendReconciled: noop,
+    onSendFailed: noop,
+    onActionReverted: noop,
+    onScheduleConfirmed: noop,
+    onScheduleFailed: noop,
+    onScheduleFired: noop,
+    onScheduleCancelled: noop,
+    onScheduleCancelFailed: noop,
+    onAttachmentReady: noop,
+    onAttachmentProgress: noop,
+    onAttachmentFailed: noop,
+    onAttachmentEmpty: noop,
+    onContactsChanged: () => {
+      contactsChanged.count += 1;
+    },
+    onContactPhotoFailed: noop,
+    onContactPhotoSaved: noop,
+    onCallDialFailed: noop,
+  };
+}
+
+/** A returning hub: stored state, so the first connect syncs at once. */
+function seedReturningHub() {
+  dbStub.setStoredSyncState({
+    hubId: HUB_ID,
+    mode: "full",
+    globalLastMessageId: "5",
+    initialSyncDone: true,
+    lastSyncAt: null,
+  });
+}
+
+function seedContact(avatarLocalPath: string | null) {
+  dbStub.setContactPhones([
+    {
+      number: NUMBER,
+      displayName: "Test Person",
+      hasPhoto: true,
+      photoUpdatedAt: 7,
+      avatarLocalPath,
+    },
+  ]);
+}
+
+/** Disconnect (clears the downloader's stall timers) + dispose. */
+async function shutDown(engine: { handleConnection: (s: unknown) => Promise<void>; dispose: () => void }) {
+  await engine.handleConnection({ state: "disconnected" });
+  engine.dispose();
+}
+
+describe("avatar cache-first load", () => {
+  beforeEach(() => {
+    dbStub.resetSyncDb();
+    linkStub.resetSyncLink();
+    cacheHubStub.resetCacheHub();
+  });
+
+  test("first connect flushes pending avatar requests (uncached avatar)", async () => {
+    seedReturningHub();
+    seedContact(null);
+    const contactsChanged = { count: 0 };
+    const engine = new SyncEngine(makeCallbacks(contactsChanged));
+    assert.equal(await engine.init(), true);
+    await engine.loadCache();
+    // The list mounts disconnected: its request is remembered, and
+    // nothing goes on the wire while there is no hub.
+    await engine.requestAvatar(NUMBER);
+    assert.deepEqual(linkStub.getRequestAvatarCalls(), []);
+    // The phone connects for the first time this session: the
+    // remembered request is re-asked at once — before the fix the
+    // first-connect branch returned without flushing, so the avatar
+    // waited on the snapshot-final flush (or a thread open).
+    await engine.handleConnection({ state: "connected", hub_id: HUB_ID });
+    await tick();
+    assert.deepEqual(linkStub.getRequestAvatarCalls(), [
+      { number: NUMBER },
+    ]);
+    await shutDown(engine);
+  });
+
+  test("a cached avatar never goes on the wire", async () => {
+    // The photo is already on disk from a previous session.
+    const dir = await mkdtemp(join(tmpdir(), "relay-avatar-cache-"));
+    try {
+      setFsRoot(dir);
+      await mkdir(join(dir, "avatars", HUB_ID), { recursive: true });
+      await writeFile(join(dir, AVATAR_PATH), new Uint8Array([0xff, 0xd8, 0xff]));
+      seedReturningHub();
+      seedContact(AVATAR_PATH);
+      const contactsChanged = { count: 0 };
+      const engine = new SyncEngine(makeCallbacks(contactsChanged));
+      assert.equal(await engine.init(), true);
+      await engine.loadCache();
+      // Cached at open: a display URL with no phone involved.
+      assert.notEqual(engine.avatarFor(NUMBER)?.src, null);
+      // The list's mount-time request, still disconnected: served
+      // from the local file, nothing on the wire.
+      await engine.requestAvatar(NUMBER);
+      assert.deepEqual(linkStub.getRequestAvatarCalls(), []);
+      // Connecting must not re-download it either: the first-connect
+      // flush serves the cached file instead of asking the phone.
+      await engine.handleConnection({ state: "connected", hub_id: HUB_ID });
+      await tick();
+      assert.deepEqual(linkStub.getRequestAvatarCalls(), []);
+      assert.notEqual(engine.avatarFor(NUMBER)?.src, null);
+      await shutDown(engine);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the snapshot-final flush still re-asks what connect could not resolve", async () => {
+    seedReturningHub();
+    seedContact(null);
+    const contactsChanged = { count: 0 };
+    const engine = new SyncEngine(makeCallbacks(contactsChanged));
+    assert.equal(await engine.init(), true);
+    await engine.loadCache();
+    // A request for a number the directory doesn't know yet (the
+    // list mounts before the snapshot populates it): remembered.
+    await engine.requestAvatar(UNKNOWN_NUMBER);
+    await engine.handleConnection({ state: "connected", hub_id: HUB_ID });
+    await tick();
+    // The first-connect flush is non-final: still unresolvable, so
+    // it stays pending — nothing asked yet.
+    assert.deepEqual(linkStub.getRequestAvatarCalls(), []);
+    // The snapshot completes the directory: the final flush re-asks
+    // and the download starts.
+    await linkStub.emitSyncMessage({
+      type: "contacts",
+      contacts: [
+        {
+          display_name: "New Person",
+          phones: [UNKNOWN_NUMBER],
+          has_photo: true,
+          photo_updated_at: 3,
+        },
+      ],
+      has_more: false,
+    });
+    await tick();
+    assert.deepEqual(linkStub.getRequestAvatarCalls(), [
+      { number: UNKNOWN_NUMBER },
+    ]);
+    await shutDown(engine);
+  });
+});

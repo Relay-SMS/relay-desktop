@@ -65,7 +65,8 @@
   background: rgba(255, 255, 255, 0.1);
   -webkit-backdrop-filter: blur(30px);
   backdrop-filter: blur(30px);
-  border: 1px solid var(--outline);
+  /* No border: the 1px edge reads as a hard line on white — the
+     shadow + radius carry the popup's edge. */
   border-radius: 20px;
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
   color: var(--on-surface);
@@ -157,6 +158,13 @@
   font-size: 12px;
   color: var(--on-surface-variant);
   text-align: center;
+}
+
+/* The Bluetooth note sits BELOW the buttons (not with the notes
+ * above them): the gap reads as separation from the buttons, and
+ * the popup's bottom padding gives it room underneath. */
+.call-popup-note-below {
+  margin-top: 24px;
 }
 
 .call-popup-actions {
@@ -313,7 +321,7 @@
   background: rgba(255, 255, 255, 0.1);
   -webkit-backdrop-filter: blur(30px);
   backdrop-filter: blur(30px);
-  border: 1px solid var(--outline);
+  /* No border — same as the call popups. */
   border-radius: 20px;
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
   color: var(--on-surface);

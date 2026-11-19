@@ -43,6 +43,7 @@ import {
   toggleCallSpeaker,
   type CallState,
 } from "./calls";
+import { diag, formatErrorForLog } from "./diag";
 import {
   hfpAnswer as invokeHfpAnswer,
   hfpDial as invokeHfpDial,
@@ -138,14 +139,24 @@ export function shouldShowHeadsetNote(
 /**
  * Re-query `hfp_status` (startup, and whenever a call UI opens).
  * A failed query — no HFP backend, or a broken one — reads as
- * disconnected. Never throws.
+ * disconnected. Never throws. Every query is logged to the
+ * diagnostics log: it is the only record of what the screen
+ * actually got (the backend logs its own side separately, in
+ * `hfp.rs`), so a stuck-disconnected screen leaves a readable
+ * trail instead of silence.
  */
 export async function refreshHfpStatus(): Promise<void> {
   if (!isTauri()) return;
   try {
-    setStatus(normalizeStatus(await queryHfpStatus()));
-  } catch {
+    const next = normalizeStatus(await queryHfpStatus());
+    setStatus(next);
+    diag(
+      "info",
+      `hfp status: available=${next.available} connected=${next.connected}`,
+    );
+  } catch (error) {
     setStatus(HFP_DISCONNECTED);
+    diag("error", `hfp status query failed: ${formatErrorForLog(error)}`);
   }
 }
 
@@ -290,19 +301,22 @@ export async function declineIncomingCall(): Promise<void> {
 }
 
 /**
- * End the outgoing / active call over HFP. The UI ends only once
- * the hangup went through — a failed hangup leaves the popup up
- * (the call is still live on the phone), and the Wi-Fi `ended`
- * frame clears it when the call really ends.
+ * End the outgoing / active call over HFP. Returns false — and
+ * leaves the popup up — when HFP isn't connected or the hangup
+ * fails, so the popup can say so instead of failing silently (the
+ * call is still live on the phone); on success the UI ends at
+ * once. The Wi-Fi `ended` frame clears the popup when the call
+ * really ends.
  */
-export async function hangupActiveCall(): Promise<void> {
-  if (!isTauri() || !getHfpStatus().connected) return;
+export async function hangupActiveCall(): Promise<boolean> {
+  if (!isTauri() || !getHfpStatus().connected) return false;
   try {
     await invokeHfpHangup();
   } catch {
-    return;
+    return false;
   }
   hangupCall();
+  return true;
 }
 
 // One chain per mute control: taps serialize, so a rapid double-tap

@@ -27,9 +27,12 @@
  * the store only once the HFP command went through, and hangup
  * ends the UI only once the hangup went through — a failed command
  * leaves the popup up for a retry instead of pretending the call
- * ended. Without HFP the mute buttons are disabled (there is no
- * desktop audio to mute); hangup stays enabled and attempts the
- * command. The message button navigates to the thread (App-owned).
+ * ended, and shows a note saying so. Without HFP the mute AND
+ * hangup buttons are disabled (there is no desktop audio to mute,
+ * and Wi-Fi cannot end a call) with a note below the buttons to
+ * end it on the phone.
+ * The message button navigates to the thread (App-owned) — it
+ * disables when that thread is already open.
  */
 import {
   useEffect,
@@ -198,6 +201,7 @@ export function CallPopup({
   hfpConnected,
   echoCancelled,
   closing = false,
+  messageDisabled = false,
   onMessage,
 }: {
   /** The call snapshot — rendered only for `outgoing` / `active`. */
@@ -213,6 +217,10 @@ export function CallPopup({
    * `useClosingCallPopup`). The popup takes no clicks while
    * closing, and an open device picker slides out with it. */
   closing?: boolean;
+  /** Whether the party's thread is already open — the message
+   * button disables then (App-owned, via `isPartyThreadOpen` in
+   * `calls.ts`). */
+  messageDisabled?: boolean;
   /** Open the party's thread (existing, or a fresh 1:1). App-owned. */
   onMessage: (party: CallParty) => void;
 }) {
@@ -224,6 +232,19 @@ export function CallPopup({
   // dialog exit pattern, at the call slide timing).
   const { closing: pickerClosing, requestClose: closePicker } =
     useDialogExit(() => setPickerOpen(false), CALL_SLIDE_MS);
+  // A failed hangup shows a note (the popup stays for a retry —
+  // the call is still live on the phone). One attempt's note: a
+  // new call phase or a changed HFP session clears it, so the
+  // retry starts fresh instead of showing a stale failure.
+  const [hangupFailed, setHangupFailed] = useState(false);
+  useEffect(() => {
+    setHangupFailed(false);
+  }, [snapshot.state, hfpConnected]);
+
+  const onHangup = async () => {
+    const ended = await hangupActiveCall();
+    setHangupFailed(!ended);
+  };
 
   const party = snapshot.party;
   if (party === null) return null;
@@ -268,6 +289,12 @@ export function CallPopup({
           best.
         </div>
       )}
+      {hangupFailed && hfpConnected && (
+        <div className="call-popup-note">
+          Couldn&apos;t end the call — try again or end it on your
+          phone.
+        </div>
+      )}
       <div className="call-popup-actions">
         <button
           type="button"
@@ -295,20 +322,26 @@ export function CallPopup({
         <button
           type="button"
           className="call-btn call-btn-hangup"
-          onClick={() => void hangupActiveCall()}
+          onClick={() => void onHangup()}
+          disabled={!hfpConnected}
           aria-label="End call"
-          title="End call"
+          title={
+            hfpConnected ? "End call" : "Bluetooth isn't connected"
+          }
         >
-          <PhoneHangupIcon size={28} />
+          <PhoneHangupIcon size={31} />
         </button>
         <button
           type="button"
           className="call-btn call-btn-message"
           onClick={() => onMessage(party)}
+          disabled={messageDisabled}
           aria-label={`Message ${party.displayName}`}
-          title="Message"
+          title={
+            messageDisabled ? "Already in this conversation" : "Message"
+          }
         >
-          <ChatbubbleSolidIcon size={24} />
+          <ChatbubbleSolidIcon size={21} />
         </button>
         <button
           type="button"
@@ -332,6 +365,11 @@ export function CallPopup({
           )}
         </button>
       </div>
+      {!hfpConnected && (
+        <div className="call-popup-note call-popup-note-below">
+          Bluetooth isn&apos;t connected — end the call on your phone.
+        </div>
+      )}
       {pickerOpen && (
         <CallDevicePicker
           // The picker's own close, or the popup sliding out

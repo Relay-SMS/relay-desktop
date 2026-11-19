@@ -36,6 +36,7 @@ import {
   avatarNumber,
   base64urlEncode,
   cacheRelativePath,
+  cachedAvatarOk,
   deleteAttachmentFile,
   displayUrlFor,
   isAvatarId,
@@ -342,6 +343,15 @@ export interface SyncEngineCallbacks {
    */
   onContactPhotoSaved: (address: string) => void;
   // ---- Live audio calling ----
+  /**
+   * An incoming call just started (`incoming_call` frame): the popup
+   * is already on screen (the store transitioned to `incoming`) and
+   * this is the app's hook for the OS notification. Fires exactly
+   * once per call — a repeat frame for the same call, or a call
+   * arriving while one is live, never reaches here (the store drops
+   * both; see `onIncomingCall`).
+   */
+  onIncomingCall: (party: CallParty) => void;
   /**
    * A dial never got through: the phone refused it (`dial_result`
    * with `ok: false`), or both dial paths failed (the Wi-Fi send
@@ -1199,6 +1209,14 @@ export class SyncEngine {
         this.syncState.mode,
         this.syncState.globalLastMessageId,
       );
+      // The hub is back: re-ask avatar requests that arrived while it
+      // was gone (the list mounts disconnected — see `requestAvatar`).
+      // Non-final: the snapshot that follows settles what stays
+      // unknown. A first connect of the session used to skip this
+      // flush (only the same-hub reconnect path below flushed), so
+      // the list's mount-time requests waited on the snapshot-final
+      // flush to ever re-ask.
+      void this.flushPendingAvatars(false);
       return;
     }
     // Same hub, reconnected after a drop or an error: resume the delta.
@@ -1909,17 +1927,21 @@ export class SyncEngine {
 
   /**
    * Request one contact photo (the list / thread / detail
-   * request-on-render). No-op when not connected, unknown,
-   * photo-less, or already current — the download manager dedupes and
-   * checks the cache before anything goes on the wire, so a render
-   * pass over a long list is safe. A request that arrives before the
-   * engine can serve it (no hub yet, or the number not in the
-   * directory — the list mounts from the cache while still
-   * disconnected) is REMEMBERED, not dropped: `flushPendingAvatars`
-   * re-asks it when the hub connects and when the contact snapshot
-   * completes. The row effects never re-fire on their own (their deps
-   * don't change when the hub connects), so without this the list's
-   * avatars would never load in a session (round 3).
+   * request-on-render). A cached photo serves from the local file at
+   * once — no hub needed, nothing on the wire — so the list's
+   * mount-time requests show cached avatars on app open, before the
+   * phone connects. Otherwise (no cached file yet) the request needs
+   * the hub: no-op when unknown or photo-less, and a request that
+   * arrives before the engine can serve it (no hub yet, or the
+   * number not in the directory — the list mounts from the cache
+   * while still disconnected) is REMEMBERED, not dropped:
+   * `flushPendingAvatars` re-asks it when the hub connects and when
+   * the contact snapshot completes. The row effects never re-fire on
+   * their own (their deps don't change when the hub connects), so
+   * without this the list's avatars would never load in a session
+   * (round 3). The download manager dedupes and checks the cache
+   * before anything goes on the wire, so a render pass over a long
+   * list is safe.
    */
   async requestAvatar(address: string): Promise<void> {
     await this.requestAvatarInner(address, false);
@@ -1958,16 +1980,64 @@ export class SyncEngine {
     );
   }
 
-  /** The `requestAvatar` core: resolve, then ask the downloader. */
+  /**
+   * Serve one cached avatar from the local file — no hub needed.
+   * True when the file is here and the display URL is ready (resolved
+   * here when missing, with a re-render so the photo shows at once):
+   * a render-time request for a cached photo must not depend on
+   * `loadCache` having resolved the URL — a missed resolve there used
+   * to leave the photo unrenderable, because the downloader's cache
+   * check returns silently, so no later request or flush could ever
+   * produce the URL and only a fresh download could. False when the
+   * file is gone or empty (a stale path — the caller falls through to
+   * the download path, which clears it and re-downloads when
+   * connected) or the URL still couldn't resolve (the caller falls
+   * through too — connected, the downloader's own cache check
+   * short-circuits; disconnected, the request stays remembered for
+   * the next flush to retry). One stat per call, the same cost the
+   * downloader's cache check already pays on every request.
+   */
+  private async serveCachedAvatar(
+    number: string,
+    localPath: string,
+  ): Promise<boolean> {
+    if (!(await cachedAvatarOk(localPath))) return false;
+    if (!this.avatarUrls.has(number)) {
+      await this.resolveAvatarUrl(number, localPath);
+      if (!this.avatarUrls.has(number)) return false;
+      this.notifyContactsChanged();
+    }
+    return true;
+  }
+
+  /** The `requestAvatar` core: serve from the cache, then ask the downloader. */
   private async requestAvatarInner(
     address: string,
     final: boolean,
   ): Promise<void> {
+    const number = this.directory.lookupNumber(address);
+    // Cache first, before the hub check: a photo already on disk
+    // needs no phone, so the list's mount-time requests (which land
+    // while still disconnected) show cached avatars on app open
+    // instead of waiting on a connect + flush.
+    if (number !== null) {
+      const cachedEntry = this.directory.get(number);
+      if (
+        cachedEntry !== null &&
+        cachedEntry.hasPhoto &&
+        cachedEntry.avatarLocalPath !== null &&
+        (await this.serveCachedAvatar(number, cachedEntry.avatarLocalPath))
+      ) {
+        this.pendingAvatarRequests.delete(address);
+        return;
+      }
+      // Not served (no cached file, a stale path, or an unresolvable
+      // URL): fall through to the download path below.
+    }
     if (!this.hubId) {
       this.pendingAvatarRequests.add(address);
       return;
     }
-    const number = this.directory.lookupNumber(address);
     if (number === null) {
       if (final) this.pendingAvatarRequests.delete(address);
       else this.pendingAvatarRequests.add(address);
@@ -2871,19 +2941,33 @@ export class SyncEngine {
    * the 1:1 when tapped (the phone's findOrCreate means no
    * duplicate). The contact's photo is requested when missing, so
    * the popup shows it once it lands. A second call while one is
-   * live is dropped by the store (no call waiting).
+   * live is dropped by the store (no call waiting) — and a dropped
+   * call fires no `onIncomingCall`, so the OS notification fires
+   * exactly once per call, never on a repeat frame while it rings.
    */
   private onIncomingCall(payload: Record<string, unknown>): void {
     const number = asString(payload.number, "");
     if (number === "") return;
     const displayName =
       this.resolveContactName(number) ?? formatPhoneNumberForDisplay(number);
-    startIncomingCall({
+    const party: CallParty = {
       conversationId: null,
       displayName,
       phoneNumber: number,
       avatar: this.avatarFor(number),
-    });
+    };
+    const before = callStore.getSnapshot().state;
+    startIncomingCall(party);
+    // The store starts a call only from `idle` (or the transient
+    // `ended` of a previous call) — a repeat frame, or a call
+    // arriving while one is live, leaves the state untouched, and
+    // no notification may fire for a popup that never appeared.
+    if (
+      (before === "idle" || before === "ended") &&
+      callStore.getSnapshot().state === "incoming"
+    ) {
+      this.callbacks.onIncomingCall(party);
+    }
     void this.requestAvatar(number);
   }
 

@@ -159,3 +159,39 @@ export function orderPhonesForCycle<T extends { hub_id: string }>(
   const start = (lastIdx + 1) % phones.length;
   return [...phones.slice(start), ...phones.slice(0, start)];
 }
+
+/**
+ * True when a backend retry task is already running for this phone,
+ * so the loop must NOT call `connectToPhone` for it: `connect`
+ * stops the old task first, and a re-dial would abort the task that
+ * is already retrying this phone's auth and reset its backoff and
+ * re-discovery counters (the same fight the auto-connect watch
+ * avoids by scanning only while `disconnected` — see
+ * `autoConnect.ts`). The task retries after ANY failure, a transient
+ * `unknown_device` included, so re-dialling buys nothing and only
+ * delays the recovery.
+ *
+ * A task is recognised by the live state plus whose phone it is for:
+ * `connecting` / `failed` means a task is running (the only `failed`
+ * without a task is a connect that failed before the task started —
+ * no app data dir / no device identity — which no retry can fix),
+ * and the task belongs to this phone when the phone is the one the
+ * loop tried last, or the linked hub the auto-connect watch dials
+ * (the watch starts its task at startup, before this section opens,
+ * and the loop must not abort it on its first cycle). A `failed`
+ * status carries no hub id, so the loop's own bookkeeping — the
+ * last-tried id and the recorded cache owner — is what identifies
+ * the phone. A different phone still gets its turn: trying another
+ * phone is the one reason to abort a task.
+ */
+export function hasLiveRetryTask(
+  phoneHubId: string,
+  lastTriedHubId: string | null,
+  linkedHubId: string | null,
+  state: "disconnected" | "connecting" | "connected" | "failed",
+): boolean {
+  if (state !== "connecting" && state !== "failed") return false;
+  if (lastTriedHubId !== null && phoneHubId === lastTriedHubId) return true;
+  if (linkedHubId && phoneHubId === linkedHubId) return true;
+  return false;
+}

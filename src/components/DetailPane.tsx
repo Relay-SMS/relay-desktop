@@ -39,6 +39,7 @@ import {
   TrashIcon,
   VideocamIcon,
   VolumeMuteIcon,
+  VolumeOnIcon,
 } from "./icons";
 import { formatBytes, syncAttachmentLabel } from "./SyncAttachmentView";
 
@@ -352,7 +353,17 @@ export function DetailPane({
         />
         {onToggleMute && (
           <DetailAction
-            icon={<VolumeMuteIcon size={20} />}
+            // The icon shows the current state (the call popup's
+            // speaker button does the same): the plain speaker while
+            // unmuted, your muted speaker once muted — the label
+            // names the action either way.
+            icon={
+              muted ? (
+                <VolumeMuteIcon size={20} />
+              ) : (
+                <VolumeOnIcon size={20} />
+              )
+            }
             label={muted ? "Unmute" : "Mute"}
             onClick={onToggleMute}
             primary={muted}

@@ -83,16 +83,24 @@ const MAX_VERIFY_ATTEMPTS: u8 = 5;
 /// the link check runs (it can only run once SCO is up), `Some(true)`
 /// once the SCO stream is confirmed routed through the virtual
 /// nodes, `Some(false)` when the check positively found the SCO
-/// stream bypassing them.
+/// stream bypassing them. `mic_source` is the PipeWire node the
+/// virtual source masters from (`None` = the default source — the
+/// module's own choice when no pick was given or it didn't resolve).
 pub struct AecSession {
     module_index: u32,
     prev_sink: Option<String>,
     prev_source: Option<String>,
     verified: Option<bool>,
     verify_attempts: u8,
+    mic_source: Option<String>,
 }
 
 impl AecSession {
+    /// The PipeWire node the call's mic captures from, when the
+    /// picked mic resolved to one (`None` = the default source).
+    pub fn mic_source(&self) -> Option<&str> {
+        self.mic_source.as_deref()
+    }
     /// Whether echo cancellation is in effect for this call: the
     /// session exists and the link check has not disproven it. An
     /// unverified session still counts — the setup (module loaded,
@@ -187,17 +195,34 @@ fn short_list_has(output: &str, name: &str) -> bool {
 /// unloaded) and the error returned — the caller reports
 /// `aec: false` and the call goes on without cancellation.
 ///
+/// `mic_name` is the mic the user picked (the cpal device name from
+/// the picker, `None` = never picked / "system default"). The module
+/// masters from the DEFAULT source unless told otherwise — and the
+/// default may be a different device entirely (an empty USB adapter
+/// input while the picked mic sits idle), which silenced calls with
+/// no visible sign. So a pick is resolved to its PipeWire node
+/// (`resolve_source_node`) and passed as `source_master`: the
+/// echo-cancelled source then captures from the picked mic. A pick
+/// that doesn't resolve (unplugged, renamed) falls back to the
+/// default source — never a failed call. The SPEAKER side stays on
+/// the default sink (no `sink_master`): the speaker path works, and
+/// the volume sync mirrors the default sink's volume.
+///
 /// Blocking: runs `pactl` several times (~100–500 ms total). The
 /// caller runs it on a blocking thread, never on the async runtime.
-pub fn engage() -> Result<AecSession, String> {
+pub fn engage(mic_name: Option<&str>) -> Result<AecSession, String> {
     let (prev_sink, prev_source) = current_defaults();
-    let index = load_module()?;
+    let mic_source = mic_name
+        .filter(|name| !name.is_empty())
+        .and_then(resolve_source_node);
+    let index = load_module(mic_source.as_deref())?;
     let session = AecSession {
         module_index: index,
         prev_sink,
         prev_source,
         verified: None,
         verify_attempts: 0,
+        mic_source,
     };
     if !wait_for_nodes() {
         unload_module(index);
@@ -215,24 +240,86 @@ pub fn engage() -> Result<AecSession, String> {
 /// ours (see `AEC_SOURCE_NAME`); the descriptions are space-free
 /// so no quoting survives into the server's argument parser;
 /// `aec_method=webrtc` is explicit (it is also the default).
+/// `source_master` pins the mic the virtual source captures from
+/// (`None` = the default source, the module's own choice).
 /// Returns the module index `pactl` prints on success.
-fn load_module() -> Result<u32, String> {
+fn load_module(source_master: Option<&str>) -> Result<u32, String> {
     let source_arg = format!("source_name={AEC_SOURCE_NAME}");
     let sink_arg = format!("sink_name={AEC_SINK_NAME}");
-    let stdout = run(
-        "pactl",
-        &[
-            "load-module",
-            "module-echo-cancel",
-            &source_arg,
-            &sink_arg,
-            "source_properties=device.description=Relay-Echo-Cancelled-Mic",
-            "sink_properties=device.description=Relay-Echo-Cancel-Reference",
-            "aec_method=webrtc",
-        ],
-    )?;
+    let master_arg = source_master.map(|node| format!("source_master={node}"));
+    let mut args: Vec<&str> = vec![
+        "load-module",
+        "module-echo-cancel",
+        &source_arg,
+        &sink_arg,
+        "source_properties=device.description=Relay-Echo-Cancelled-Mic",
+        "sink_properties=device.description=Relay-Echo-Cancel-Reference",
+        "aec_method=webrtc",
+    ];
+    if let Some(master) = &master_arg {
+        args.push(master);
+    }
+    let stdout = run("pactl", &args)?;
     parse_module_index(&stdout)
         .ok_or_else(|| "pactl load-module returned no module index".to_string())
+}
+
+/// Resolve a picked mic (the picker's cpal device name, e.g.
+/// "WebMic HD Pro Analog Stereo") to its PipeWire source node name
+/// (`alsa_input.…`), for `source_master`. The match is on the
+/// source's Description (the ALSA card description — the same string
+/// cpal reports) or, failing that, on the node name itself. `None`
+/// when the mic isn't in the source list (unplugged, renamed) or
+/// the query fails — the caller falls back to the default source.
+fn resolve_source_node(mic_name: &str) -> Option<String> {
+    let output = run("pactl", &["list", "sources"]).ok()?;
+    let sources = parse_pactl_sources(&output);
+    find_source_node(&sources, mic_name)
+}
+
+/// Parse `pactl list sources` into (node name, description) pairs,
+/// one per source block. Lines are tab-indented; a block starts at
+/// `Source #N` and carries `Name:` and `Description:` lines. A block
+/// missing either is skipped.
+fn parse_pactl_sources(output: &str) -> Vec<(String, String)> {
+    let mut sources = Vec::new();
+    let mut name: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut flush = |name: &mut Option<String>,
+                     description: &mut Option<String>| {
+        if let (Some(name), Some(description)) = (name.take(), description.take())
+        {
+            sources.push((name, description));
+        }
+    };
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Source #") {
+            flush(&mut name, &mut description);
+        } else if let Some(value) = trimmed.strip_prefix("Name: ") {
+            name = Some(value.trim().to_string());
+        } else if let Some(value) = trimmed.strip_prefix("Description: ") {
+            description = Some(value.trim().to_string());
+        }
+    }
+    flush(&mut name, &mut description);
+    sources
+}
+
+/// Find the node for a picked mic: exact Description match first
+/// (the cpal name is the ALSA description), then an exact node-name
+/// match (a stored id that already is a node name).
+fn find_source_node(sources: &[(String, String)], mic_name: &str) -> Option<String> {
+    sources
+        .iter()
+        .find(|(_, description)| description == mic_name)
+        .map(|(name, _)| name.clone())
+        .or_else(|| {
+            sources
+                .iter()
+                .find(|(name, _)| name == mic_name)
+                .map(|(name, _)| name.clone())
+        })
 }
 
 /// Wait for both virtual nodes to appear in the graph (the module
@@ -596,6 +683,7 @@ mod tests {
             prev_source: None,
             verified: None,
             verify_attempts: 0,
+            mic_source: None,
         };
         assert!(session.active());
         assert!(session.needs_verify());
@@ -615,6 +703,7 @@ mod tests {
             prev_source: None,
             verified: None,
             verify_attempts: 0,
+            mic_source: None,
         };
         for _ in 0..5 {
             assert!(session.needs_verify());
@@ -623,5 +712,80 @@ mod tests {
         assert!(!session.needs_verify());
         // Still counts as active: inconclusive is not disproof.
         assert!(session.active());
+    }
+
+    #[test]
+    fn pactl_sources_parse_name_and_description_per_block() {
+        let output = "Source #0\n\
+            \tState: SUSPENDED\n\
+            \tName: alsa_output.pci-0000_00_1f.3.analog-stereo.monitor\n\
+            \tDescription: Monitor of Built-in Audio Analog Stereo\n\
+            \tDriver: PipeWire\n\
+            \n\
+            Source #1\n\
+            \tState: SUSPENDED\n\
+            \tName: alsa_input.usb-C-Media_Electronics_Inc._USB_Audio_Device-00.mono-fallback\n\
+            \tDescription: USB Audio Device Mono\n\
+            \tDriver: PipeWire\n\
+            \n\
+            Source #2\n\
+            \tState: RUNNING\n\
+            \tName: alsa_input.usb-WebMic_HD_Pro-00.analog-stereo\n\
+            \tDescription: WebMic HD Pro Analog Stereo\n\
+            \tDriver: PipeWire\n";
+        assert_eq!(
+            parse_pactl_sources(output),
+            vec![
+                (
+                    "alsa_output.pci-0000_00_1f.3.analog-stereo.monitor".to_string(),
+                    "Monitor of Built-in Audio Analog Stereo".to_string(),
+                ),
+                (
+                    "alsa_input.usb-C-Media_Electronics_Inc._USB_Audio_Device-00.mono-fallback"
+                        .to_string(),
+                    "USB Audio Device Mono".to_string(),
+                ),
+                (
+                    "alsa_input.usb-WebMic_HD_Pro-00.analog-stereo".to_string(),
+                    "WebMic HD Pro Analog Stereo".to_string(),
+                ),
+            ]
+        );
+        assert!(parse_pactl_sources("").is_empty());
+    }
+
+    #[test]
+    fn source_node_matches_description_then_node_name() {
+        let sources = vec![
+            (
+                "alsa_input.usb-C-Media_Electronics_Inc._USB_Audio_Device-00.mono-fallback"
+                    .to_string(),
+                "USB Audio Device Mono".to_string(),
+            ),
+            (
+                "alsa_input.usb-WebMic_HD_Pro-00.analog-stereo".to_string(),
+                "WebMic HD Pro Analog Stereo".to_string(),
+            ),
+        ];
+        // The picked mic is the cpal name = the ALSA description.
+        assert_eq!(
+            find_source_node(&sources, "WebMic HD Pro Analog Stereo"),
+            Some("alsa_input.usb-WebMic_HD_Pro-00.analog-stereo".to_string())
+        );
+        // A stored id that already is a node name matches directly.
+        assert_eq!(
+            find_source_node(
+                &sources,
+                "alsa_input.usb-C-Media_Electronics_Inc._USB_Audio_Device-00.mono-fallback"
+            ),
+            Some(
+                "alsa_input.usb-C-Media_Electronics_Inc._USB_Audio_Device-00.mono-fallback"
+                    .to_string()
+            )
+        );
+        // An unplugged or renamed mic resolves to nothing — the
+        // caller falls back to the default source.
+        assert_eq!(find_source_node(&sources, "Gone Mic"), None);
+        assert_eq!(find_source_node(&[], "WebMic HD Pro Analog Stereo"), None);
     }
 }

@@ -60,14 +60,18 @@
 // mandatory, mSBC 16 kHz wideband when offered — `bluez5.enable-msbc`
 // defaults to true; LC3-SWB exists in PipeWire 1.2+ but whether a
 // phone negotiates it with a Linux peer is unverified), decodes to
-// PCM, and routes onto the DEFAULT sink/source — WirePlumber's job,
-// not ours. That is why `hfp_set_audio_devices` is a documented
-// no-op for routing in v1 (the selection is stored for a future
-// WirePlumber-policy implementation): there is no per-call routing
-// knob in the telephony API, and shelling out to `wpctl set-default`
-// would re-route ALL desktop audio, not just the call. The negotiated
-// codec is reported in `hfp_status` (PipeWire backend only) so a
-// narrowband call can be diagnosed instead of guessed at.
+// PCM, and routes onto the DEFAULT sink/source — the session
+// manager's job, not ours. The telephony API has no per-call
+// routing knob, and shelling out to `wpctl set-default` would
+// re-route ALL desktop audio, not just the call — so the call's
+// MIC is routed one level down instead: the AEC module masters
+// from the mic the user picked (`source_master`, see `aec.rs`),
+// which chooses which physical mic feeds the virtual source
+// without touching the system defaults. The SPEAKER side still
+// follows the default sink (no per-call speaker routing in v1).
+// The negotiated codec is reported in `hfp_status` (PipeWire
+// backend only) so a narrowband call can be diagnosed instead of
+// guessed at.
 //
 // ECHO: acoustic echo cancellation is PipeWire's echo-cancel
 // module, engaged per call (see `aec.rs`): at call start the
@@ -283,8 +287,12 @@ struct HfpInner {
     /// Same, oFono 0-100 scale (speaker only — the oFono mic uses
     /// the `Muted` boolean, no volume save needed).
     saved_ofono_speaker_volume: Option<u8>,
-    /// The user's device picks from `hfp_set_audio_devices` (stored
-    /// only — routing is WirePlumber's job, see the header note).
+    /// The user's device picks from `hfp_set_audio_devices`. The mic
+    /// pick ROUTES: at call start the AEC module masters from it
+    /// (`source_master` — see `aec.rs`), so the call captures from
+    /// the picked mic instead of PipeWire's default source. The
+    /// speaker pick is still stored-only: the call's speaker follows
+    /// the default sink, and the volume sync mirrors it.
     mic_id: Option<String>,
     speaker_id: Option<String>,
     /// The echo-cancellation session for the current call, if
@@ -379,11 +387,11 @@ impl HfpManager {
         }
     }
 
-    /// Remember the user's device picks. Routing is WirePlumber's
-    /// job (SCO goes to the system defaults — see the header note),
-    /// so this stores the selection for a future routing
-    /// implementation and always succeeds. Empty ids mean "system
-    /// default" and are stored as `None`, same as null.
+    /// Remember the user's device picks. The mic pick routes at call
+    /// start (the AEC module masters from it — see `step_aec`); the
+    /// speaker pick is stored for now (the call's speaker follows the
+    /// default sink). Empty ids mean "system default" and are stored
+    /// as `None`, same as null.
     pub fn set_audio_devices(
         &self,
         mic_id: Option<String>,
@@ -950,10 +958,24 @@ impl HfpManager {
                 if self.lock_inner().aec.is_some() {
                     return;
                 }
-                match run_aec_blocking(aec::engage).await {
+                // The call's mic is the one the user picked (stored
+                // by `hfp_set_audio_devices`), not PipeWire's
+                // default source: the default may be a different
+                // device entirely (an empty USB adapter input while
+                // the picked mic sits idle), and the AEC module
+                // masters from the default unless told otherwise.
+                // `None` (never picked, or "system default") keeps
+                // the old behaviour.
+                let mic_id = self.lock_inner().mic_id.clone();
+                match run_aec_blocking(move || aec::engage(mic_id.as_deref())).await {
                     Some(Ok(session)) => {
+                        let mic_line = match session.mic_source() {
+                            Some(node) => format!("aec mic: {node}"),
+                            None => "aec mic: default source".to_string(),
+                        };
                         self.lock_inner().aec = Some(session);
                         crate::diag::log_line(&self.app, "hfp", "aec engage ok");
+                        crate::diag::log_line(&self.app, "hfp", &mic_line);
                     }
                     Some(Err(e)) => {
                         crate::diag::log_line(

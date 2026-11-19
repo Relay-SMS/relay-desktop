@@ -264,11 +264,17 @@ export function notificationAvatarAddress(
 
 /**
  * Notification avatars: the plugin `icon` value for a cached avatar's
- * absolute path. Linux (the only desktop OS that shows it) takes a
- * `file://` URI or an absolute path as the freedesktop `app_icon`;
- * the URI form is the spec-correct one. Null/empty means no icon.
+ * absolute path — the path itself, unchanged. The freedesktop
+ * `app_icon` accepts a themed name, an absolute path, or a `file://`
+ * URI, but servers differ on the URI form: some load the literal
+ * string as a path (`file:///home/...` exists nowhere) and show no
+ * icon, while the plain absolute path is the form every server
+ * loads. The `resolved` diagnostics proved the icon reaches the
+ * plugin, so a missing avatar in the popup was the server not
+ * rendering the URI form — hence the plain path. Null/empty means
+ * no icon.
  */
-export function avatarFileUri(
+export function avatarIconPath(
   absolutePath: string | null | undefined,
 ): string | undefined {
   if (
@@ -278,7 +284,7 @@ export function avatarFileUri(
   ) {
     return undefined;
   }
-  return encodeURI(`file://${absolutePath}`);
+  return absolutePath;
 }
 
 /**
@@ -286,7 +292,7 @@ export function avatarFileUri(
  * device test that decides whether the avatar lookup or the
  * notification server drops the icon — see App's `onIncomingCall` /
  * `onMessageNew`, which log this reason with every notification):
- * - `resolved` — a cached avatar resolved to a `file://` URI; the
+ * - `resolved` — a cached avatar resolved to an absolute path; the
  *   icon IS passed to the plugin, so a missing avatar in the popup
  *   is the notification server not rendering it.
  * - `no-avatar` — no cached avatar for the address at notification
@@ -312,7 +318,7 @@ export interface NotificationIconOutcome {
  * relative path (null when `avatarFor` found nothing) and its
  * absolute path (null when the caller never resolved one —
  * `absolutePathFor` itself returns a string or throws). The icon is
- * the `file://` URI from `avatarFileUri`; the reason names the step
+ * the absolute path from `avatarIconPath`; the reason names the step
  * that dropped it, so the diagnostics log can tell the lookup apart
  * from the notification server.
  */
@@ -323,7 +329,7 @@ export function resolveNotificationIcon(
   if (avatarPath === null) {
     return { icon: undefined, reason: "no-avatar" };
   }
-  const icon = avatarFileUri(absolutePath);
+  const icon = avatarIconPath(absolutePath);
   if (icon === undefined) {
     return { icon: undefined, reason: "path-failed" };
   }
@@ -459,8 +465,8 @@ export function callNotificationRouteCount(): number {
 /**
  * Show the popup for one message. Registers the click route first so
  * a fast click still routes, then shows the popup — silent (no
- * `sound` field). The optional `icon` is the sender's avatar as a
- * `file://` URI (see `avatarFileUri`); when it is undefined the
+ * `sound` field). The optional `icon` is the sender's avatar as an
+ * absolute path (see `avatarIconPath`); when it is undefined the
  * `icon` key is absent entirely and the popup shows the app icon.
  * Returns the notification id, or null when the popup couldn't be
  * shown (the route is dropped in that case).
@@ -502,8 +508,8 @@ export function sendMessageNotification(
  * a fast click still routes, then the popup shows — silent (no
  * `sound` field). `conversationId` is the caller's 1:1 thread when
  * one exists, else null (the click then just brings the app
- * forward). The optional `icon` is the caller's avatar as a
- * `file://` URI (see `avatarFileUri`); when it is undefined the
+ * forward). The optional `icon` is the caller's avatar as an
+ * absolute path (see `avatarIconPath`); when it is undefined the
  * `icon` key is absent entirely and the popup shows the app icon.
  * Returns the notification id, or null when the popup couldn't be
  * shown (the route is dropped in that case).

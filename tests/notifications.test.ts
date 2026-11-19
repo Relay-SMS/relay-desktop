@@ -15,7 +15,7 @@ import {
   GENERIC_NOTIFICATION_BODY,
   INCOMING_CALL_BODY,
   allocateNotificationId,
-  avatarFileUri,
+  avatarIconPath,
   buildCallNotificationContent,
   buildNotificationContent,
   callNotificationRouteCount,
@@ -573,13 +573,13 @@ describe("send + click end to end (plugin stub)", () => {
       makeConversation(),
       "always",
       false,
-      "file:///home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
+      "/home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
     );
     assert.notEqual(id, null);
     assert.equal(sentNotifications.length, 1);
     assert.equal(
       sentNotifications[0].icon,
-      "file:///home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
+      "/home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
     );
   });
 
@@ -705,13 +705,13 @@ describe("sendCallNotification + click end to end (plugin stub)", () => {
     const id = sendCallNotification(
       makeParty(),
       "c1",
-      "file:///home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
+      "/home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
     );
     assert.notEqual(id, null);
     assert.equal(sentNotifications.length, 1);
     assert.equal(
       sentNotifications[0].icon,
-      "file:///home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
+      "/home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
     );
   });
 
@@ -840,26 +840,26 @@ describe("notificationAvatarAddress (Notification avatars)", () => {
   });
 });
 
-describe("avatarFileUri (Notification avatars)", () => {
+describe("avatarIconPath (Notification avatars)", () => {
   test("null, undefined, and empty mean no icon", () => {
-    assert.equal(avatarFileUri(null), undefined);
-    assert.equal(avatarFileUri(undefined), undefined);
-    assert.equal(avatarFileUri(""), undefined);
+    assert.equal(avatarIconPath(null), undefined);
+    assert.equal(avatarIconPath(undefined), undefined);
+    assert.equal(avatarIconPath(""), undefined);
   });
 
-  test("an absolute path becomes a file:// URI", () => {
+  test("an absolute path passes through unchanged", () => {
     assert.equal(
-      avatarFileUri(
+      avatarIconPath(
         "/home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
       ),
-      "file:///home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
+      "/home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
     );
   });
 
-  test("spaces in the path are percent-encoded", () => {
+  test("spaces in the path stay as spaces (the server reads the path literally)", () => {
     assert.equal(
-      avatarFileUri("/home/first last/app/avatars/hub/abc.jpg"),
-      "file:///home/first%20last/app/avatars/hub/abc.jpg",
+      avatarIconPath("/home/first last/app/avatars/hub/abc.jpg"),
+      "/home/first last/app/avatars/hub/abc.jpg",
     );
   });
 });
@@ -868,12 +868,12 @@ describe("resolveNotificationIcon (Notification avatars)", () => {
   const RELATIVE = "avatars/hub/abc.jpg";
   const ABSOLUTE = "/home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg";
 
-  test("a cached avatar with a resolved path is resolved with a file:// URI", () => {
+  test("a cached avatar with a resolved path is resolved with the absolute path", () => {
     const outcome = resolveNotificationIcon(RELATIVE, ABSOLUTE);
     assert.equal(outcome.reason, "resolved");
     assert.equal(
       outcome.icon,
-      "file:///home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
+      "/home/kristin/.local/share/com.relay.desktop/avatars/hub/abc.jpg",
     );
   });
 

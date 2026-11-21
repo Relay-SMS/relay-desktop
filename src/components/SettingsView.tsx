@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { toDataURL } from "qrcode";
 import {
   ACCENT_PRESETS,
@@ -43,6 +44,11 @@ import {
   readDiagnostics,
   setDiagnosticsEnabled,
 } from "../lib/diag"; // Error log (local-only, see src/lib/diag.ts)
+import {
+  INVITE_TEXT,
+  SUPPORT_EMAIL,
+  SUPPORT_MAILTO,
+} from "../lib/invite";
 import {
   DEFAULT_HUB_PORT,
   connectToPhone,
@@ -226,6 +232,47 @@ export function SettingsView({
   const [section, setSection] = useState<SettingsSectionId | null>(
     initialSection ?? null,
   );
+  // Invite friends: true while the row shows its "Copied" confirmation.
+  const [inviteCopied, setInviteCopied] = useState(false);
+  const inviteCopyTimerRef = useRef<number | null>(null);
+
+  // Copies the invite text and flips the row's subtitle to "Copied"
+  // for a beat (desktop has no toast; the row itself is the
+  // confirmation, like the OTP "Copy code" pill in ThreadView).
+  const copyInvite = async () => {
+    try {
+      await navigator.clipboard.writeText(INVITE_TEXT);
+    } catch {
+      // Clipboard API unavailable — fall back to the execCommand
+      // path, same as the OTP copy in ThreadView.
+      const area = document.createElement("textarea");
+      area.value = INVITE_TEXT;
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand("copy");
+      document.body.removeChild(area);
+    }
+    setInviteCopied(true);
+    if (inviteCopyTimerRef.current !== null) {
+      window.clearTimeout(inviteCopyTimerRef.current);
+    }
+    inviteCopyTimerRef.current = window.setTimeout(
+      () => setInviteCopied(false),
+      1500,
+    );
+  };
+
+  // Support: hands the mailto: link to the system's default mail app
+  // via the opener plugin (xdg-open on Linux), like LinkPreviewCard
+  // opens http(s) links. Outside the desktop app the browser handles
+  // the mailto: itself.
+  const openSupportEmail = () => {
+    if (isTauri()) {
+      void openUrl(SUPPORT_MAILTO).catch(() => undefined);
+    } else {
+      window.location.href = SUPPORT_MAILTO;
+    }
+  };
 
   return (
     <div className="settings-view">
@@ -261,6 +308,25 @@ export function SettingsView({
                 <ChevronRightIcon size={20} className="settings-nav-chevron" />
               </button>
             ))}
+            {/* Invite friends: the bottom row of the Settings screen.
+                Not a section — it copies the invite text instead of
+                opening a sub-screen, so it has no chevron; the
+                subtitle flips to the "Copied" confirmation. */}
+            <button
+              type="button"
+              className="settings-row settings-nav-row"
+              onClick={() => void copyInvite()}
+              aria-label="Invite your friends — copy invite text"
+            >
+              <span className="settings-row-text">
+                <span className="settings-row-title">Invite your friends</span>
+                <span className="settings-row-subtitle">
+                  {inviteCopied
+                    ? "Copied to clipboard"
+                    : "Copy an invite message to share Relay"}
+                </span>
+              </span>
+            </button>
           </div>
         ) : section === "linked-devices" ? (
           <LinkedDevicesSection
@@ -483,6 +549,21 @@ export function SettingsView({
               title="Privacy"
               subtitle="No ads, no trackers, no analytics, no Google services"
             />
+            {/* Support: a tappable row (the other About rows are
+                display-only) — opens the mail app with a message to
+                the support address. No chevron: it leaves the app
+                instead of opening a sub-screen. */}
+            <button
+              type="button"
+              className="settings-row settings-nav-row"
+              onClick={openSupportEmail}
+              aria-label={`Email support at ${SUPPORT_EMAIL}`}
+            >
+              <span className="settings-row-text">
+                <span className="settings-row-title">Support</span>
+                <span className="settings-row-subtitle">{SUPPORT_EMAIL}</span>
+              </span>
+            </button>
           </div>
         ) : section === "advanced" ? (
           <>

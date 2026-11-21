@@ -8,13 +8,21 @@
  *
  *   node --test tests/linkPreview.test.ts
  */
-import { describe, test } from "node:test";
+import { afterEach, beforeEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   fetchLinkPreview,
   firstPreviewUrl,
   getCachedLinkPreview,
+  getCachedPreviewImageUrl,
+  resolvePreviewImageUrl,
+  warmPreviewImage,
 } from "../src/lib/linkPreview.ts";
+import { storePreviewImage } from "../src/lib/linkPreviewImageCache.ts";
+import { setFsRoot } from "./stubs/root.mjs";
 
 describe("firstPreviewUrl", () => {
   test("finds an http(s) URL inside text", () => {
@@ -88,5 +96,82 @@ describe("preview cache", () => {
     }
     assert.equal(getCachedLinkPreview("https://evict.invalid/p0"), undefined);
     assert.equal(getCachedLinkPreview("https://evict.invalid/p299"), null);
+  });
+});
+
+describe("preview image disk cache (wiring)", () => {
+  // The disk cache is the `tauri-fs` stub rooted at a fresh temp dir
+  // per test; `warmPreviewImage` uses `window.setTimeout`, so a
+  // minimal window is shimmed (the audio/call-device tests do the
+  // same) and removed afterwards — the metadata-cache tests above
+  // rely on `window` being undefined to fail fast.
+  let root: string;
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "relay-preview-wiring-"));
+    setFsRoot(root);
+    globalThis.window = {
+      setTimeout,
+      clearTimeout,
+    } as unknown as Window & typeof globalThis;
+  });
+
+  afterEach(async () => {
+    delete (globalThis as { window?: unknown }).window;
+    await rm(root, { recursive: true, force: true });
+  });
+
+  /** A minimal valid PNG header, so the bytes look like an image. */
+  function pngBytes(size = 64): Uint8Array {
+    const bytes = new Uint8Array(size);
+    bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+    return bytes;
+  }
+
+  test("resolve returns the disk blob URL on a disk hit", async () => {
+    const url = "https://disk-hit.invalid/og.png";
+    await storePreviewImage(url, pngBytes());
+    const resolved = await resolvePreviewImageUrl(url);
+    assert.ok(resolved.startsWith("blob:"));
+    // The hit also populates the session cache (the card's fast path).
+    assert.equal(getCachedPreviewImageUrl(url), resolved);
+  });
+
+  test("a second resolve is a session hit (same blob URL)", async () => {
+    const url = "https://disk-hit-again.invalid/og.png";
+    await storePreviewImage(url, pngBytes());
+    const first = await resolvePreviewImageUrl(url);
+    const second = await resolvePreviewImageUrl(url);
+    assert.equal(second, first);
+  });
+
+  test("resolve returns the remote URL on a disk miss", async () => {
+    const url = "https://disk-miss.invalid/og.png";
+    const resolved = await resolvePreviewImageUrl(url);
+    assert.equal(resolved, url);
+    // The network leg fails in node (no Tauri IPC) and caches
+    // nothing — the session cache stays empty.
+    assert.equal(getCachedPreviewImageUrl(url), undefined);
+  });
+
+  test("warmPreviewImage populates the session cache from disk", async () => {
+    const url = "https://warm-from-disk.invalid/og.png";
+    await storePreviewImage(url, pngBytes());
+    warmPreviewImage(url);
+    // The warm is fire-and-forget; poll for the blob (fast — local).
+    const deadline = Date.now() + 1000;
+    while (
+      getCachedPreviewImageUrl(url) === undefined &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const cached = getCachedPreviewImageUrl(url);
+    assert.ok(cached?.startsWith("blob:"));
+  });
+
+  test("resolve returns a non-http URL unchanged", async () => {
+    const url = "data:image/png;base64,iVBORw0KGgo=";
+    assert.equal(await resolvePreviewImageUrl(url), url);
   });
 });

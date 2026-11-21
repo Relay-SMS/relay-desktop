@@ -15,6 +15,26 @@ let failNextDialRequestCount = 0;
 const requestAvatarCalls = [];
 /** `noteHubTunnelIp` calls, in order — the tunnel-address tests assert on them. */
 const noteHubTunnelIpCalls = [];
+/** `setCategoryMuted` calls, in order — the category-mute tests assert on them. */
+const setCategoryMutedCalls = [];
+/** `requestAttachment` calls, in order — the notes tests assert the prefixed ids. */
+const requestAttachmentCalls = [];
+/** Round 36: note command calls, in order — the notes tests assert on them. */
+const createNoteCalls = [];
+const saveNoteMessageCalls = [];
+const editNoteMessageCalls = [];
+const renameNoteCalls = [];
+const deleteNoteCalls = [];
+const deleteNoteMessageCalls = [];
+const noteActionCalls = [];
+const requestNoteMessagesCalls = [];
+/**
+ * Round 36: the note cursor each `startSync` call carried, in order —
+ * kept SEPARATE from `startSyncCalls` so the reconnect tests' exact
+ * `{ mode, sinceMessageId }` assertions keep passing.
+ */
+const startSyncNoteCursors = [];
+let failNextNoteCommandCount = 0;
 
 export function resetSyncLink() {
   syncMessageHandler = null;
@@ -24,6 +44,18 @@ export function resetSyncLink() {
   failNextDialRequestCount = 0;
   requestAvatarCalls.length = 0;
   noteHubTunnelIpCalls.length = 0;
+  setCategoryMutedCalls.length = 0;
+  requestAttachmentCalls.length = 0;
+  createNoteCalls.length = 0;
+  saveNoteMessageCalls.length = 0;
+  editNoteMessageCalls.length = 0;
+  renameNoteCalls.length = 0;
+  deleteNoteCalls.length = 0;
+  deleteNoteMessageCalls.length = 0;
+  noteActionCalls.length = 0;
+  requestNoteMessagesCalls.length = 0;
+  startSyncNoteCursors.length = 0;
+  failNextNoteCommandCount = 0;
 }
 
 /** Numbers `requestAvatar` was called with, in order. */
@@ -60,12 +92,18 @@ export async function dialRequest(number) {
   }
 }
 
-export async function startSync(mode, sinceMessageId) {
+export async function startSync(mode, sinceMessageId, sinceNoteMessageId) {
   startSyncCalls.push({ mode, sinceMessageId });
+  startSyncNoteCursors.push(sinceNoteMessageId ?? "0");
   if (failNextStartSyncCount > 0) {
     failNextStartSyncCount -= 1;
     throw new Error("not connected");
   }
+}
+
+/** The note cursor each `startSync` call carried, in order. */
+export function getStartSyncNoteCursors() {
+  return [...startSyncNoteCursors];
 }
 
 export async function onSyncMessage(handler) {
@@ -100,7 +138,14 @@ export async function createConversation() {
 
 export async function requestMessages() {}
 
-export async function requestAttachment() {}
+export async function requestAttachment(attachmentId, messageId) {
+  requestAttachmentCalls.push({ attachmentId, messageId });
+}
+
+/** `{ attachmentId, messageId }` pairs `requestAttachment` was called with, in order. */
+export function getRequestAttachmentCalls() {
+  return requestAttachmentCalls.map((call) => ({ ...call }));
+}
 
 export async function requestAvatar(number) {
   requestAvatarCalls.push({ number });
@@ -118,6 +163,15 @@ export async function cancelScheduled() {}
 
 export async function setReaction() {}
 
+export async function setCategoryMuted(category, muted) {
+  setCategoryMutedCalls.push({ category, muted });
+}
+
+/** `{ category, muted }` pairs `setCategoryMuted` was called with, in order. */
+export function getSetCategoryMutedCalls() {
+  return setCategoryMutedCalls.map((call) => ({ ...call }));
+}
+
 export async function setPinnedMessage() {}
 
 export async function setContactPhoto() {}
@@ -125,3 +179,92 @@ export async function setContactPhoto() {}
 export async function uploadAttachmentStart() {}
 
 export async function uploadAttachmentChunk() {}
+
+// ---------------------------------------------------------------------------
+// Round 36: note commands. Each records its calls (the notes tests assert on
+// them) and resolves; `failNextNoteCommand` makes the next one throw, for the
+// offline/refusal paths.
+// ---------------------------------------------------------------------------
+
+export function failNextNoteCommand() {
+  failNextNoteCommandCount += 1;
+}
+
+function maybeFailNoteCommand() {
+  if (failNextNoteCommandCount > 0) {
+    failNextNoteCommandCount -= 1;
+    throw new Error("not connected");
+  }
+}
+
+export async function createNote(clientNoteId, title) {
+  createNoteCalls.push({ clientNoteId, title });
+  maybeFailNoteCommand();
+}
+
+export function getCreateNoteCalls() {
+  return createNoteCalls.map((call) => ({ ...call }));
+}
+
+export async function saveNoteMessage(clientMessageId, noteId, body) {
+  saveNoteMessageCalls.push({ clientMessageId, noteId, body });
+  maybeFailNoteCommand();
+}
+
+export function getSaveNoteMessageCalls() {
+  return saveNoteMessageCalls.map((call) => ({ ...call }));
+}
+
+export async function editNoteMessage(noteId, messageId, body) {
+  editNoteMessageCalls.push({ noteId, messageId, body });
+  maybeFailNoteCommand();
+}
+
+export function getEditNoteMessageCalls() {
+  return editNoteMessageCalls.map((call) => ({ ...call }));
+}
+
+export async function renameNote(noteId, title) {
+  renameNoteCalls.push({ noteId, title });
+  maybeFailNoteCommand();
+}
+
+export function getRenameNoteCalls() {
+  return renameNoteCalls.map((call) => ({ ...call }));
+}
+
+export async function deleteNote(noteId) {
+  deleteNoteCalls.push({ noteId });
+  maybeFailNoteCommand();
+}
+
+export function getDeleteNoteCalls() {
+  return deleteNoteCalls.map((call) => ({ ...call }));
+}
+
+export async function deleteNoteMessage(noteId, messageId) {
+  deleteNoteMessageCalls.push({ noteId, messageId });
+  maybeFailNoteCommand();
+}
+
+export function getDeleteNoteMessageCalls() {
+  return deleteNoteMessageCalls.map((call) => ({ ...call }));
+}
+
+export async function noteAction(action, noteId, value) {
+  noteActionCalls.push({ action, noteId, value });
+  maybeFailNoteCommand();
+}
+
+export function getNoteActionCalls() {
+  return noteActionCalls.map((call) => ({ ...call }));
+}
+
+export async function requestNoteMessages(noteId, beforeId, limit) {
+  requestNoteMessagesCalls.push({ noteId, beforeId, limit });
+  maybeFailNoteCommand();
+}
+
+export function getRequestNoteMessagesCalls() {
+  return requestNoteMessagesCalls.map((call) => ({ ...call }));
+}

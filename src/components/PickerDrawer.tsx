@@ -42,9 +42,16 @@ interface PickerDrawerProps {
   onSelectGif: (gif: KlipyGif) => void;
   onSelectSticker: (emoji: string) => void;
   onClose: () => void;
+  /**
+   * Round 36: emoji only — the GIF and sticker tabs hide (the note
+   * composer is text-only this round, and a GIF/sticker stages an
+   * attachment it cannot send). The parent forces `tab` to "emoji"
+   * with this set.
+   */
+  emojiOnly?: boolean;
 }
 
-export function PickerDrawer({ tab, onTabChange, onInsertEmoji, onSelectGif, onSelectSticker, onClose }: PickerDrawerProps) {
+export function PickerDrawer({ tab, onTabChange, onInsertEmoji, onSelectGif, onSelectSticker, onClose, emojiOnly = false }: PickerDrawerProps) {
   const [query, setQuery] = useState("");
   // Expanded = half the window instead of 300px, for a bigger view of
   // the grid. Persisted: once expanded it stays expanded.
@@ -78,7 +85,7 @@ export function PickerDrawer({ tab, onTabChange, onInsertEmoji, onSelectGif, onS
   return (
     <div
       className={`picker-drawer${expanded ? " expanded" : ""}`}
-      aria-label="Emoji, GIF and sticker picker"
+      aria-label={emojiOnly ? "Emoji picker" : "Emoji, GIF and sticker picker"}
     >
       {/* Expand handle, centred at the top of the drawer: half the window
           up, or back down to 300px. The drawer grows smoothly (300ms,
@@ -100,18 +107,22 @@ export function PickerDrawer({ tab, onTabChange, onInsertEmoji, onSelectGif, onS
           label="Emoji"
           icon={<EmojiIcon size={24} />}
         />
-        <PickerTabButton
-          active={tab === "gif"}
-          onClick={() => onTabChange("gif")}
-          label="GIFs"
-          icon={<GifIcon size={24} />}
-        />
-        <PickerTabButton
-          active={tab === "sticker"}
-          onClick={() => onTabChange("sticker")}
-          label="Stickers"
-          icon={<StickerIcon size={24} />}
-        />
+        {!emojiOnly && (
+          <>
+            <PickerTabButton
+              active={tab === "gif"}
+              onClick={() => onTabChange("gif")}
+              label="GIFs"
+              icon={<GifIcon size={24} />}
+            />
+            <PickerTabButton
+              active={tab === "sticker"}
+              onClick={() => onTabChange("sticker")}
+              label="Stickers"
+              icon={<StickerIcon size={24} />}
+            />
+          </>
+        )}
         <span className="picker-tabs-spacer" />
         <button
           type="button"

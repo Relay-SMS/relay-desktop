@@ -44,6 +44,7 @@ function makeCallbacks(uiStates) {
     onSendReconciled: noop,
     onSendFailed: noop,
     onActionReverted: noop,
+    onCategoryMutes: noop,
     onScheduleConfirmed: noop,
     onScheduleFailed: noop,
     onScheduleFired: noop,

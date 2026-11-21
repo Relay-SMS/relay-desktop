@@ -10,9 +10,13 @@ import { openPath } from "@tauri-apps/plugin-opener";
 import {
   absolutePathFor,
   blobDisplayUrlFor,
+  decryptNoteFileToTemp,
+  deleteAttachmentFile,
   displayUrlFor,
+  noteAttachmentId,
   readCachedFile,
 } from "../lib/attachments";
+import { decryptNoteBytes } from "../lib/notesCrypto";
 import { voicePlayback } from "../lib/audioPlayback";
 import { formatDurationMs } from "../lib/audioWaveform";
 import type { ContactRow } from "../lib/contacts";
@@ -279,6 +283,21 @@ export function MediaLightbox({
   const runtimeHasFrameRef = useRef(false);
   const scrubbingRef = useRef(false);
   const imgFallbackTriedRef = useRef(false);
+  // Round 36: a note file opens from a DECRYPTED temp file (the
+  // cached bytes are the envelope) — the temp is wiped 60s after
+  // the open, or on unmount, whichever comes first.
+  const openTempPathRef = useRef<string | null>(null);
+  const openTempTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (openTempTimerRef.current !== null) {
+        window.clearTimeout(openTempTimerRef.current);
+      }
+      if (openTempPathRef.current !== null) {
+        void deleteAttachmentFile(openTempPathRef.current);
+      }
+    };
+  }, []);
   // Crossfade: the outgoing layer is a frozen snapshot of the last
   // media that actually painted; the incoming layer fades in once
   // its own media is ready.
@@ -301,6 +320,15 @@ export function MediaLightbox({
   const item = items[index];
   const attachment = item?.attachment ?? null;
   const attachmentId = attachment?.id ?? null;
+  // Round 36: the downloader + App key note attachments by
+  // `note:<id>` (the MMS and note id spaces collide), so the
+  // progress/failed/empty lookups below use the namespaced key —
+  // while the request/retry callbacks still take the RAW id (App
+  // namespaces internally before calling the engine).
+  const attachmentKey =
+    attachment !== null && attachment.isNote
+      ? noteAttachmentId(attachment.id)
+      : attachmentId;
   const localPath = attachment?.localPath ?? null;
   const messageId = item?.messageId ?? null;
   const isVideo = attachment?.mimeType.startsWith("video/") ?? false;
@@ -312,11 +340,11 @@ export function MediaLightbox({
   // it; treating size 0 as empty skipped the download and showed
   // the empty state for files that were never fetched.
   const isEmpty =
-    attachmentId !== null && emptyAttachments.has(attachmentId);
+    attachmentKey !== null && emptyAttachments.has(attachmentKey);
   const progress =
-    attachmentId !== null ? attachmentProgress[attachmentId] : undefined;
+    attachmentKey !== null ? attachmentProgress[attachmentKey] : undefined;
   const failed =
-    attachmentId !== null && failedAttachments.has(attachmentId);
+    attachmentKey !== null && failedAttachments.has(attachmentKey);
   const mediaFailed = isVideo ? videoFailed : imgFailed;
   const prevIndex = prevLightboxIndex(index);
   const nextIndex = nextLightboxIndex(index, items.length);
@@ -386,13 +414,40 @@ export function MediaLightbox({
 
   // Resolve the image URL when the cached path lands (or changes) —
   // the same convertFileSrc + Blob-URL fallback as the tiles.
+  // Round 36: a NOTE image resolves differently — its cached file
+  // holds the AES-256-GCM envelope, so the view reads the bytes,
+  // decrypts them in memory, and renders a Blob URL of the
+  // plaintext. The Blob URL is per-mount (never in the display-URL
+  // cache) and retires 300 ms after the effect cleans up, like the
+  // video blob — the outgoing layer may still show it mid-fade.
   useEffect(() => {
     let cancelled = false;
+    let noteBlobUrl: string | null = null;
     imgFallbackTriedRef.current = false;
     setImgFailed(false);
     if (localPath === null || isVideo) {
       setImgSrc(null);
       return;
+    }
+    if (attachment?.isNote) {
+      readCachedFile(localPath)
+        .then((envelope) => decryptNoteBytes(envelope))
+        .then((plaintext) => {
+          if (cancelled) return;
+          noteBlobUrl = URL.createObjectURL(
+            new Blob([plaintext as BlobPart], {
+              type: attachment?.mimeType ?? "image/jpeg",
+            }),
+          );
+          setImgSrc(noteBlobUrl);
+        })
+        .catch(() => {
+          if (!cancelled) setImgSrc(null);
+        });
+      return () => {
+        cancelled = true;
+        if (noteBlobUrl !== null) retireBlobUrl(noteBlobUrl);
+      };
     }
     displayUrlFor(localPath)
       .then((url) => {
@@ -404,7 +459,7 @@ export function MediaLightbox({
     return () => {
       cancelled = true;
     };
-  }, [localPath, isVideo]);
+  }, [localPath, isVideo, attachment?.isNote, attachment?.mimeType]);
 
   // The image Blob-URL fallback is owned by the display-URL cache
   // (revoked only on eviction, never on unmount) — nothing to
@@ -420,10 +475,17 @@ export function MediaLightbox({
   // keeps the round-4 system-player state, never a dead frame. The
   // probe needs a real filesystem path, so the relative cache path
   // is resolved against the app data dir first (the same
-  // `absolutePathFor` the system-viewer open uses).
+  // `absolutePathFor` the system-viewer open uses). Round 36: a
+  // NOTE video probes a DECRYPTED temp file — the cached file holds
+  // the envelope, which no probe can read. The temp wipes in the
+  // cleanup (nav-away / unmount); the wipe retries once after 1 s
+  // because the runtime player's ffmpeg may still hold the file
+  // when the cleanup runs (on Windows a delete of an open file
+  // fails — the retry lands after the player has stopped).
   useEffect(() => {
     let cancelled = false;
     let url: string | null = null;
+    let noteTempPath: string | null = null;
     setVideoFailed(false);
     setVideoExternalOnly(false);
     setRuntimePlan(null);
@@ -432,11 +494,21 @@ export function MediaLightbox({
       setVideoSrc(null);
       return;
     }
-    absolutePathFor(localPath)
-      .then(async (absPath) => ({
-        absPath,
-        outcome: await resolveVideoPath(absPath),
-      }))
+    (async () => {
+      let playPath = localPath;
+      if (attachment?.isNote) {
+        noteTempPath = await decryptNoteFileToTemp(localPath);
+        if (cancelled) {
+          // Nav-away mid-decrypt: the cleanup already ran, so the
+          // temp would otherwise never be wiped — wipe it here.
+          void deleteAttachmentFile(noteTempPath);
+          throw new Error("cancelled");
+        }
+        playPath = noteTempPath;
+      }
+      const absPath = await absolutePathFor(playPath);
+      return { absPath, outcome: await resolveVideoPath(absPath) };
+    })()
       .then(async ({ absPath, outcome }) => {
         if (cancelled) return;
         if (outcome.path === "external") {
@@ -451,8 +523,13 @@ export function MediaLightbox({
           return;
         }
         // Native: the <video> element, from a blob URL typed by
-        // content (an MP4 misfiled as 3GP still plays as MP4).
-        const bytes = await readCachedFile(localPath);
+        // content (an MP4 misfiled as 3GP still plays as MP4). A
+        // note video reads the DECRYPTED temp file, not the cache.
+        const bytes = await readCachedFile(
+          attachment?.isNote && noteTempPath !== null
+            ? noteTempPath
+            : localPath,
+        );
         if (cancelled) return;
         url = videoBlobUrl(bytes, attachment?.mimeType ?? "video/mp4");
         setVideoSrc(url);
@@ -463,8 +540,23 @@ export function MediaLightbox({
     return () => {
       cancelled = true;
       if (url !== null) retireBlobUrl(url);
+      if (noteTempPath !== null) {
+        const tempPath = noteTempPath;
+        // The runtime player's ffmpeg may still hold the file when
+        // this runs (on Windows a delete of an open file fails) —
+        // so the wipe runs twice: now, and once more a second
+        // later, after the player has stopped. Deleting an
+        // already-gone file is a no-op.
+        void deleteAttachmentFile(tempPath);
+        window.setTimeout(() => void deleteAttachmentFile(tempPath), 1000);
+      }
     };
-  }, [localPath, isVideo, attachment?.mimeType]);
+  }, [
+    localPath,
+    isVideo,
+    attachment?.mimeType,
+    attachment?.isNote,
+  ]);
 
   // The runtime player: created when the probe plan lands, opened on
   // the canvas, stopped on nav-away / unmount (no orphan ffmpeg). A
@@ -659,6 +751,33 @@ export function MediaLightbox({
 
   const openInSystemViewer = useCallback(async () => {
     if (localPath === null) return;
+    // A note file opens from a DECRYPTED temp file — the cached
+    // file holds ciphertext, which no viewer can read. The temp
+    // wipes 60s after the open (above).
+    if (attachment?.isNote) {
+      try {
+        const tempPath = await decryptNoteFileToTemp(localPath);
+        openTempPathRef.current = tempPath;
+        await openPath(await absolutePathFor(tempPath));
+        setOpenFailed(false);
+        if (openTempTimerRef.current !== null) {
+          window.clearTimeout(openTempTimerRef.current);
+        }
+        openTempTimerRef.current = window.setTimeout(() => {
+          if (openTempPathRef.current !== null) {
+            void deleteAttachmentFile(openTempPathRef.current);
+            openTempPathRef.current = null;
+          }
+        }, 60_000);
+      } catch (e: unknown) {
+        diag(
+          "error",
+          `lightbox note open failed: ${e instanceof Error ? e.message : "unknown"}`,
+        );
+        setOpenFailed(true);
+      }
+      return;
+    }
     try {
       await openPath(await absolutePathFor(localPath));
       setOpenFailed(false);
@@ -670,14 +789,20 @@ export function MediaLightbox({
       );
       setOpenFailed(true);
     }
-  }, [localPath]);
+  }, [localPath, attachment?.isNote]);
 
   // The asset URL didn't serve: the cached Blob-URL fallback
   // instead (owned by the display-URL cache — shared with the
   // thread and the tiles, revoked only on eviction). When that
   // fails too, the image is unshowable here — the system viewer
-  // may still open it.
+  // may still open it. Never for a note image: its `imgSrc` is
+  // already a Blob URL of decrypted bytes, and the fallback would
+  // read the cached ENVELOPE as the image.
   const handleImageError = useCallback(async () => {
+    if (attachment?.isNote) {
+      setImgFailed(true);
+      return;
+    }
     if (imgFallbackTriedRef.current || localPath === null) {
       setImgFailed(true);
       return;
@@ -693,7 +818,7 @@ export function MediaLightbox({
     } catch {
       setImgFailed(true);
     }
-  }, [localPath, attachment?.mimeType]);
+  }, [localPath, attachment?.mimeType, attachment?.isNote]);
 
   // Send the (cached) file to the target, then open the target thread.
   const doSend = useCallback(
@@ -719,7 +844,10 @@ export function MediaLightbox({
     if (attachment.localPath === null) {
       setPendingForwardTarget(target);
       setForwardStatus("Downloading…");
-      if (failedAttachments.has(attachment.id)) {
+      if (
+        attachmentKey !== null &&
+        failedAttachments.has(attachmentKey)
+      ) {
         onRetryAttachment(attachment.id, attachment.messageId);
       } else {
         onRequestAttachment(attachment.id, attachment.messageId);
@@ -733,7 +861,10 @@ export function MediaLightbox({
   // the download failed — the picker shows the retry state.)
   useEffect(() => {
     if (pendingForwardTarget === null || attachment === null) return;
-    if (failedAttachments.has(attachment.id)) {
+    if (
+      attachmentKey !== null &&
+      failedAttachments.has(attachmentKey)
+    ) {
       setPendingForwardTarget(null);
       setForwardStatus(null);
       setForwardError("Couldn't download this file — tap the item to retry.");
@@ -744,7 +875,7 @@ export function MediaLightbox({
       setPendingForwardTarget(null);
       void doSend(target, attachment);
     }
-  }, [pendingForwardTarget, attachment, failedAttachments, doSend]);
+  }, [pendingForwardTarget, attachment, attachmentKey, failedAttachments, doSend]);
 
   // The forward picker lists, searched like NewGroupDialog
   // (case- and accent-insensitive names, digits against numbers).
@@ -805,8 +936,11 @@ export function MediaLightbox({
   if (attachment === null) return null;
 
   const label = syncAttachmentLabel(attachment);
-  const downloadPending = downloadPendingId === attachment.id;
-  const downloadFailed = downloadFailedId === attachment.id;
+  // Round 36: App's save hook keys note attachments by `note:<id>`
+  // (the MMS and note id spaces collide) — compare against the
+  // namespaced key, not the raw id.
+  const downloadPending = downloadPendingId === attachmentKey;
+  const downloadFailed = downloadFailedId === attachmentKey;
   const forwardDisabledReason =
     sendDisabledReason === "reconnecting"
       ? "Reconnecting…"
@@ -1409,7 +1543,10 @@ export function MediaLightbox({
                       // channel (photos are RGB). The pin keeps this
                       // view open; the report keeps the sticker out
                       // of the Photos tab and the lightbox list after.
-                      if (onReportSticker) {
+                      // Note photos skip the check: a note photo is
+                      // a photo, never a sticker (and the byte check
+                      // would read ciphertext).
+                      if (onReportSticker && !attachment.isNote) {
                         const img = e.currentTarget;
                         const verdict = stickerVerdictBySize(
                           attachment.mimeType,
@@ -1449,21 +1586,27 @@ export function MediaLightbox({
             </div>
 
             <div className="lightbox-actions">
-              <button
-                type="button"
-                className="dialog-button primary has-icon"
-                disabled={
-                  forwardDisabledReason !== null || forwardStatus !== null
-                }
-                title={forwardDisabledReason ?? "Forward"}
-                onClick={() => {
-                  setForwardOpen(true);
-                  setForwardError(null);
-                }}
-              >
-                <ArrowForwardIcon size={16} />
-                Forward
-              </button>
+              {/* Round 36: no Forward for a note attachment — a
+                  note photo/video lives in the note's encrypted
+                  world, and forwarding would send the ciphertext
+                  file as an MMS attachment. */}
+              {!attachment.isNote && (
+                <button
+                  type="button"
+                  className="dialog-button primary has-icon"
+                  disabled={
+                    forwardDisabledReason !== null || forwardStatus !== null
+                  }
+                  title={forwardDisabledReason ?? "Forward"}
+                  onClick={() => {
+                    setForwardOpen(true);
+                    setForwardError(null);
+                  }}
+                >
+                  <ArrowForwardIcon size={16} />
+                  Forward
+                </button>
+              )}
               <button
                 type="button"
                 className={`dialog-button secondary has-icon${downloadFailed ? " save-failed" : ""}`}

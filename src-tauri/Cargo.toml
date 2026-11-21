@@ -45,6 +45,11 @@ rustls = { version = "0.23", features = ["ring", "tls12"] }
 sha2 = "0.10"
 mdns-sd = "0.21"
 ed25519-dalek = "2"
+# Round 36 — notes content encryption (see `src/notes_crypto.rs`):
+# AES-256-GCM, pure Rust, no system libraries, no network, no
+# telemetry. The key lives in the OS keychain where it links
+# (`keyring`, non-Linux only — see below) with a 0600-file fallback.
+aes-gcm = "0.10"
 uuid = { version = "1", features = ["v4"] }
 hostname = "0.4"
 base64 = "0.22"
@@ -59,6 +64,17 @@ futures-util = { version = "0.3", features = ["sink"] }
 # network, no telemetry. Linux CI needs libasound2-dev (cpal/ALSA).
 rodio = "0.21"
 
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+# Round 36 — notes key storage (see `src/notes_crypto.rs`): the OS
+# keychain (Keychain on macOS, Credential Manager on Windows).
+# Linux is DELIBERATELY excluded: `keyring` on Linux needs
+# libsecret at build time and the desktop CI image has no
+# `libsecret-1-dev` — Linux uses the 0600-file fallback
+# (`notes_key.bin`, same protection as the device identity key)
+# until CI gains it. Do not move this to the shared dependencies
+# without adding `libsecret-1-dev` to desktop.yml first.
+keyring = "3"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # Notification avatars — the notify-rust fallback (see
 # `src/notifications.rs`): the Tauri notification plugin's
@@ -71,6 +87,16 @@ rodio = "0.21"
 # feature: `image_path` passes the path straight through, no
 # decoding, no image crate.
 notify-rust = "4"
+# OTP "Copy code" button on notifications (see
+# `src/notifications.rs`): the system clipboard for the popup
+# action. Pure Rust (x11rb + wayland-client) — no system
+# libraries, no network, no telemetry (MIT/Apache-2.0). The
+# `wayland-data-control` feature is REQUIRED on Wayland (the
+# default X11 backend only works via XWayland there); with it,
+# arboard prefers the Wayland data-control protocol and falls back
+# to X11 when the compositor lacks it. Linux-only: the notify-rust
+# popup path is Linux-only, so no other platform links it.
+arboard = { version = "3", features = ["wayland-data-control"] }
 # Bluetooth HFP hands-free calling (Linux only — see `src/hfp.rs`):
 # the D-Bus client for PipeWire's telephony API (primary) and oFono
 # (fallback). Pure Rust — no system libraries, so no CI workflow

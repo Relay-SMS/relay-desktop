@@ -10,6 +10,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { MessageCategory } from "./categories";
 
 export interface DeviceIdentity {
   device_id: string;
@@ -223,16 +224,27 @@ export async function getConnectionStatus(): Promise<ConnectionStatus> {
 /**
  * Ask the hub to start (or restart) a sync. `mode` is `"full"` or
  * `"new_only"`; `sinceMessageId` is the stored global cursor (`"0"` on
- * a first sync). Rejects with "not connected" when no session is live.
- * The Rust side declares `since_message_id`, but the bridge wants the
- * camelCase key `sinceMessageId` (same rule as `scanForPhones`).
+ * a first sync). Round 36: `sinceNoteMessageId` is the stored NOTE
+ * cursor (`"0"` on a first sync) — note messages live in their own id
+ * space, so the hub needs their own cursor for the delta path. An
+ * older phone ignores the unknown field (lenient JSON) and streams
+ * the full notes snapshot instead, which the prune still converges.
+ * Rejects with "not connected" when no session is live. The Rust
+ * side declares `since_message_id` / `since_note_message_id`, but
+ * the bridge wants the camelCase keys `sinceMessageId` /
+ * `sinceNoteMessageId` (same rule as `scanForPhones`).
  */
 export async function startSync(
   mode: "full" | "new_only",
   sinceMessageId = "0",
+  sinceNoteMessageId = "0",
 ): Promise<void> {
   requireTauri();
-  return invoke<void>("start_sync", { mode, sinceMessageId });
+  return invoke<void>("start_sync", {
+    mode,
+    sinceMessageId,
+    sinceNoteMessageId,
+  });
 }
 
 /**
@@ -479,6 +491,24 @@ export async function conversationAction(
 }
 
 /**
+ * Ask the hub to mute or unmute a whole category (the phone is the
+ * source of truth for category mutes; the desktop mirrors them). The
+ * phone answers with `action_result` and re-sends the full
+ * `category_mutes` set on change. Rejects with "not connected" when
+ * no session is live.
+ */
+export async function setCategoryMuted(
+  category: MessageCategory,
+  muted: boolean,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("set_category_muted", {
+    category,
+    muted,
+  });
+}
+
+/**
  * Ask the hub to react to a message (Slice 3, second tier). `emoji:
  * null` removes the reaction — null is sent explicitly, so the phone
  * can tell "remove" from "no emoji given". Rejects with "not
@@ -518,6 +548,146 @@ export async function createConversation(
   return invoke<void>("create_conversation", {
     addresses,
     ...(customName !== undefined ? { customName } : {}),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Round 36: notes (phase 2) — the client→server note frames. Same
+// offline rule as sends (refuse, don't queue) and the same camelCase
+// JS keys → snake_case wire keys as `send_message`.
+// ---------------------------------------------------------------------------
+
+/**
+ * Ask the hub to create a note. `clientNoteId` is this desktop's
+ * UUID v4 dedup key — a retry reuses the same key, and the hub
+ * dedups on it (idempotent retry, like `send_message`). The phone
+ * answers with `note_created` (the full note) or an `action_result`
+ * refusal (`action: "create_note"`). Rejects with "not connected"
+ * when no session is live. CamelCase key: `clientNoteId`.
+ */
+export async function createNote(
+  clientNoteId: string,
+  title: string,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("create_note", { clientNoteId, title });
+}
+
+/**
+ * Ask the hub to save an entry in a note. `clientMessageId` is this
+ * desktop's UUID v4 key for the save — a retry reuses the same key,
+ * and the phone's dedup makes the retry safe instead of
+ * double-saving. `attachments` reuses the media-send wire shape (an
+ * upload must already be on the phone); a text save omits it
+ * entirely. The phone answers with `note_message_saved`
+ * (`client_message_id` + `message_id` + `note_id`) or
+ * `note_message_failed` (`code` + `message`, `unknown_note` when the
+ * note is gone). Rejects with "not connected" when no session is
+ * live. CamelCase keys: `clientMessageId` / `noteId` / `attachments`.
+ */
+export async function saveNoteMessage(
+  clientMessageId: string,
+  noteId: string,
+  body: string,
+  attachments?: SendAttachmentWire[],
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("save_note_message", {
+    clientMessageId,
+    noteId,
+    body,
+    ...(attachments !== undefined ? { attachments } : {}),
+  });
+}
+
+/**
+ * Ask the hub to edit a note entry's text (phase 2 — note messages
+ * are editable). Mirrors `save_note_message`: the phone answers
+ * with `note_message_updated` (the full updated message) or an
+ * `action_result` refusal (`action: "edit_note_message"`). Rejects
+ * with "not connected" when no session is live. CamelCase keys:
+ * `noteId` / `messageId`.
+ */
+export async function editNoteMessage(
+  noteId: string,
+  messageId: string,
+  body: string,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("edit_note_message", { noteId, messageId, body });
+}
+
+/**
+ * Ask the hub to rename a note. The phone answers with
+ * `action_result` (`action: "rename_note"`) and the live
+ * `note_updated` push confirms it. Rejects with "not connected"
+ * when no session is live. CamelCase key: `noteId`.
+ */
+export async function renameNote(noteId: string, title: string): Promise<void> {
+  requireTauri();
+  return invoke<void>("rename_note", { noteId, title });
+}
+
+/**
+ * Ask the hub to delete a note (with all its entries). The phone
+ * answers with `action_result` (`action: "delete_note"`) and the
+ * live `note_deleted` push confirms it. Rejects with "not
+ * connected" when no session is live. CamelCase key: `noteId`.
+ */
+export async function deleteNote(noteId: string): Promise<void> {
+  requireTauri();
+  return invoke<void>("delete_note", { noteId });
+}
+
+/**
+ * Ask the hub to delete one entry from a note. The phone answers
+ * with `action_result` (`action: "delete_note_message"`) and the
+ * live `note_message_deleted` push confirms it. Rejects with "not
+ * connected" when no session is live. CamelCase keys: `noteId` /
+ * `messageId`.
+ */
+export async function deleteNoteMessage(
+  noteId: string,
+  messageId: string,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("delete_note_message", { noteId, messageId });
+}
+
+/** The note pin/archive family, sent as the wire type itself. */
+export type NoteFlagAction = "set_note_pin" | "set_note_archived";
+
+/**
+ * Ask the hub to set one flag on one note. The phone answers with
+ * `action_result` and the live `note_updated` push confirms it.
+ * Rejects with "not connected" when no session is live.
+ */
+export async function noteAction(
+  action: NoteFlagAction,
+  noteId: string,
+  value: boolean,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("note_action", { action, noteId, value });
+}
+
+/**
+ * Ask the hub for one page of one note: entries with id strictly
+ * below `beforeId` (`"0"` = newest), newest first, at most `limit`
+ * rows. The hub answers with one `note_messages_batch` on the
+ * `sync-message` event. Rejects with "not connected" when no
+ * session is live. CamelCase keys: `noteId` / `beforeId`.
+ */
+export async function requestNoteMessages(
+  noteId: string,
+  beforeId: string,
+  limit = 200,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("note_messages_request", {
+    noteId,
+    beforeId,
+    limit,
   });
 }
 

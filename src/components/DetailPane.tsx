@@ -4,10 +4,14 @@ import {
   absolutePathFor,
   blobDisplayUrlFor,
   cachedDisplayUrl,
+  decryptNoteFileToTemp,
+  deleteAttachmentFile,
   displayUrlFor,
+  noteAttachmentId,
   readCachedFile,
   shouldRequestPhotoDownload,
 } from "../lib/attachments";
+import { decryptNoteBytes } from "../lib/notesCrypto";
 import { GROUP_ORDER, groupFor, type DateGroup } from "../lib/dateGroups";
 import { diag } from "../lib/diag";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
@@ -28,7 +32,9 @@ import {
   CameraIcon,
   CloudDownloadIcon,
   ColorPaletteIcon,
+  CreateIcon,
   DocumentIcon,
+  DownloadIcon,
   ExportToPdfIcon,
   FileTrayFullIcon,
   ImagesIcon,
@@ -155,6 +161,16 @@ interface DetailPaneProps {
    * to another conversation.
    */
   contactPhotoError?: string | null;
+  /**
+   * Round 36, notes: rename the open note. Resolves `{ok: false}`
+   * with the phone's message when the rename didn't go through —
+   * the pane shows it under the name and keeps the editor open.
+   * Absent outside note mode (the Rename row hides then).
+   */
+  onRenameNote?: (
+    noteId: string,
+    title: string,
+  ) => Promise<{ ok: true } | { ok: false; message: string }>;
 }
 
 /**
@@ -162,6 +178,11 @@ interface DetailPaneProps {
  * action rows (Schedule / Export to PDF / Chat colors / Mute / Block /
  * Delete), then Media and About sections separated by hairlines — per the
  * round-3 mockups.
+ *
+ * Round 36, notes: the slim note variant — the note avatar + title,
+ * Rename and Delete rows only (no Schedule / Export / Chat colors /
+ * Mute / Block / Members / Call), and the same media tabs (the note's
+ * photos, videos, and files, decrypted for display).
  *
  * The camera badge (1:1 only) changes the contact's photo: it opens
  * a file picker, the pick is auto-cropped to a centered square and
@@ -200,8 +221,18 @@ export function DetailPane({
   resolveContactName,
   onSetContactPhoto,
   contactPhotoError,
+  onRenameNote,
 }: DetailPaneProps) {
+  // Round 36: note mode — the open row is a note, not a conversation.
+  const isNote = conversation?.isNote === true;
   const [mediaTab, setMediaTab] = useState<MediaTab>("photos");
+  // The inline rename editor (note mode only): the name becomes an
+  // input; Enter saves, Escape cancels. A failed save shows the
+  // phone's message under the name and keeps the editor open.
+  const [renaming, setRenaming] = useState(false);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [renameSaving, setRenameSaving] = useState(false);
   // The Chat colors popup's anchor (the row's bottom-left corner,
   // viewport coordinates) — null while the popup is closed. Above
   // the early return with the other hooks.
@@ -240,9 +271,40 @@ export function DetailPane({
     // whenever either changes.
   }, [detailAddressesKey, detailAvatarPathsKey, onRequestAvatar]);
 
+  // Switching conversations closes the rename editor (its draft
+  // belongs to the previous note).
+  useEffect(() => {
+    setRenaming(false);
+    setRenameDraft("");
+    setRenameError(null);
+    setRenameSaving(false);
+  }, [conversation?.id]);
+
   if (!conversation) {
     return <aside className="detail-pane detail-empty" aria-label="Details" />;
   }
+
+  // The rename editor: Enter saves (a blank name is refused — a note
+  // with no title has no identity in the list), Escape cancels. A
+  // failed save keeps the editor open with the phone's message.
+  const saveRename = async () => {
+    const title = renameDraft.trim();
+    if (title === "" || renameSaving) return;
+    if (title === conversation.title) {
+      setRenaming(false);
+      return;
+    }
+    setRenameSaving(true);
+    setRenameError(null);
+    const result = await onRenameNote?.(conversation.id, title);
+    setRenameSaving(false);
+    if (result !== undefined && !result.ok) {
+      setRenameError(result.message);
+      return;
+    }
+    setRenaming(false);
+    setRenameDraft("");
+  };
 
   // The header avatar for a 1:1 conversation. Groups show the two
   // overlapping member minis instead (like the conversation list),
@@ -301,6 +363,7 @@ export function DetailPane({
                 key={conversation.id}
                 title={conversation.title}
                 size={80}
+                note={conversation.isNote}
                 photoSrc={detailAvatar?.src ?? null}
                 photoPath={detailAvatar?.path ?? null}
                 photoVersion={detailAvatar?.version ?? null}
@@ -326,7 +389,54 @@ export function DetailPane({
               )}
           </div>
         )}
-        <div className="detail-name">{conversation.title}</div>
+        {renaming ? (
+          <div className="detail-rename-row">
+            <input
+              className="detail-rename-input"
+              type="text"
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void saveRename();
+                if (e.key === "Escape") {
+                  setRenaming(false);
+                  setRenameError(null);
+                }
+              }}
+              aria-label="Note name"
+              autoFocus
+              disabled={renameSaving}
+            />
+            <button
+              type="button"
+              className="detail-rename-button"
+              onClick={() => void saveRename()}
+              disabled={renameDraft.trim() === "" || renameSaving}
+              aria-label="Save new name"
+            >
+              ✓
+            </button>
+            <button
+              type="button"
+              className="detail-rename-button"
+              onClick={() => {
+                setRenaming(false);
+                setRenameError(null);
+              }}
+              disabled={renameSaving}
+              aria-label="Cancel rename"
+            >
+              ×
+            </button>
+          </div>
+        ) : (
+          <div className="detail-name">{conversation.title}</div>
+        )}
+        {renameError && (
+          <div className="detail-rename-error" role="alert">
+            {renameError}
+          </div>
+        )}
         {conversation.isGroup ? (
           <div className="detail-sub">
             {`${conversation.participants.length} members`}
@@ -346,6 +456,25 @@ export function DetailPane({
       </div>
 
       <div className="detail-actions">
+        {isNote ? (
+          <>
+            <DetailAction
+              icon={<CreateIcon size={20} />}
+              label="Rename"
+              onClick={() => {
+                setRenameDraft(conversation.title);
+                setRenameError(null);
+                setRenaming(true);
+              }}
+            />
+            <DetailAction
+              icon={<TrashIcon size={20} />}
+              label="Delete"
+              onClick={onDelete}
+            />
+          </>
+        ) : (
+          <>
         <DetailAction
           icon={<ScheduleIcon size={20} />}
           label="Schedule"
@@ -394,6 +523,8 @@ export function DetailPane({
           label="Delete"
           onClick={onDelete}
         />
+          </>
+        )}
       </div>
 
       {conversation.isGroup && (
@@ -433,7 +564,9 @@ export function DetailPane({
           <div
             className="detail-media-tabs"
             role="tablist"
-            aria-label="Media in this conversation"
+            aria-label={
+              isNote ? "Media in this note" : "Media in this conversation"
+            }
           >
             {(["photos", "videos", "files"] as const).map((tab) => (
               <button
@@ -452,6 +585,7 @@ export function DetailPane({
             key={conversation?.id ?? "none"}
             tab={mediaTab}
             messages={messages}
+            isNote={isNote}
             isConnected={isConnected}
             attachmentProgress={attachmentProgress}
             failedAttachments={failedAttachments}
@@ -538,6 +672,7 @@ type MediaItem = {
 function DetailMediaContent({
   tab,
   messages,
+  isNote,
   isConnected,
   attachmentProgress,
   failedAttachments,
@@ -552,6 +687,8 @@ function DetailMediaContent({
 }: {
   tab: MediaTab;
   messages: Message[];
+  /** Round 36: the media belongs to a note (empty-state copy). */
+  isNote: boolean;
   isConnected: boolean;
   attachmentProgress: Record<string, { received: number; total: number }>;
   failedAttachments: Set<string>;
@@ -591,10 +728,16 @@ function DetailMediaContent({
           // here. GIFs are exact (image/gif); stickers are the
           // heuristic above, plus the downloaded-file dimensions
           // (stickerIds — the metadata arms can't see incoming
-          // stickers at all).
+          // stickers at all). Note photos are never stickers — and
+          // the sticker set keys on RAW ids, which collide with
+          // note-attachment ids, so the check skips note photos
+          // entirely (an MMS sticker id "3" must not hide a note
+          // photo id "3").
           if (attachment.mimeType === "image/gif") continue;
-          if (isStickerAttachment(attachment, message.body)) continue;
-          if (stickerIds.has(attachment.id)) continue;
+          if (!attachment.isNote) {
+            if (isStickerAttachment(attachment, message.body)) continue;
+            if (stickerIds.has(attachment.id)) continue;
+          }
         }
         if (tab === "videos" && !isVideo) continue;
         if (tab === "files") {
@@ -643,7 +786,10 @@ function DetailMediaContent({
             <FileTrayFullIcon size={56} />
           )}
         </span>
-        <p>{label} shared in this conversation will show here.</p>
+        <p>
+          {label} shared in this {isNote ? "note" : "conversation"} will
+          show here.
+        </p>
       </div>
     );
   }
@@ -655,40 +801,52 @@ function DetailMediaContent({
           <h4 className="detail-media-group-title">{group}</h4>
           {tab === "files" ? (
             <div className="detail-media-files">
-              {groupItems.map(({ attachment }) => (
+              {groupItems.map(({ attachment }) => {
+                // Round 36: App's progress/failed sets key note
+                // attachments on the namespaced id (`note:<id>`).
+                const progressKey = attachment.isNote
+                  ? noteAttachmentId(attachment.id)
+                  : attachment.id;
+                return (
                 <FileRow
                   key={attachment.id}
                   attachment={attachment}
-                  progress={attachmentProgress[attachment.id]}
-                  failed={failedAttachments.has(attachment.id)}
+                  progress={attachmentProgress[progressKey]}
+                  failed={failedAttachments.has(progressKey)}
                   onRequestAttachment={onRequestAttachment}
                   onRetryAttachment={onRetryAttachment}
                   onSave={onSave}
-                  savePending={savePendingId === attachment.id}
-                  saveFailed={saveFailedId === attachment.id}
+                  savePending={savePendingId === progressKey}
+                  saveFailed={saveFailedId === progressKey}
                 />
-              ))}
+                );
+              })}
             </div>
           ) : (
             <div className="detail-media-grid">
-              {groupItems.map(({ attachment, noText }) => (
+              {groupItems.map(({ attachment, noText }) => {
+                const progressKey = attachment.isNote
+                  ? noteAttachmentId(attachment.id)
+                  : attachment.id;
+                return (
                 <MediaTile
                   key={attachment.id}
                   attachment={attachment}
                   isVideo={tab === "videos"}
                   noText={noText}
                   isConnected={isConnected}
-                  progress={attachmentProgress[attachment.id]}
-                  failed={failedAttachments.has(attachment.id)}
+                  progress={attachmentProgress[progressKey]}
+                  failed={failedAttachments.has(progressKey)}
                   onRequestAttachment={onRequestAttachment}
                   onRetryAttachment={onRetryAttachment}
                   onStickerFound={handleStickerFound}
                   onOpenLightbox={onOpenLightbox}
                   onSave={onSave}
-                  savePending={savePendingId === attachment.id}
-                  saveFailed={saveFailedId === attachment.id}
+                  savePending={savePendingId === progressKey}
+                  saveFailed={saveFailedId === progressKey}
                 />
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -769,9 +927,15 @@ function MediaTile({
   // The display URL, from the cache when a previous mount resolved
   // it — a tab switch or a revisit remounts with the URL already
   // in hand (no null-src flash, no re-resolve). A first mount
-  // starts null and resolves in the effect below.
+  // starts null and resolves in the effect below. Note photos never
+  // take the cached URL: their cached file holds ciphertext, so the
+  // display URL is a Blob URL of DECRYPTED bytes, built fresh per
+  // mount (below) — never the asset protocol, which would serve the
+  // envelope.
   const [src, setSrc] = useState<string | null>(() =>
-    localPath !== null && !isVideo ? cachedDisplayUrl(localPath) : null,
+    localPath !== null && !isVideo && !attachment.isNote
+      ? cachedDisplayUrl(localPath)
+      : null,
   );
   // A photo is invisible until its dimensions classify it (a real
   // photo fades in; a sticker never becomes visible).
@@ -866,14 +1030,45 @@ function MediaTile({
   // code stranded `src` at null with nothing to retry it (the stall
   // timer below only guards a non-null src), so a first mount that
   // missed its resolve showed the placeholder until a remount.
+  // Round 36: a NOTE photo resolves differently — its cached file
+  // holds the AES-256-GCM envelope, so the tile reads the bytes,
+  // decrypts them in memory, and renders a Blob URL of the
+  // plaintext. The Blob URL is revoked on cleanup (a remount
+  // re-decrypts); it never enters the display-URL cache, so no
+  // ciphertext URL can leak into another tile.
   useEffect(() => {
     let cancelled = false;
     let retryTimer: number | null = null;
     let attempts = 0;
+    let noteBlobUrl: string | null = null;
     fallbackTriedRef.current = false;
     if (localPath === null || isVideo) {
       setSrc(null);
       return;
+    }
+    if (attachment.isNote) {
+      if (!nearViewport) {
+        setSrc(null);
+        return;
+      }
+      readCachedFile(localPath)
+        .then((envelope) => decryptNoteBytes(envelope))
+        .then((plaintext) => {
+          if (cancelled) return;
+          noteBlobUrl = URL.createObjectURL(
+            new Blob([plaintext as BlobPart], {
+              type: attachment.mimeType,
+            }),
+          );
+          setSrc(noteBlobUrl);
+        })
+        .catch(() => {
+          if (!cancelled) setSrc(null);
+        });
+      return () => {
+        cancelled = true;
+        if (noteBlobUrl !== null) URL.revokeObjectURL(noteBlobUrl);
+      };
     }
     if (!nearViewport) {
       setSrc(cachedDisplayUrl(localPath));
@@ -901,7 +1096,13 @@ function MediaTile({
       cancelled = true;
       if (retryTimer !== null) window.clearTimeout(retryTimer);
     };
-  }, [localPath, nearViewport, isVideo]);
+  }, [
+    localPath,
+    nearViewport,
+    isVideo,
+    attachment.isNote,
+    attachment.mimeType,
+  ]);
 
   // A new URL (asset, then blob fallback) re-hides the photo until
   // its dimensions classify it again — and resets the stall-remount
@@ -918,9 +1119,19 @@ function MediaTile({
   // blob URL — never the asset URL, which froze this tab on a
   // 3GP; 3GP/3GPP and anything else go to the ffmpeg sidecar
   // instead (out of process, never the webview probe). Null =
-  // capture failed — plain tile.
+  // capture failed — plain tile. Round 36: note videos skip the
+  // capture entirely — their cached bytes are the encrypted
+  // envelope, which no probe can read; the tile stays the plain
+  // dark tile + play button, and the lightbox decrypts for
+  // playback.
   useEffect(() => {
-    if (!isVideo || !downloaded || localPath === null || !nearViewport) {
+    if (
+      !isVideo ||
+      !downloaded ||
+      localPath === null ||
+      !nearViewport ||
+      attachment.isNote
+    ) {
       // TEMP-DIAG: a visible video tile that can't capture yet (not
       // downloaded) — without this line an empty log can't tell a
       // not-downloaded tile from a capture that never ran.
@@ -950,6 +1161,7 @@ function MediaTile({
     nearViewport,
     attachment.id,
     attachment.mimeType,
+    attachment.isNote,
   ]);
 
   const handleClick = async () => {
@@ -961,7 +1173,10 @@ function MediaTile({
       return;
     }
     // Without a lightbox (the preview): open when downloaded, retry
-    // when failed, download a video on first tap.
+    // when failed, download a video on first tap. A note attachment
+    // never opens in the system viewer here — its cached file holds
+    // ciphertext, and the preview has no notes anyway.
+    if (attachment.isNote) return;
     if (downloaded && localPath !== null) {
       try {
         await openPath(await absolutePathFor(localPath));
@@ -987,8 +1202,11 @@ function MediaTile({
   // The asset URL didn't serve (scope behavior is a device check):
   // the cached Blob-URL fallback instead (owned by the display-URL
   // cache — shared with the thread and the lightbox, revoked only
-  // on eviction, never on unmount).
+  // on eviction, never on unmount). Never for a note photo: its
+  // `src` is already a Blob URL of decrypted bytes, and the
+  // fallback would read the cached ENVELOPE as the image.
   const handleImageError = useCallback(async () => {
+    if (attachment.isNote) return;
     if (fallbackTriedRef.current || localPath === null) return;
     fallbackTriedRef.current = true;
     try {
@@ -999,7 +1217,7 @@ function MediaTile({
       // viewer may still open it on tap.
       diag("error", `photo tile ${attachment.id}: blob fallback failed`);
     }
-  }, [localPath, attachment.mimeType, attachment.id]);
+  }, [localPath, attachment.mimeType, attachment.id, attachment.isNote]);
 
   // An asset URL can HANG (neither load nor error) when a tab switch
   // remounts a burst of tiles at once — the tile would sit dark
@@ -1050,9 +1268,15 @@ function MediaTile({
   // visible — the photo fades in only when it is NOT a sticker.
   // 512×512 reports at once; any other square size needs the
   // file's alpha channel (photos are RGB — see `stickerVerdictBySize`).
+  // Note photos skip the check entirely: a note photo is a photo,
+  // never a sticker (and the byte check would read ciphertext).
   const handleImageLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
     const img = e.currentTarget;
     loadedRef.current = true;
+    if (attachment.isNote) {
+      setPhotoVisible(true);
+      return;
+    }
     const verdict = stickerVerdictBySize(
       attachment.mimeType,
       img.naturalWidth,
@@ -1186,6 +1410,23 @@ function FileRow({
   const downloaded = attachment.localPath !== null;
   const downloading = progress !== undefined;
   const [openFailed, setOpenFailed] = useState(false);
+  // Round 36: a note file opens from a DECRYPTED temp file (the
+  // cached bytes are the envelope) — the temp is wiped 60s after
+  // the open, or on unmount, whichever comes first. 60s is ample
+  // for a viewer to read the file at open; the plaintext window
+  // stays transient by design.
+  const tempWipeTimerRef = useRef<number | null>(null);
+  const tempPathRef = useRef<string | null>(null);
+  useEffect(() => {
+    return () => {
+      if (tempWipeTimerRef.current !== null) {
+        window.clearTimeout(tempWipeTimerRef.current);
+      }
+      if (tempPathRef.current !== null) {
+        void deleteAttachmentFile(tempPathRef.current);
+      }
+    };
+  }, []);
   // Off-screen rows stay empty boxes of the same height, so a Files
   // tab with hundreds of entries doesn't mount hundreds of rows. The
   // ref only ever sits on the placeholder: once the row is near, the
@@ -1209,6 +1450,35 @@ function FileRow({
 
   const handleClick = async () => {
     if (downloaded && attachment.localPath !== null) {
+      // A note file: decrypt to a temp file and open THAT — the
+      // cached file holds ciphertext, which no viewer can read.
+      // The temp wipes 60s after the open (above).
+      if (attachment.isNote) {
+        try {
+          const tempPath = await decryptNoteFileToTemp(
+            attachment.localPath,
+          );
+          tempPathRef.current = tempPath;
+          await openPath(await absolutePathFor(tempPath));
+          setOpenFailed(false);
+          if (tempWipeTimerRef.current !== null) {
+            window.clearTimeout(tempWipeTimerRef.current);
+          }
+          tempWipeTimerRef.current = window.setTimeout(() => {
+            if (tempPathRef.current !== null) {
+              void deleteAttachmentFile(tempPathRef.current);
+              tempPathRef.current = null;
+            }
+          }, 60_000);
+        } catch (e: unknown) {
+          diag(
+            "error",
+            `note file open failed: ${e instanceof Error ? e.message : "unknown"}`,
+          );
+          setOpenFailed(true);
+        }
+        return;
+      }
       try {
         await openPath(await absolutePathFor(attachment.localPath));
         setOpenFailed(false);
@@ -1307,7 +1577,7 @@ function FileRow({
         {savePending ? (
           <span className="sync-spinner small" aria-label="Downloading…" />
         ) : (
-          <CloudDownloadIcon size={20} />
+          <DownloadIcon size={20} />
         )}
       </button>
     </div>

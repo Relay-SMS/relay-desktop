@@ -15,8 +15,12 @@ import assert from "node:assert/strict";
 
 const {
   connectToPhone,
+  createNote,
+  deleteNote,
+  deleteNoteMessage,
   dialRequest,
   disconnectFromPhone,
+  editNoteMessage,
   forgetPhone,
   formatLastSeen,
   hfpAnswer,
@@ -30,7 +34,13 @@ const {
   isTauri,
   LinkUnavailableError,
   listKnownHubs,
+  noteAction,
   noteHubTunnelIp,
+  renameNote,
+  requestNoteMessages,
+  saveNoteMessage,
+  setCategoryMuted,
+  startSync,
 } = await import("../src/lib/link.ts");
 const coreStub = await import("./stubs/tauri-api-core.mjs");
 
@@ -107,6 +117,27 @@ describe("link wrappers", () => {
     assert.deepEqual(coreStub.getInvokeCalls(), [
       { cmd: "dial_request", args: { number: "+15550142343" } },
     ]);
+  });
+
+  test("set_category_muted sends the category and the flag", async () => {
+    await assert.rejects(setCategoryMuted("otp", true), /not available/);
+    await assert.rejects(setCategoryMuted("promotional", false), /not available/);
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      { cmd: "set_category_muted", args: { category: "otp", muted: true } },
+      {
+        cmd: "set_category_muted",
+        args: { category: "promotional", muted: false },
+      },
+    ]);
+  });
+
+  test("without the bridge setCategoryMuted refuses instead of invoking", async () => {
+    removeFakeBridge();
+    await assert.rejects(
+      setCategoryMuted("otp", true),
+      (err) => err instanceof LinkUnavailableError,
+    );
+    assert.deepEqual(coreStub.getInvokeCalls(), []);
   });
 
   test("hfp_status sends no arguments", async () => {
@@ -248,6 +279,125 @@ describe("link wrappers", () => {
       noteHubTunnelIp("hub-1", "10.6.0.2"),
       (err) => err instanceof LinkUnavailableError,
     );
+    assert.deepEqual(coreStub.getInvokeCalls(), []);
+  });
+
+  // Round 36: the note commands — camelCase keys for the snake_case
+  // Rust parameters, like every other wrapper above.
+  test("start_sync carries the note cursor as camelCase sinceNoteMessageId", async () => {
+    await assert.rejects(
+      startSync("full", "5", "42"),
+      /not available in node tests/,
+    );
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      {
+        cmd: "start_sync",
+        args: {
+          mode: "full",
+          sinceMessageId: "5",
+          sinceNoteMessageId: "42",
+        },
+      },
+    ]);
+  });
+
+  test("create_note sends camelCase clientNoteId", async () => {
+    await assert.rejects(
+      createNote("client-1", "Groceries"),
+      /not available in node tests/,
+    );
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      {
+        cmd: "create_note",
+        args: { clientNoteId: "client-1", title: "Groceries" },
+      },
+    ]);
+  });
+
+  test("save_note_message sends camelCase clientMessageId/noteId and omits attachments when unset", async () => {
+    await assert.rejects(
+      saveNoteMessage("key-1", "1", "milk"),
+      /not available in node tests/,
+    );
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      {
+        cmd: "save_note_message",
+        args: { clientMessageId: "key-1", noteId: "1", body: "milk" },
+      },
+    ]);
+  });
+
+  test("edit_note_message sends camelCase noteId/messageId", async () => {
+    await assert.rejects(
+      editNoteMessage("1", "7", "edited"),
+      /not available in node tests/,
+    );
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      {
+        cmd: "edit_note_message",
+        args: { noteId: "1", messageId: "7", body: "edited" },
+      },
+    ]);
+  });
+
+  test("rename_note / delete_note / delete_note_message send camelCase ids", async () => {
+    await assert.rejects(
+      renameNote("1", "New name"),
+      /not available in node tests/,
+    );
+    await assert.rejects(deleteNote("1"), /not available in node tests/);
+    await assert.rejects(
+      deleteNoteMessage("1", "7"),
+      /not available in node tests/,
+    );
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      { cmd: "rename_note", args: { noteId: "1", title: "New name" } },
+      { cmd: "delete_note", args: { noteId: "1" } },
+      {
+        cmd: "delete_note_message",
+        args: { noteId: "1", messageId: "7" },
+      },
+    ]);
+  });
+
+  test("note_action sends the action name plus camelCase noteId", async () => {
+    await assert.rejects(
+      noteAction("set_note_pin", "1", true),
+      /not available in node tests/,
+    );
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      {
+        cmd: "note_action",
+        args: { action: "set_note_pin", noteId: "1", value: true },
+      },
+    ]);
+  });
+
+  test("note_messages_request sends camelCase noteId/beforeId", async () => {
+    await assert.rejects(
+      requestNoteMessages("1", "10", 200),
+      /not available in node tests/,
+    );
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      {
+        cmd: "note_messages_request",
+        args: { noteId: "1", beforeId: "10", limit: 200 },
+      },
+    ]);
+  });
+
+  test("without the bridge the note wrappers refuse instead of invoking", async () => {
+    removeFakeBridge();
+    const unavailable = (err: unknown) =>
+      err instanceof LinkUnavailableError;
+    await assert.rejects(createNote("client-1", "Groceries"), unavailable);
+    await assert.rejects(saveNoteMessage("key-1", "1", "milk"), unavailable);
+    await assert.rejects(editNoteMessage("1", "7", "edited"), unavailable);
+    await assert.rejects(renameNote("1", "New"), unavailable);
+    await assert.rejects(deleteNote("1"), unavailable);
+    await assert.rejects(deleteNoteMessage("1", "7"), unavailable);
+    await assert.rejects(noteAction("set_note_pin", "1", true), unavailable);
+    await assert.rejects(requestNoteMessages("1", "0"), unavailable);
     assert.deepEqual(coreStub.getInvokeCalls(), []);
   });
 });

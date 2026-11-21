@@ -73,6 +73,7 @@ function makeCallbacks(contactsChanged: { count: number }) {
     onSendReconciled: noop,
     onSendFailed: noop,
     onActionReverted: noop,
+    onCategoryMutes: noop,
     onScheduleConfirmed: noop,
     onScheduleFailed: noop,
     onScheduleFired: noop,

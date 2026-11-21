@@ -28,7 +28,11 @@
  *
  * Avatars (Notification avatars): the popup carries the sender's
  * photo when one is cached — the contact's photo in a 1:1, the
- * sender's in a group. It does NOT go through the plugin: the
+ * sender's in a group — and the RENDERED initials avatar (or the
+ * person glyph for an unknown number) when there is no photo (see
+ * `notificationAvatar.ts`): the same avatar the conversation list
+ * shows, through the same Rust path. Only a failed render leaves
+ * the popup icon-less. It does NOT go through the plugin: the
  * plugin passes `icon` as the freedesktop `app_icon`, and GNOME
  * never renders it here — a plain path is treated as a theme name
  * (proven 2026-11-19) and the spec-correct `file://` URI renders
@@ -46,6 +50,30 @@
  * the route still holds. macOS and Windows never render the
  * avatar either way — the Rust command errors there and the
  * plugin popup shows without one, as before.
+ *
+ * OTP copy button (Linux only): a message popup whose body
+ * carries a login code gets a "Copy code" button on the popup
+ * itself (the Rust path only — the plugin exposes no actions).
+ * The code is the same `detectOtpCode` extraction the thread's
+ * OTP pill uses, and the button appears only when the preview
+ * shows the text (a hidden preview hides the code too) and the
+ * message is incoming. Tapping it copies the code to the system
+ * clipboard (Rust, arboard) and does NOT open the thread — only
+ * the popup-body click routes. A popup without an avatar takes
+ * the plugin path and gets no button.
+ *
+ * Call actions (Linux only): an incoming-call popup gets Answer
+ * + Decline buttons — but only while Bluetooth HFP is connected
+ * (answering and declining both go over HFP, like the in-app
+ * popup). Without HFP the popup has no buttons and its body says
+ * to answer on the phone. A button tap arrives as the Rust
+ * `notification-call-action` event and routes through the SAME
+ * Answer/Decline handlers as the in-app popup
+ * (`listenForNotificationCallActions`) — no second answer path.
+ * The tap is guarded twice: the popup's caller must still be the
+ * ringing caller (the call-action route holds the number), and
+ * the call store must still say `incoming` — a tap on a stale
+ * popup, after the call ended, does nothing.
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -54,8 +82,8 @@ import {
   sendNotification as pluginSendNotification,
   type ActionPerformed,
 } from "@tauri-apps/plugin-notification";
-import type { CallParty } from "./calls";
-import type { MessageCategory } from "./categories";
+import { callStore, type CallParty } from "./calls";
+import { detectOtpCode, type MessageCategory } from "./categories";
 import type {
   Conversation,
   Message,
@@ -68,6 +96,16 @@ export const GENERIC_NOTIFICATION_BODY = "New message";
 
 /** Body for an incoming-call popup — the title names the caller. */
 export const INCOMING_CALL_BODY = "Incoming call";
+
+/**
+ * Body for an incoming-call popup when Bluetooth HFP is down: no
+ * Answer/Decline buttons exist then (both go over HFP), so the
+ * body says to answer on the phone — the in-app popup's note, same
+ * wording ("Bluetooth isn't connected – answer or decline on your
+ * phone"). The title still names the caller.
+ */
+export const INCOMING_CALL_NO_HFP_BODY =
+  "Incoming call\nBluetooth isn't connected – answer or decline on your phone";
 
 /** Largest signed 32-bit int — the counter wraps here. */
 const MAX_NOTIFICATION_ID = 2 ** 31 - 1;
@@ -253,13 +291,19 @@ export function buildNotificationContent(
  * name — or the formatted number when the caller isn't a contact
  * (the engine resolves that before the party is built). The body is
  * the fixed "Incoming call", the same status line the in-app popup
- * shows. The preview mode never applies: the name is the title, and
- * titles are never hidden.
+ * shows — unless HFP is down (`canAnswer` false), in which case
+ * the popup carries no Answer/Decline buttons and the body says to
+ * answer on the phone instead. The preview mode never applies: the
+ * name is the title, and titles are never hidden.
  */
 export function buildCallNotificationContent(
   party: CallParty,
+  canAnswer: boolean,
 ): NotificationContent {
-  return { title: party.displayName, body: INCOMING_CALL_BODY };
+  return {
+    title: party.displayName,
+    body: canAnswer ? INCOMING_CALL_BODY : INCOMING_CALL_NO_HFP_BODY,
+  };
 }
 
 /**
@@ -274,6 +318,46 @@ export function notificationAvatarAddress(
 ): string | null {
   if (conversation.isGroup) return message.address ?? null;
   return conversation.phoneNumber ?? null;
+}
+
+/**
+ * A minimal conversation built from a live message, for the
+ * notification decision when the thread is in NEITHER the list NOR
+ * the cache (no `conversation_updated` landed for it — a dropped
+ * frame, or a phone that hasn't sent one yet). Only the fields the
+ * decision and the popup read are real: the title (contact name, else
+ * the raw sender address, else "Unknown"), the message itself as the
+ * latest message (drives the category — an OTP code in the body still
+ * classifies as OTP), and the sender address as the 1:1 phone number
+ * (drives the sender rule + the avatar lookup). The participants list
+ * is a placeholder — the popup never reads it — and `unread` is 1
+ * (this message). The real row replaces it as soon as the phone's
+ * `conversation_updated` lands; this object is never stored.
+ */
+export function syntheticConversationForMessage(
+  message: Message,
+  opts: {
+    /** Contact name for the sender, when the sender is a contact. */
+    displayName: string | null;
+    /** True when the thread is a group (the engine's live state). */
+    isGroup: boolean;
+    /** True when the sender is a contact (drives the Personal rule). */
+    isContact: boolean;
+  },
+): Conversation {
+  const address = message.address ?? null;
+  const title = opts.displayName ?? address ?? "Unknown";
+  return {
+    id: message.conversationId,
+    title,
+    isGroup: opts.isGroup,
+    participants: [title],
+    ...(opts.isGroup || address === null ? {} : { phoneNumber: address }),
+    isContact: opts.isContact,
+    lastMessage: message.body,
+    lastMessageAt: message.timestamp,
+    unread: 1,
+  };
 }
 
 /**
@@ -318,15 +402,20 @@ export function avatarIconPath(
  * - `resolved` — a cached avatar resolved to an absolute path; the
  *   icon IS passed to the Rust command, so a missing avatar in the
  *   popup is the notification server not rendering it.
+ * - `initials` — no cached photo, but the rendered initials avatar
+ *   (or the person glyph for an unknown number) was generated and
+ *   passed as the icon instead (see `notificationAvatar.ts`).
  * - `no-avatar` — no cached avatar for the address at notification
  *   time (`avatarFor` found no contact, no photo, or no downloaded
- *   file yet).
+ *   file yet) AND the initials fallback failed (or was never
+ *   attempted) — the popup carries no icon.
  * - `path-failed` — a cached avatar exists but its absolute path
  *   didn't resolve (`absolutePathFor` threw, or the path came back
  *   empty).
  */
 export type NotificationIconReason =
   | "resolved"
+  | "initials"
   | "no-avatar"
   | "path-failed";
 
@@ -377,6 +466,17 @@ const notificationRoutes = new Map<number, string>();
  * map so a null can never be mistaken for a conversation id.
  */
 const callNotificationRoutes = new Map<number, string | null>();
+/**
+ * Call-action routes: notification id → the caller's phone number,
+ * for call popups that carry Answer/Decline buttons (HFP connected).
+ * The number — not the conversation id — is what the
+ * `notification-call-action` listener matches against the ringing
+ * caller, so a tap on a stale popup (an earlier caller's, still in
+ * the tray while a new call rings) can never answer the wrong call.
+ * Registered only when the popup actually has buttons (the Rust
+ * path with HFP up); a plugin fallback removes it again.
+ */
+const callActionRoutes = new Map<number, string>();
 let nextId = 1;
 
 /** Next routing id: a counter, wrapping at the 32-bit bound. */
@@ -475,10 +575,41 @@ export function removeCallNotificationRoute(notificationId: number): void {
   callNotificationRoutes.delete(notificationId);
 }
 
+/**
+ * Remember which caller a call popup's Answer/Decline buttons act
+ * on — the phone number, for the stale-popup guard (see above).
+ */
+export function registerCallActionRoute(
+  notificationId: number,
+  phoneNumber: string,
+): void {
+  registerRoute(callActionRoutes, notificationId, phoneNumber);
+}
+
+/**
+ * Take a call-action route (lookup + delete): a button tap acts
+ * exactly once.
+ */
+export function takeCallActionRoute(
+  notificationId: number,
+): string | undefined {
+  const phoneNumber = callActionRoutes.get(notificationId);
+  if (phoneNumber !== undefined) {
+    callActionRoutes.delete(notificationId);
+  }
+  return phoneNumber;
+}
+
+/** Drop a call-action route without acting (a popup that lost its buttons). */
+export function removeCallActionRoute(notificationId: number): void {
+  callActionRoutes.delete(notificationId);
+}
+
 /** Forget every route (tests; nothing in the app calls this). */
 export function clearNotificationRoutes(): void {
   notificationRoutes.clear();
   callNotificationRoutes.clear();
+  callActionRoutes.clear();
 }
 
 /** How many routes are remembered (tests assert the cap with this). */
@@ -491,6 +622,11 @@ export function callNotificationRouteCount(): number {
   return callNotificationRoutes.size;
 }
 
+/** How many call-action routes are remembered (tests assert the cap). */
+export function callActionRouteCount(): number {
+  return callActionRoutes.size;
+}
+
 // ---- Tauri wrappers ----
 
 /**
@@ -501,18 +637,27 @@ export function callNotificationRouteCount(): number {
  * or the server refuses the popup — the caller falls back to the
  * plugin then. The invoke arg keys are camelCase (the Tauri v2
  * rule); the Rust params are the snake_case twins.
+ *
+ * `opts.otpCode` adds the "Copy code" button to a message popup
+ * (absent entirely when there is no code — the button shows only
+ * when a code is present); `opts.callActions` adds the Answer +
+ * Decline buttons to a call popup. Both keys are omitted when
+ * unset, so a plain popup sends exactly the args it always did.
  */
 async function showAvatarNotification(
   notificationId: number,
   title: string,
   body: string,
   avatarPath: string,
+  opts?: { otpCode?: string; callActions?: boolean },
 ): Promise<void> {
   await invoke("show_notification_with_avatar", {
     notificationId,
     title,
     body,
     avatarPath,
+    ...(opts?.otpCode !== undefined ? { otpCode: opts.otpCode } : {}),
+    ...(opts?.callActions ? { callActions: true } : {}),
   });
 }
 
@@ -558,6 +703,15 @@ function showPluginNotification(
  * when the Rust command fails, it goes through the plugin. Returns
  * the notification id, or null when the popup couldn't be shown
  * (the route is dropped in that case).
+ *
+ * OTP copy button: when the message is incoming and the preview
+ * shows its text, the login code (same `detectOtpCode` extraction
+ * as the thread's OTP pill) rides to the Rust command, which puts
+ * a "Copy code" button on the popup. A hidden preview hides the
+ * code too — the button must never leak what the popup doesn't
+ * show — and a code the user sent needs no copying. A plugin
+ * popup (no avatar, or a failed Rust invoke) gets no button: the
+ * plugin exposes no actions.
  */
 export function sendMessageNotification(
   message: Message,
@@ -572,6 +726,10 @@ export function sendMessageNotification(
     previewMode,
     windowFocused,
   );
+  const otpCode =
+    !message.isOutgoing && previewShowsText(previewMode, windowFocused)
+      ? detectOtpCode(message.body)
+      : null;
   const id = allocateNotificationId();
   registerNotificationRoute(id, message.conversationId);
   if (icon !== undefined) {
@@ -579,16 +737,19 @@ export function sendMessageNotification(
     // the route is already registered, so a fast click still
     // routes. A rejected invoke (not Linux, or the server refused
     // it) falls back to the plugin popup with the same id — the
-    // message still notifies, just without the avatar.
-    void showAvatarNotification(id, content.title, content.body, icon).catch(
-      () => {
-        if (
-          !showPluginNotification(id, content.title, content.body, icon)
-        ) {
-          removeNotificationRoute(id);
-        }
-      },
-    );
+    // message still notifies, just without the avatar (and without
+    // the Copy button — the plugin has no actions).
+    void showAvatarNotification(
+      id,
+      content.title,
+      content.body,
+      icon,
+      otpCode !== null ? { otpCode } : undefined,
+    ).catch(() => {
+      if (!showPluginNotification(id, content.title, content.body, icon)) {
+        removeNotificationRoute(id);
+      }
+    });
     return id;
   }
   if (!showPluginNotification(id, content.title, content.body)) {
@@ -610,27 +771,49 @@ export function sendMessageNotification(
  * fails, it goes through the plugin. Returns the notification id,
  * or null when the popup couldn't be shown (the route is dropped in
  * that case).
+ *
+ * Call actions: `options.canAnswer` (Bluetooth HFP connected — the
+ * caller checks `getHfpStatus()`) puts Answer + Decline buttons
+ * on the popup and registers the call-action route (the caller's
+ * number, for the stale-popup guard). Without it the popup has no
+ * buttons and its body says to answer on the phone. The buttons
+ * exist only on the Rust path: a plugin popup (no avatar, or a
+ * failed Rust invoke) carries no buttons and registers no route —
+ * the body line is the whole no-HFP story there. Defaults to no
+ * buttons: a caller that never checked HFP must never promise an
+ * answer it can't deliver.
  */
 export function sendCallNotification(
   party: CallParty,
   conversationId: string | null,
   icon?: string,
+  options?: { canAnswer?: boolean },
 ): number | null {
-  const content = buildCallNotificationContent(party);
+  const canAnswer = options?.canAnswer ?? false;
+  const content = buildCallNotificationContent(party, canAnswer);
   const id = allocateNotificationId();
   registerCallNotificationRoute(id, conversationId);
   if (icon !== undefined) {
     // Notification avatars: the Rust path (see
-    // `sendMessageNotification` — same fallback).
-    void showAvatarNotification(id, content.title, content.body, icon).catch(
-      () => {
-        if (
-          !showPluginNotification(id, content.title, content.body, icon)
-        ) {
-          removeCallNotificationRoute(id);
-        }
-      },
-    );
+    // `sendMessageNotification` — same fallback). The call-action
+    // route is registered only for a popup that actually carries
+    // buttons; a fallback to the plugin (no buttons there) drops
+    // it again.
+    if (canAnswer) {
+      registerCallActionRoute(id, party.phoneNumber);
+    }
+    void showAvatarNotification(
+      id,
+      content.title,
+      content.body,
+      icon,
+      canAnswer ? { callActions: true } : undefined,
+    ).catch(() => {
+      removeCallActionRoute(id);
+      if (!showPluginNotification(id, content.title, content.body, icon)) {
+        removeCallNotificationRoute(id);
+      }
+    });
     return id;
   }
   if (!showPluginNotification(id, content.title, content.body)) {
@@ -668,6 +851,9 @@ export async function listenForNotificationClicks(
     if (onOpenCall === undefined) return;
     const callRoute = takeCallNotificationRoute(id);
     if (callRoute === undefined) return;
+    // The popup is gone after a click, so its buttons are too —
+    // drop the call-action route with the click route.
+    removeCallActionRoute(id);
     onOpenCall(callRoute);
   };
   const listener = await onAction((event: ActionPerformed) => {
@@ -694,6 +880,50 @@ export async function listenForNotificationClicks(
     void listener.unregister();
     unlistenRust();
   };
+}
+
+/**
+ * Listen for incoming-call popup button taps (Linux only — the
+ * Rust notify-rust path), once, for the app's lifetime. A tap
+ * arrives as the Rust `notification-call-action` event carrying
+ * the routing id and the button ("answer" | "decline") and routes
+ * through the SAME handlers as the in-app popup's Answer/Decline
+ * buttons (`answerIncomingCall` / `declineIncomingCall` in
+ * `hfp.ts` — the caller passes those in, so there is no second
+ * answer path).
+ *
+ * Two guards, both before the handler runs: the popup's
+ * call-action route must exist (an unknown id — a popup from
+ * before this launch, or an already-tapped one — is ignored), and
+ * the call store must still say `incoming` for THAT caller (the
+ * route holds the phone number). A tap on a stale popup — the
+ * call ended, or a new call is ringing while an old popup still
+ * sits in the tray — does nothing. The route is taken (one-shot)
+ * before the guards, so a tap acts at most once. A malformed
+ * payload is ignored, never a crash. Returns an unlisten function
+ * for cleanup.
+ */
+export async function listenForNotificationCallActions(
+  onAnswer: () => void,
+  onDecline: () => void,
+): Promise<() => void> {
+  const unlisten = await listen<{
+    notificationId: number;
+    action: string;
+  }>("notification-call-action", (event) => {
+    const id = event.payload?.notificationId;
+    const action = event.payload?.action;
+    if (typeof id !== "number") return;
+    if (action !== "answer" && action !== "decline") return;
+    const phoneNumber = takeCallActionRoute(id);
+    if (phoneNumber === undefined) return;
+    const snapshot = callStore.getSnapshot();
+    if (snapshot.state !== "incoming") return;
+    if (snapshot.party?.phoneNumber !== phoneNumber) return;
+    if (action === "answer") onAnswer();
+    else onDecline();
+  });
+  return unlisten;
 }
 
 /**

@@ -5,11 +5,17 @@
  * `wipeCache` records its calls and deletes that hub's sync-state row,
  * like the real one. Messages are recorded by `upsertMessages` (and
  * seedable via `setStoredMessages`) so `hasOutgoingMessage` answers
- * like the real query. Every other table is empty. No SQLite in node.
+ * like the real query, and `listAllMessages` groups them by
+ * conversation like the real query. Conversations are seedable via
+ * `setStoredConversations` (round 35: the sticky-category tests drive
+ * the engine's receive-time hook through them); `setStickyCategory`
+ * updates the seeded row like the real UPDATE. Every other table is
+ * empty. No SQLite in node.
  */
 let storedSyncStates = new Map();
 let storedContactPhones = [];
 let storedMessages = [];
+let storedConversations = [];
 let wipeCacheCalls = [];
 
 export function setStoredSyncState(state) {
@@ -40,10 +46,16 @@ export function setStoredMessages(rows) {
   storedMessages = rows.map((row) => ({ ...row }));
 }
 
+/** Seed the `conversations` rows `listConversations` returns. */
+export function setStoredConversations(rows) {
+  storedConversations = rows.map((row) => ({ ...row }));
+}
+
 export function resetSyncDb() {
   storedSyncStates = new Map();
   storedContactPhones = [];
   storedMessages = [];
+  storedConversations = [];
   wipeCacheCalls = [];
 }
 
@@ -57,11 +69,32 @@ export async function saveSyncState(state) {
 }
 
 export async function listConversations() {
-  return [];
+  return storedConversations.map((row) => ({ ...row }));
+}
+
+export async function getConversation(conversationId) {
+  const row = storedConversations.find((c) => c.id === conversationId);
+  return row === undefined ? null : { ...row };
+}
+
+/** Round 35: the real UPDATE, against the seeded row. */
+export async function setStickyCategory(id, category) {
+  const row = storedConversations.find((c) => c.id === id);
+  if (row !== undefined) row.stickyCategory = category;
 }
 
 export async function listAllMessages() {
-  return {};
+  const byConversation = {};
+  // Oldest first, like the real query's ORDER BY.
+  const ordered = [...storedMessages].sort(
+    (a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0),
+  );
+  for (const message of ordered) {
+    const list = byConversation[message.conversationId] ?? [];
+    list.push({ ...message });
+    byConversation[message.conversationId] = list;
+  }
+  return byConversation;
 }
 
 export async function listMessages() {

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
-import { readCachedFile } from "../lib/attachments";
+import { noteAttachmentId, readCachedFile } from "../lib/attachments";
+import { decryptNoteBytes } from "../lib/notesCrypto";
 import { voicePlayback, type ClipLoader } from "../lib/audioPlayback";
 import {
   WAVE_BAR_COUNT,
@@ -46,7 +47,13 @@ export function VoicePlayer({
   isOutgoing,
   onOpenInSystemViewer,
 }: VoicePlayerProps) {
-  const attachmentId = attachment.id;
+  // Round 36: a note clip's playback id is namespaced (`note:<id>`)
+  // — the MMS and note id spaces collide, and the shared controller
+  // keys on the id. Its cached bytes are the envelope, so the load
+  // decrypts after the read.
+  const attachmentId = attachment.isNote
+    ? noteAttachmentId(attachment.id)
+    : attachment.id;
   const localPath = attachment.localPath;
   const snapshot = useSyncExternalStore(
     voicePlayback.subscribe,
@@ -57,12 +64,20 @@ export function VoicePlayer({
     if (localPath === null) {
       throw new Error("voice clip not downloaded yet");
     }
+    const bytes = await readCachedFile(localPath);
     return {
-      bytes: await readCachedFile(localPath),
+      bytes: attachment.isNote
+        ? await decryptNoteBytes(bytes)
+        : bytes,
       mimeType: attachment.mimeType,
       durationMs: attachment.durationMs ?? undefined,
     };
-  }, [localPath, attachment.mimeType, attachment.durationMs]);
+  }, [
+    localPath,
+    attachment.mimeType,
+    attachment.durationMs,
+    attachment.isNote,
+  ]);
 
   // Decode on mount (background); stop playback on unmount.
   useEffect(() => {

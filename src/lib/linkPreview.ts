@@ -28,6 +28,11 @@
  */
 
 import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
+import {
+  MAX_PREVIEW_IMAGE_BYTES,
+  readPreviewImage,
+  storePreviewImage,
+} from "./linkPreviewImageCache";
 
 /** A link preview for a URL in a message body (mobile's `LinkPreview`). */
 export interface LinkPreview {
@@ -72,11 +77,21 @@ const pendingFetches = new Map<string, Promise<LinkPreview | null>>();
  * background (`warmPreviewImage`); the next mount renders the blob
  * URL instantly, no network. Bounded (64 entries, eldest evicted
  * with its blob URL revoked) — OG images are small, and a session
- * rarely shows more distinct ones.
+ * rarely shows more distinct ones. The disk cache
+ * (`linkPreviewImageCache.ts`, the mobile cache's mirror) is the
+ * persistence layer under this session cache: a warm checks the
+ * disk first and stores a network fetch for later launches, so a
+ * restart no longer re-downloads every preview image.
  */
 const MAX_IMAGE_CACHE_ENTRIES = 64;
 const imageCache = new Map<string, string>();
 const imagePending = new Set<string>();
+/**
+ * In-flight disk lookups, deduped by URL: the card's
+ * `resolvePreviewImageUrl` and the background `warmPreviewImage`
+ * share one lookup when they race on the same image.
+ */
+const diskPending = new Map<string, Promise<boolean>>();
 
 /**
  * The first fetchable URL in `text`, for the link preview card — a port
@@ -170,13 +185,93 @@ export function getCachedPreviewImageUrl(imageUrl: string): string | undefined {
 }
 
 /**
+ * Inserts a blob into the session cache (evicting the eldest entry
+ * past the cap, with its blob URL revoked). A no-op when the URL is
+ * already cached — the callers never re-derive a blob for a URL
+ * they already hold, and revoking a blob a mounted `<img>` is
+ * showing would break the image.
+ */
+function cachePreviewImageBlob(clean: string, blob: Blob): void {
+  if (imageCache.has(clean)) return;
+  if (imageCache.size >= MAX_IMAGE_CACHE_ENTRIES) {
+    const eldest = imageCache.keys().next().value;
+    if (eldest !== undefined) {
+      URL.revokeObjectURL(imageCache.get(eldest) as string);
+      imageCache.delete(eldest);
+    }
+  }
+  imageCache.set(clean, URL.createObjectURL(blob));
+}
+
+/**
+ * Loads a preview image from the DISK cache into the session blob
+ * cache, returning whether it hit. Deduped across concurrent
+ * callers (the card's resolve and the background warm share one
+ * lookup). The blob carries no explicit MIME type — the original
+ * content-type isn't stored, and the browser sniffs the image type
+ * from the bytes. Fail-soft: any failure is a miss.
+ */
+async function loadPreviewImageFromDisk(clean: string): Promise<boolean> {
+  const pending = diskPending.get(clean);
+  if (pending !== undefined) return pending;
+  const promise = (async () => {
+    const bytes = await readPreviewImage(clean);
+    if (bytes === null || bytes.length === 0) return false;
+    // `readFile` returns a generic `Uint8Array<ArrayBufferLike>`,
+    // which TS won't accept as a `BlobPart` (the `SharedArrayBuffer`
+    // arm) — the bytes are a plain view at runtime, so the cast is
+    // safe and avoids a copy.
+    cachePreviewImageBlob(clean, new Blob([bytes as BlobPart]));
+    return true;
+  })();
+  diskPending.set(clean, promise);
+  try {
+    return await promise;
+  } finally {
+    diskPending.delete(clean);
+  }
+}
+
+/**
+ * The image URL a card should render for `imageUrl`: the session
+ * blob URL when warmed, else the disk blob URL when cached (a
+ * local, fast lookup — this is what makes the first mount after a
+ * restart instant), else the remote URL — in which case the warm
+ * is kicked off so the next mount finds it cached. Non-http(s)
+ * URLs are returned unchanged (the card only ever passes a
+ * validated preview image URL). Never throws.
+ */
+export async function resolvePreviewImageUrl(imageUrl: string): Promise<string> {
+  const clean = imageUrl.trim();
+  const scheme = clean.slice(0, clean.indexOf("://")).toLowerCase();
+  if (scheme !== "http" && scheme !== "https") return imageUrl;
+  const cached = imageCache.get(clean);
+  if (cached !== undefined) return cached;
+  try {
+    if (await loadPreviewImageFromDisk(clean)) {
+      return imageCache.get(clean) ?? clean;
+    }
+  } catch {
+    // Fail-soft: fall through to the remote URL.
+  }
+  // Miss: the card shows the remote URL while this mount warms both
+  // caches (disk + session) for the next one.
+  warmPreviewImage(clean);
+  return clean;
+}
+
+/**
  * Fetch a preview image into the blob cache (fire-and-forget): the
  * bytes come down once per session, and later mounts render them
- * instantly instead of re-fetching from the network. Fail-soft —
+ * instantly instead of re-fetching from the network. The disk cache
+ * is checked first — a cached image never re-downloads — and a
+ * network fetch is stored to disk for later launches. Fail-soft —
  * a refused image just never lands in the cache, and the card keeps
  * using the remote URL. The URL is validated the same way a
  * preview fetch is (http/https only, same timeouts, same UA);
- * non-image content is never cached.
+ * non-image content is never cached, and an image over the disk
+ * cache's per-image cap is cached nowhere (mobile's download
+ * returns null for those).
  */
 export function warmPreviewImage(imageUrl: string): void {
   const clean = imageUrl.trim();
@@ -190,6 +285,8 @@ export function warmPreviewImage(imageUrl: string): void {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), READ_TIMEOUT_MS);
     try {
+      // Disk first: a cached image never re-downloads.
+      if (await loadPreviewImageFromDisk(clean)) return;
       const response = await tauriFetch(clean, {
         method: "GET",
         headers: { "User-Agent": USER_AGENT },
@@ -201,15 +298,13 @@ export function warmPreviewImage(imageUrl: string): void {
       const contentType = response.headers.get("content-type") ?? "";
       if (!contentType.toLowerCase().startsWith("image/")) return;
       const bytes = await response.arrayBuffer();
-      const blob = new Blob([bytes], { type: contentType.split(";")[0] });
-      if (imageCache.size >= MAX_IMAGE_CACHE_ENTRIES) {
-        const eldest = imageCache.keys().next().value;
-        if (eldest !== undefined) {
-          URL.revokeObjectURL(imageCache.get(eldest) as string);
-          imageCache.delete(eldest);
-        }
+      if (bytes.byteLength === 0 || bytes.byteLength > MAX_PREVIEW_IMAGE_BYTES) {
+        return;
       }
-      imageCache.set(clean, URL.createObjectURL(blob));
+      const blob = new Blob([bytes], { type: contentType.split(";")[0] });
+      cachePreviewImageBlob(clean, blob);
+      // Persist for later launches (fail-soft inside the store).
+      await storePreviewImage(clean, new Uint8Array(bytes));
     } catch {
       // Fail-soft: the remote URL stays the card's source.
     } finally {

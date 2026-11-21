@@ -1,15 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { mimeForAvatarBytes, readCachedFile } from "../lib/attachments";
 import { diag } from "../lib/diag";
-import { PersonSolidIcon } from "./icons";
+import { initialsFor } from "../lib/notificationAvatar";
+import { PersonSolidIcon, NoteIcon } from "./icons";
 
-/** Circular avatar with initials on the brand tint, like the mobile app. */
-export function initialsFor(title: string): string {
-  const words = title.split(" ").filter((w) => w.length > 0);
-  if (words.length === 0) return "?";
-  if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
-  return (words[0][0] + words[words.length - 1][0]).toUpperCase();
-}
+// Re-exported: `initialsFor` lives in `lib/notificationAvatar.ts`
+// now (the notification renderer shares it); this keeps the old
+// import path working.
+export { initialsFor };
 
 interface AvatarProps {
   title: string;
@@ -49,6 +47,12 @@ interface AvatarProps {
    * contact). A photo or an explicit glyph still wins.
    */
   unknown?: boolean;
+  /**
+   * Note (round 36): the note glyph on the fixed pale green, like the
+   * phone's note avatar — no photo, no initials, no unknown glyph.
+   * Wins over `unknown` (a note is never a number).
+   */
+  note?: boolean;
 }
 
 export function Avatar({
@@ -59,6 +63,7 @@ export function Avatar({
   photoVersion = null,
   glyph = null,
   unknown = false,
+  note = false,
 }: AvatarProps) {
   const [src, setSrc] = useState<string | null>(photoSrc);
   const [failed, setFailed] = useState(false);
@@ -165,16 +170,25 @@ export function Avatar({
   // The unknown-number glyph shows only when nothing else does: a
   // photo (or a photo that failed over to the Blob fallback) and an
   // explicit glyph both win over it, like the phone's priority.
+  // A note never takes it — the note glyph wins instead.
   const showPerson =
-    unknown && glyph == null && (src === null || failed);
+    !note && unknown && glyph == null && (src === null || failed);
 
   return (
     <div
-      className={showPerson ? "avatar avatar-unknown" : "avatar"}
+      className={
+        note
+          ? "avatar avatar-note"
+          : showPerson
+            ? "avatar avatar-unknown"
+            : "avatar"
+      }
       style={{ width: size, height: size, fontSize: Math.round(size * 0.36) }}
       aria-hidden="true"
     >
-      {src !== null && !failed ? (
+      {note ? (
+        <NoteIcon size={Math.round(size * 0.55)} />
+      ) : src !== null && !failed ? (
         <img
           src={src}
           alt=""

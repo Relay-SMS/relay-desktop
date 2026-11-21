@@ -45,6 +45,7 @@ function makeCallbacks(firedKeys) {
     onSendReconciled: noop,
     onSendFailed: noop,
     onActionReverted: noop,
+    onCategoryMutes: noop,
     onScheduleConfirmed: noop,
     onScheduleFailed: noop,
     onScheduleFired: (key) => firedKeys.push(key),

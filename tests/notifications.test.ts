@@ -1,7 +1,9 @@
 /**
  * node:test for `src/lib/notifications.ts`: the should-notify matrix,
  * the preview-mode mapping, the media-only labels, the
- * notification-avatar resolution (Notification avatars), and the
+ * notification-avatar resolution (Notification avatars), the
+ * OTP "Copy code" button routing, the call-action buttons
+ * (Answer/Decline on incoming-call popups, HFP-gated), and the
  * click-routing map (including a full send → click round-trip through
  * the plugin stub, and through the Rust notify-rust path — the
  * `notification-clicked` event — for avatar popups). Run with plain
@@ -11,17 +13,20 @@
  *
  *   node --test --import ./tests/register-hooks.mjs tests/notifications.test.ts
  */
-import { describe, test, beforeEach } from "node:test";
+import { describe, test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import {
   GENERIC_NOTIFICATION_BODY,
   INCOMING_CALL_BODY,
+  INCOMING_CALL_NO_HFP_BODY,
   allocateNotificationId,
   avatarIconPath,
   buildCallNotificationContent,
   buildNotificationContent,
+  callActionRouteCount,
   callNotificationRouteCount,
   clearNotificationRoutes,
+  listenForNotificationCallActions,
   listenForNotificationClicks,
   lookupCallNotificationRoute,
   lookupNotificationRoute,
@@ -29,6 +34,7 @@ import {
   notificationAvatarAddress,
   notificationRouteCount,
   previewShowsText,
+  registerCallActionRoute,
   registerCallNotificationRoute,
   registerNotificationRoute,
   resolveNotificationIcon,
@@ -36,9 +42,17 @@ import {
   sendMessageNotification,
   shouldNotify,
   shouldNotifyCall,
+  syntheticConversationForMessage,
+  takeCallActionRoute,
   takeCallNotificationRoute,
   takeNotificationRoute,
 } from "../src/lib/notifications.ts";
+import { classifyConversation } from "../src/lib/categories.ts";
+import {
+  remoteEndCall,
+  resetCall,
+  startIncomingCall,
+} from "../src/lib/calls.ts";
 import {
   getInvokeCalls,
   resetInvokeCalls,
@@ -361,8 +375,8 @@ describe("buildNotificationContent", () => {
 });
 
 describe("buildCallNotificationContent", () => {
-  test("title is the caller's name, body is 'Incoming call'", () => {
-    assert.deepEqual(buildCallNotificationContent(makeParty()), {
+  test("title is the caller's name, body is 'Incoming call' (HFP up)", () => {
+    assert.deepEqual(buildCallNotificationContent(makeParty(), true), {
       title: "Maya Chen",
       body: INCOMING_CALL_BODY,
     });
@@ -372,9 +386,17 @@ describe("buildCallNotificationContent", () => {
     assert.deepEqual(
       buildCallNotificationContent(
         makeParty({ displayName: "+1 (555) 014-2343" }),
+        true,
       ),
       { title: "+1 (555) 014-2343", body: "Incoming call" },
     );
+  });
+
+  test("without HFP the body says to answer on the phone", () => {
+    assert.deepEqual(buildCallNotificationContent(makeParty(), false), {
+      title: "Maya Chen",
+      body: INCOMING_CALL_NO_HFP_BODY,
+    });
   });
 });
 
@@ -726,10 +748,12 @@ describe("sendCallNotification + click end to end (plugin stub)", () => {
     const id = sendCallNotification(makeParty(), "c1");
     assert.notEqual(id, null);
     assert.equal(sentNotifications.length, 1);
+    // No HFP by default — no buttons, and the body says to answer
+    // on the phone.
     assert.deepEqual(sentNotifications[0], {
       id,
       title: "Maya Chen",
-      body: "Incoming call",
+      body: INCOMING_CALL_NO_HFP_BODY,
     });
     // Silent: no `sound` field on the popup.
     assert.ok(!("sound" in sentNotifications[0]));
@@ -747,14 +771,16 @@ describe("sendCallNotification + click end to end (plugin stub)", () => {
     const id = sendCallNotification(makeParty(), "c1", AVATAR_ABSOLUTE);
     assert.notEqual(id, null);
     // The Rust command was attempted first (and rejected — no
-    // bridge in node), with the plain absolute path.
+    // bridge in node), with the plain absolute path. No HFP by
+    // default, so the body is the check-your-phone line and no
+    // `callActions` key is sent.
     assert.deepEqual(getInvokeCalls(), [
       {
         cmd: "show_notification_with_avatar",
         args: {
           notificationId: id,
           title: "Maya Chen",
-          body: "Incoming call",
+          body: INCOMING_CALL_NO_HFP_BODY,
           avatarPath: AVATAR_ABSOLUTE,
         },
       },
@@ -879,7 +905,9 @@ describe("Rust avatar path (notify-rust fallback)", () => {
 
   test("a resolved Rust invoke shows no plugin popup (call)", async () => {
     setInvokeImpl(() => undefined);
-    const id = sendCallNotification(makeParty(), "c1", AVATAR_ABSOLUTE);
+    const id = sendCallNotification(makeParty(), "c1", AVATAR_ABSOLUTE, {
+      canAnswer: true,
+    });
     assert.notEqual(id, null);
     await flush();
     assert.equal(sentNotifications.length, 0);
@@ -889,6 +917,7 @@ describe("Rust avatar path (notify-rust fallback)", () => {
       title: "Maya Chen",
       body: "Incoming call",
       avatarPath: AVATAR_ABSOLUTE,
+      callActions: true,
     });
     assert.equal(lookupCallNotificationRoute(id), "c1");
   });
@@ -1142,5 +1171,418 @@ describe("resolveNotificationIcon (Notification avatars)", () => {
       resolveNotificationIcon(RELATIVE, ABSOLUTE).reason,
       "resolved",
     );
+  });
+});
+
+describe("syntheticConversationForMessage", () => {
+  const OTP_MESSAGE = {
+    id: "msg-1",
+    conversationId: "conv-otp",
+    body: "Your verification code is 482913",
+    isOutgoing: false,
+    timestamp: 1795197000000,
+    status: "sent" as const,
+    address: "72995",
+  };
+
+  test("a 1:1 from a contact uses the contact name as the title", () => {
+    const conversation = syntheticConversationForMessage(OTP_MESSAGE, {
+      displayName: "Maya Chen",
+      isGroup: false,
+      isContact: true,
+    });
+    assert.equal(conversation.id, "conv-otp");
+    assert.equal(conversation.title, "Maya Chen");
+    assert.equal(conversation.isGroup, false);
+    assert.equal(conversation.phoneNumber, "72995");
+    assert.equal(conversation.isContact, true);
+    assert.equal(conversation.lastMessage, OTP_MESSAGE.body);
+    assert.equal(conversation.lastMessageAt, 1795197000000);
+    assert.equal(conversation.unread, 1);
+  });
+
+  test("an unknown sender falls back to the raw address", () => {
+    const conversation = syntheticConversationForMessage(OTP_MESSAGE, {
+      displayName: null,
+      isGroup: false,
+      isContact: false,
+    });
+    assert.equal(conversation.title, "72995");
+    assert.equal(conversation.phoneNumber, "72995");
+  });
+
+  test("no address at all falls back to Unknown, with no phone number", () => {
+    const conversation = syntheticConversationForMessage(
+      { ...OTP_MESSAGE, address: undefined },
+      { displayName: null, isGroup: false, isContact: false },
+    );
+    assert.equal(conversation.title, "Unknown");
+    assert.equal(conversation.phoneNumber, undefined);
+  });
+
+  test("a group has no phone number and names the sender", () => {
+    const conversation = syntheticConversationForMessage(
+      {
+        ...OTP_MESSAGE,
+        conversationId: "conv-group",
+        senderName: "Dana Harris",
+        address: "+15550142001",
+      },
+      { displayName: "Dana Harris", isGroup: true, isContact: true },
+    );
+    assert.equal(conversation.isGroup, true);
+    assert.equal(conversation.title, "Dana Harris");
+    assert.equal(conversation.phoneNumber, undefined);
+  });
+
+  test("an OTP body still classifies as OTP", () => {
+    // The point of the fallback: the decision gates run on the same
+    // category the real row would carry, so an unmuted OTP thread
+    // notifies and a muted one stays silent.
+    const conversation = syntheticConversationForMessage(OTP_MESSAGE, {
+      displayName: null,
+      isGroup: false,
+      isContact: false,
+    });
+    assert.equal(classifyConversation(conversation), "otp");
+  });
+
+  test("a plain body from a short code classifies as promotional", () => {
+    // No OTP code in the body: the short-code sender rule applies,
+    // exactly as it would for the real row.
+    const conversation = syntheticConversationForMessage(
+      { ...OTP_MESSAGE, body: "Thanks for signing up!" },
+      { displayName: null, isGroup: false, isContact: false },
+    );
+    assert.equal(classifyConversation(conversation), "promotional");
+  });
+});
+
+describe("OTP copy button", () => {
+  const OTP_BODY = "Your verification code is 482913";
+
+  test("an OTP message with an avatar sends the code to the Rust command", async () => {
+    setInvokeImpl(() => undefined);
+    const id = sendMessageNotification(
+      makeMessage({ body: OTP_BODY }),
+      makeConversation(),
+      "always",
+      false,
+      AVATAR_ABSOLUTE,
+    );
+    assert.notEqual(id, null);
+    await flush();
+    assert.equal(getInvokeCalls().length, 1);
+    assert.deepEqual(getInvokeCalls()[0].args, {
+      notificationId: id,
+      title: "Marie",
+      body: OTP_BODY,
+      avatarPath: AVATAR_ABSOLUTE,
+      otpCode: "482913",
+    });
+    assert.equal(sentNotifications.length, 0);
+  });
+
+  test("a non-OTP message sends no otpCode key", async () => {
+    setInvokeImpl(() => undefined);
+    const id = sendMessageNotification(
+      makeMessage(),
+      makeConversation(),
+      "always",
+      false,
+      AVATAR_ABSOLUTE,
+    );
+    assert.notEqual(id, null);
+    await flush();
+    assert.equal(getInvokeCalls().length, 1);
+    assert.ok(!("otpCode" in getInvokeCalls()[0].args));
+  });
+
+  test("an outgoing message with an OTP-looking body sends no otpCode", async () => {
+    setInvokeImpl(() => undefined);
+    const id = sendMessageNotification(
+      makeMessage({ body: OTP_BODY, isOutgoing: true }),
+      makeConversation(),
+      "always",
+      false,
+      AVATAR_ABSOLUTE,
+    );
+    assert.notEqual(id, null);
+    await flush();
+    assert.equal(getInvokeCalls().length, 1);
+    assert.ok(!("otpCode" in getInvokeCalls()[0].args));
+  });
+
+  test("a hidden preview hides the code too (no otpCode, generic body)", async () => {
+    setInvokeImpl(() => undefined);
+    const id = sendMessageNotification(
+      makeMessage({ body: OTP_BODY }),
+      makeConversation(),
+      "never",
+      false,
+      AVATAR_ABSOLUTE,
+    );
+    assert.notEqual(id, null);
+    await flush();
+    assert.equal(getInvokeCalls().length, 1);
+    const args = getInvokeCalls()[0].args;
+    assert.ok(!("otpCode" in args));
+    assert.equal(args.body, GENERIC_NOTIFICATION_BODY);
+  });
+
+  test("an OTP message without an avatar takes the plugin path — no invoke, no button", () => {
+    const id = sendMessageNotification(
+      makeMessage({ body: OTP_BODY }),
+      makeConversation(),
+      "always",
+      false,
+    );
+    assert.notEqual(id, null);
+    assert.equal(getInvokeCalls().length, 0);
+    assert.equal(sentNotifications.length, 1);
+    assert.equal(sentNotifications[0].body, OTP_BODY);
+  });
+});
+
+describe("call-action routes", () => {
+  test("register + take is one-shot", () => {
+    registerCallActionRoute(42, "+15550142343");
+    assert.equal(takeCallActionRoute(42), "+15550142343");
+    assert.equal(takeCallActionRoute(42), undefined);
+  });
+
+  test("the map caps at 256, evicting the oldest", () => {
+    for (let i = 0; i < 300; i++) {
+      registerCallActionRoute(i, "+15550142343");
+    }
+    assert.equal(callActionRouteCount(), 256);
+    assert.equal(takeCallActionRoute(0), undefined);
+    assert.equal(takeCallActionRoute(299), "+15550142343");
+  });
+
+  test("a plugin fallback drops the action route (no buttons there)", async () => {
+    // Default invoke impl rejects — the Rust path fails.
+    const id = sendCallNotification(makeParty(), "c1", AVATAR_ABSOLUTE, {
+      canAnswer: true,
+    });
+    assert.notEqual(id, null);
+    // Registered synchronously, before the invoke settles.
+    assert.equal(callActionRouteCount(), 1);
+    await flush();
+    assert.equal(callActionRouteCount(), 0);
+    // The fallback popup still shows, with the plain body.
+    assert.equal(sentNotifications.length, 1);
+    assert.equal(sentNotifications[0].body, "Incoming call");
+  });
+
+  test("a body click drops the call-action route with the click route", async () => {
+    setInvokeImpl(() => undefined);
+    const openedCalls = [];
+    const unlisten = await listenForNotificationClicks(
+      () => {},
+      (id) => openedCalls.push(id),
+    );
+    const id = sendCallNotification(makeParty(), "c1", AVATAR_ABSOLUTE, {
+      canAnswer: true,
+    });
+    assert.equal(callActionRouteCount(), 1);
+    emitTauriEvent("notification-clicked", { notificationId: id });
+    assert.deepEqual(openedCalls, ["c1"]);
+    assert.equal(callActionRouteCount(), 0);
+    unlisten();
+  });
+});
+
+describe("listenForNotificationCallActions", () => {
+  // The call store is module-global — leave it idle after every test.
+  afterEach(() => {
+    remoteEndCall();
+    resetCall();
+  });
+
+  test("an answer tap routes when the caller is still ringing", async () => {
+    setInvokeImpl(() => undefined);
+    const answered = [];
+    const declined = [];
+    const unlisten = await listenForNotificationCallActions(
+      () => answered.push("answer"),
+      () => declined.push("decline"),
+    );
+    startIncomingCall(makeParty());
+    const id = sendCallNotification(makeParty(), "c1", AVATAR_ABSOLUTE, {
+      canAnswer: true,
+    });
+    emitTauriEvent("notification-call-action", {
+      notificationId: id,
+      action: "answer",
+    });
+    assert.deepEqual(answered, ["answer"]);
+    assert.deepEqual(declined, []);
+    unlisten();
+  });
+
+  test("a decline tap routes to the decline handler", async () => {
+    setInvokeImpl(() => undefined);
+    const answered = [];
+    const declined = [];
+    const unlisten = await listenForNotificationCallActions(
+      () => answered.push("answer"),
+      () => declined.push("decline"),
+    );
+    startIncomingCall(makeParty());
+    const id = sendCallNotification(makeParty(), "c1", AVATAR_ABSOLUTE, {
+      canAnswer: true,
+    });
+    emitTauriEvent("notification-call-action", {
+      notificationId: id,
+      action: "decline",
+    });
+    assert.deepEqual(answered, []);
+    assert.deepEqual(declined, ["decline"]);
+    unlisten();
+  });
+
+  test("an unknown notification id is ignored", async () => {
+    setInvokeImpl(() => undefined);
+    const answered = [];
+    const declined = [];
+    const unlisten = await listenForNotificationCallActions(
+      () => answered.push("answer"),
+      () => declined.push("decline"),
+    );
+    startIncomingCall(makeParty());
+    sendCallNotification(makeParty(), "c1", AVATAR_ABSOLUTE, {
+      canAnswer: true,
+    });
+    emitTauriEvent("notification-call-action", {
+      notificationId: 999999,
+      action: "answer",
+    });
+    assert.deepEqual(answered, []);
+    assert.deepEqual(declined, []);
+    unlisten();
+  });
+
+  test("a tap after the call ended does nothing", async () => {
+    setInvokeImpl(() => undefined);
+    const answered = [];
+    const declined = [];
+    const unlisten = await listenForNotificationCallActions(
+      () => answered.push("answer"),
+      () => declined.push("decline"),
+    );
+    startIncomingCall(makeParty());
+    const id = sendCallNotification(makeParty(), "c1", AVATAR_ABSOLUTE, {
+      canAnswer: true,
+    });
+    remoteEndCall();
+    emitTauriEvent("notification-call-action", {
+      notificationId: id,
+      action: "answer",
+    });
+    assert.deepEqual(answered, []);
+    assert.deepEqual(declined, []);
+    unlisten();
+  });
+
+  test("a tap for a stale popup while another call rings does nothing", async () => {
+    setInvokeImpl(() => undefined);
+    const answered = [];
+    const declined = [];
+    const unlisten = await listenForNotificationCallActions(
+      () => answered.push("answer"),
+      () => declined.push("decline"),
+    );
+    // Call A rings; its popup (with buttons) is still in the tray.
+    startIncomingCall(makeParty());
+    const idA = sendCallNotification(makeParty(), "c1", AVATAR_ABSOLUTE, {
+      canAnswer: true,
+    });
+    // Call A ends; call B from another number starts ringing.
+    remoteEndCall();
+    resetCall();
+    startIncomingCall(
+      makeParty({ phoneNumber: "+15559998888", displayName: "Other" }),
+    );
+    // Tapping A's old popup must not answer B.
+    emitTauriEvent("notification-call-action", {
+      notificationId: idA,
+      action: "answer",
+    });
+    assert.deepEqual(answered, []);
+    assert.deepEqual(declined, []);
+    unlisten();
+  });
+
+  test("a tap acts at most once", async () => {
+    setInvokeImpl(() => undefined);
+    const answered = [];
+    const unlisten = await listenForNotificationCallActions(
+      () => answered.push("answer"),
+      () => {},
+    );
+    startIncomingCall(makeParty());
+    const id = sendCallNotification(makeParty(), "c1", AVATAR_ABSOLUTE, {
+      canAnswer: true,
+    });
+    emitTauriEvent("notification-call-action", {
+      notificationId: id,
+      action: "answer",
+    });
+    emitTauriEvent("notification-call-action", {
+      notificationId: id,
+      action: "answer",
+    });
+    assert.deepEqual(answered, ["answer"]);
+    unlisten();
+  });
+
+  test("a malformed payload is ignored and the route survives", async () => {
+    setInvokeImpl(() => undefined);
+    const answered = [];
+    const unlisten = await listenForNotificationCallActions(
+      () => answered.push("answer"),
+      () => {},
+    );
+    startIncomingCall(makeParty());
+    const id = sendCallNotification(makeParty(), "c1", AVATAR_ABSOLUTE, {
+      canAnswer: true,
+    });
+    emitTauriEvent("notification-call-action", {});
+    emitTauriEvent("notification-call-action", {
+      notificationId: "not-a-number",
+      action: "answer",
+    });
+    emitTauriEvent("notification-call-action", {
+      notificationId: id,
+      action: "hangup",
+    });
+    assert.deepEqual(answered, []);
+    // The route survives the malformed events — a real tap still routes.
+    emitTauriEvent("notification-call-action", {
+      notificationId: id,
+      action: "answer",
+    });
+    assert.deepEqual(answered, ["answer"]);
+    unlisten();
+  });
+
+  test("after unlisten, taps no longer route", async () => {
+    setInvokeImpl(() => undefined);
+    const answered = [];
+    const unlisten = await listenForNotificationCallActions(
+      () => answered.push("answer"),
+      () => {},
+    );
+    startIncomingCall(makeParty());
+    const id = sendCallNotification(makeParty(), "c1", AVATAR_ABSOLUTE, {
+      canAnswer: true,
+    });
+    unlisten();
+    emitTauriEvent("notification-call-action", {
+      notificationId: id,
+      action: "answer",
+    });
+    assert.deepEqual(answered, []);
   });
 });

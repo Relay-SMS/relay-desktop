@@ -1,13 +1,20 @@
 /**
- * Test-local resolve hook for `tests/syncReconnect.test.ts`: stubs
- * the Tauri-backed siblings `sync.ts` imports (`./db`, `./link`,
- * `./diag`) so the engine runs in node, and mirrors the shared
- * `ts-resolve-hooks.mjs` (Tauri package stubs, the downloader's
- * sibling stubs, + the `.ts` retry) so the test file also runs
- * standalone, without `--import ./tests/register-hooks.mjs`.
+ * Test-local resolve hook for the engine tests (`tests/syncReconnect.test.ts`
+ * and friends): stubs the Tauri-backed siblings `sync.ts` imports (`./db`,
+ * `./link`, `./diag`) so the engine runs in node, and mirrors the shared
+ * `ts-resolve-hooks.mjs` (Tauri package stubs, the downloader's sibling
+ * stubs, + the `.ts` retry) so the test file also runs standalone, without
+ * `--import ./tests/register-hooks.mjs`.
  *
  * Registered by the test file itself (`module.register`) — the shared
  * hook file is untouched, so the other workers' tests are unaffected.
+ *
+ * Round 36: the engine's `./db` resolves to the notes stub
+ * (`./stubs/sync-notes-db.mjs`), which re-exports the frozen round-35
+ * stub and adds in-memory note stores — the engine's note paths call
+ * `listNotes` / `listAllNoteMessages` on every cache load and
+ * `sync_complete`, so the frozen stub alone (no note functions) would
+ * throw. Non-note behaviour is identical (a pure re-export).
  */
 import { pathToFileURL } from "node:url";
 import path from "node:path";
@@ -29,7 +36,9 @@ export async function resolve(specifier, context, nextResolve) {
   // The engine's Tauri-backed siblings, stubbed for node.
   if (parent.endsWith("/src/lib/sync.ts")) {
     if (specifier === "./db") {
-      return { url: stubUrl("./stubs/sync-db.mjs"), shortCircuit: true };
+      // Round 36: the notes stub (re-exports the frozen round-35
+      // stub + in-memory note stores) — see the header comment.
+      return { url: stubUrl("./stubs/sync-notes-db.mjs"), shortCircuit: true };
     }
     if (specifier === "./link") {
       return { url: stubUrl("./stubs/sync-link.mjs"), shortCircuit: true };

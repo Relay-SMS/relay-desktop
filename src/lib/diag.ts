@@ -57,14 +57,31 @@ export function isDiagnosticsEnabled(): boolean {
 }
 
 /**
- * Flip the toggle (Settings). Persists; takes effect immediately. The
- * change itself is logged — the "disabled" line goes out before the
- * flag flips, so the log shows why the lines stop.
+ * Push the toggle's value to the Rust side, so Rust-side log lines
+ * (HFP, badge, media, notifications) obey the same toggle as the
+ * frontend `diag()` calls — the Rust side keeps its own flag because
+ * localStorage is webview-side. Fire-and-forget: never throws, and
+ * a no-op outside the desktop app. The Rust flag defaults to OFF,
+ * so a missed push only ever loses lines, never leaks them.
+ */
+function pushDiagnosticsEnabled(next: boolean): void {
+  if (!isTauri()) return;
+  void invoke("set_diagnostics_enabled", { enabled: next }).catch(() => {});
+}
+
+/**
+ * Flip the toggle (Settings). Persists; takes effect immediately, on
+ * both sides — the Rust flag is pushed too, so Rust-side lines stop
+ * with the frontend ones. The change itself is logged: the
+ * "disabled" line goes out before either flag flips, so the log
+ * shows why the lines stop; the "enabled" line goes out after the
+ * push, so it lands.
  */
 export function setDiagnosticsEnabled(next: boolean): void {
   if (!next) diag("info", "diagnostics disabled");
   enabled = next;
   saveJson(DIAG_ENABLED_KEY, next);
+  pushDiagnosticsEnabled(next);
   if (next) diag("info", "diagnostics enabled");
 }
 
@@ -98,6 +115,11 @@ export function initDiagnostics(): void {
   if (initialized) return;
   initialized = true;
   if (!isTauri()) return;
+  // The Rust side keeps its own copy of the toggle (localStorage is
+  // webview-side) and defaults to OFF — push the stored value before
+  // the first line, so Rust-side trace lines obey the toggle from
+  // this launch on.
+  pushDiagnosticsEnabled(enabled);
   diag("info", "app started");
   window.addEventListener("error", (event) => {
     // `event.error` carries the stack when the throw was an Error;

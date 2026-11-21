@@ -17,6 +17,7 @@ mod known_hubs;
 mod license;
 mod media;
 mod mic_test;
+mod notes_crypto;
 mod notifications;
 mod ringtone;
 mod sync;
@@ -197,14 +198,20 @@ fn get_connection_status(manager: tauri::State<'_, Arc<ChannelManager>>) -> Conn
 
 /// Ask the hub to start (or restart) a sync: `mode` is `"full"` or
 /// `"new_only"`, `since_message_id` the desktop's stored global cursor
-/// (`"0"` on a first sync). Builds the `sync_request` wire JSON and
-/// enqueues it on the live session. Errors with "not connected" when no
-/// session is live. The JS side sends `sinceMessageId` (camelCase) —
-/// see the invoke-key rule on `scan_for_phones`.
+/// (`"0"` on a first sync). Round 36: `since_note_message_id` is the
+/// stored NOTE cursor (`"0"` on a first sync) — note messages live in
+/// their own id space, so the hub needs their own cursor for the delta
+/// path. An older phone ignores the unknown field and streams the
+/// full notes snapshot instead. Builds the `sync_request` wire JSON
+/// and enqueues it on the live session. Errors with "not connected"
+/// when no session is live. The JS side sends `sinceMessageId` /
+/// `sinceNoteMessageId` (camelCase) — see the invoke-key rule on
+/// `scan_for_phones`.
 #[tauri::command]
 async fn start_sync(
     mode: String,
     since_message_id: Option<String>,
+    since_note_message_id: Option<String>,
     manager: tauri::State<'_, Arc<ChannelManager>>,
 ) -> Result<(), String> {
     let manager = manager.inner().clone();
@@ -212,6 +219,7 @@ async fn start_sync(
         "type": "sync_request",
         "mode": mode,
         "since_message_id": since_message_id.unwrap_or_else(|| "0".to_string()),
+        "since_note_message_id": since_note_message_id.unwrap_or_else(|| "0".to_string()),
     });
     let json = serde_json::to_string(&value)
         .map_err(|e| format!("cannot encode sync request: {e}"))?;
@@ -553,6 +561,28 @@ async fn conversation_action(
     manager.send_sync_message(json).await
 }
 
+/// Ask the hub to mute or unmute a whole category (the phone is the
+/// source of truth for category mutes; the desktop mirrors them). The
+/// phone answers with `action_result` and re-sends the full
+/// `category_mutes` set on change. Errors with "not connected" when
+/// no session is live.
+#[tauri::command]
+async fn set_category_muted(
+    category: String,
+    muted: bool,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "set_category_muted",
+        "category": category,
+        "muted": muted,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode category mute request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
 /// Ask the hub to react to a message (Slice 3, second tier). `emoji:
 /// null` removes the reaction — the field is always sent, null when
 /// removing, so the phone can tell "remove" from "no emoji given".
@@ -629,6 +659,203 @@ async fn create_conversation(
     manager.send_sync_message(json).await
 }
 
+// ---------------------------------------------------------------------------
+// Round 36: notes (phase 2) — the client→server note frames. Same shape
+// as `send_message` / `create_conversation`: build the wire JSON,
+// enqueue it on the live session, "not connected" when none is live.
+// ---------------------------------------------------------------------------
+
+/// Ask the hub to create a note. `client_note_id` is the desktop's
+/// UUID v4 dedup key — a retry reuses the same key, and the hub
+/// dedups on it. The phone answers with `note_created` (the full
+/// note) or an `action_result` refusal (`action: "create_note"`).
+/// Errors with "not connected" when no session is live. The JS side
+/// sends camelCase `clientNoteId`.
+#[tauri::command]
+async fn create_note(
+    client_note_id: String,
+    title: String,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "create_note",
+        "client_note_id": client_note_id,
+        "title": title,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode create note request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Ask the hub to save an entry in a note. `client_message_id` is the
+/// desktop's UUID v4 key for the save — a retry reuses the same key,
+/// and the phone's dedup makes the retry safe instead of
+/// double-saving. `attachments` is the Slice 4 wire array, passed
+/// through verbatim (a text save omits it entirely). The phone
+/// answers with `note_message_saved` or `note_message_failed`.
+/// Errors with "not connected" when no session is live. The JS side
+/// sends camelCase `clientMessageId` / `noteId` / `attachments`.
+#[tauri::command]
+async fn save_note_message(
+    client_message_id: String,
+    note_id: String,
+    body: String,
+    attachments: Option<serde_json::Value>,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let mut frame = serde_json::json!({
+        "type": "save_note_message",
+        "client_message_id": client_message_id,
+        "note_id": note_id,
+        "body": body,
+    });
+    if let Some(attachments) = attachments {
+        frame["attachments"] = attachments;
+    }
+    let json = serde_json::to_string(&frame)
+        .map_err(|e| format!("cannot encode save note message request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Ask the hub to edit a note entry's text (phase 2 — note messages
+/// are editable). The phone answers with `note_message_updated` (the
+/// full updated message) or an `action_result` refusal (`action:
+/// "edit_note_message"`). Errors with "not connected" when no session
+/// is live. The JS side sends camelCase `noteId` / `messageId`.
+#[tauri::command]
+async fn edit_note_message(
+    note_id: String,
+    message_id: String,
+    body: String,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "edit_note_message",
+        "note_id": note_id,
+        "message_id": message_id,
+        "body": body,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode edit note message request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Ask the hub to rename a note. The phone answers with
+/// `action_result` (`action: "rename_note"`) and the live
+/// `note_updated` push confirms it. Errors with "not connected" when
+/// no session is live. The JS side sends camelCase `noteId`.
+#[tauri::command]
+async fn rename_note(
+    note_id: String,
+    title: String,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "rename_note",
+        "note_id": note_id,
+        "title": title,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode rename note request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Ask the hub to delete a note (with all its entries). The phone
+/// answers with `action_result` (`action: "delete_note"`) and the
+/// live `note_deleted` push confirms it. Errors with "not connected"
+/// when no session is live. The JS side sends camelCase `noteId`.
+#[tauri::command]
+async fn delete_note(
+    note_id: String,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "delete_note",
+        "note_id": note_id,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode delete note request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Ask the hub to delete one entry from a note. The phone answers
+/// with `action_result` (`action: "delete_note_message"`) and the
+/// live `note_message_deleted` push confirms it. Errors with "not
+/// connected" when no session is live. The JS side sends camelCase
+/// `noteId` / `messageId`.
+#[tauri::command]
+async fn delete_note_message(
+    note_id: String,
+    message_id: String,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "delete_note_message",
+        "note_id": note_id,
+        "message_id": message_id,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode delete note message request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Ask the hub to set one flag on one note (`set_note_pin` /
+/// `set_note_archived`, sent as the wire type itself — the same
+/// shape as `conversation_action`). The phone answers with
+/// `action_result` and the live `note_updated` push confirms it.
+/// Errors with "not connected" when no session is live. The JS side
+/// sends camelCase `noteId`.
+#[tauri::command]
+async fn note_action(
+    action: String,
+    note_id: String,
+    value: bool,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    if !matches!(action.as_str(), "set_note_pin" | "set_note_archived") {
+        return Err(format!("unknown note action: {action}"));
+    }
+    let manager = manager.inner().clone();
+    let frame = serde_json::json!({
+        "type": action,
+        "note_id": note_id,
+        "value": value,
+    });
+    let json = serde_json::to_string(&frame)
+        .map_err(|e| format!("cannot encode note action request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Ask the hub for one page of one note: entries with id strictly
+/// below `before_id` (`"0"` = newest), newest first, at most `limit`
+/// rows (the hub caps at 200). The hub answers with one
+/// `note_messages_batch`. Errors with "not connected" when no session
+/// is live. The JS side sends camelCase `noteId` / `beforeId`.
+#[tauri::command]
+async fn note_messages_request(
+    note_id: String,
+    before_id: String,
+    limit: u32,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "note_messages_request",
+        "note_id": note_id,
+        "before_id": before_id,
+        "limit": limit,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode note messages request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
 /// List the devices linked to the hub phone (stub: empty until pairing
 /// lands — see `sync`).
 #[tauri::command]
@@ -672,9 +899,18 @@ async fn set_contact_photo(
 /// outside it. The SOURCE is validated hard: a relative path under
 /// `attachments/` or `avatars/`, no `..`, no absolute path — the
 /// frontend only ever passes back a `localPath` it got from the
-/// cache, but the check costs nothing.
+/// cache, but the check costs nothing. Round 36: `decrypt` decrypts
+/// a note attachment's envelope while copying, so the exported file
+/// is the plaintext the user asked for (the user explicitly exported
+/// it — same rule as the phone's save-as); without it the copy is
+/// byte-identical, as before.
 #[tauri::command]
-fn save_cached_file(app: tauri::AppHandle, source: String, dest: String) -> Result<(), String> {
+fn save_cached_file(
+    app: tauri::AppHandle,
+    source: String,
+    dest: String,
+    decrypt: Option<bool>,
+) -> Result<(), String> {
     use std::path::Component;
     let rel = std::path::Path::new(&source);
     if rel.is_absolute() {
@@ -698,6 +934,14 @@ fn save_cached_file(app: tauri::AppHandle, source: String, dest: String) -> Resu
         .app_data_dir()
         .map_err(|e| format!("cannot find app data dir: {e}"))?;
     let src = data_dir.join(rel);
+    if decrypt.unwrap_or(false) {
+        let envelope = std::fs::read(&src)
+            .map_err(|e| format!("could not read the cached file: {e}"))?;
+        let plaintext = notes_crypto::decrypt_cached_file(&data_dir, &envelope)?;
+        std::fs::write(&dest, plaintext)
+            .map_err(|e| format!("could not save the file: {e}"))?;
+        return Ok(());
+    }
     std::fs::copy(&src, &dest).map_err(|e| format!("could not save the file: {e}"))?;
     Ok(())
 }
@@ -832,10 +1076,26 @@ pub fn run() {
             mark_read,
             mark_all_read,
             conversation_action,
+            set_category_muted,
             set_reaction,
             set_pinned_message,
             create_conversation,
             set_contact_photo,
+            // Round 36: notes (phase 2) — the client→server note
+            // frames + the content-encryption commands.
+            create_note,
+            save_note_message,
+            edit_note_message,
+            rename_note,
+            delete_note,
+            delete_note_message,
+            note_action,
+            note_messages_request,
+            notes_crypto::notes_encrypt,
+            notes_crypto::notes_decrypt,
+            notes_crypto::notes_decrypt_many,
+            notes_crypto::notes_encrypt_bytes,
+            notes_crypto::notes_decrypt_bytes,
             list_linked_devices,
             save_cached_file,
             read_picked_photo,
@@ -877,6 +1137,7 @@ pub fn run() {
             media::extract_video_thumbnail,
             // Error log (local-only, permanent — see `diag.rs`).
             diag::log_diag,
+            diag::set_diagnostics_enabled,
             diag::read_diagnostics,
             diag::clear_diagnostics,
             // App-icon unread badge (see `badge.rs`).

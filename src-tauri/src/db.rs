@@ -132,12 +132,77 @@ pub fn migrations() -> Vec<Migration> {
         // no photo) — the directory keeps the local photo while the
         // phone's version still equals the baseline, and the phone's
         // photo replaces it the moment the version moves.
+        // Round 35 — spam protection: the sticky category. Once a
+        // stranger's conversation is Promotional it stays Promotional
+        // until the user replies; the value is computed from the FULL
+        // message body at receive time (see `src/lib/categories.ts`)
+        // and stored here, so the tab list renders it without
+        // re-reading messages. NULL = no sticky value (live
+        // classification applies). Never set for contacts or groups.
         Migration {
-            version: 4,
-            description: "round 3 item 9: local contact-photo override columns",
+            version: 5,
+            description: "round 35 spam protection: sticky_category column",
             sql: "
-            ALTER TABLE contact_phones ADD COLUMN local_avatar INTEGER NOT NULL DEFAULT 0;
-            ALTER TABLE contact_phones ADD COLUMN local_avatar_baseline INTEGER;
+            ALTER TABLE conversations ADD COLUMN sticky_category TEXT;
+        ",
+            kind: MigrationKind::Up,
+        },
+        // Round 36, notes phase 2: the notes cache (a mirror of the
+        // phone's notes tables, §2.2 of the notes design). The hub
+        // phone is the source of truth; these tables only ever hold
+        // copies synced down from it. `title`, `last_message_preview`
+        // and `note_messages.body` hold AES-256-GCM ciphertext
+        // (base64, §3.3) — the TS layer encrypts on write and
+        // decrypts on read, so the plaintext never rests in this
+        // file. `notes` carries the same walk frontier as
+        // `conversations` (`min_synced_id` / `history_complete`,
+        // owned by `setNoteFrontier`); `note_attachments.local_path`
+        // points at ENCRYPTED bytes on disk. `sync_state` gains the
+        // note-message cursor (`note_last_message_id`, the max
+        // note-message id durably stored — the delta cursor for
+        // note messages, which live in their own id space).
+        Migration {
+            version: 6,
+            description: "round 36 notes phase 2: notes cache tables + note cursor",
+            sql: "
+            CREATE TABLE IF NOT EXISTS notes (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                last_message_at INTEGER,
+                last_message_preview TEXT,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0,
+                message_count INTEGER NOT NULL DEFAULT 0,
+                bubble_color_argb INTEGER,
+                history_complete INTEGER NOT NULL DEFAULT 0,
+                min_synced_id TEXT
+            );
+            CREATE TABLE IF NOT EXISTS note_messages (
+                id TEXT PRIMARY KEY,
+                note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+                body TEXT NOT NULL,
+                timestamp INTEGER NOT NULL,
+                attachments_count INTEGER NOT NULL DEFAULT 0,
+                edited INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS note_messages_note_idx
+                ON note_messages(note_id, timestamp);
+            CREATE TABLE IF NOT EXISTS note_attachments (
+                id TEXT PRIMARY KEY,
+                note_message_id TEXT NOT NULL REFERENCES note_messages(id) ON DELETE CASCADE,
+                mime_type TEXT NOT NULL,
+                file_name TEXT,
+                size_bytes INTEGER NOT NULL,
+                width INTEGER,
+                height INTEGER,
+                duration_ms INTEGER,
+                local_path TEXT
+            );
+            CREATE INDEX IF NOT EXISTS note_attachments_message_idx
+                ON note_attachments(note_message_id);
+            ALTER TABLE sync_state ADD COLUMN note_last_message_id TEXT NOT NULL DEFAULT '0';
         ",
             kind: MigrationKind::Up,
         },

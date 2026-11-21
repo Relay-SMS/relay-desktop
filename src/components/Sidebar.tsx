@@ -10,12 +10,14 @@ import {
   CreateIcon,
   MoreVertIcon,
   NewGroupIcon,
+  NoteIcon,
   PersonIcon,
   PhoneIcon,
   PricetagIcon,
   ScheduleIcon,
   SettingsIcon,
   ShieldCheckmarkIcon,
+  VolumeMuteIcon,
 } from "./icons";
 import "./ChatColors.css";
 
@@ -23,6 +25,8 @@ export interface CategoryTabData {
   /** null is the All row. */
   category: MessageCategory | null;
   unread: number;
+  /** True when the category's notifications are muted (phone truth). */
+  muted: boolean;
 }
 
 /** A tally badge caps at 99 — above it the badge reads "99+". */
@@ -50,6 +54,8 @@ interface SidebarProps {
   /** The "Message" row — the prop keeps its old name (minimal churn). */
   onNewMessage: () => void;
   onNewGroup: () => void;
+  /** Round 36: the "New note" row, directly under "New group". */
+  onNewNote: () => void;
   onOpenScheduled: () => void;
   onOpenArchived: () => void;
   /** Tallies on the Scheduled / Archived rows (shown only when > 0, like
@@ -95,6 +101,7 @@ export function Sidebar({
   onStartCall = () => {},
   onNewMessage,
   onNewGroup,
+  onNewNote,
   onOpenScheduled,
   onOpenArchived,
   scheduledCount,
@@ -152,6 +159,14 @@ export function Sidebar({
                     {formatTally(tab.unread)}
                   </span>
                 )}
+                {tab.muted && (
+                  <span
+                    className="sidebar-category-muted"
+                    title="Notifications muted"
+                  >
+                    <VolumeMuteIcon size={14} />
+                  </span>
+                )}
               </button>
             );
           })}
@@ -174,6 +189,11 @@ export function Sidebar({
             icon={<NewGroupIcon size={20} />}
             label="New group"
             onClick={onNewGroup}
+          />
+          <SidebarAction
+            icon={<NoteIcon size={20} />}
+            label="New note"
+            onClick={onNewNote}
           />
           <SidebarAction
             icon={<CheckmarkIcon size={20} />}
@@ -291,6 +311,11 @@ export function Sidebar({
             label="New group"
             onClick={onNewGroup}
             icon={<NewGroupIcon size={20} />}
+          />
+          <RailButton
+            label="New note"
+            onClick={onNewNote}
+            icon={<NoteIcon size={20} />}
           />
           <RailButton
             label="Mark all read"

@@ -18,6 +18,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -35,6 +36,15 @@ static LOG_LOCK: Mutex<()> = Mutex::new(());
 /// The app data dir, captured once for the panic hook (it has no
 /// `AppHandle`).
 static PANIC_LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
+/// The Settings toggle's Rust-side mirror. The toggle itself lives in
+/// localStorage (webview-side, which Rust can't read), so the
+/// frontend pushes its value through `set_diagnostics_enabled` at
+/// startup and on every flip. Default OFF, matching the frontend
+/// default — with no push yet, nothing is written. Without this the
+/// toggle gated only the frontend `diag()` lines and every Rust
+/// caller (HFP, badge, media, notifications) kept appending to the
+/// log with the toggle off.
+static DIAGNOSTICS_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Format a `SystemTime` as `YYYY-MM-DDTHH:MM:SS.mmmZ` (UTC) without a
 /// date library — std only. The civil-date conversion is Howard
@@ -114,8 +124,19 @@ fn append_line(data_dir: &std::path::Path, level: &str, message: &str) {
     }
 }
 
+/// Flip the Rust-side diagnostics gate (the frontend Settings toggle
+/// pushes its value here at startup and on every flip — the toggle
+/// itself lives in localStorage, which Rust can't read). While off,
+/// `log_line` and `log_diag` are no-ops, so the log file stops
+/// growing; the panic hook still writes (see `install_panic_hook`).
+#[tauri::command]
+pub fn set_diagnostics_enabled(enabled: bool) {
+    DIAGNOSTICS_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
 /// Append one timestamped line to `diagnostics.log`. Never fails the
-/// invoke — a logging failure is silent.
+/// invoke — a logging failure is silent. No-op while the diagnostics
+/// toggle is off (see `set_diagnostics_enabled`).
 #[tauri::command]
 pub fn log_diag(app: tauri::AppHandle, level: String, message: String) {
     log_line(&app, &level, &message);
@@ -123,8 +144,14 @@ pub fn log_diag(app: tauri::AppHandle, level: String, message: String) {
 
 /// Append one timestamped line from Rust-side code (same file as
 /// the frontend `log_diag` command). Never fails — a logging
-/// failure is silent.
+/// failure is silent. No-op while the diagnostics toggle is off
+/// (see `set_diagnostics_enabled`) — the toggle used to gate only
+/// the frontend lines, so Rust callers kept growing the log with
+/// the toggle off.
 pub fn log_line(app: &tauri::AppHandle, level: &str, message: &str) {
+    if !DIAGNOSTICS_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
     if let Ok(data_dir) = app.path().app_data_dir() {
         append_line(&data_dir, level, message);
     }
@@ -163,6 +190,12 @@ pub fn clear_diagnostics(app: tauri::AppHandle) -> Result<(), String> {
 /// Called once from `setup()` with the app data dir (the hook has no
 /// `AppHandle`). The default hook still runs, so panics still reach
 /// stderr as well. Never panics itself.
+///
+/// The hook ignores the diagnostics toggle on purpose: a panic line
+/// is the log's reason to exist — it fires only when the app
+/// actually crashes, so it can never grow the log the way the
+/// routine trace lines did. With the toggle off, the log stays
+/// empty unless the app crashes.
 pub fn install_panic_hook(data_dir: PathBuf) {
     if PANIC_LOG_DIR.set(data_dir).is_err() {
         return; // Already installed.

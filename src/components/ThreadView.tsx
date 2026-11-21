@@ -11,6 +11,7 @@ import type {
 } from "../lib/types";
 import { formatTime } from "../lib/dateGroups";
 import { detectOtpCode } from "../lib/categories";
+import { noteAttachmentId } from "../lib/attachments";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import { isEmojiOnlyMessage, stickerSvgUrl } from "../lib/twemoji";
 import { loadJson, saveJson } from "../lib/prefs";
@@ -194,6 +195,22 @@ interface ThreadViewProps {
    * dialing, so the button reads "Show call" rather than "Call".
    */
   liveCallDismissed?: boolean;
+  /**
+   * Round 36, notes: save an entry in the open note (the composer
+   * in note mode — `conversation.isNote`). The note composer is
+   * text-only this round: no attachments, no schedule, no reply.
+   */
+  onSaveNoteMessage?: (noteId: string, body: string) => void;
+  /**
+   * Round 36, notes: edit one note entry's text. Resolves
+   * `{ok: false}` with the phone's message when the edit didn't go
+   * through — the composer shows it and keeps the edit open.
+   */
+  onEditNoteMessage?: (
+    noteId: string,
+    messageId: string,
+    body: string,
+  ) => Promise<{ ok: true } | { ok: false; message: string }>;
 }
 
 const RECENT_REACTIONS_KEY = "relay.recentReactions";
@@ -373,7 +390,15 @@ export function ThreadView({
   resolveContactName,
   onCall,
   liveCallDismissed = false,
+  onSaveNoteMessage,
+  onEditNoteMessage,
 }: ThreadViewProps) {
+  // Round 36: note mode — the open row is a note, not a conversation.
+  // The composer saves entries, the bubble menu offers Edit instead
+  // of Forward/Reply/Pin, and there is no call button, no schedule
+  // button, no attach, no reactions, no retry. Null-safe: this runs
+  // before the empty-state return below.
+  const isNote = conversation?.isNote === true;
   const [draft, setDraft] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
   // Last-used picker tab, like mobile: the composer button shows this
@@ -400,6 +425,13 @@ export function ThreadView({
   const [pickerQuery, setPickerQuery] = useState("");
   const [recents, setRecents] = useState<string[]>(loadRecents);
   const [replyTo, setReplyTo] = useState<ReplyTarget | null>(null);
+  // Round 36: the note entry being edited in the composer (note mode
+  // only) — the draft holds its text, and send() saves the edit
+  // instead of a new entry. The pre-edit draft restores on cancel,
+  // so starting an edit never eats a typed-but-unsent entry.
+  const [editingMessage, setEditingMessage] = useState<Message | null>(null);
+  const [editError, setEditError] = useState<string | null>(null);
+  const preEditDraftRef = useRef<string | null>(null);
   const [forwardMessage, setForwardMessage] = useState<Message | null>(null);
   const [pendingDelete, setPendingDelete] = useState<Message | null>(null);
   const [pendingUnpin, setPendingUnpin] = useState(false);
@@ -665,6 +697,7 @@ export function ThreadView({
   useEffect(() => {
     setPickerOpen(false);
     setVoiceOpen(false);
+    setScheduleOpen(false);
     setStaged([]);
     setDraft("");
     setSearchOpen(false);
@@ -677,6 +710,9 @@ export function ThreadView({
     setPendingUnpin(false);
     setHighlightedId(null);
     setStageError(null);
+    setEditingMessage(null);
+    setEditError(null);
+    preEditDraftRef.current = null;
     pendingJumpRef.current = null;
   }, [conversation?.id]);
 
@@ -1001,8 +1037,48 @@ export function ThreadView({
   }
 
   const send = async () => {
-    if (sendDisabledReason !== null) return;
+    // Round 36: a note isn't SMS — the default-app requirement
+    // doesn't apply to saving an entry, so `hub-not-default`
+    // never blocks the note composer. Not-connected / reconnecting
+    // still do (the save goes to the phone; offline means refuse,
+    // don't queue).
+    const disabledReason =
+      isNote && sendDisabledReason === "hub-not-default"
+        ? null
+        : sendDisabledReason;
+    if (disabledReason !== null) return;
     const body = draft.trim();
+    // Round 36: note mode — no staged items (the attach button is
+    // hidden), no reply. An edit saves through the edit handler;
+    // anything else saves a new entry.
+    if (isNote) {
+      if (!body) return;
+      if (editingMessage !== null) {
+        // Unchanged text is not an edit — just close the editor.
+        if (body === editingMessage.body) {
+          cancelEdit();
+          return;
+        }
+        const result = await onEditNoteMessage?.(
+          conversation.id,
+          editingMessage.id,
+          body,
+        );
+        if (result !== undefined && !result.ok) {
+          setEditError(result.message);
+          return;
+        }
+        setDraft("");
+        setEditingMessage(null);
+        setEditError(null);
+        preEditDraftRef.current = null;
+        return;
+      }
+      onSaveNoteMessage?.(conversation.id, body);
+      setDraft("");
+      setStageError(null);
+      return;
+    }
     if (staged.length === 0) {
       if (!body) return;
       onSend(
@@ -1217,6 +1293,25 @@ export function ThreadView({
     window.setTimeout(() => inputRef.current?.focus(), 0);
   };
 
+  // Round 36: edit a note entry in the composer — the draft takes
+  // the entry's text, and send() saves the edit. The pre-edit draft
+  // restores if the edit is cancelled.
+  const startEdit = (message: Message) => {
+    preEditDraftRef.current = draft;
+    setEditingMessage(message);
+    setEditError(null);
+    setDraft(message.body);
+    setPopup(null);
+    window.setTimeout(() => inputRef.current?.focus(), 0);
+  };
+
+  const cancelEdit = () => {
+    setEditingMessage(null);
+    setEditError(null);
+    setDraft(preEditDraftRef.current ?? "");
+    preEditDraftRef.current = null;
+  };
+
   const startForward = (message: Message) => {
     setForwardMessage(message);
     setPopup(null);
@@ -1305,15 +1400,24 @@ export function ThreadView({
   // The composer hint doubles as the disabled-state explanation: while
   // the hub isn't the default app the list banner carries the full
   // story, so the placeholder reuses its words in short form.
+  // Round 36: a note isn't SMS, so `hub-not-default` never disables
+  // the note composer (or its placeholder) — only the connection
+  // states do.
+  const effectiveSendDisabledReason =
+    isNote && sendDisabledReason === "hub-not-default"
+      ? null
+      : sendDisabledReason;
   const composerPlaceholder =
-    sendDisabledReason === "reconnecting"
+    effectiveSendDisabledReason === "reconnecting"
       ? "Reconnecting…"
-      : sendDisabledReason === "not-connected"
+      : effectiveSendDisabledReason === "not-connected"
         ? "Not connected"
-        : sendDisabledReason === "hub-not-default"
+        : effectiveSendDisabledReason === "hub-not-default"
           ? "Set Relay as the default on your phone to send"
-          : "Relay message";
-  const composerDisabled = sendDisabledReason !== null;
+          : isNote
+            ? "Write in this note"
+            : "Relay message";
+  const composerDisabled = effectiveSendDisabledReason !== null;
   const popupMessage = popup
     ? messages.find((m) => m.id === popup.messageId)
     : undefined;
@@ -1379,6 +1483,7 @@ export function ThreadView({
                 <NewGroupIcon size={22} />
               ) : undefined
             }
+            note={conversation.isNote}
             photoSrc={headerAvatar?.src ?? null}
             photoPath={headerAvatar?.path ?? null}
             photoVersion={headerAvatar?.version ?? null}
@@ -1409,7 +1514,9 @@ export function ThreadView({
               popup). Groups have no call design this round and a
               thread with no address has nothing to call, so the
               button is disabled there — `threadAddress` is null
-              for both. */}
+              for both. Notes have no call button at all — there is
+              nobody to call. */}
+          {!isNote && (
           <button
             type="button"
             className="icon-button"
@@ -1448,6 +1555,7 @@ export function ThreadView({
           >
             <PhoneIcon size={22} />
           </button>
+          )}
           <button
             type="button"
             className={`icon-button${detailOpen ? " active" : ""}`}
@@ -1667,14 +1775,23 @@ export function ThreadView({
                     real media, per file (Slice 4). The request fires
                     when the thread renders a placeholder whose bytes
                     are missing; a failed download shows tap-to-retry. */}
-                {message.syncAttachments?.map((syncAttachment) => (
+                {message.syncAttachments?.map((syncAttachment) => {
+                  // Round 36: App's progress/failed/empty sets key note
+                  // attachments on the namespaced id (`note:<id>` — the
+                  // MMS and note id spaces collide), so the lookups
+                  // namespace here. The request/retry callbacks still
+                  // take the RAW id — App namespaces for the engine.
+                  const progressKey = syncAttachment.isNote
+                    ? noteAttachmentId(syncAttachment.id)
+                    : syncAttachment.id;
+                  return (
                   <SyncAttachmentView
                     key={syncAttachment.id}
                     attachment={syncAttachment}
                     messageId={message.id}
-                    progress={attachmentProgress[syncAttachment.id]}
-                    failed={failedAttachments.has(syncAttachment.id)}
-                    empty={emptyAttachments.has(syncAttachment.id)}
+                    progress={attachmentProgress[progressKey]}
+                    failed={failedAttachments.has(progressKey)}
+                    empty={emptyAttachments.has(progressKey)}
                     isConnected={isConnected}
                     isOutgoing={message.isOutgoing}
                     onRequest={onRequestAttachment}
@@ -1686,7 +1803,8 @@ export function ThreadView({
                     }
                     onReportSticker={onReportSticker}
                   />
-                ))}
+                  );
+                })}
                 {/* Link preview (mobile round 17): the first URL in the
                     body gets its Open Graph card above the text. Text
                     bubbles only — media bubbles show no card on mobile
@@ -1740,6 +1858,12 @@ export function ThreadView({
                   className={`bubble-meta${hasVisualMedia && !hasCaption ? " overlay" : ""}`}
                 >
                   {formatTime(new Date(message.timestamp))}
+                  {message.edited && (
+                    <span className="bubble-status">
+                      {" · "}
+                      Edited
+                    </span>
+                  )}
                   {message.isOutgoing &&
                     (message.id === lastOutgoing?.id ||
                       message.status === "failed") && (
@@ -1920,15 +2044,21 @@ export function ThreadView({
                   could not match the reaction. The bubble click never
                   reaches this menu for such a row (it retries
                   instead); the hover strip's 3-dots does, so the row
-                  is guarded here. */}
-              {!popupMessage.id.startsWith("local-") &&
+                  is guarded here. No reactions at all in note mode —
+                  notes have no reactions. */}
+              {!isNote &&
+                !popupMessage.id.startsWith("local-") &&
                 renderReactionsRow(popup, popupMessage)}
               {/* Menu order mirrors mobile's BubbleMenu, minus Translate
                   and Starred (Kristin's exclusions) — and minus React:
                   the + in the reaction row above already opens the full
                   grid, so a second way in is redundant. Copy is offered
                   only when there is text to copy (mobile passes no
-                  onCopy for a caption-less media message). */}
+                  onCopy for a caption-less media message). Note mode:
+                  Copy, Edit, Delete only — no Forward (note content
+                  stays in the note), no Reply, no Pin. Edit needs a
+                  phone id (a `local-` row has nothing to edit on the
+                  phone yet) and text to edit. */}
               {popupMessage.body.trim().length > 0 && (
                 <button
                   type="button"
@@ -1938,27 +2068,42 @@ export function ThreadView({
                   Copy
                 </button>
               )}
-              <button
-                type="button"
-                className="bubble-menu-item"
-                onClick={() => startForward(popupMessage)}
-              >
-                Forward
-              </button>
-              <button
-                type="button"
-                className="bubble-menu-item"
-                onClick={() => startReply(popupMessage)}
-              >
-                Reply
-              </button>
-              <button
-                type="button"
-                className="bubble-menu-item"
-                onClick={() => togglePin(popupMessage)}
-              >
-                {popupPinned ? "Unpin" : "Pin"}
-              </button>
+              {isNote ? (
+                popupMessage.body.trim().length > 0 &&
+                !popupMessage.id.startsWith("local-") && (
+                  <button
+                    type="button"
+                    className="bubble-menu-item"
+                    onClick={() => startEdit(popupMessage)}
+                  >
+                    Edit
+                  </button>
+                )
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="bubble-menu-item"
+                    onClick={() => startForward(popupMessage)}
+                  >
+                    Forward
+                  </button>
+                  <button
+                    type="button"
+                    className="bubble-menu-item"
+                    onClick={() => startReply(popupMessage)}
+                  >
+                    Reply
+                  </button>
+                  <button
+                    type="button"
+                    className="bubble-menu-item"
+                    onClick={() => togglePin(popupMessage)}
+                  >
+                    {popupPinned ? "Unpin" : "Pin"}
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 className="bubble-menu-item destructive"
@@ -1986,7 +2131,7 @@ export function ThreadView({
 
       {pickerOpen && (
         <PickerDrawer
-          tab={pickerTab}
+          tab={isNote ? "emoji" : pickerTab}
           onTabChange={setPickerTab}
           onInsertEmoji={(emoji) => {
             setDraft((d) => d + emoji);
@@ -1995,6 +2140,7 @@ export function ThreadView({
           onSelectGif={stageGif}
           onSelectSticker={stageSticker}
           onClose={() => setPickerOpen(false)}
+          emojiOnly={isNote}
         />
       )}
 
@@ -2067,6 +2213,25 @@ export function ThreadView({
               </button>
             </div>
           )}
+          {editingMessage && (
+            <div className="reply-chip">
+              <div className="reply-chip-text">
+                <span className="reply-chip-label">Editing message</span>
+                <span className="reply-chip-snippet">
+                  {editingMessage.body}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="reply-chip-close"
+                onClick={cancelEdit}
+                aria-label="Cancel edit"
+                title="Cancel edit"
+              >
+                ×
+              </button>
+            </div>
+          )}
           {stageError && (
             <div className="media-note" role="status">
               <span className="media-note-text">{stageError}</span>
@@ -2081,6 +2246,20 @@ export function ThreadView({
               </button>
             </div>
           )}
+          {editError && (
+            <div className="media-note" role="status">
+              <span className="media-note-text">{editError}</span>
+              <button
+                type="button"
+                className="media-note-close"
+                onClick={() => setEditError(null)}
+                aria-label="Dismiss"
+                title="Dismiss"
+              >
+                ×
+              </button>
+            </div>
+          )}
           <form
             className="composer"
             onSubmit={(e) => {
@@ -2088,6 +2267,10 @@ export function ThreadView({
               void send();
             }}
           >
+            {/* No attach in note mode — the note composer is
+                text-only this round (desktop note-attachment upload
+                is deferred); the + would stage files it cannot send. */}
+            {!isNote && (
             <div className="attach-anchor" ref={attachRef}>
               {/* The + stays a + while the drawer is open: on desktop there
                   is a physical keyboard, so the mobile backspace swap is
@@ -2131,6 +2314,7 @@ export function ThreadView({
                 </div>
               )}
             </div>
+            )}
             <input
               ref={photoInputRef}
               type="file"
@@ -2161,11 +2345,15 @@ export function ThreadView({
               className={`composer-icon-button${pickerOpen ? " active" : ""}`}
               onClick={() => setPickerOpen((v) => !v)}
               disabled={composerDisabled}
-              aria-label="Emoji, GIFs and stickers"
+              aria-label={
+                isNote ? "Emoji" : "Emoji, GIFs and stickers"
+              }
               aria-expanded={pickerOpen}
-              title="Emoji, GIFs and stickers"
+              title={isNote ? "Emoji" : "Emoji, GIFs and stickers"}
             >
-              {pickerTab === "gif" ? (
+              {isNote ? (
+                <EmojiIcon size={26} />
+              ) : pickerTab === "gif" ? (
                 <GifIcon size={26} />
               ) : pickerTab === "sticker" ? (
                 <StickerIcon size={26} />
@@ -2183,7 +2371,11 @@ export function ThreadView({
               disabled={composerDisabled}
               aria-label="Relay message"
             />
-            {showMic ? (
+            {/* No mic and no schedule button in note mode: voice
+                recording isn't available for notes, and notes don't
+                schedule — Enter saves the entry (the form submits). */}
+            {!isNote &&
+              (showMic ? (
               <button
                 type="button"
                 className="mic-button"
@@ -2210,7 +2402,7 @@ export function ThreadView({
               >
                 <ScheduleIcon size={24} />
               </button>
-            )}
+            ))}
           </form>
         </>
       )}
@@ -2278,7 +2470,11 @@ export function ThreadView({
       {pendingDelete && (
         <Dialog
           title="Delete message?"
-          body="Delete this message? It will be removed from this conversation on this device."
+          body={
+            isNote
+              ? "Delete this entry? It will be removed from this note on all your devices."
+              : "Delete this message? It will be removed from this conversation on this device."
+          }
           confirmLabel="Delete"
           destructive
           onConfirm={confirmDelete}

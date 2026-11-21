@@ -12,8 +12,22 @@ import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { downloadDir, join } from "@tauri-apps/api/path";
 import { save } from "@tauri-apps/plugin-dialog";
+import { noteAttachmentId } from "./attachments";
 import { diag } from "./diag";
 import type { Message, SyncAttachment } from "./types";
+
+/**
+ * Round 36: the key the save hook tracks an attachment by. Note
+ * attachments are namespaced (`note:<id>`) — the MMS and note id
+ * spaces collide, and a raw id would cross-show a save spinner (or
+ * a save failure) on the wrong attachment. The request/retry
+ * callbacks still take the RAW id (App namespaces internally).
+ */
+function saveKeyFor(attachment: SyncAttachment): string {
+  return attachment.isNote
+    ? noteAttachmentId(attachment.id)
+    : attachment.id;
+}
 
 export interface AttachmentSave {
   /** Save a copy: the dialog now when cached, else download-then-dialog. */
@@ -59,16 +73,24 @@ export function useAttachmentSave({
     } catch (e: unknown) {
       // TEMP-DIAG: the dialog itself failed (message only, no paths).
       diag("error", `save dialog failed: ${e instanceof Error ? e.message : "unknown"}`);
-      setSaveFailedId(attachment.id);
+      setSaveFailedId(saveKeyFor(attachment));
       return;
     }
     if (dest === null) return;
     try {
-      await invoke("save_cached_file", { source: attachment.localPath, dest });
+      // Round 36: a note attachment saves DECRYPTED — the user
+      // explicitly exported it, so the copy is plaintext (the same
+      // rule as the phone). The Rust command decrypts in place;
+      // the cached envelope stays encrypted.
+      await invoke("save_cached_file", {
+        source: attachment.localPath,
+        dest,
+        decrypt: attachment.isNote,
+      });
     } catch (e: unknown) {
       // TEMP-DIAG: the copy failed (message only, no paths).
       diag("error", `save copy failed: ${e instanceof Error ? e.message : "unknown"}`);
-      setSaveFailedId(attachment.id);
+      setSaveFailedId(saveKeyFor(attachment));
     }
   }, []);
 
@@ -78,8 +100,9 @@ export function useAttachmentSave({
         void runSaveCopy(attachment);
         return;
       }
-      setPendingSaveId(attachment.id);
-      if (failedAttachments.has(attachment.id)) {
+      const key = saveKeyFor(attachment);
+      setPendingSaveId(key);
+      if (failedAttachments.has(key)) {
         onRetryAttachment(attachment.id);
       } else {
         onRequestAttachment(attachment.id, attachment.messageId);
@@ -94,10 +117,10 @@ export function useAttachmentSave({
     if (pendingSaveId === null) return;
     for (const message of messages) {
       const att = (message.syncAttachments ?? []).find(
-        (a) => a.id === pendingSaveId,
+        (a) => saveKeyFor(a) === pendingSaveId,
       );
       if (!att) continue;
-      if (failedAttachments.has(att.id)) {
+      if (failedAttachments.has(saveKeyFor(att))) {
         setPendingSaveId(null);
         return;
       }

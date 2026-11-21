@@ -68,8 +68,13 @@ export function lightboxItems(
     for (const attachment of message.syncAttachments ?? []) {
       if (isLightboxMimeType(attachment.mimeType)) {
         const pinned = pinId !== null && attachment.id === pinId;
+        // Round 36: a note photo is a photo, never a sticker — and
+        // the MMS `stickerIds` set keys on RAW ids, which collide
+        // with note attachment ids, so the check must not run for
+        // note attachments at all.
         const sticker =
           !pinned &&
+          !attachment.isNote &&
           (isStickerAttachment(attachment, message.body) ||
             (stickerIds?.has(attachment.id) ?? false));
         if (!sticker)

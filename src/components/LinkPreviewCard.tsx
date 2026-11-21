@@ -6,7 +6,7 @@ import {
   firstPreviewUrl,
   getCachedLinkPreview,
   getCachedPreviewImageUrl,
-  warmPreviewImage,
+  resolvePreviewImageUrl,
   type LinkPreview,
 } from "../lib/linkPreview";
 
@@ -48,9 +48,10 @@ export function LinkPreviewCard({
   const [imageFailed, setImageFailed] = useState(false);
   // The image source is pinned when the preview lands: the cached
   // blob URL when the image was already warmed (instant on re-entry),
-  // else the remote URL — which this mount then warms for the next
-  // one. Pinned in state so a blob landing mid-mount never swaps the
-  // src under a loading image.
+  // else the disk blob URL when cached (instant on the first mount
+  // after a restart), else the remote URL — which this mount then
+  // warms for the next one. Pinned in state so a blob landing
+  // mid-mount never swaps the src under a loading image.
   const [imageSrc, setImageSrc] = useState<string | null>(null);
 
   useEffect(() => {
@@ -75,14 +76,33 @@ export function LinkPreviewCard({
   }, [url]);
 
   // Pin the image source when the preview (or its image URL) lands.
+  // A session hit pins at once (instant on re-entry, unchanged).
+  // Otherwise the disk lookup is awaited BEFORE the remote URL is
+  // pinned — the lookup is local and fast, and pinning the remote
+  // URL first would re-download an image the disk cache already
+  // holds (the first mount after a restart). A miss pins the remote
+  // URL and warms both caches for the next mount (inside the
+  // resolve). The src resets to null while resolving so a previous
+  // image never shows under the new card's text.
   const imageUrl = preview?.imageUrl;
   useEffect(() => {
     if (!imageUrl) {
       setImageSrc(null);
       return;
     }
-    setImageSrc(getCachedPreviewImageUrl(imageUrl) ?? imageUrl);
-    warmPreviewImage(imageUrl);
+    const cached = getCachedPreviewImageUrl(imageUrl);
+    if (cached !== undefined) {
+      setImageSrc(cached);
+      return;
+    }
+    let cancelled = false;
+    setImageSrc(null);
+    void resolvePreviewImageUrl(imageUrl).then((src) => {
+      if (!cancelled) setImageSrc(src);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [imageUrl]);
 
   // Tell the thread the card's height changed (preview resolved, the

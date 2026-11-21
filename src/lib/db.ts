@@ -1,6 +1,6 @@
 /**
  * SQLite cache API. The local cache lives in `relay.db` (schema in
- * `src-tauri/src/db.rs`, v3). The hub phone is the source of truth; this
+ * `src-tauri/src/db.rs`, v6). The hub phone is the source of truth; this
  * database only ever holds copies synced down from it.
  *
  * All SQL goes through this module — no component queries the database
@@ -14,13 +14,33 @@
  * every statement is an idempotent upsert, and the sync engine only
  * advances its cursor after the whole batch is stored — a half-stored
  * batch is simply re-requested.
+ *
+ * Notes (round 36, schema v6) are the encryption boundary: note
+ * titles, previews and bodies are AES-256-GCM ciphertext in this
+ * file (base64 envelopes, §3.3) and PLAINTEXT in memory — the
+ * `upsert*` functions encrypt on write and the `list*` / `get*`
+ * functions decrypt on read, so no caller ever sees ciphertext.
+ * A decrypt failure degrades per row (see
+ * `decryptManyBestEffort`), never the whole list: a lost key must
+ * not take the launch load down with it.
  */
 import Database from "@tauri-apps/plugin-sql";
+import {
+  parseStickyCategory,
+  type MessageCategory,
+} from "./categories";
+import {
+  decryptNoteText,
+  decryptNoteTexts,
+  encryptNoteText,
+} from "./notesCrypto";
 import type {
   ContactEntry,
   Conversation,
   Message,
   MessageStatus,
+  Note,
+  NoteMessage,
   SyncAttachment,
   SyncState,
 } from "./types";
@@ -56,6 +76,8 @@ interface ConversationRow {
   pinned_message_at: number | null;
   history_complete: number;
   min_synced_id: string | null;
+  /** Round 35 (schema v5) — absent on pre-migration rows. */
+  sticky_category?: string | null;
 }
 
 /** Rows of the `messages` table, exactly as SQLite returns them. */
@@ -95,8 +117,51 @@ interface SyncStateRow {
   hub_id: string;
   mode: string;
   global_last_message_id: string;
+  /** Round 36 (schema v6) — absent on pre-migration rows. */
+  note_last_message_id?: string | null;
   initial_sync_done: number;
   last_sync_at: number | null;
+}
+
+/** Rows of the `notes` table, exactly as SQLite returns them. `title`
+ * and `last_message_preview` hold base64 ciphertext (see the module
+ * header); `rowToNote` decrypts them. */
+interface NoteRow {
+  id: string;
+  title: string;
+  created_at: number;
+  updated_at: number;
+  last_message_at: number | null;
+  last_message_preview: string | null;
+  pinned: number;
+  archived: number;
+  message_count: number;
+  bubble_color_argb: number | null;
+  history_complete: number;
+  min_synced_id: string | null;
+}
+
+/** Rows of the `note_messages` table — `body` holds base64 ciphertext. */
+interface NoteMessageRow {
+  id: string;
+  note_id: string;
+  body: string;
+  timestamp: number;
+  attachments_count: number;
+  edited: number;
+}
+
+/** Rows of the `note_attachments` table, exactly as SQLite returns them. */
+interface NoteAttachmentRow {
+  id: string;
+  note_message_id: string;
+  mime_type: string;
+  file_name: string | null;
+  size_bytes: number;
+  width: number | null;
+  height: number | null;
+  duration_ms: number | null;
+  local_path: string | null;
 }
 
 /** Rows of the `contact_phones` table, exactly as SQLite returns them. */
@@ -152,6 +217,9 @@ function rowToConversation(row: ConversationRow): Conversation {
     pinnedMessageAt: row.pinned_message_at,
     historyComplete: row.history_complete === 1,
     minSyncedId: row.min_synced_id,
+    // A stray stored value parses to null (see `parseStickyCategory`),
+    // so a corrupt row never breaks the tab list.
+    stickyCategory: parseStickyCategory(row.sticky_category),
   };
 }
 
@@ -215,6 +283,89 @@ function placeholders(rowCount: number, colCount: number): string {
   return parts.join(", ");
 }
 
+// ---------------------------------------------------------------------------
+// Round 36: notes — the encryption boundary (see the module header)
+// ---------------------------------------------------------------------------
+
+/**
+ * What a row shows when its ciphertext cannot be decrypted (a lost
+ * or corrupt notes key — the content is genuinely unrecoverable,
+ * while the row itself still lists). Shown in memory only, never
+ * written back: the next wire upsert re-encrypts the real value.
+ */
+const UNREADABLE_NOTE_TEXT = "This note couldn't be decrypted.";
+
+/**
+ * Decrypt many envelopes, best effort: the batch call first, then
+ * per-item retries for a failed batch, with `fallback` for any item
+ * that still fails. The result order matches the input order, and
+ * `null` inputs stay `null` (a missing preview is not ciphertext).
+ * A lost key degrades the affected rows instead of failing the
+ * whole list read.
+ */
+async function decryptManyBestEffort(
+  ciphertexts: (string | null)[],
+  fallback: string,
+): Promise<(string | null)[]> {
+  const result: (string | null)[] = new Array(ciphertexts.length).fill(null);
+  const pending: { index: number; ciphertext: string }[] = [];
+  for (let i = 0; i < ciphertexts.length; i++) {
+    const ciphertext = ciphertexts[i];
+    if (ciphertext !== null) pending.push({ index: i, ciphertext });
+  }
+  if (pending.length === 0) return result;
+  try {
+    const decrypted = await decryptNoteTexts(
+      pending.map((p) => p.ciphertext),
+    );
+    for (let i = 0; i < pending.length; i++) {
+      result[pending[i].index] = decrypted[i] ?? fallback;
+    }
+    return result;
+  } catch {
+    // The batch failed — retry per item, so one bad envelope does
+    // not take the readable rows down with it.
+  }
+  await Promise.all(
+    pending.map(async (p) => {
+      try {
+        result[p.index] = await decryptNoteText(p.ciphertext);
+      } catch {
+        result[p.index] = fallback;
+      }
+    }),
+  );
+  return result;
+}
+
+function rowToNoteAttachment(row: NoteAttachmentRow): SyncAttachment {
+  return {
+    id: row.id,
+    messageId: row.note_message_id,
+    mimeType: row.mime_type,
+    fileName: row.file_name,
+    sizeBytes: row.size_bytes,
+    width: row.width,
+    height: row.height,
+    durationMs: row.duration_ms,
+    localPath: row.local_path,
+    isNote: true,
+  };
+}
+
+/** Group note attachments by their note-message id. */
+function groupNoteAttachments(
+  rows: NoteAttachmentRow[],
+): Map<string, SyncAttachment[]> {
+  const byMessage = new Map<string, SyncAttachment[]>();
+  for (const row of rows) {
+    const list = byMessage.get(row.note_message_id) ?? [];
+    list.push(rowToNoteAttachment(row));
+    byMessage.set(row.note_message_id, list);
+  }
+  return byMessage;
+}
+
 /** All conversations, most recent first. */
 export async function listConversations(): Promise<Conversation[]> {
   const db = await getDb();
@@ -222,6 +373,26 @@ export async function listConversations(): Promise<Conversation[]> {
     "SELECT * FROM conversations ORDER BY last_message_at DESC",
   );
   return rows.map(rowToConversation);
+}
+
+/**
+ * One cached conversation by id, or null. The notification path uses
+ * this when a live `message_new` arrives for a thread React hasn't
+ * listed yet: frames dispatch strictly in order and
+ * `conversation_updated` persists its row before `message_new` runs,
+ * so a new thread's row is already here even though the list ref is
+ * stale until the next render.
+ */
+export async function getConversation(
+  conversationId: string,
+): Promise<Conversation | null> {
+  const db = await getDb();
+  const rows = await db.select<ConversationRow[]>(
+    "SELECT * FROM conversations WHERE id = $1",
+    [conversationId],
+  );
+  const row = rows[0];
+  return row === undefined ? null : rowToConversation(row);
 }
 
 /** One thread, oldest first, with each message's attachments. */
@@ -340,7 +511,10 @@ const CONVERSATION_COLUMNS = [
  * Upsert conversations. Deliberately does NOT touch
  * `history_complete` / `min_synced_id` — those are the walk frontier,
  * owned by `setConversationFrontier`, and a conversation row arriving
- * from the phone must never reset them.
+ * from the phone must never reset them. Same for `sticky_category`
+ * (round 35): the sticky value is computed from full message bodies
+ * at receive time and by the backfill, and a wire row must never
+ * reset it — it is written only by `setStickyCategory`.
  */
 export async function upsertConversations(
   conversations: Conversation[],
@@ -612,6 +786,24 @@ export async function setConversationFrontier(
 }
 
 /**
+ * Round 35 — set (or clear, with `null`) one conversation's sticky
+ * category (see `classifyConversation`). The value is computed from
+ * full message bodies at receive time and by the backfill; it is
+ * deliberately NOT part of `upsertConversations` — a wire row must
+ * never reset it, like the walk frontier.
+ */
+export async function setStickyCategory(
+  id: string,
+  category: MessageCategory | null,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    "UPDATE conversations SET sticky_category = $1 WHERE id = $2",
+    [category, id],
+  );
+}
+
+/**
  * Mark conversations' history complete without touching the frontier.
  * Used when a sync mode fetches no history by choice (`new_only`): the
  * snapshot conversations have no walk to finish, so gap-fill must
@@ -683,6 +875,7 @@ export async function getSyncState(hubId: string): Promise<SyncState | null> {
     hubId: row.hub_id,
     mode: row.mode === "new_only" ? "new_only" : "full",
     globalLastMessageId: row.global_last_message_id,
+    noteLastMessageId: row.note_last_message_id ?? "0",
     initialSyncDone: row.initial_sync_done === 1,
     lastSyncAt: row.last_sync_at,
   };
@@ -691,16 +884,18 @@ export async function getSyncState(hubId: string): Promise<SyncState | null> {
 export async function saveSyncState(state: SyncState): Promise<void> {
   const db = await getDb();
   await db.execute(
-    "INSERT INTO sync_state (hub_id, mode, global_last_message_id, initial_sync_done, last_sync_at) " +
-      "VALUES ($1, $2, $3, $4, $5) " +
+    "INSERT INTO sync_state (hub_id, mode, global_last_message_id, note_last_message_id, initial_sync_done, last_sync_at) " +
+      "VALUES ($1, $2, $3, $4, $5, $6) " +
       "ON CONFLICT(hub_id) DO UPDATE SET mode = excluded.mode, " +
       "global_last_message_id = excluded.global_last_message_id, " +
+      "note_last_message_id = excluded.note_last_message_id, " +
       "initial_sync_done = excluded.initial_sync_done, " +
       "last_sync_at = excluded.last_sync_at",
     [
       state.hubId,
       state.mode as string,
       state.globalLastMessageId,
+      state.noteLastMessageId ?? "0",
       state.initialSyncDone ? 1 : 0,
       state.lastSyncAt,
     ],
@@ -709,7 +904,7 @@ export async function saveSyncState(state: SyncState): Promise<void> {
 
 /**
  * Wipe the whole local cache (conversations, messages, attachments,
- * contacts) plus this hub's sync state — the "Re-sync messages"
+ * contacts, notes) plus this hub's sync state — the "Re-sync messages"
  * action. The next connect re-prompts for the sync mode.
  */
 export async function wipeCache(hubId: string): Promise<void> {
@@ -717,8 +912,508 @@ export async function wipeCache(hubId: string): Promise<void> {
   await db.execute("DELETE FROM attachments");
   await db.execute("DELETE FROM messages");
   await db.execute("DELETE FROM conversations");
+  await db.execute("DELETE FROM note_attachments");
+  await db.execute("DELETE FROM note_messages");
+  await db.execute("DELETE FROM notes");
   await db.execute("DELETE FROM contact_phones");
   await db.execute("DELETE FROM sync_state WHERE hub_id = $1", [hubId]);
+}
+
+// ---------------------------------------------------------------------------
+// Round 36: notes (schema v6 — see the module header for the encryption
+// boundary: plaintext in memory, ciphertext in these tables)
+// ---------------------------------------------------------------------------
+
+/** All notes, most recent first (titles + previews decrypted). */
+export async function listNotes(): Promise<Note[]> {
+  const db = await getDb();
+  const rows = await db.select<NoteRow[]>(
+    "SELECT * FROM notes ORDER BY last_message_at DESC",
+  );
+  if (rows.length === 0) return [];
+  // One batch decrypt for every title + preview (null previews stay
+  // null — they are not ciphertext).
+  const ciphertexts: (string | null)[] = [];
+  for (const row of rows) {
+    ciphertexts.push(row.title, row.last_message_preview);
+  }
+  const decrypted = await decryptManyBestEffort(
+    ciphertexts,
+    UNREADABLE_NOTE_TEXT,
+  );
+  return rows.map((row, i) => ({
+    id: row.id,
+    title: decrypted[i * 2] ?? UNREADABLE_NOTE_TEXT,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    lastMessageAt: row.last_message_at,
+    lastMessagePreview: decrypted[i * 2 + 1],
+    pinned: row.pinned === 1,
+    archived: row.archived === 1,
+    messageCount: row.message_count,
+    bubbleColorArgb: row.bubble_color_argb,
+    historyComplete: row.history_complete === 1,
+    minSyncedId: row.min_synced_id,
+  }));
+}
+
+/** One cached note by id, or null. */
+export async function getNote(noteId: string): Promise<Note | null> {
+  const db = await getDb();
+  const rows = await db.select<NoteRow[]>(
+    "SELECT * FROM notes WHERE id = $1",
+    [noteId],
+  );
+  const row = rows[0];
+  if (row === undefined) return null;
+  const decrypted = await decryptManyBestEffort(
+    [row.title, row.last_message_preview],
+    UNREADABLE_NOTE_TEXT,
+  );
+  return {
+    id: row.id,
+    title: decrypted[0] ?? UNREADABLE_NOTE_TEXT,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    lastMessageAt: row.last_message_at,
+    lastMessagePreview: decrypted[1],
+    pinned: row.pinned === 1,
+    archived: row.archived === 1,
+    messageCount: row.message_count,
+    bubbleColorArgb: row.bubble_color_argb,
+    historyComplete: row.history_complete === 1,
+    minSyncedId: row.min_synced_id,
+  };
+}
+
+/** One note's messages, oldest first, with each message's attachments. */
+export async function listNoteMessages(noteId: string): Promise<NoteMessage[]> {
+  const db = await getDb();
+  const rows = await db.select<NoteMessageRow[]>(
+    "SELECT * FROM note_messages WHERE note_id = $1 " +
+      "ORDER BY timestamp ASC, CAST(id AS INTEGER) ASC",
+    [noteId],
+  );
+  if (rows.length === 0) return [];
+  const attachments = await db.select<NoteAttachmentRow[]>(
+    "SELECT a.* FROM note_attachments a JOIN note_messages m ON m.id = a.note_message_id " +
+      "WHERE m.note_id = $1",
+    [noteId],
+  );
+  const byMessage = groupNoteAttachments(attachments);
+  const bodies = await decryptManyBestEffort(
+    rows.map((row) => row.body),
+    UNREADABLE_NOTE_TEXT,
+  );
+  return rows.map((row, i) => ({
+    id: row.id,
+    noteId: row.note_id,
+    body: bodies[i] ?? UNREADABLE_NOTE_TEXT,
+    timestamp: row.timestamp,
+    ...(row.edited === 1 ? { edited: true } : {}),
+    ...(byMessage.has(row.id)
+      ? { syncAttachments: byMessage.get(row.id) }
+      : {}),
+  }));
+}
+
+/**
+ * Every cached note message, grouped by note — the launch load, in
+ * two queries instead of one per note. Threads come back oldest first.
+ */
+export async function listAllNoteMessages(): Promise<
+  Record<string, NoteMessage[]>
+> {
+  const db = await getDb();
+  const rows = await db.select<NoteMessageRow[]>(
+    "SELECT * FROM note_messages ORDER BY timestamp ASC, CAST(id AS INTEGER) ASC",
+  );
+  const attachments = await db.select<NoteAttachmentRow[]>(
+    "SELECT * FROM note_attachments",
+  );
+  const byMessage = groupNoteAttachments(attachments);
+  const bodies = await decryptManyBestEffort(
+    rows.map((row) => row.body),
+    UNREADABLE_NOTE_TEXT,
+  );
+  const byNote: Record<string, NoteMessage[]> = {};
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const list = byNote[row.note_id] ?? [];
+    list.push({
+      id: row.id,
+      noteId: row.note_id,
+      body: bodies[i] ?? UNREADABLE_NOTE_TEXT,
+      timestamp: row.timestamp,
+      ...(row.edited === 1 ? { edited: true } : {}),
+      ...(byMessage.has(row.id)
+        ? { syncAttachments: byMessage.get(row.id) }
+        : {}),
+    });
+    byNote[row.note_id] = list;
+  }
+  return byNote;
+}
+
+/** One note message by id, for attachment resolution. */
+export async function getNoteMessageById(
+  id: string,
+): Promise<NoteMessage | null> {
+  const db = await getDb();
+  const rows = await db.select<NoteMessageRow[]>(
+    "SELECT * FROM note_messages WHERE id = $1 LIMIT 1",
+    [id],
+  );
+  if (rows.length === 0) return null;
+  const attachments = await db.select<NoteAttachmentRow[]>(
+    "SELECT * FROM note_attachments WHERE note_message_id = $1",
+    [id],
+  );
+  const body = (
+    await decryptManyBestEffort([rows[0].body], UNREADABLE_NOTE_TEXT)
+  )[0];
+  return {
+    id: rows[0].id,
+    noteId: rows[0].note_id,
+    body: body ?? UNREADABLE_NOTE_TEXT,
+    timestamp: rows[0].timestamp,
+    ...(rows[0].edited === 1 ? { edited: true } : {}),
+    ...(attachments.length > 0
+      ? { syncAttachments: attachments.map(rowToNoteAttachment) }
+      : {}),
+  };
+}
+
+/**
+ * How many messages are cached for one note — the fetch-on-open gate
+ * (a full thread read just to test emptiness would be wasteful on big
+ * notes).
+ */
+export async function countNoteMessages(noteId: string): Promise<number> {
+  const db = await getDb();
+  const rows = await db.select<{ count: number }[]>(
+    "SELECT COUNT(*) AS count FROM note_messages WHERE note_id = $1",
+    [noteId],
+  );
+  return rows[0]?.count ?? 0;
+}
+
+const NOTE_COLUMNS = [
+  "id",
+  "title",
+  "created_at",
+  "updated_at",
+  "last_message_at",
+  "last_message_preview",
+  "pinned",
+  "archived",
+  "message_count",
+  "bubble_color_argb",
+];
+
+/**
+ * Upsert notes. Titles + previews are encrypted before the write
+ * (one invoke per value, in parallel — notes are few). Deliberately
+ * does NOT touch `history_complete` / `min_synced_id` — those are
+ * the walk frontier, owned by `setNoteFrontier`, and a note row
+ * arriving from the phone must never reset them.
+ */
+export async function upsertNotes(notes: Note[]): Promise<void> {
+  if (notes.length === 0) return;
+  const db = await getDb();
+  const update = NOTE_COLUMNS.slice(1)
+    .map((c) => `${c} = excluded.${c}`)
+    .join(", ");
+  for (let i = 0; i < notes.length; i += 100) {
+    const chunk = notes.slice(i, i + 100);
+    const encrypted = await Promise.all(
+      chunk.map(async (n) => ({
+        title: await encryptNoteText(n.title),
+        preview:
+          n.lastMessagePreview === null
+            ? null
+            : await encryptNoteText(n.lastMessagePreview),
+      })),
+    );
+    const values: unknown[] = [];
+    for (let j = 0; j < chunk.length; j++) {
+      const n = chunk[j];
+      values.push(
+        n.id,
+        encrypted[j].title,
+        n.createdAt,
+        n.updatedAt,
+        n.lastMessageAt,
+        encrypted[j].preview,
+        n.pinned ? 1 : 0,
+        n.archived ? 1 : 0,
+        n.messageCount,
+        n.bubbleColorArgb ?? null,
+      );
+    }
+    await db.execute(
+      `INSERT INTO notes (${NOTE_COLUMNS.join(", ")}) ` +
+        `VALUES ${placeholders(chunk.length, NOTE_COLUMNS.length)} ` +
+        `ON CONFLICT(id) DO UPDATE SET ${update}`,
+      values,
+    );
+  }
+}
+
+const NOTE_MESSAGE_COLUMNS = [
+  "id",
+  "note_id",
+  "body",
+  "timestamp",
+  "attachments_count",
+  "edited",
+];
+
+/**
+ * Upsert note messages. Bodies are encrypted before the write.
+ * Attachments ride along on each message (`syncAttachments`) and are
+ * upserted with it, so a batch lands as messages + attachments in
+ * one call.
+ */
+export async function upsertNoteMessages(
+  messages: NoteMessage[],
+): Promise<void> {
+  if (messages.length === 0) return;
+  const db = await getDb();
+  const update = NOTE_MESSAGE_COLUMNS.slice(1)
+    .map((c) => `${c} = excluded.${c}`)
+    .join(", ");
+  for (let i = 0; i < messages.length; i += 100) {
+    const chunk = messages.slice(i, i + 100);
+    const encryptedBodies = await Promise.all(
+      chunk.map((m) => encryptNoteText(m.body)),
+    );
+    const values: unknown[] = [];
+    const attachments: SyncAttachment[] = [];
+    for (let j = 0; j < chunk.length; j++) {
+      const m = chunk[j];
+      values.push(
+        m.id,
+        m.noteId,
+        encryptedBodies[j],
+        m.timestamp,
+        m.syncAttachments?.length ?? 0,
+        m.edited ? 1 : 0,
+      );
+      if (m.syncAttachments) attachments.push(...m.syncAttachments);
+    }
+    await db.execute(
+      `INSERT INTO note_messages (${NOTE_MESSAGE_COLUMNS.join(", ")}) ` +
+        `VALUES ${placeholders(chunk.length, NOTE_MESSAGE_COLUMNS.length)} ` +
+        `ON CONFLICT(id) DO UPDATE SET ${update}`,
+      values,
+    );
+    if (attachments.length > 0) await upsertNoteAttachments(attachments);
+  }
+}
+
+const NOTE_ATTACHMENT_COLUMNS = [
+  "id",
+  "note_message_id",
+  "mime_type",
+  "file_name",
+  "size_bytes",
+  "width",
+  "height",
+  "duration_ms",
+  "local_path",
+];
+
+/**
+ * Upsert note attachment metadata. `local_path` is never clobbered
+ * by a metadata-only upsert: once the downloader stores bytes, later
+ * metadata refreshes keep the stored path.
+ */
+export async function upsertNoteAttachments(
+  attachments: SyncAttachment[],
+): Promise<void> {
+  if (attachments.length === 0) return;
+  const db = await getDb();
+  const update = NOTE_ATTACHMENT_COLUMNS.slice(1)
+    .map((c) =>
+      c === "local_path"
+        ? "local_path = COALESCE(excluded.local_path, note_attachments.local_path)"
+        : `${c} = excluded.${c}`,
+    )
+    .join(", ");
+  for (let i = 0; i < attachments.length; i += 100) {
+    const chunk = attachments.slice(i, i + 100);
+    const values: unknown[] = [];
+    for (const a of chunk) {
+      values.push(
+        a.id,
+        a.messageId,
+        a.mimeType,
+        a.fileName,
+        a.sizeBytes,
+        a.width,
+        a.height,
+        a.durationMs,
+        a.localPath,
+      );
+    }
+    await db.execute(
+      `INSERT INTO note_attachments (${NOTE_ATTACHMENT_COLUMNS.join(", ")}) ` +
+        `VALUES ${placeholders(chunk.length, NOTE_ATTACHMENT_COLUMNS.length)} ` +
+        `ON CONFLICT(id) DO UPDATE SET ${update}`,
+      values,
+    );
+  }
+}
+
+/** Set (or clear, with `null`) one note attachment's cached file path. */
+export async function setNoteAttachmentLocalPath(
+  id: string,
+  localPath: string | null,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    "UPDATE note_attachments SET local_path = $1 WHERE id = $2",
+    [localPath, id],
+  );
+}
+
+/** Delete a note and all its messages and attachments. */
+export async function deleteNote(id: string): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    "DELETE FROM note_attachments WHERE note_message_id IN " +
+      "(SELECT id FROM note_messages WHERE note_id = $1)",
+    [id],
+  );
+  await db.execute("DELETE FROM note_messages WHERE note_id = $1", [id]);
+  await db.execute("DELETE FROM notes WHERE id = $1", [id]);
+}
+
+/** Delete one note message and its attachments. */
+export async function deleteNoteMessage(
+  noteId: string,
+  messageId: string,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    "DELETE FROM note_attachments WHERE note_message_id = $1",
+    [messageId],
+  );
+  await db.execute(
+    "DELETE FROM note_messages WHERE id = $1 AND note_id = $2",
+    [messageId, noteId],
+  );
+}
+
+/**
+ * Delete every local note NOT in `keepIds` (with its messages and
+ * attachments) — the prune step once a full notes snapshot has
+ * landed. An empty keep list wipes all notes.
+ */
+export async function pruneNotes(keepIds: string[]): Promise<void> {
+  const db = await getDb();
+  if (keepIds.length === 0) {
+    await db.execute("DELETE FROM note_attachments");
+    await db.execute("DELETE FROM note_messages");
+    await db.execute("DELETE FROM notes");
+    return;
+  }
+  const params = keepIds.map((_, i) => `$${i + 1}`).join(", ");
+  await db.execute(
+    "DELETE FROM note_attachments WHERE note_message_id IN " +
+      `(SELECT id FROM note_messages WHERE note_id NOT IN (${params}))`,
+    keepIds,
+  );
+  await db.execute(
+    `DELETE FROM note_messages WHERE note_id NOT IN (${params})`,
+    keepIds,
+  );
+  await db.execute(`DELETE FROM notes WHERE id NOT IN (${params})`, keepIds);
+}
+
+/** Fields a note row patch can change (partial — only present fields). */
+export interface NoteFieldPatch {
+  title?: string;
+  lastMessagePreview?: string | null;
+  lastMessageAt?: number | null;
+  pinned?: boolean;
+  archived?: boolean;
+  messageCount?: number;
+}
+
+export async function updateNoteFields(
+  id: string,
+  patch: NoteFieldPatch,
+): Promise<void> {
+  const sets: string[] = [];
+  const values: unknown[] = [];
+  let n = 1;
+  if (patch.title !== undefined) {
+    sets.push(`title = $${n++}`);
+    values.push(await encryptNoteText(patch.title));
+  }
+  if (patch.lastMessagePreview !== undefined) {
+    sets.push(`last_message_preview = $${n++}`);
+    values.push(
+      patch.lastMessagePreview === null
+        ? null
+        : await encryptNoteText(patch.lastMessagePreview),
+    );
+  }
+  if (patch.lastMessageAt !== undefined) {
+    sets.push(`last_message_at = $${n++}`);
+    values.push(patch.lastMessageAt);
+  }
+  if (patch.pinned !== undefined) {
+    sets.push(`pinned = $${n++}`);
+    values.push(patch.pinned ? 1 : 0);
+  }
+  if (patch.archived !== undefined) {
+    sets.push(`archived = $${n++}`);
+    values.push(patch.archived ? 1 : 0);
+  }
+  if (patch.messageCount !== undefined) {
+    sets.push(`message_count = $${n++}`);
+    values.push(patch.messageCount);
+  }
+  if (sets.length === 0) return;
+  values.push(id);
+  const db = await getDb();
+  await db.execute(
+    `UPDATE notes SET ${sets.join(", ")} WHERE id = $${n}`,
+    values,
+  );
+}
+
+/** Fields a `note_message_updated` frame can change (the edited body). */
+export interface NoteMessageFieldPatch {
+  body?: string;
+}
+
+export async function updateNoteMessageFields(
+  id: string,
+  patch: NoteMessageFieldPatch,
+): Promise<void> {
+  if (patch.body === undefined) return;
+  const db = await getDb();
+  await db.execute("UPDATE note_messages SET body = $1 WHERE id = $2", [
+    await encryptNoteText(patch.body),
+    id,
+  ]);
+}
+
+/** Advance one note's walk frontier (see `upsertNotes`). */
+export async function setNoteFrontier(
+  id: string,
+  minSyncedId: string | null,
+  historyComplete: boolean,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    "UPDATE notes SET min_synced_id = $1, history_complete = $2 WHERE id = $3",
+    [minSyncedId, historyComplete ? 1 : 0, id],
+  );
 }
 
 // ---------------------------------------------------------------------------

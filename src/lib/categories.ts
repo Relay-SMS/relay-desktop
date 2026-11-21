@@ -13,8 +13,19 @@
  * Matching is word-boundary aware: the body is folded (lowercase,
  * accents stripped) and every non-letter/digit becomes a single space.
  * The mobile lists also cover FR/DE/ES/IT — only the English lists are
- * ported here; the other locales are a follow-up when real (non-mock)
- * messages arrive with phone sync.
+ * ported here, except the round-35 political additions, which carry
+ * their FR/ES/IT/DE words (unambiguous single words); the other
+ * locales are a follow-up when real (non-mock) messages arrive with
+ * phone sync.
+ *
+ * Round 35 adds the spam-protection rules (the real-estate pitch
+ * family, the survey pair, political words, cold-pitch wording, and
+ * pitch-follow-up signals) and the sticky category: once a stranger's
+ * conversation is Promotional it stays Promotional until the user
+ * replies — the value is computed from the FULL message body at
+ * receive time and stored on the conversation row, so a plain
+ * follow-up cannot re-file it as Personal (see
+ * `updateStickyCategory`, `computeStickyCategory`).
  */
 import type { Conversation } from "./types";
 
@@ -84,9 +95,80 @@ const PROMOTIONAL_KEYWORDS = [
 
 /** Political phrases (EN) — only count from a stranger. */
 const POLITICAL_KEYWORDS = [
+  // EN
   "election", "ballot", "vote for",
   "vote now", "your vote", "voting day", "candidate", "campaign",
   "donate", "donation",
+  // Round 35 — EN additions for the political spam family. "elect"
+  // must not match "election": word-boundary matching guarantees
+  // that (" election " does not contain " elect ").
+  "voter", "voters", "governor", "polling place", "elect",
+  // Round 35 — locale additions, only where unambiguous.
+  // FR
+  "electeur", "gouverneur", "bureau de vote", "elire",
+  // ES
+  "votante", "gobernador", "lugar de votacion",
+  // IT
+  "elettore", "governatore", "seggio elettorale", "eleggere",
+  // DE — "Wähler" only means voter, so it is safe to add.
+  "wahler",
+  // DELIBERATELY SKIPPED (round 35): DE "wählen" (also "to choose" /
+  // "to dial") and ES "elegir" (also "to choose") — both are everyday
+  // personal language, so they stay out.
+];
+
+/**
+ * Round 35 — the real-estate pitch family (stranger-gated): "Have
+ * you ever considered selling …?", "cash offer" + a real-estate noun,
+ * "available to own", "interested in buying your home/house/
+ * property", and the "sell/selling" + real-estate-noun pair. "bike"
+ * is not a real-estate noun, so "are you selling your bike?" stays
+ * Personal. "considered selling" also covers "ever considered
+ * selling" (substring of the padded body).
+ */
+const REAL_ESTATE_NOUNS = ["home", "house", "property", "condo", "land"];
+// "seiling" is the sample's spelling ("seIling" — a capital I for the
+// first L, a filter-evasion misspelling): it lowercases to "seiling",
+// NOT "selling", so the pair rule needs the variant too.
+const REAL_ESTATE_SELL_WORDS = ["selling", "sell", "seiling"];
+const REAL_ESTATE_PITCH_PHRASES = [
+  "considered selling",
+  // The observed spam spelling — see the note above.
+  "considered seiling",
+  "available to own",
+  "interested in buying your home",
+  "interested in buying your house",
+  "interested in buying your property",
+];
+
+/**
+ * Round 35 — survey spam (stranger-gated pair): "survey" together
+ * with an incentive marker. Bare "survey" is deliberately NOT a
+ * signal — "can you take my survey for class?" from a stranger is a
+ * real person asking, and stays Personal. ("$5" cannot be a keyword:
+ * "$" folds to a space, so "$5" becomes " 5 ".)
+ */
+const SURVEY_INCENTIVE_MARKERS = [
+  "we ll send you",
+  "send you",
+  "reward",
+  "gift card",
+  "get paid",
+  "earn",
+];
+
+/**
+ * Round 35 — pitch-follow-up signals (stranger-gated, standalone):
+ * the follow-up to a pitch often carries no service nouns, so the
+ * cold-pitch list rule cannot catch it ("Touching base again …
+ * Do you have a moment this week?"). Bare "following up" is
+ * deliberately NOT here — "just following up on the homework" is
+ * everyday personal language; only "following up again" counts.
+ */
+const PITCH_FOLLOWUP_SIGNALS = [
+  "touching base",
+  "do you have a moment",
+  "following up again",
 ];
 
 /** Cold-pitch offer markers and home-service nouns (EN). */
@@ -96,6 +178,8 @@ const COLD_PITCH_OFFER_MARKERS = [
   "complimentary",
   "offering",
   "reaching out",
+  // Round 35 — "We're providing affordable tree care …".
+  "providing",
 ];
 const COLD_PITCH_SERVICE_NOUNS = [
   "roof", "roofing", "solar", "inspection", "inspections",
@@ -106,11 +190,15 @@ const COLD_PITCH_SERVICE_NOUNS = [
   "tree", "trimming", "removal", "arborist", "vent", "vents",
   "cleaning", "investor", "investors",
 ];
-const COLD_PITCH_CLOSERS = ["interested"];
+const COLD_PITCH_CLOSERS = [
+  "interested",
+  // Round 35 — "Would you like pricing for trimming or removal?".
+  "would you like",
+];
 
 /** Business self-introduction: "it's Maria with Roofing Pros". */
 const BUSINESS_INTRO_REGEX =
-  / (?:it s|this is) [a-z]+ with (?!the |my |a |an |our |your |his |her |me |us |them |him )[a-z]+ /;
+  / (?:it s|this is|i m) [a-z]+ with (?!the |my |a |an |our |your |his |her |me |us |them |him )[a-z]+ /;
 
 /** OTP code words (EN phrases + bare-code patterns). */
 const OTP_KEYWORD_REGEX =
@@ -219,6 +307,36 @@ function isPoliticalVote(paddedBody: string): boolean {
   return containsAny(paddedBody, voteWords) && containsAny(paddedBody, partyWords);
 }
 
+/** Round 35 — the real-estate pitch family (see the lists above). */
+function isRealEstatePitch(paddedBody: string): boolean {
+  if (containsAny(paddedBody, REAL_ESTATE_PITCH_PHRASES)) return true;
+  if (
+    containsAny(paddedBody, REAL_ESTATE_SELL_WORDS) &&
+    containsAny(paddedBody, REAL_ESTATE_NOUNS)
+  ) {
+    return true;
+  }
+  // "cash offer" counts only with a real-estate noun — a bare cash
+  // offer ("I'll give you a cash offer for the bike") is not a pitch.
+  return (
+    paddedBody.includes(" cash offer ") &&
+    containsAny(paddedBody, REAL_ESTATE_NOUNS)
+  );
+}
+
+/** Round 35 — survey spam: "survey" + an incentive marker. */
+function isSurveySpam(paddedBody: string): boolean {
+  return (
+    paddedBody.includes(" survey ") &&
+    containsAny(paddedBody, SURVEY_INCENTIVE_MARKERS)
+  );
+}
+
+/** Round 35 — a pitch follow-up with no service nouns. */
+function isPitchFollowup(paddedBody: string): boolean {
+  return containsAny(paddedBody, PITCH_FOLLOWUP_SIGNALS);
+}
+
 function isStrangerOnlyPromo(
   paddedBody: string,
   isContact: boolean,
@@ -228,7 +346,10 @@ function isStrangerOnlyPromo(
   return (
     containsAny(paddedBody, POLITICAL_KEYWORDS) ||
     isPoliticalVote(paddedBody) ||
-    isColdSalesPitch(paddedBody)
+    isColdSalesPitch(paddedBody) ||
+    isRealEstatePitch(paddedBody) ||
+    isSurveySpam(paddedBody) ||
+    isPitchFollowup(paddedBody)
   );
 }
 
@@ -282,6 +403,99 @@ export function classifyMessage(
 }
 
 /**
+ * Round 35 — the sticky category. Once a stranger's conversation is
+ * Promotional it STAYS Promotional until the user replies: the value
+ * is computed from the FULL message body at receive time (the tab
+ * list only sees the 240-char preview, which cuts off opt-out
+ * footers) and stored on the conversation row, so a plain follow-up
+ * cannot re-file it as Personal. Contacts and groups never store a
+ * value — live classification handles them.
+ */
+
+/**
+ * Parses a stored sticky value back to a category: anything that is
+ * not one of the five category names (a stray value, a pre-migration
+ * row) is null, never a crash.
+ */
+export function parseStickyCategory(
+  value: string | null | undefined,
+): MessageCategory | null {
+  return value === "personal" ||
+    value === "otp" ||
+    value === "promotional" ||
+    value === "transactions" ||
+    value === "other"
+    ? value
+    : null;
+}
+
+/**
+ * The receive-time update for one incoming message: `fresh` is the
+ * full-body classification of the new message, `stored` the current
+ * stored value. OTP / Transactions always win (they overwrite);
+ * Promotional sticks — a later Personal / Other message keeps a
+ * stored Promotional, which is the sticky rule itself; otherwise the
+ * fresh value is stored. An outgoing message clears the stored value
+ * outright (the caller handles that — it is not a classification).
+ */
+export function updateStickyCategory(
+  stored: MessageCategory | null,
+  fresh: MessageCategory,
+): MessageCategory {
+  if (fresh === "otp" || fresh === "transactions") return fresh;
+  if (fresh === "promotional") return "promotional";
+  return stored === "promotional" ? "promotional" : fresh;
+}
+
+/** The message fields the sticky backfill reads. */
+export interface StickyBackfillMessage {
+  body: string;
+  isOutgoing: boolean;
+}
+
+/**
+ * Computes the sticky category from a conversation's cached messages
+ * (oldest first): only the incoming messages since the last outgoing
+ * one count, capped at the last 10 incoming — each is classified on
+ * its full body and folded through the receive-time rule, so the
+ * result is what live receive-time updates would have produced for
+ * those messages. Returns null for contacts / groups (never sticky)
+ * and when no incoming message counts. A promo more than 10 incoming
+ * messages back falls out of the window — the cap is the design's
+ * bound; the next promo message from the sender re-sticks it at
+ * receive time.
+ */
+export function computeStickyCategory(
+  messages: StickyBackfillMessage[],
+  sender: string | null | undefined,
+  isContact: boolean,
+  isGroup: boolean,
+): MessageCategory | null {
+  if (isContact || isGroup) return null;
+  // Walk newest-first to find the window: incoming since the last
+  // outgoing message, capped at the last 10 incoming.
+  const windowBodies: string[] = [];
+  for (
+    let i = messages.length - 1;
+    i >= 0 && windowBodies.length < 10;
+    i--
+  ) {
+    const message = messages[i];
+    if (message.isOutgoing) break;
+    windowBodies.push(message.body);
+  }
+  // Fold oldest-first through the receive-time rule.
+  let stored: MessageCategory | null = null;
+  for (let i = windowBodies.length - 1; i >= 0; i--) {
+    stored = updateStickyCategory(
+      stored,
+      classifyMessage(windowBodies[i], sender, false, false),
+    );
+  }
+  return stored;
+}
+
+/**
  * Classifies a conversation by its latest message. Groups pass a null
  * sender, so a group is Personal unless an earlier rule matched its
  * latest message. A conversation with no explicit `isContact` counts as
@@ -292,8 +506,22 @@ export function classifyMessage(
  * contacts instead silently disables those rules for every synced
  * conversation, so a cold pitch the phone files as Promotional would
  * land here as Personal.
+ *
+ * Round 35 — sticky: a stored value computed from the FULL body of
+ * the latest incoming message wins for a stranger 1:1, evaluated
+ * with CURRENT contact status — adding the sender to contacts later
+ * un-sticks via this check. Contacts and groups never store a value,
+ * so a stored value on one is stale and ignored.
  */
 export function classifyConversation(conversation: Conversation): MessageCategory {
+  if (
+    conversation.stickyCategory !== null &&
+    conversation.stickyCategory !== undefined &&
+    !conversation.isGroup &&
+    !(conversation.isContact ?? false)
+  ) {
+    return conversation.stickyCategory;
+  }
   const sender = conversation.isGroup ? null : (conversation.phoneNumber ?? null);
   return classifyMessage(
     conversation.lastMessage,

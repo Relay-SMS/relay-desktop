@@ -34,6 +34,12 @@
   /* Unknown-contact avatar (mobile's RelayAvatar `unknownGrey`):
      the neutral grey behind the solid person glyph. */
   --avatar-unknown-bg: #e6e6e6;
+  /* Note avatar (mobile's `noteTint` / `onNoteTint`): the fixed
+     pale green + dark green, in BOTH themes — the phone only varies
+     them under dynamic colours, which the desktop has no equivalent
+     of. */
+  --note-tint: #e3f2e6;
+  --on-note-tint: #14532d;
   --bubble-incoming: #e9e9eb;
   --bubble-meta-incoming: #6b6b6b;
   --bubble-meta-outgoing: rgba(255, 255, 255, 0.75);
@@ -71,6 +77,10 @@
   /* Unknown-contact avatar (mobile's RelayAvatar `unknownGrey`):
      the neutral grey behind the solid person glyph. */
   --avatar-unknown-bg: #424242;
+  /* Note avatar: the same fixed pale green + dark green as light
+     (see the light block — no dynamic colours on desktop). */
+  --note-tint: #e3f2e6;
+  --on-note-tint: #14532d;
   --bubble-incoming: #292929;
   --bubble-meta-incoming: #9a9a9a;
   --bubble-meta-outgoing: rgba(255, 255, 255, 0.75);
@@ -339,6 +349,14 @@ input {
 .sidebar-category-unread {
   font-size: 13px;
   opacity: 0.8;
+}
+
+/* Muted-category indicator, after the unread tally — like the
+   phone's muted tab, which shows its muted icon after the count at
+   0.7 alpha. */
+.sidebar-category-muted {
+  display: flex;
+  opacity: 0.7;
 }
 
 .sidebar-section {
@@ -927,6 +945,12 @@ button.list-banner {
 .avatar-unknown {
   background: var(--avatar-unknown-bg);
   color: var(--on-surface-variant);
+}
+
+/* A note's avatar: the note glyph on the fixed pale green. */
+.avatar-note {
+  background: var(--note-tint);
+  color: var(--on-note-tint);
 }
 
 /* A contact photo fills the circle (Slice 5); the initials show when
@@ -2318,6 +2342,65 @@ button.list-banner {
   text-align: center;
 }
 
+/* A failed note rename, under the name — same treatment as the
+   contact-photo error. */
+.detail-rename-error {
+  max-width: 240px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--danger);
+  text-align: center;
+}
+
+/* The inline rename editor (note mode): the name becomes an input
+   with Save (✓) / Cancel (×) beside it. */
+.detail-rename-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 0 16px;
+  box-sizing: border-box;
+}
+
+.detail-rename-input {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  border: 1px solid var(--outline);
+  border-radius: 10px;
+  padding: 0 10px;
+  font-size: 15px;
+  font-weight: 600;
+  background: var(--surface);
+  color: var(--on-surface);
+  box-sizing: border-box;
+  text-align: center;
+}
+
+.detail-rename-input:focus {
+  outline: none;
+  border-color: var(--brand);
+}
+
+.detail-rename-button {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 50%;
+  background: var(--surface-high);
+  color: var(--on-surface);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.detail-rename-button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .detail-name {
   font-size: 18px;
   font-weight: 600;
@@ -2910,6 +2993,7 @@ button.list-banner {
 
 .dialog-card.new-group-card,
 .dialog-card.new-message-card,
+.dialog-card.new-note-card,
 .dialog-card.lightbox-card,
 .sync-card.sync-mode-card {
   animation: dialog-in 180ms ease-out;
@@ -2933,6 +3017,7 @@ button.list-banner {
 
 .dialog-card.new-group-card.closing,
 .dialog-card.new-message-card.closing,
+.dialog-card.new-note-card.closing,
 .dialog-card.lightbox-card.closing,
 .sync-card.sync-mode-card.closing {
   animation: dialog-out 180ms ease-out forwards;
@@ -2950,10 +3035,12 @@ button.list-banner {
 @media (prefers-reduced-motion: reduce) {
   .dialog-card.new-group-card,
   .dialog-card.new-message-card,
+  .dialog-card.new-note-card,
   .dialog-card.lightbox-card,
   .sync-card.sync-mode-card,
   .dialog-card.new-group-card.closing,
   .dialog-card.new-message-card.closing,
+  .dialog-card.new-note-card.closing,
   .dialog-card.lightbox-card.closing,
   .sync-card.sync-mode-card.closing {
     animation: none;
@@ -3117,6 +3204,62 @@ button.list-banner {
 .schedule-custom-input:focus {
   outline: none;
   border-color: var(--brand);
+}
+
+/* The custom date + time controls sit under "Pick a date and time": the
+   date input on its own line (its popup is the calendar, which is correct
+   for the date), then the time row below it. All theme vars, so this
+   follows light + dark like the rest of the popup. */
+.schedule-custom-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-left: 34px;
+}
+
+.schedule-custom-fields .schedule-custom-input {
+  margin-left: 0;
+}
+
+.schedule-custom-time-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Hour/minute fields: just wide enough for two digits, centred text. */
+.schedule-time-input {
+  width: 52px;
+  text-align: center;
+  padding-left: 6px;
+  padding-right: 6px;
+}
+
+.schedule-time-separator {
+  font-size: 14px;
+  color: var(--on-surface);
+}
+
+/* AM/PM segmented control: one bordered pill, the selected half filled
+   with brand blue. */
+.schedule-meridiem {
+  display: flex;
+  border: 1px solid var(--outline);
+  border-radius: 8px;
+  overflow: hidden;
+  margin-left: 4px;
+}
+
+.schedule-meridiem-option {
+  padding: 8px 12px;
+  font-size: 14px;
+  background: var(--surface);
+  color: var(--on-surface);
+}
+
+.schedule-meridiem-option.selected {
+  background: var(--brand);
+  color: var(--on-brand);
 }
 
 /* ---------- New group dialog ---------- */
@@ -3344,6 +3487,48 @@ button.list-banner {
 /* A refusal, inline above the actions — the phone's message, like the
    send error under a bubble. */
 .new-group-error {
+  margin: 0 0 16px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--danger);
+}
+
+/* ---------- New note ---------- */
+
+/* Name-only, like the phone's "Name your note" screen: the base
+   380px card is wide enough — no list to fit. The explainer sits
+   below the name input with a little air above it (the phone's
+   round-36 fix: smaller text, spacing above). */
+.dialog-card.new-note-card .dialog-title {
+  margin-bottom: 16px;
+}
+
+.new-note-name-input {
+  width: 100%;
+  height: 40px;
+  border: 1px solid var(--outline);
+  border-radius: 12px;
+  padding: 0 12px;
+  font-size: 14px;
+  background: var(--surface);
+  color: var(--on-surface);
+  box-sizing: border-box;
+}
+
+.new-note-name-input:focus {
+  outline: none;
+  border-color: var(--brand);
+}
+
+.new-note-explainer {
+  margin: 12px 0 16px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--on-surface-variant);
+}
+
+/* A refusal, inline above the actions — same treatment as New group. */
+.new-note-error {
   margin: 0 0 16px;
   font-size: 13px;
   line-height: 1.4;

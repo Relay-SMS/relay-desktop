@@ -747,7 +747,10 @@ export function PersonIcon(props: IconProps) {
 /** Solid person silhouette — Kristin's person.svg, mobile's
  * ic_person_solid.xml, 19x19 viewBox. The unknown-contact avatar
  * glyph (mobile's RelayAvatar); NOT the Personal-category mark —
- * that's PersonIcon above. */
+ * that's PersonIcon above. The path data is duplicated in
+ * `src/lib/notificationAvatar.ts` (the canvas `Path2D` render for
+ * notification icons) — if this path ever changes, update that
+ * copy too. */
 export function PersonSolidIcon(props: IconProps) {
   return (
     <Base {...props} viewBox="0 0 19 19">
@@ -864,7 +867,7 @@ export function DocumentIcon(props: IconProps) {
 }
 
 /** Cloud with a down arrow — cloud-download-outline.svg, 20x20
- * viewBox. The file-row download button. */
+ * viewBox. The media-tile download button (Photos/Videos tabs). */
 export function CloudDownloadIcon(props: IconProps) {
   return (
     <Base {...props} viewBox="0 0 20 20" fill="none" stroke="currentColor">
@@ -879,8 +882,9 @@ export function CloudDownloadIcon(props: IconProps) {
 }
 
 /** Tray with a down arrow — download-outline.svg, 18x18 viewBox.
- * The lightbox Download button (the cloud mark above was the wrong
- * icon there — this is the plain download mark). */
+ * The lightbox Download button and the Files-tab save button (the
+ * cloud mark above was the wrong icon in both places — this is the
+ * plain download mark). */
 export function DownloadIcon(props: IconProps) {
   return (
     <Base {...props} viewBox="0 0 18 18" fill="none" stroke="currentColor">
@@ -1184,6 +1188,40 @@ export function AlertCircleOutlineIcon(props: IconProps) {
         strokeLinejoin="round"
       />
       <path d="M15.5 22.2759C15.2605 22.2759 15.0264 22.2049 14.8272 22.0718C14.6281 21.9387 14.4729 21.7496 14.3812 21.5283C14.2896 21.3071 14.2656 21.0636 14.3123 20.8287C14.3591 20.5938 14.4744 20.378 14.6437 20.2087C14.8131 20.0393 15.0289 19.924 15.2638 19.8773C15.4987 19.8305 15.7421 19.8545 15.9634 19.9462C16.1847 20.0378 16.3738 20.193 16.5069 20.3922C16.6399 20.5913 16.7109 20.8254 16.7109 21.0649C16.7109 21.3861 16.5834 21.6941 16.3563 21.9212C16.1292 22.1483 15.8212 22.2759 15.5 22.2759Z" />
+    </Base>
+  );
+}
+
+/**
+ * Note — ic_note.xml, 31x31 viewBox (document-text-outline, Ionicons
+ * style): the document with a folded corner, plus two text lines.
+ * Path data copied verbatim; the source's black strokes become
+ * currentColor so the call site tints them.
+ */
+export function NoteIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 31 31" fill="none" stroke="currentColor">
+      <path
+        d="M25.1875 13.396V25.1875C25.1875 25.9583 24.8813 26.6975 24.3363 27.2425C23.7913 27.7876 23.052 28.0937 22.2812 28.0938H8.71875C7.94796 28.0937 7.20875 27.7876 6.66372 27.2425C6.11869 26.6975 5.8125 25.9583 5.8125 25.1875V5.8125C5.8125 5.04171 6.11869 4.3025 6.66372 3.75747C7.20875 3.21244 7.94796 2.90625 8.71875 2.90625H14.6978C15.2114 2.90633 15.7041 3.11039 16.0673 3.47357L24.6202 12.0264C24.9834 12.3897 25.1874 12.8823 25.1875 13.396Z"
+        strokeWidth="2"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M15.5 3.39062V10.6562C15.5 11.1701 15.7041 11.6629 16.0675 12.0263C16.4308 12.3896 16.9236 12.5938 17.4375 12.5938H24.7031"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M10.5 17.5H20.5"
+        strokeWidth="2"
+        strokeLinecap="round"
+      />
+      <path
+        d="M10.5 22H20.5"
+        strokeWidth="2"
+        strokeLinecap="round"
+      />
     </Base>
   );
 }

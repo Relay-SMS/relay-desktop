@@ -1,5 +1,17 @@
 import { useMemo, useRef, useState } from "react";
-import { formatTime } from "../lib/dateGroups";
+import {
+  defaultCustomDateTime,
+  normalizeHour,
+  normalizeMinute,
+  parseCustomDateTime,
+  presetLabel,
+  sanitizeTimeDigits,
+  schedulePresets,
+  stepHour,
+  stepMinute,
+  toLocalDateValue,
+  type Meridiem,
+} from "../lib/scheduleTime";
 import { Dialog } from "./Dialog";
 
 /**
@@ -8,6 +20,14 @@ import { Dialog } from "./Dialog";
  * to send, four preset times across the next 24 hours, and "Pick a date
  * and time" for anything else. The Schedule button stays disabled until
  * there is a message and a future send time.
+ *
+ * The custom time is three separate controls, not one datetime-local
+ * input: the webview's datetime-local has only ONE popup — the calendar —
+ * so tapping the hour, the minute, or the AM/PM segment opened the
+ * calendar and there was no way to adjust the time at all. The date input
+ * keeps the calendar (correct for the date part); the time is typed
+ * hour/minute fields with ArrowUp/ArrowDown stepping, and AM/PM is its
+ * own segmented control.
  *
  * The schedule goes to the hub phone (the phone sends it at the chosen
  * time); the Scheduled view keeps the local record until it fires.
@@ -28,15 +48,20 @@ export function ScheduleDialog({
   const [body, setBody] = useState(initialBody ?? "");
   const [selectedPreset, setSelectedPreset] = useState<number | null>(null);
   const [customOpen, setCustomOpen] = useState(false);
-  const [customValue, setCustomValue] = useState("");
-  const customInputRef = useRef<HTMLInputElement>(null);
+  const [customDate, setCustomDate] = useState("");
+  const [customHour, setCustomHour] = useState("");
+  const [customMinute, setCustomMinute] = useState("");
+  const [customMeridiem, setCustomMeridiem] = useState<Meridiem>("AM");
+  const customDateRef = useRef<HTMLInputElement>(null);
 
   // Presets are computed once, when the dialog opens — like mobile, which
   // recomputes them each time the menu opens.
   const presets = useMemo(() => schedulePresets(Date.now()), []);
   const now = useMemo(() => Date.now(), []);
 
-  const customEpoch = customValue ? new Date(customValue).getTime() : NaN;
+  const customEpoch = customOpen
+    ? parseCustomDateTime(customDate, customHour, customMinute, customMeridiem)
+    : NaN;
   const customValid =
     Number.isFinite(customEpoch) && customEpoch > Date.now() + 60_000;
   const sendAt =
@@ -76,7 +101,6 @@ export function ScheduleDialog({
             onClick={() => {
               setSelectedPreset(preset.epochMillis);
               setCustomOpen(false);
-              setCustomValue("");
             }}
           >
             <span
@@ -96,7 +120,17 @@ export function ScheduleDialog({
           onClick={() => {
             setSelectedPreset(null);
             setCustomOpen(true);
-            window.setTimeout(() => customInputRef.current?.focus(), 0);
+            // First open starts from a valid time — one hour from now —
+            // so the user only adjusts what they want to change. Later
+            // opens keep whatever they already picked.
+            if (customDate === "") {
+              const defaults = defaultCustomDateTime(Date.now());
+              setCustomDate(defaults.dateValue);
+              setCustomHour(defaults.hourValue);
+              setCustomMinute(defaults.minuteValue);
+              setCustomMeridiem(defaults.meridiem);
+            }
+            window.setTimeout(() => customDateRef.current?.focus(), 0);
           }}
         >
           <span
@@ -106,93 +140,86 @@ export function ScheduleDialog({
           <span className="schedule-preset-label">Pick a date and time</span>
         </button>
         {customOpen && (
-          <input
-            ref={customInputRef}
-            className="schedule-custom-input"
-            type="datetime-local"
-            value={customValue}
-            min={toLocalInputValue(Date.now() + 60_000)}
-            aria-label="Pick a date and time"
-            onChange={(e) => {
-              setCustomValue(e.currentTarget.value);
-              setSelectedPreset(null);
-            }}
-          />
+          <div className="schedule-custom-fields">
+            <input
+              ref={customDateRef}
+              className="schedule-custom-input"
+              type="date"
+              value={customDate}
+              min={toLocalDateValue(Date.now())}
+              aria-label="Pick a date"
+              onChange={(e) => {
+                setCustomDate(e.currentTarget.value);
+                setSelectedPreset(null);
+              }}
+            />
+            <div className="schedule-custom-time-row">
+              <input
+                className="schedule-custom-input schedule-time-input"
+                type="text"
+                inputMode="numeric"
+                value={customHour}
+                placeholder="HH"
+                aria-label="Hour, 1 to 12"
+                onChange={(e) => {
+                  setCustomHour(sanitizeTimeDigits(e.currentTarget.value));
+                  setSelectedPreset(null);
+                }}
+                onBlur={(e) => setCustomHour(normalizeHour(e.currentTarget.value))}
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setCustomHour(stepHour(customHour, e.key === "ArrowUp" ? 1 : -1));
+                    setSelectedPreset(null);
+                  }
+                }}
+              />
+              <span className="schedule-time-separator" aria-hidden="true">:</span>
+              <input
+                className="schedule-custom-input schedule-time-input"
+                type="text"
+                inputMode="numeric"
+                value={customMinute}
+                placeholder="MM"
+                aria-label="Minute, 00 to 59"
+                onChange={(e) => {
+                  setCustomMinute(sanitizeTimeDigits(e.currentTarget.value));
+                  setSelectedPreset(null);
+                }}
+                onBlur={(e) => setCustomMinute(normalizeMinute(e.currentTarget.value))}
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setCustomMinute(stepMinute(customMinute, e.key === "ArrowUp" ? 1 : -1));
+                    setSelectedPreset(null);
+                  }
+                }}
+              />
+              <div
+                className="schedule-meridiem"
+                role="radiogroup"
+                aria-label="AM or PM"
+              >
+                {(["AM", "PM"] as const).map((option) => (
+                  <button
+                    key={option}
+                    type="button"
+                    role="radio"
+                    aria-checked={customMeridiem === option}
+                    className={`schedule-meridiem-option${customMeridiem === option ? " selected" : ""}`}
+                    onClick={() => {
+                      setCustomMeridiem(option);
+                      setSelectedPreset(null);
+                    }}
+                  >
+                    {option}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
         )}
       </div>
     </Dialog>
   );
-}
-
-interface SchedulePreset {
-  epochMillis: number;
-  isInOneHour: boolean;
-}
-
-const ONE_HOUR_MS = 3_600_000;
-const MIN_PRESET_GAP_MS = 15 * 60_000;
-const BACKFILL_OFFSET_HOURS = [2, 6, 12, 18];
-
-/** Four preset send times across the next 24 hours — mobile's schedulePresets. */
-function schedulePresets(nowMillis: number): SchedulePreset[] {
-  const candidates = [
-    { epochMillis: nowMillis + ONE_HOUR_MS, isInOneHour: true },
-    { epochMillis: nextClockTime(nowMillis, 20, 0), isInOneHour: false },
-    { epochMillis: nextClockTime(nowMillis, 9, 0), isInOneHour: false },
-    { epochMillis: nextClockTime(nowMillis, 12, 0), isInOneHour: false },
-  ].sort((a, b) => a.epochMillis - b.epochMillis);
-  const kept: SchedulePreset[] = [];
-  for (const candidate of candidates) {
-    if (
-      kept.length === 0 ||
-      candidate.epochMillis - kept[kept.length - 1].epochMillis >=
-        MIN_PRESET_GAP_MS
-    ) {
-      kept.push(candidate);
-    }
-  }
-  if (kept.length < 4) {
-    for (const offsetHours of BACKFILL_OFFSET_HOURS) {
-      if (kept.length >= 4) break;
-      const epoch = nowMillis + offsetHours * ONE_HOUR_MS;
-      if (kept.every((k) => Math.abs(epoch - k.epochMillis) >= MIN_PRESET_GAP_MS)) {
-        kept.push({ epochMillis: epoch, isInOneHour: false });
-      }
-    }
-    kept.sort((a, b) => a.epochMillis - b.epochMillis);
-  }
-  return kept.slice(0, 4);
-}
-
-/** The next occurrence of hour:minute after now (today, else tomorrow). */
-function nextClockTime(nowMillis: number, hour: number, minute: number): number {
-  const d = new Date(nowMillis);
-  d.setHours(hour, minute, 0, 0);
-  if (d.getTime() <= nowMillis) d.setDate(d.getDate() + 1);
-  return d.getTime();
-}
-
-/** "In 1 hour · 5:50 PM", or "Today, 8:00 PM" / "Tomorrow, 9:00 AM". */
-function presetLabel(preset: SchedulePreset, nowMillis: number): string {
-  const time = formatTime(new Date(preset.epochMillis));
-  if (preset.isInOneHour) return `In 1 hour · ${time}`;
-  const day = isSameDay(preset.epochMillis, nowMillis) ? "Today" : "Tomorrow";
-  return `${day}, ${time}`;
-}
-
-function isSameDay(aMillis: number, bMillis: number): boolean {
-  const a = new Date(aMillis);
-  const b = new Date(bMillis);
-  return (
-    a.getFullYear() === b.getFullYear() &&
-    a.getMonth() === b.getMonth() &&
-    a.getDate() === b.getDate()
-  );
-}
-
-/** Formats a timestamp for a datetime-local input (local time, no seconds). */
-function toLocalInputValue(millis: number): string {
-  const d = new Date(millis);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }

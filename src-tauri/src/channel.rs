@@ -134,6 +134,40 @@ const SYNC_MESSAGE_TYPES: &[&str] = &[
     "incoming_call",
     "call_state",
     "dial_result",
+    // Category mutes (phone is the source of truth): `category_mutes`
+    // is the phone's full muted set, sent on connect and on every
+    // change — without it the desktop never learns a phone-side mute.
+    // `set_category_muted` travels desktop→phone (the Settings
+    // toggle's write-through, sent by the `set_category_muted`
+    // command in lib.rs, not through this list) and is listed here
+    // only so the pair stays together; the forwarder only ever sees
+    // server→client frames, so it is inert here.
+    "category_mutes",
+    "set_category_muted",
+    // Round 36, notes phase 2: every server→client note type. A
+    // missing type is SILENTLY DROPPED (no log, no error) — the
+    // single most likely phase-2 integration bug, so the list is
+    // the contract: snapshot (`notes`, `note_messages_batch`),
+    // live pushes (`note_new`, `note_updated`, `note_deleted`,
+    // `note_message_new`, `note_message_deleted`,
+    // `note_message_updated`), and the request answers
+    // (`note_created`, `note_message_saved`, `note_message_failed`).
+    // The client→server frames (`create_note`,
+    // `save_note_message`, `edit_note_message`, `rename_note`,
+    // `delete_note`, `delete_note_message`, `set_note_pin`,
+    // `set_note_archived`, `note_messages_request`) travel
+    // desktop→phone through the lib.rs commands, not this list.
+    "notes",
+    "note_messages_batch",
+    "note_new",
+    "note_updated",
+    "note_deleted",
+    "note_message_new",
+    "note_message_deleted",
+    "note_message_updated",
+    "note_created",
+    "note_message_saved",
+    "note_message_failed",
 ];
 
 /// The live WebSocket to the hub (TLS stream over TCP).
@@ -1338,6 +1372,10 @@ mod tests {
             "incoming_call",
             "call_state",
             "dial_result",
+            // Category mutes: the phone's full muted set
+            // (`set_category_muted` is client→server, so it stays
+            // out of this server→client list).
+            "category_mutes",
         ] {
             assert!(SYNC_MESSAGE_TYPES.contains(&t), "{t} is not forwarded");
         }

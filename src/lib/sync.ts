@@ -32,6 +32,7 @@ import {
   AVATAR_ID_PREFIX,
   AttachmentDownloader,
   AttachmentUploader,
+  NOTE_ATTACHMENT_ID_PREFIX,
   UploadError,
   avatarNumber,
   base64urlEncode,
@@ -40,10 +41,20 @@ import {
   deleteAttachmentFile,
   displayUrlFor,
   isAvatarId,
+  isNoteAttachmentId,
   localAvatarRelativePath,
+  noteAttachmentId,
+  rawNoteAttachmentId,
   writeVerifiedFile,
 } from "./attachments";
 import { loadCacheHubId, saveCacheHubId } from "./cacheHub";
+import {
+  CATEGORY_ORDER,
+  classifyMessage,
+  computeStickyCategory,
+  updateStickyCategory,
+  type MessageCategory,
+} from "./categories";
 import {
   callStore,
   connectCall,
@@ -67,6 +78,7 @@ import {
   clearLocalAvatar,
   deleteContactPhones,
   deleteConversation,
+  getConversation,
   getMessageById,
   getSyncState,
   hasOutgoingMessage,
@@ -82,6 +94,7 @@ import {
   setContactAvatarPath,
   setConversationFrontier,
   setLocalAvatar,
+  setStickyCategory,
   updateMessageFields,
   upsertContactPhones,
   upsertConversations,
@@ -89,21 +102,39 @@ import {
   wipeCache,
   type MessageFieldPatch,
 } from "./db";
+// Round 36: the note cache functions come in through a NAMESPACE
+// import, not named imports — the engine tests resolve `./db` to
+// `tests/stubs/sync-db.mjs`, which is FROZEN (round 35) and cannot
+// gain the new exports; a named import of a missing export fails
+// ESM linking for every engine test. A namespace import links
+// regardless, and the note handlers only run when a note frame
+// arrives (no existing test sends one). New tests use a stub that
+// provides the note functions (see `tests/stubs/sync-notes-db.mjs`).
+import * as notesDb from "./db";
 import {
   cancelScheduled as invokeCancelScheduled,
   conversationAction,
   createConversation as invokeCreateConversation,
+  createNote as invokeCreateNote,
+  deleteNote as invokeDeleteNote,
+  deleteNoteMessage as invokeDeleteNoteMessage,
   dialRequest as invokeDialRequest,
+  editNoteMessage as invokeEditNoteMessage,
   markAllRead as invokeMarkAllRead,
   markRead as invokeMarkRead,
+  noteAction as invokeNoteAction,
   noteHubTunnelIp as invokeNoteHubTunnelIp,
   onSyncMessage,
+  renameNote as invokeRenameNote,
   requestAttachment as invokeRequestAttachment,
   requestAvatar as invokeRequestAvatar,
   requestContacts as invokeRequestContacts,
   requestMessages,
+  requestNoteMessages as invokeRequestNoteMessages,
+  saveNoteMessage as invokeSaveNoteMessage,
   scheduleMessage as invokeScheduleMessage,
   sendMessage,
+  setCategoryMuted as invokeSetCategoryMuted,
   setContactPhoto as invokeSetContactPhoto,
   setPinnedMessage as invokeSetPinnedMessage,
   setReaction as invokeSetReaction,
@@ -112,6 +143,7 @@ import {
   uploadAttachmentStart,
   type ConnectionStatus,
   type ConversationFlagAction,
+  type NoteFlagAction,
   type SendAttachmentWire,
 } from "./link";
 import {
@@ -135,6 +167,11 @@ import type {
   Message,
   MessageAttachment,
   MessageStatus,
+  Note,
+  NoteActionRevertInfo,
+  NoteCreateFailureInfo,
+  NoteMessage,
+  NoteMessageFailureInfo,
   ScheduledMessage,
   SendFailureInfo,
   StagedItem,
@@ -213,6 +250,36 @@ export function shouldShowSyncDialog(
   return deltaElapsed || ui.progress.total > 0;
 }
 
+/**
+ * Parse a `category_mutes` frame payload: the phone's full set of
+ * muted categories. The wire field is `muted_categories` (an array of
+ * lowercase wire names); `categories` is accepted as a fallback.
+ * Unknown names are dropped, duplicates collapsed, and the order is
+ * normalized to `CATEGORY_ORDER` so the state is comparable by value.
+ * Anything malformed yields an empty set — never a throw (a bad frame
+ * must not kill the engine).
+ */
+export function parseCategoryMutes(
+  payload: Record<string, unknown>,
+): MessageCategory[] {
+  const primary = payload["muted_categories"];
+  const list = Array.isArray(primary) ? primary : payload["categories"];
+  if (!Array.isArray(list)) return [];
+  const found = new Set<string>();
+  for (const value of list) {
+    if (typeof value === "string") found.add(value);
+  }
+  return CATEGORY_ORDER.filter((category) => found.has(category));
+}
+
+/** A wire category name, or null when the value isn't a known one. */
+function asCategory(value: unknown): MessageCategory | null {
+  return typeof value === "string" &&
+    (CATEGORY_ORDER as string[]).includes(value)
+    ? (value as MessageCategory)
+    : null;
+}
+
 /** What the engine reports back to the app (App wires these to setState). */
 export interface SyncEngineCallbacks {
   /** Phase / progress / error for the dialog + mode prompt. */
@@ -245,6 +312,62 @@ export interface SyncEngineCallbacks {
    * no optimistic change to revert.
    */
   onConversationCreateFailed: (info: ConversationCreateFailureInfo) => void;
+  // ---- Round 36: notes ----
+  /** The full note list, freshly read from the cache. */
+  onNotes: (notes: Note[]) => void;
+  /** All cached note threads, freshly read from the cache. */
+  onNoteMessages: (messagesById: Record<string, NoteMessage[]>) => void;
+  /**
+   * One note's cached entries, freshly read after a fetch-on-open
+   * walk finished — `note_messages_batch` frames otherwise never
+   * notify the UI, so without this the fetched note would sit
+   * empty in React state until the next full refresh.
+   */
+  onNoteThreadMessages: (noteId: string, messages: NoteMessage[]) => void;
+  /** One note row arrived (live push). */
+  onNoteUpsert: (note: Note) => void;
+  /** One note disappeared on the phone. */
+  onNoteDeleted: (id: string) => void;
+  /**
+   * The phone created the note — the note is already upserted and
+   * the list refreshed, so the app just opens it.
+   */
+  onNoteCreated: (noteId: string) => void;
+  /**
+   * The phone refused a `create_note` request — the dialog stays
+   * open and shows the phone's message. No note id, no optimistic
+   * change to revert.
+   */
+  onNoteCreateFailed: (info: NoteCreateFailureInfo) => void;
+  /** One live note entry arrived. */
+  onNoteMessageNew: (message: NoteMessage) => void;
+  /** One note entry's text changed (an edit from the phone). */
+  onNoteMessageUpdated: (noteId: string, message: NoteMessage) => void;
+  /** One note entry was deleted on the phone. */
+  onNoteMessageDeleted: (noteId: string, messageId: string) => void;
+  /** A save just started: the optimistic row, to append to the thread. */
+  onOptimisticNoteMessage: (message: NoteMessage) => void;
+  /**
+   * The optimistic row with `localId` is now the real entry (ack or
+   * live push won the race): replace the row. A no-op when the row
+   * is already gone (a `sync_complete` refresh dropped it first).
+   */
+  onNoteMessageReconciled: (localId: string, message: NoteMessage) => void;
+  /** A save failed — mark the row failed (or drop it, see the code). */
+  onNoteMessageFailed: (failure: NoteMessageFailureInfo) => void;
+  /** The phone did not apply a note action — revert the optimistic change. */
+  onNoteActionReverted: (info: NoteActionRevertInfo) => void;
+  /**
+   * A note attachment's bytes are cached (`localPath` set) — patch
+   * the entry's attachment in React state. `localPath: null` clears
+   * a stale path (the cached file was gone or the wrong size) so
+   * the placeholder re-renders and the download starts.
+   */
+  onNoteAttachmentReady: (
+    attachmentId: string,
+    messageId: string,
+    localPath: string | null,
+  ) => void;
   /** One live message arrived. */
   onMessageNew: (message: Message) => void;
   /** One message's state changed (status / reaction / read / starred). */
@@ -268,6 +391,13 @@ export interface SyncEngineCallbacks {
   onSendFailed: (failure: SendFailureInfo) => void;
   /** The phone did not apply an action — revert the optimistic change. */
   onActionReverted: (info: ActionRevertInfo) => void;
+  /**
+   * The phone's full set of muted categories (`category_mutes` frame,
+   * sent on connect and on every change). The phone is the source of
+   * truth — this replaces the desktop's list outright, and the
+   * localStorage copy is only the pre-sync cache.
+   */
+  onCategoryMutes: (muted: MessageCategory[]) => void;
   // ---- Phase 2: scheduled messages ----
   /**
    * The phone stored a schedule (`message_scheduled`): the local
@@ -447,6 +577,7 @@ const WRITE_BACK_ACTIONS: ReadonlySet<string> = new Set([
   "set_blocked",
   "set_reaction",
   "set_pinned_message",
+  "set_category_muted",
 ]);
 
 function isWriteBackAction(value: string): value is WriteBackAction {
@@ -596,6 +727,69 @@ function mapWireMessage(
       : {}),
     ...(asString(value.reaction, "") !== ""
       ? { reaction: asString(value.reaction, "") }
+      : {}),
+    ...(syncAttachments.length > 0 ? { syncAttachments } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Round 36: notes — wire mappers (mirror mapWireConversation /
+// mapWireMessage; the wire shapes are §4.1 of the notes design)
+// ---------------------------------------------------------------------------
+
+function mapWireNoteAttachment(
+  value: Record<string, unknown>,
+  messageId: string,
+): SyncAttachment | null {
+  const attachment = mapWireAttachment(value, messageId);
+  if (attachment === null) return null;
+  // A note attachment: its cached bytes are the AES-256-GCM envelope
+  // (§3.3), and its id lives in the note-attachment id space.
+  return { ...attachment, isNote: true };
+}
+
+/** One NOTE payload (§4.1): the hub's note row, stringified ids. */
+function mapWireNote(value: Record<string, unknown>): Note | null {
+  const id = asString(value.id, "");
+  if (id === "") return null;
+  return {
+    id,
+    title: asString(value.title, ""),
+    createdAt: asNumber(value.created_at, 0),
+    updatedAt: asNumber(value.updated_at, 0),
+    lastMessageAt: asNumberOrNull(value.last_message_at),
+    lastMessagePreview: asStringOrNull(value.last_message_preview),
+    pinned: asBool(value.pinned),
+    archived: asBool(value.archived),
+    messageCount: asNumber(value.message_count, 0),
+    bubbleColorArgb: asNumberOrNull(value.bubble_color_argb),
+  };
+}
+
+/** One NOTE MESSAGE payload (§4.1): the hub's note-message row. */
+function mapWireNoteMessage(value: Record<string, unknown>): NoteMessage | null {
+  const id = asString(value.id, "");
+  const noteId = asString(value.note_id, "");
+  if (id === "" || noteId === "") return null;
+  const attachmentsRaw = Array.isArray(value.attachments)
+    ? value.attachments
+    : [];
+  const syncAttachments = attachmentsRaw
+    .filter(isRecord)
+    .map((a) => mapWireNoteAttachment(a, id))
+    .filter((a): a is SyncAttachment => a !== null);
+  return {
+    id,
+    noteId,
+    body: asString(value.body, ""),
+    timestamp: asNumber(value.date, 0),
+    // The phone omits `edited` when false — the flag is present
+    // only on entries edited after they were saved.
+    ...(asBool(value.edited) ? { edited: true } : {}),
+    // Present only on entries this desktop saved — the key that
+    // reconciles a live push with its optimistic row.
+    ...(asString(value.client_message_id, "") !== ""
+      ? { clientMessageId: asString(value.client_message_id, "") }
       : {}),
     ...(syncAttachments.length > 0 ? { syncAttachments } : {}),
   };
@@ -819,9 +1013,29 @@ export class SyncEngine {
   private snapshotIds = new Set<string>();
   private isGroupById = new Map<string, boolean>();
 
+  // Round 36: notes — the parallel cursor + snapshot set (note
+  // messages live in their own id space, so they need their own
+  // cursor, persisted as `note_last_message_id` in `sync_state`).
+  private maxStoredNoteId = "0";
+  /** Note ids seen in this run's snapshot (prune set). */
+  private snapshotNoteIds = new Set<string>();
+  /**
+   * Raw ids of note attachments (the downloader + progress sets
+   * namespace them as `note:<id>` — the note-attachment id space
+   * can collide with MMS attachment ids, so the raw id alone is
+   * ambiguous there). Populated when a note message carrying
+   * attachments is mapped, so chunk frames route before any
+   * download starts.
+   */
+  private noteAttachmentIds = new Set<string>();
+
   // Gap-fill (runs after sync_complete, silent background work).
   private gapFillQueue: string[] = [];
   private gapFillActive = false;
+  // Round 36: the note gap-fill queue — same shape, walked with
+  // `note_messages_request` after the conversation queue drains.
+  private noteGapFillQueue: string[] = [];
+  private noteGapFillActive = false;
 
   // Fetch-on-open (Fix D): conversations with a walk in flight, and
   // ones already fetched this session. Two sets, not one: a
@@ -832,6 +1046,9 @@ export class SyncEngine {
   // set also clears on disconnect (its replies will never arrive).
   private fetchInFlight = new Set<string>();
   private fetchedThisSession = new Set<string>();
+  // Round 36: the same two sets for note fetch-on-open.
+  private fetchNoteInFlight = new Set<string>();
+  private fetchedNotesThisSession = new Set<string>();
 
   // Slice 3 — pending outbox (in-memory only, never in relay.db).
   /**
@@ -910,6 +1127,19 @@ export class SyncEngine {
   // the dialog fails instead of hanging forever.
   private createTimeout: ReturnType<typeof setTimeout> | null = null;
   private createPending = false;
+  // Round 36: the same one-create-at-most guard for `create_note`
+  // (the phone answers `note_created` or an `action_result`
+  // refusal). The note dialog disables Create while one runs.
+  private createNoteTimeout: ReturnType<typeof setTimeout> | null = null;
+  private createNotePending = false;
+  /**
+   * Note saves awaiting their ack, by client key. The value is the
+   * optimistic row itself: it already carries the local id, the
+   * note, and the body as typed (a retry re-sends it verbatim). A
+   * failed save KEEPS its entry — the retry reuses the same key,
+   * and the phone's dedup re-dispatches instead of double-saving.
+   */
+  private pendingNoteSaves = new Map<string, NoteMessage>();
   /**
    * Schedules the phone confirmed (`message_scheduled`), by client
    * key — waiting for the fired message (`message_new` carrying the
@@ -936,6 +1166,30 @@ export class SyncEngine {
 
   constructor(callbacks: SyncEngineCallbacks) {
     this.callbacks = callbacks;
+    // Round 36: fill in no-ops for any note callback the caller
+    // omitted — older tests construct the engine with a partial
+    // callbacks object (they predate notes), and a missing callback
+    // must not throw mid-sync. The app always passes the full set.
+    const cb = this.callbacks as unknown as Record<string, unknown>;
+    for (const key of [
+      "onNotes",
+      "onNoteMessages",
+      "onNoteThreadMessages",
+      "onNoteUpsert",
+      "onNoteDeleted",
+      "onNoteCreated",
+      "onNoteCreateFailed",
+      "onNoteMessageNew",
+      "onNoteMessageUpdated",
+      "onNoteMessageDeleted",
+      "onOptimisticNoteMessage",
+      "onNoteMessageReconciled",
+      "onNoteMessageFailed",
+      "onNoteActionReverted",
+      "onNoteAttachmentReady",
+    ] as const) {
+      if (typeof cb[key] !== "function") cb[key] = () => {};
+    }
     this.downloader = new AttachmentDownloader(
       {
         onReady: (attachmentId, messageId, localPath) => {
@@ -946,6 +1200,23 @@ export class SyncEngine {
               avatarNumber(attachmentId),
               localPath,
             );
+            return;
+          }
+          // Round 36: note attachments land here with the namespaced
+          // id — the `local_path` write goes to `note_attachments`
+          // (the downloader skips its own write for them), and the
+          // callback carries the RAW id (the attachment object's id
+          // in React state). Progress / failed / empty below keep the
+          // namespaced id — App's sets key on it.
+          if (isNoteAttachmentId(attachmentId)) {
+            const rawId = rawNoteAttachmentId(attachmentId);
+            void notesDb
+              .setNoteAttachmentLocalPath(rawId, localPath)
+              .catch(() => {});
+            if (localPath !== null) {
+              diag("info", `download complete ${attachmentId}`);
+            }
+            this.callbacks.onNoteAttachmentReady(rawId, messageId, localPath);
             return;
           }
           // TEMP-DIAG: attachment ids are opaque numbers (avatars are
@@ -992,7 +1263,19 @@ export class SyncEngine {
       (attachmentId, messageId) =>
         isAvatarId(attachmentId)
           ? invokeRequestAvatar(avatarNumber(attachmentId))
-          : invokeRequestAttachment(attachmentId, messageId),
+          : isNoteAttachmentId(attachmentId)
+            ? // The wire carries the PREFIXED ids on BOTH fields:
+              // the phone routes on the `note:` prefix (hub
+              // note-attachment ids and MMS attachment ids are
+              // independent sequences, so bare ids are ambiguous)
+              // and strips it there. Chunk frames echo the
+              // prefixed id, so the downloader — keyed by the
+              // namespaced id — routes them back.
+              invokeRequestAttachment(
+                attachmentId,
+                `${NOTE_ATTACHMENT_ID_PREFIX}${messageId}`,
+              )
+            : invokeRequestAttachment(attachmentId, messageId),
     );
     this.uploader = new AttachmentUploader({
       start: (clientMessageId, index, mimeType, fileName, sizeBytes, sha256) =>
@@ -1039,6 +1322,7 @@ export class SyncEngine {
   dispose(): void {
     this.disposed = true;
     this.clearCreateTimeout();
+    this.clearCreateNoteTimeout();
     this.unlisten?.();
     this.unlisten = null;
   }
@@ -1063,15 +1347,41 @@ export class SyncEngine {
     this.isGroupById = new Map(
       conversations.map((c) => [c.id, c.isGroup]),
     );
+    const allMessages = await listAllMessages();
+    // Round 36: the notes cache loads the same way (the db layer
+    // decrypts on read). The note cursor seeds from the stored sync
+    // state below, in `handleConnection`'s resume path — the load
+    // itself only emits the cached rows.
+    const notes = await notesDb.listNotes().catch(() => []);
+    const allNoteMessages = await notesDb
+      .listAllNoteMessages()
+      .catch(() => ({}));
+    for (const list of Object.values(allNoteMessages)) {
+      for (const message of list) {
+        for (const attachment of message.syncAttachments ?? []) {
+          this.noteAttachmentIds.add(attachment.id);
+        }
+      }
+    }
+    // Round 35 — the sticky backfill runs on the launch load too, so
+    // an upgrade moves already-received spam to Promotional before
+    // the first sync (the values then persist in the cache; later
+    // loads are a no-op because nothing changes).
+    const backfilled = await this.backfillStickyCategories(
+      conversations,
+      allMessages,
+    );
     // `isContact` is derived, never stored — every cache load
     // re-derives it from the directory.
     this.callbacks.onConversations(
-      conversations.map((c) => ({
+      backfilled.map((c) => ({
         ...c,
         isContact: this.directory.isContact(c.addresses ?? []),
       })),
     );
-    this.callbacks.onMessages(await listAllMessages());
+    this.callbacks.onMessages(allMessages);
+    this.callbacks.onNotes(notes);
+    this.callbacks.onNoteMessages(allNoteMessages);
     this.notifyContactsChanged();
   }
 
@@ -1109,6 +1419,15 @@ export class SyncEngine {
       // will never arrive, so the next open must be allowed to retry
       // (completed fetches stay valid: the cache survived the drop).
       this.fetchInFlight.clear();
+      // Round 36: the same for note walks, note saves (their acks
+      // are lost — the entries stay for retry, same key), and a
+      // note create (fail the dialog now, not at the timeout).
+      this.fetchNoteInFlight.clear();
+      this.failPendingNoteSaves();
+      this.failPendingNoteCreate(
+        "disconnected",
+        "Couldn't reach your phone — the note wasn't created.",
+      );
       // re-queues them) and pending uploads fail at once (their sends
       // fail with them, below — no offline media outbox).
       this.downloader.handleDisconnect();
@@ -1173,6 +1492,8 @@ export class SyncEngine {
         this.isGroupById = new Map();
         this.callbacks.onConversations([]);
         this.callbacks.onMessages({});
+        this.callbacks.onNotes([]);
+        this.callbacks.onNoteMessages({});
       }
       this.hubId = hubId;
       // A different hub is a different phone: any live call UI
@@ -1211,6 +1532,20 @@ export class SyncEngine {
       // state belongs to the old phone.
       this.fetchInFlight.clear();
       this.fetchedThisSession.clear();
+      // Round 36: note state belongs to the old phone too — its
+      // saves can never ack or reconcile here, so they fail now
+      // (their optimistic rows go, with an error each) instead of
+      // lingering untracked. A note create in flight fails the same
+      // way; the dialog's next attempt opens the existing note, no
+      // duplicate.
+      this.fetchNoteInFlight.clear();
+      this.fetchedNotesThisSession.clear();
+      this.noteAttachmentIds.clear();
+      this.failTrackedNoteSaves();
+      this.failPendingNoteCreate(
+        "hub_changed",
+        "The linked phone changed — the note wasn't created.",
+      );
       this.resetRun();
       if (!this.syncState) {
         this.setUi("prompting", null, null);
@@ -1352,8 +1687,17 @@ export class SyncEngine {
     // next open re-fetches instead of trusting a wiped cache.
     this.fetchInFlight.clear();
     this.fetchedThisSession.clear();
+    // Round 36: the notes cache went with it too — the note rows,
+    // the pending saves (their optimistic rows are gone), and the
+    // note-attachment id set.
+    this.fetchNoteInFlight.clear();
+    this.fetchedNotesThisSession.clear();
+    this.noteAttachmentIds.clear();
+    this.pendingNoteSaves.clear();
     this.callbacks.onConversations([]);
     this.callbacks.onMessages({});
+    this.callbacks.onNotes([]);
+    this.callbacks.onNoteMessages({});
   }
 
   // -------------------------------------------------------------------------
@@ -1530,6 +1874,357 @@ export class SyncEngine {
     // TEMP-DIAG: the create failed (code only).
     diag("error", `create failed (${code})`);
     this.callbacks.onConversationCreateFailed({ code, message });
+  }
+
+  // -------------------------------------------------------------------------
+  // Round 36: notes — create, save, edit, actions
+  // -------------------------------------------------------------------------
+
+  /**
+   * Create a note (the New Note flow): invoke `create_note` and let
+   * the phone answer asynchronously — `note_created` (the full note)
+   * opens it via `onNoteCreated`, and an `action_result` refusal
+   * surfaces via `onNoteCreateFailed`. The returned `{ok}` only says
+   * whether the frame LEFT: an invoke failure returns `{ok: false}`
+   * and the caller shows the error — offline, refuse, don't queue
+   * (Slice 3's rule). There is no optimistic note: the phone is the
+   * source of truth for the new note's id, so the list only changes
+   * when the phone answers. The name is required (a note with no
+   * title has no identity in the list) — a blank name is refused
+   * here, never sent.
+   */
+  async createNote(
+    title: string,
+  ): Promise<{ ok: true } | { ok: false; message: string }> {
+    const name = title.trim();
+    if (name === "") {
+      return { ok: false, message: "Give your note a name first." };
+    }
+    const clientNoteId = uuidV4();
+    try {
+      await invokeCreateNote(clientNoteId, name);
+    } catch (err) {
+      return {
+        ok: false,
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      };
+    }
+    // The frame left — the answer arrives later, or never. The timer
+    // is the hang guard: without it a lost reply leaves the dialog on
+    // "Creating…" forever.
+    this.createNotePending = true;
+    diag("info", "note create sent");
+    this.createNoteTimeout = setTimeout(() => {
+      this.createNoteTimeout = null;
+      this.createNotePending = false;
+      diag("error", "note create timed out (no answer from phone)");
+      this.callbacks.onNoteCreateFailed({
+        code: "timeout",
+        message: "Couldn't reach your phone — the note wasn't created.",
+      });
+    }, CREATE_TIMEOUT_MS);
+    return { ok: true };
+  }
+
+  /** Clear the note-create timer (an answer arrived, or the engine went away). */
+  private clearCreateNoteTimeout(): void {
+    if (this.createNoteTimeout !== null) {
+      clearTimeout(this.createNoteTimeout);
+      this.createNoteTimeout = null;
+    }
+    this.createNotePending = false;
+  }
+
+  /** Fail the in-flight note create, if any (disconnect, hub change, generic error). */
+  private failPendingNoteCreate(code: string, message: string): void {
+    if (!this.createNotePending) return;
+    this.clearCreateNoteTimeout();
+    diag("error", `note create failed (${code})`);
+    this.callbacks.onNoteCreateFailed({ code, message });
+  }
+
+  /**
+   * Save an entry in a note: build the optimistic row (id
+   * `local-<key>`, body as typed), hand it to React, record the
+   * pending entry, and invoke `save_note_message`. A blank body
+   * (after trim) is refused here and never sent. If the invoke
+   * itself fails (session dropped between the check and the send),
+   * the row fails immediately — the user retries explicitly, with
+   * the same key. Text only in this round: note attachments arrive
+   * from the phone (a note entry saved on the phone with photos or
+   * files syncs down with them); the desktop composer stages no
+   * attachments yet.
+   */
+  async saveNoteMessage(noteId: string, body: string): Promise<void> {
+    const trimmed = body.trim();
+    if (trimmed === "") return;
+    const key = uuidV4();
+    const optimistic: NoteMessage = {
+      id: `local-${key}`,
+      noteId,
+      body: trimmed,
+      timestamp: Date.now(),
+      clientMessageId: key,
+    };
+    this.pendingNoteSaves.set(key, optimistic);
+    this.callbacks.onOptimisticNoteMessage(optimistic);
+    try {
+      await invokeSaveNoteMessage(key, noteId, trimmed);
+    } catch (err) {
+      this.callbacks.onNoteMessageFailed({
+        messageId: optimistic.id,
+        noteId,
+        code: "not_connected",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      });
+    }
+  }
+
+  /**
+   * Retry a failed note save with the SAME key — the phone's dedup
+   * makes the retry safe even if the entry went through before the
+   * drop. A no-op when the key is unknown (already reconciled, or
+   * from another session).
+   */
+  async retryNoteSave(messageId: string): Promise<void> {
+    for (const [key, pending] of this.pendingNoteSaves) {
+      if (pending.id !== messageId) continue;
+      try {
+        await invokeSaveNoteMessage(key, pending.noteId, pending.body);
+      } catch (err) {
+        this.callbacks.onNoteMessageFailed({
+          messageId: pending.id,
+          noteId: pending.noteId,
+          code: "not_connected",
+          message:
+            err instanceof Error
+              ? err.message
+              : "Couldn't reach your phone.",
+        });
+      }
+      return;
+    }
+  }
+
+  /**
+   * Drop a pending note save without telling the phone — deleting an
+   * optimistic (`local-`) entry, which the phone never stored. A
+   * no-op for unknown ids (already reconciled, or from another
+   * session). Any ack that still arrives is a no-op too (the key is
+   * gone) — the row is already gone from React state.
+   */
+  dropPendingNoteSave(messageId: string): void {
+    for (const [key, pending] of this.pendingNoteSaves) {
+      if (pending.id === messageId) {
+        this.pendingNoteSaves.delete(key);
+        return;
+      }
+    }
+  }
+
+  /**
+   * Edit a note entry's text: invoke `edit_note_message` and let the
+   * phone answer with `note_message_updated` (the full updated
+   * entry) or an `action_result` refusal. No optimistic edit — the
+   * phone is the source of truth for the entry's text, so the row
+   * only changes when the phone answers. The returned `{ok}` only
+   * says whether the frame LEFT. A blank body is refused here.
+   */
+  async editNoteMessage(
+    noteId: string,
+    messageId: string,
+    body: string,
+  ): Promise<{ ok: true } | { ok: false; message: string }> {
+    const trimmed = body.trim();
+    if (trimmed === "") {
+      return { ok: false, message: "Write something first." };
+    }
+    try {
+      await invokeEditNoteMessage(noteId, messageId, trimmed);
+    } catch (err) {
+      return {
+        ok: false,
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      };
+    }
+    return { ok: true };
+  }
+
+  /**
+   * Rename a note: invoke `rename_note` — the live `note_updated`
+   * push confirms it, an `action_result` refusal reverts the
+   * optimistic rename via `onNoteActionReverted`. The returned
+   * `{ok}` only says whether the frame LEFT. A blank title is
+   * refused here.
+   */
+  async renameNote(
+    noteId: string,
+    title: string,
+  ): Promise<{ ok: true } | { ok: false; message: string }> {
+    const name = title.trim();
+    if (name === "") {
+      return { ok: false, message: "Give your note a name first." };
+    }
+    try {
+      await invokeRenameNote(noteId, name);
+    } catch (err) {
+      this.callbacks.onNoteActionReverted({
+        action: "rename_note",
+        noteId,
+        code: "not_connected",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      });
+      return {
+        ok: false,
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      };
+    }
+    return { ok: true };
+  }
+
+  /**
+   * Delete a note (with all its entries): invoke `delete_note` —
+   * the live `note_deleted` push confirms it, an `action_result`
+   * refusal restores the row via `onNoteActionReverted`. The
+   * returned `{ok}` only says whether the frame LEFT.
+   */
+  async deleteNote(
+    noteId: string,
+  ): Promise<{ ok: true } | { ok: false; message: string }> {
+    try {
+      await invokeDeleteNote(noteId);
+    } catch (err) {
+      this.callbacks.onNoteActionReverted({
+        action: "delete_note",
+        noteId,
+        code: "not_connected",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      });
+      return {
+        ok: false,
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      };
+    }
+    return { ok: true };
+  }
+
+  /**
+   * Delete one entry from a note: invoke `delete_note_message` —
+   * the live `note_message_deleted` push confirms it, an
+   * `action_result` refusal restores the row via
+   * `onNoteActionReverted`. The returned `{ok}` only says whether
+   * the frame LEFT.
+   */
+  async deleteNoteMessage(
+    noteId: string,
+    messageId: string,
+  ): Promise<{ ok: true } | { ok: false; message: string }> {
+    try {
+      await invokeDeleteNoteMessage(noteId, messageId);
+    } catch (err) {
+      this.callbacks.onNoteActionReverted({
+        action: "delete_note_message",
+        noteId,
+        messageId,
+        code: "not_connected",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      });
+      return {
+        ok: false,
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      };
+    }
+    return { ok: true };
+  }
+
+  /**
+   * Set one flag on one note (pin / archive): invoke the note action
+   * — the live `note_updated` push confirms it, an `action_result`
+   * refusal reverts the optimistic toggle via
+   * `onNoteActionReverted`. An invoke failure reverts the same way.
+   */
+  async setNoteFlag(
+    action: NoteFlagAction,
+    noteId: string,
+    value: boolean,
+  ): Promise<void> {
+    try {
+      await invokeNoteAction(action, noteId, value);
+    } catch (err) {
+      this.callbacks.onNoteActionReverted({
+        action,
+        noteId,
+        code: "not_connected",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      });
+    }
+  }
+
+  /**
+   * Fail every pending note save (the socket dropped, so their acks
+   * are lost). The entries stay for retry; the app marks the rows
+   * failed. Idempotent — the app re-marks the same rows on a
+   * repeated call.
+   */
+  private failPendingNoteSaves(): void {
+    for (const optimistic of this.pendingNoteSaves.values()) {
+      this.callbacks.onNoteMessageFailed({
+        messageId: optimistic.id,
+        noteId: optimistic.noteId,
+        code: "not_connected",
+        message: "Couldn't reach your phone.",
+      });
+    }
+  }
+
+  /**
+   * Fail every pending note save (the hub changed — these belong to
+   * the old phone and can never ack or reconcile here). The entries
+   * go with them: a retry against the new phone would save into a
+   * note that may not exist there.
+   */
+  private failTrackedNoteSaves(): void {
+    const pending = [...this.pendingNoteSaves.values()];
+    this.pendingNoteSaves.clear();
+    for (const optimistic of pending) {
+      this.callbacks.onNoteMessageFailed({
+        messageId: optimistic.id,
+        noteId: optimistic.noteId,
+        code: "hub_changed",
+        message:
+          "The linked phone changed — this note entry is no longer tracked on this device.",
+      });
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1934,7 +2629,10 @@ export class SyncEngine {
   /**
    * Request one attachment's bytes (the thread's request-on-render).
    * The metadata comes from the cache; the download manager dedupes
-   * and checks the cache before anything goes on the wire.
+   * and checks the cache before anything goes on the wire. Note
+   * attachments resolve from the note cache instead, and download
+   * under the namespaced id with encryption at rest (see
+   * `noteAttachmentId`).
    */
   async requestAttachment(
     attachmentId: string,
@@ -1945,13 +2643,53 @@ export class SyncEngine {
     const attachment = message?.syncAttachments?.find(
       (a) => a.id === attachmentId,
     );
-    if (!attachment) return;
-    await this.downloader.request(this.hubId, attachment);
+    if (attachment) {
+      await this.downloader.request(this.hubId, attachment);
+      return;
+    }
+    // Round 36: not an MMS attachment — try the note cache.
+    const noteMessage = await notesDb
+      .getNoteMessageById(messageId)
+      .catch(() => null);
+    const noteAttachment = noteMessage?.syncAttachments?.find(
+      (a) => a.id === attachmentId,
+    );
+    if (!noteAttachment) return;
+    this.noteAttachmentIds.add(attachmentId);
+    await this.downloader.request(
+      this.hubId,
+      { ...noteAttachment, id: noteAttachmentId(attachmentId) },
+      { note: true },
+    );
   }
 
   /** Tap-to-retry a failed download. */
   retryAttachment(attachmentId: string): void {
     this.downloader.retry(attachmentId);
+  }
+
+  /**
+   * Fetch-on-open for a note: when a note opens with no cached
+   * entries, or an unfinished history, walk its history from the
+   * phone (`note_messages_request`) instead of showing an empty
+   * thread forever. The fetched entries reach React state through
+   * `onNoteThreadMessages` when the walk finishes. Same rules as
+   * `fetchThread`: a complete note with cached entries is a no-op,
+   * a complete-but-empty note fetches once per session, a second
+   * open mid-walk is a no-op, and offline the request rejects and
+   * the fetch stops quietly — the next open retries.
+   */
+  async fetchNoteMessages(noteId: string): Promise<void> {
+    if (this.fetchNoteInFlight.has(noteId)) return;
+    if (this.fetchedNotesThisSession.has(noteId)) return;
+    const note = await notesDb.getNote(noteId).catch(() => null);
+    if (!note) return;
+    if (note.historyComplete) {
+      const cached = await notesDb.countNoteMessages(noteId).catch(() => 0);
+      if (cached > 0) return;
+    }
+    this.fetchNoteInFlight.add(noteId);
+    await this.requestFetchNotePage(noteId, note.minSyncedId ?? "0");
   }
 
   /**
@@ -2011,6 +2749,17 @@ export class SyncEngine {
    */
   resolveContactName(address: string): string | null {
     return this.directory.lookup(address)?.displayName ?? null;
+  }
+
+  /**
+   * Whether a conversation id is a group, from live frame state
+   * (set by `conversation_updated` / `conversation_created`, cleared
+   * by `conversation_deleted`). False when unknown — the notification
+   * fallback treats an unknown thread as 1:1, which degrades to the
+   * sender's name as the title instead of the group name.
+   */
+  isGroupConversation(conversationId: string): boolean {
+    return this.isGroupById.get(conversationId) ?? false;
   }
 
   /**
@@ -2449,6 +3198,32 @@ export class SyncEngine {
   }
 
   /**
+   * Ask the phone to mute or unmute a whole category. Same
+   * immediate-revert rule as `setFlag`: when the frame never leaves
+   * (invoke failure / not connected) the optimistic toggle reverts at
+   * once instead of waiting for an `action_result` that never comes.
+   * A refusal from the phone reverts through `onActionResult`.
+   */
+  async setCategoryMuted(
+    category: MessageCategory,
+    muted: boolean,
+  ): Promise<void> {
+    try {
+      await invokeSetCategoryMuted(category, muted);
+    } catch (err) {
+      this.callbacks.onActionReverted({
+        action: "set_category_muted",
+        category,
+        code: "not_connected",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      });
+    }
+  }
+
+  /**
    * React to a message on the phone (`emoji: null` removes the
    * reaction). Same immediate-revert rule as `setFlag`.
    */
@@ -2506,10 +3281,14 @@ export class SyncEngine {
     this.imported = 0;
     this.total = 0;
     this.maxStoredId = this.syncState?.globalLastMessageId ?? "0";
+    this.maxStoredNoteId = this.syncState?.noteLastMessageId ?? "0";
     this.snapshotIds = new Set();
+    this.snapshotNoteIds = new Set();
     this.snapshotContactNumbers = new Set();
     this.gapFillQueue = [];
     this.gapFillActive = false;
+    this.noteGapFillQueue = [];
+    this.noteGapFillActive = false;
   }
 
   private setUi(
@@ -2557,7 +3336,15 @@ export class SyncEngine {
     this.resetRun();
     this.setUi("syncing", { imported: 0, total: 0 }, null);
     try {
-      await startSync(mode, sinceMessageId);
+      // Round 36: the note cursor rides along — note messages live
+      // in their own id space, so the hub needs their own cursor
+      // for the delta path. The stored state is the authority (a
+      // first sync has none — "0").
+      await startSync(
+        mode,
+        sinceMessageId,
+        this.syncState?.noteLastMessageId ?? "0",
+      );
       // The request is out: from here the cache is being written by
       // this hub — record it as the owner, so a later connect to
       // another hub wipes instead of mixing (see `handleConnection`).
@@ -2614,6 +3401,42 @@ export class SyncEngine {
           break;
         case "conversation_created":
           await this.onConversationCreated(payload);
+          break;
+        case "notes":
+          await this.onNotes(payload);
+          break;
+        case "note_messages_batch":
+          await this.onNoteMessagesBatch(payload);
+          break;
+        case "note_new":
+          await this.onNoteNew(payload);
+          break;
+        case "note_updated":
+          await this.onNoteUpdated(payload);
+          break;
+        case "note_deleted":
+          await this.onNoteDeleted(payload);
+          break;
+        case "note_message_new":
+          await this.onNoteMessageNew(payload);
+          break;
+        case "note_message_deleted":
+          await this.onNoteMessageDeleted(payload);
+          break;
+        case "note_message_updated":
+          await this.onNoteMessageUpdated(payload);
+          break;
+        case "note_created":
+          await this.onNoteCreated(payload);
+          break;
+        case "note_message_saved":
+          await this.onNoteMessageSaved(payload);
+          break;
+        case "note_message_failed":
+          await this.onNoteMessageFailed(payload);
+          break;
+        case "category_mutes":
+          this.onCategoryMutes(payload);
           break;
         case "sync_error":
           this.onSyncError(payload);
@@ -2750,8 +3573,11 @@ export class SyncEngine {
       this.syncState = {
         ...this.syncState,
         globalLastMessageId: asString(payload.cursor_message_id, "0"),
+        // Round 36: the note "now" cursor — same rule, own id space.
+        noteLastMessageId: asString(payload.cursor_note_message_id, "0"),
       };
       this.maxStoredId = this.syncState.globalLastMessageId;
+      this.maxStoredNoteId = this.syncState.noteLastMessageId ?? "0";
       await saveSyncState(this.syncState);
     }
   }
@@ -2787,6 +3613,115 @@ export class SyncEngine {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Round 36: notes — snapshot + batch handlers (mirror onConversations /
+  // onMessagesBatch; the note snapshot streams after `conversations`,
+  // before `messages_batch`)
+  // -------------------------------------------------------------------------
+
+  private async onNotes(payload: Record<string, unknown>): Promise<void> {
+    const raw = Array.isArray(payload.notes) ? payload.notes : [];
+    const batch = raw
+      .filter(isRecord)
+      .map((n) => mapWireNote(n))
+      .filter((n): n is Note => n !== null);
+    if (batch.length > 0) {
+      await notesDb.upsertNotes(batch);
+      for (const n of batch) this.snapshotNoteIds.add(n.id);
+    }
+    if (!asBool(payload.has_more)) {
+      // Snapshot complete: drop local notes the phone no longer has,
+      // then refresh the list from the cache. New rows stay
+      // incomplete (`history_complete` defaults to 0) — same rule as
+      // conversations: a `new_only` run streams no note messages, so
+      // gap-fill on the next FULL run is what walks them.
+      await notesDb.pruneNotes([...this.snapshotNoteIds]);
+      this.callbacks.onNotes(await notesDb.listNotes());
+    }
+  }
+
+  private async onNoteMessagesBatch(
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const noteId = asString(payload.note_id, "");
+    if (noteId === "") return;
+    const raw = Array.isArray(payload.messages) ? payload.messages : [];
+    const batch = raw
+      .filter(isRecord)
+      .map((m) => mapWireNoteMessage(m))
+      .filter((m): m is NoteMessage => m !== null);
+    // Every mapped attachment id joins the note-attachment set, so
+    // chunk frames route before any download starts.
+    for (const m of batch) {
+      for (const a of m.syncAttachments ?? []) {
+        this.noteAttachmentIds.add(a.id);
+      }
+    }
+    const hasMore = asBool(payload.has_more);
+    const isGapFillReply =
+      this.noteGapFillActive && this.noteGapFillQueue[0] === noteId;
+    const isFetchReply = this.fetchNoteInFlight.has(noteId);
+    if (batch.length > 0) {
+      await notesDb.upsertNoteMessages(batch);
+      // The cursor advances only after the durable write (§7).
+      for (const m of batch) {
+        this.maxStoredNoteId = maxId(this.maxStoredNoteId, m.id);
+      }
+      const minId = batch.reduce(
+        (min, m) => (compareIds(m.id, min) < 0 ? m.id : min),
+        batch[0].id,
+      );
+      // A stream batch only advances the walk when it is a gap-fill
+      // reply, a fetch-on-open reply, or the run is a fresh full sync
+      // — same rule as `onMessagesBatch`: in a delta run the phone
+      // sends only new entries with `has_more: false`, and neither
+      // the frontier nor the complete flag may move.
+      if (isGapFillReply || isFetchReply || !this.runIsDelta) {
+        await notesDb.setNoteFrontier(noteId, minId, !hasMore);
+      }
+      if (isGapFillReply) {
+        if (hasMore) {
+          const nextBefore = asString(payload.next_before_id, minId);
+          await this.requestNotePage(noteId, nextBefore);
+        } else {
+          this.noteGapFillQueue.shift();
+          await this.pumpNoteGapFill();
+        }
+      }
+      if (isFetchReply) {
+        if (hasMore) {
+          if (!isGapFillReply) {
+            const nextBefore = asString(payload.next_before_id, minId);
+            await this.requestFetchNotePage(noteId, nextBefore);
+          }
+        } else {
+          this.fetchNoteInFlight.delete(noteId);
+          this.fetchedNotesThisSession.add(noteId);
+          await this.pushNoteThread(noteId);
+        }
+      }
+    } else {
+      // An empty page means there is nothing more to walk for this
+      // note — treat it as complete even if `has_more` is set. Except
+      // in a delta run, where an empty stream batch says nothing
+      // about the unfinished walk — leave the frontier alone and let
+      // gap-fill finish it. An empty fetch-on-open reply IS the end
+      // of the walk, so it completes the note even in a delta run.
+      if (isGapFillReply || isFetchReply || !this.runIsDelta) {
+        await notesDb.setNoteFrontier(noteId, null, true);
+      }
+      if (isGapFillReply) {
+        this.noteGapFillQueue.shift();
+        await this.pumpNoteGapFill();
+      }
+      if (isFetchReply) {
+        this.fetchNoteInFlight.delete(noteId);
+        this.fetchedNotesThisSession.add(noteId);
+        await this.pushNoteThread(noteId);
+      }
+    }
+  }
+
   private async onMessagesBatch(payload: Record<string, unknown>): Promise<void> {
     const conversationId = asString(payload.conversation_id, "");
     if (conversationId === "") return;
@@ -2819,6 +3754,21 @@ export class SyncEngine {
       const isGapFillReply =
         this.gapFillActive && this.gapFillQueue[0] === conversationId;
       const isFetchReply = this.fetchInFlight.has(conversationId);
+      // Round 35 — sticky: a stream batch (a delta run's new
+      // messages, or a fresh full sync's pages) folds its messages
+      // through the receive-time rule, oldest first — a batch is one
+      // page, so its own order is newest-first and the fold must
+      // sort. Gap-fill / fetch-on-open pages skip the fold (their
+      // pages arrive oldest-last, so the fold would mis-order); the
+      // walk-complete backfill below is their authority, and
+      // `sync_complete` re-checks everything.
+      if (!isGapFillReply && !isFetchReply) {
+        const chronological = [...batch].sort(
+          (a, b) =>
+            a.timestamp - b.timestamp || compareIds(a.id, b.id),
+        );
+        await this.applyStickyForMessages(conversationId, chronological);
+      }
       // A stream batch only advances the walk when it is a gap-fill
       // reply, a fetch-on-open reply, or the run is a fresh full sync.
       // In a delta run the phone sends only new messages with
@@ -2841,6 +3791,10 @@ export class SyncEngine {
           await this.requestPage(conversationId, nextBefore);
         } else {
           this.gapFillQueue.shift();
+          // Round 35 — the walk is complete: older history may have
+          // filled the backfill window, so recompute this
+          // conversation's sticky value from its cached messages.
+          await this.backfillStickyCategory(conversationId);
           await this.pumpGapFill();
         }
       }
@@ -2859,6 +3813,10 @@ export class SyncEngine {
         } else {
           this.fetchInFlight.delete(conversationId);
           this.fetchedThisSession.add(conversationId);
+          // Round 35 — the walk is complete: older history may have
+          // filled the backfill window, so recompute this
+          // conversation's sticky value from its cached messages.
+          await this.backfillStickyCategory(conversationId);
           await this.pushThread(conversationId);
         }
       }
@@ -2894,6 +3852,7 @@ export class SyncEngine {
       this.syncState = {
         ...this.syncState,
         globalLastMessageId: this.maxStoredId,
+        noteLastMessageId: this.maxStoredNoteId,
         initialSyncDone: true,
         lastSyncAt: Date.now(),
       };
@@ -2901,13 +3860,24 @@ export class SyncEngine {
     }
     this.setUi("live", null, null);
     // Full refresh from the cache, then fill any incomplete history.
-    this.callbacks.onConversations(await listConversations());
-    this.callbacks.onMessages(await listAllMessages());
+    // Round 35 — the sticky backfill runs BEFORE the refresh, so the
+    // emitted list already carries the recomputed values.
+    const conversations = await listConversations();
+    const allMessages = await listAllMessages();
+    this.callbacks.onConversations(
+      await this.backfillStickyCategories(conversations, allMessages),
+    );
+    this.callbacks.onMessages(allMessages);
+    // Round 36: the notes refresh rides the same completion — the
+    // snapshot + batches already landed, so the cache is the truth.
+    this.callbacks.onNotes(await notesDb.listNotes());
+    this.callbacks.onNoteMessages(await notesDb.listAllNoteMessages());
     // `new_only` fetches no history by choice — there is nothing to
     // gap-fill. Its snapshot rows stay incomplete, so a later FULL
     // run's gap-fill walks them then.
     if (this.runMode !== "new_only") {
       await this.startGapFill();
+      await this.startNoteGapFill();
     }
   }
 
@@ -2934,6 +3904,123 @@ export class SyncEngine {
         this.callbacks.onScheduleFired(message.clientMessageId);
       }
     }
+  }
+
+  /**
+   * Round 35 — sticky category, receive-time update. Folds `messages`
+   * (chronological, oldest first — the caller sorts) through the
+   * receive-time rule for one conversation: an incoming message
+   * classifies its FULL body and updates the stored value; an
+   * outgoing message clears it (the user replied — the conversation
+   * un-sticks). Contacts and groups never store a value. A changed
+   * value is persisted and pushed to React state, so the tab list
+   * re-files at once. No-op when the conversation row is missing
+   * (the `sync_complete` backfill covers it once the row lands).
+   */
+  private async applyStickyForMessages(
+    conversationId: string,
+    messages: Message[],
+  ): Promise<void> {
+    const row = await getConversation(conversationId).catch(() => null);
+    if (!row || row.isGroup) return;
+    if (this.directory.isContact(row.addresses ?? [])) return;
+    const sender = row.phoneNumber ?? row.addresses?.[0] ?? null;
+    let stored = row.stickyCategory ?? null;
+    let changed = false;
+    for (const message of messages) {
+      if (message.isOutgoing) {
+        if (stored !== null) {
+          stored = null;
+          changed = true;
+        }
+        continue;
+      }
+      const fresh = classifyMessage(message.body, sender, false, false);
+      const next = updateStickyCategory(stored, fresh);
+      if (next !== stored) {
+        stored = next;
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    await setStickyCategory(conversationId, stored);
+    const updated = await getConversation(conversationId).catch(() => null);
+    if (!updated) return;
+    this.callbacks.onConversationUpsert({
+      ...updated,
+      isContact: this.directory.isContact(updated.addresses ?? []),
+    });
+  }
+
+  /**
+   * Round 35 — sticky backfill over the cached conversations: each
+   * stranger 1:1's sticky value is recomputed from its cached
+   * messages (see `computeStickyCategory`) and persisted when it
+   * differs. Returns the list with the new values applied, so the
+   * caller can emit it directly. Runs on `sync_complete` (the safety
+   * net for everything in the cache — delta batches and history
+   * pages arrive newest-first, so the receive-time fold cannot be
+   * trusted across pages) and on the launch load. Idempotent: after
+   * the first run nothing changes and no writes happen. A
+   * conversation whose sender is now a contact heals here too:
+   * `computeStickyCategory` returns null for contacts, clearing a
+   * value stored while the directory was empty.
+   */
+  private async backfillStickyCategories(
+    conversations: Conversation[],
+    allMessages: Record<string, Message[]>,
+  ): Promise<Conversation[]> {
+    const next = [...conversations];
+    for (let i = 0; i < next.length; i++) {
+      const conversation = next[i];
+      if (conversation.isGroup) continue;
+      const isContact = this.directory.isContact(
+        conversation.addresses ?? [],
+      );
+      const sender =
+        conversation.phoneNumber ?? conversation.addresses?.[0] ?? null;
+      const computed = computeStickyCategory(
+        allMessages[conversation.id] ?? [],
+        sender,
+        isContact,
+        false,
+      );
+      if (computed === (conversation.stickyCategory ?? null)) continue;
+      await setStickyCategory(conversation.id, computed);
+      next[i] = { ...conversation, stickyCategory: computed };
+    }
+    return next;
+  }
+
+  /**
+   * Round 35 — sticky backfill for one conversation, after a
+   * gap-fill / fetch-on-open walk completes: older history can fill
+   * the backfill window (a promo more than 10 cached incoming
+   * messages back), and the walk's own pages never touch the sticky
+   * value (their pages arrive oldest-last, so the receive-time fold
+   * would mis-order). A changed value is persisted and pushed to
+   * React state.
+   */
+  private async backfillStickyCategory(
+    conversationId: string,
+  ): Promise<void> {
+    const row = await getConversation(conversationId).catch(() => null);
+    if (!row || row.isGroup) return;
+    const isContact = this.directory.isContact(row.addresses ?? []);
+    const sender = row.phoneNumber ?? row.addresses?.[0] ?? null;
+    const computed = computeStickyCategory(
+      await listMessages(conversationId),
+      sender,
+      isContact,
+      false,
+    );
+    if (computed === (row.stickyCategory ?? null)) return;
+    await setStickyCategory(conversationId, computed);
+    this.callbacks.onConversationUpsert({
+      ...row,
+      stickyCategory: computed,
+      isContact,
+    });
   }
 
   private async onMessageNew(payload: Record<string, unknown>): Promise<void> {
@@ -2963,6 +4050,13 @@ export class SyncEngine {
     await upsertMessages([message]);
     this.maxStoredId = maxId(this.maxStoredId, message.id);
     await this.persistCursor();
+    // Round 35 — sticky: the live message's full body updates the
+    // conversation's stored category (an outgoing message clears
+    // it), so the tab list re-files without waiting for a sync. A
+    // live push for this desktop's own send takes the reconcile
+    // path above and never reaches here — `reconcileSend` clears
+    // the sticky value there instead.
+    await this.applyStickyForMessages(message.conversationId, [message]);
     // A live push can carry the real row for an own-sent media message
     // whose ack already reconciled: link its staged files before React
     // renders it, so the row shows the local media at once.
@@ -3019,6 +4113,16 @@ export class SyncEngine {
     }
   }
 
+  /**
+   * The phone's full set of muted categories — the phone is the
+   * source of truth, so the set replaces the desktop's list outright
+   * (no merge, no cache write: the app persists it like any other
+   * muted-categories change).
+   */
+  private onCategoryMutes(payload: Record<string, unknown>): void {
+    this.callbacks.onCategoryMutes(parseCategoryMutes(payload));
+  }
+
   private async onConversationDeleted(
     payload: Record<string, unknown>,
   ): Promise<void> {
@@ -3050,6 +4154,176 @@ export class SyncEngine {
     this.callbacks.onConversationCreated(conversation.id);
   }
 
+  // -------------------------------------------------------------------------
+  // Round 36: notes — live pushes + request answers
+  // -------------------------------------------------------------------------
+
+  /** A note was created on another session (live push to other sessions). */
+  private async onNoteNew(payload: Record<string, unknown>): Promise<void> {
+    if (!isRecord(payload.note)) return;
+    const note = mapWireNote(payload.note);
+    if (!note) return;
+    await notesDb.upsertNotes([note]);
+    this.callbacks.onNoteUpsert(note);
+  }
+
+  /** A note changed on the phone (title / pin / archive / preview). */
+  private async onNoteUpdated(payload: Record<string, unknown>): Promise<void> {
+    if (!isRecord(payload.note)) return;
+    const note = mapWireNote(payload.note);
+    if (!note) return;
+    await notesDb.upsertNotes([note]);
+    this.callbacks.onNoteUpsert(note);
+  }
+
+  /** A note was deleted on the phone. */
+  private async onNoteDeleted(payload: Record<string, unknown>): Promise<void> {
+    const id = asString(payload.note_id, "");
+    if (id === "") return;
+    await notesDb.deleteNote(id);
+    this.callbacks.onNoteDeleted(id);
+  }
+
+  /** A new note entry arrived (live push). */
+  private async onNoteMessageNew(
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    if (!isRecord(payload.message)) return;
+    const message = mapWireNoteMessage(payload.message);
+    if (!message) return;
+    for (const a of message.syncAttachments ?? []) {
+      this.noteAttachmentIds.add(a.id);
+    }
+    // A live push for an entry this desktop saved: reconcile the
+    // optimistic row instead of appending a second row. The reconcile
+    // delivers the full row via `onNoteMessageReconciled`, so the
+    // `onNoteMessageNew` callback is skipped — the row is already in
+    // React state.
+    if (
+      message.clientMessageId !== undefined &&
+      this.pendingNoteSaves.has(message.clientMessageId)
+    ) {
+      await this.reconcileNoteSave(message.clientMessageId, message);
+      return;
+    }
+    await notesDb.upsertNoteMessages([message]);
+    this.maxStoredNoteId = maxId(this.maxStoredNoteId, message.id);
+    await this.persistCursor();
+    this.callbacks.onNoteMessageNew(message);
+  }
+
+  /** A note entry was deleted on the phone. */
+  private async onNoteMessageDeleted(
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const noteId = asString(payload.note_id, "");
+    const messageId = asString(payload.message_id, "");
+    if (noteId === "" || messageId === "") return;
+    await notesDb.deleteNoteMessage(noteId, messageId);
+    this.callbacks.onNoteMessageDeleted(noteId, messageId);
+  }
+
+  /** A note entry's text changed on the phone (an edit). */
+  private async onNoteMessageUpdated(
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    if (!isRecord(payload.message)) return;
+    const message = mapWireNoteMessage(payload.message);
+    if (!message) return;
+    await notesDb.upsertNoteMessages([message]);
+    this.callbacks.onNoteMessageUpdated(message.noteId, message);
+  }
+
+  /**
+   * The phone created the note (the answer to `create_note`): upsert
+   * the row like a live push, refresh the list from the cache so the
+   * new note appears, and tell the app to open it.
+   */
+  private async onNoteCreated(payload: Record<string, unknown>): Promise<void> {
+    if (!isRecord(payload.note)) return;
+    const note = mapWireNote(payload.note);
+    if (!note) return;
+    this.clearCreateNoteTimeout();
+    diag("info", `note create answered (${note.id})`);
+    await notesDb.upsertNotes([note]);
+    this.callbacks.onNotes(await notesDb.listNotes());
+    this.callbacks.onNoteCreated(note.id);
+  }
+
+  /**
+   * The ack to `save_note_message`, matched by `client_message_id`:
+   * the phone stored the entry. The pending entry reconciles to the
+   * real row (the ack carries the real id; the body + timestamp come
+   * from the optimistic row — the live `note_message_new` push that
+   * follows carries the authoritative row and upserts over it). An
+   * ack for an unknown key (a re-send's duplicate ack, or a save
+   * from another device) is a no-op.
+   */
+  private async onNoteMessageSaved(
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const key = asString(payload.client_message_id, "");
+    const pending = this.pendingNoteSaves.get(key);
+    if (key === "" || !pending) return;
+    const messageId = asString(payload.message_id, "");
+    if (messageId === "") return;
+    await this.reconcileNoteSave(key, {
+      ...pending,
+      id: messageId,
+      noteId: asString(payload.note_id, pending.noteId),
+      saveError: undefined,
+    });
+  }
+
+  /**
+   * The phone refused or failed the save. The pending entry is KEPT
+   * — the retry reuses the same key — except for `unknown_note`,
+   * where the note is gone and no retry can help: the entry goes
+   * and the app drops the row.
+   */
+  private async onNoteMessageFailed(
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const key = asString(payload.client_message_id, "");
+    if (key === "") return;
+    const pending = this.pendingNoteSaves.get(key);
+    if (!pending) return;
+    const code = asString(payload.code, "internal");
+    const message = asString(
+      payload.message,
+      "Your phone couldn't save this note entry.",
+    );
+    if (code === "unknown_note") this.pendingNoteSaves.delete(key);
+    this.callbacks.onNoteMessageFailed({
+      messageId: pending.id,
+      noteId: pending.noteId,
+      code,
+      message,
+    });
+  }
+
+  /**
+   * One reconcile, two callers: the `note_message_saved` ack and the
+   * live push carrying a matching `client_message_id`. Whichever
+   * arrives first wins; the second is a no-op (the key is gone) and
+   * an idempotent cache upsert. The callback fires BEFORE the cache
+   * write: if the write throws, the dispatch error path reports it,
+   * but the row is already reconciled in React state — never
+   * stranded as "sending".
+   */
+  private async reconcileNoteSave(
+    key: string,
+    realMessage: NoteMessage,
+  ): Promise<void> {
+    const optimistic = this.pendingNoteSaves.get(key);
+    if (!optimistic) return;
+    this.pendingNoteSaves.delete(key);
+    this.callbacks.onNoteMessageReconciled(optimistic.id, realMessage);
+    await notesDb.upsertNoteMessages([realMessage]);
+    this.maxStoredNoteId = maxId(this.maxStoredNoteId, realMessage.id);
+    await this.persistCursor();
+  }
+
   private onSyncError(payload: Record<string, unknown>): void {
     // TEMP-DIAG: the code only — the phone's message is not logged.
     diag("error", `sync error ${asString(payload.code, "internal")}`);
@@ -3064,10 +4338,10 @@ export class SyncEngine {
 
   /**
    * The phone's generic `error` frame — not a sync error (see
-   * `onSyncError`): the only in-flight request it can answer is a
-   * group create, so it fails that and nothing else. The message is
-   * a protocol string ("unknown message type: …", "sync
-   * unavailable") — safe to show in the dialog.
+   * `onSyncError`): the only in-flight requests it can answer are a
+   * group create or a note create, so it fails those and nothing
+   * else. The message is a protocol string ("unknown message type:
+   * …", "sync unavailable") — safe to show in the dialog.
    */
   private onHubError(payload: Record<string, unknown>): void {
     this.failPendingCreate(
@@ -3075,6 +4349,13 @@ export class SyncEngine {
       asString(
         payload.message,
         "Couldn't reach your phone — the group wasn't created.",
+      ),
+    );
+    this.failPendingNoteCreate(
+      "hub_error",
+      asString(
+        payload.message,
+        "Couldn't reach your phone — the note wasn't created.",
       ),
     );
   }
@@ -3765,6 +5046,58 @@ export class SyncEngine {
       });
       return;
     }
+    // Round 36: `create_note` — same shape as `create_conversation`
+    // (no `note_id`, no optimistic change). `ok: true` needs nothing:
+    // the `note_created` frame carries the result.
+    if (action === "create_note") {
+      if (asBool(payload.ok)) return;
+      this.clearCreateNoteTimeout();
+      diag(
+        "error",
+        `note create refused (${asString(payload.code, "internal")})`,
+      );
+      this.callbacks.onNoteCreateFailed({
+        code: asString(payload.code, "internal"),
+        message: asString(
+          payload.message,
+          "Your phone couldn't create the note.",
+        ),
+      });
+      return;
+    }
+    // Round 36: the note write-backs — `rename_note`,
+    // `delete_note`, `delete_note_message`, `set_note_pin`,
+    // `set_note_archived`, `edit_note_message`. They carry a
+    // `note_id` (and a `message_id` for the entry actions), not a
+    // `conversation_id`, so they branch here, before the
+    // `conversation_id` guard below would drop them. `ok: true`
+    // needs nothing: the live `note_updated` / `note_deleted` /
+    // `note_message_deleted` / `note_message_updated` push confirms
+    // it. A refusal reverts the optimistic change.
+    if (
+      action === "rename_note" ||
+      action === "delete_note" ||
+      action === "delete_note_message" ||
+      action === "set_note_pin" ||
+      action === "set_note_archived" ||
+      action === "edit_note_message"
+    ) {
+      if (asBool(payload.ok)) return;
+      const noteId = asString(payload.note_id, "");
+      if (noteId === "") return;
+      const messageId = asString(payload.message_id, "");
+      this.callbacks.onNoteActionReverted({
+        action,
+        noteId,
+        ...(messageId !== "" ? { messageId } : {}),
+        code: asString(payload.code, "internal"),
+        message: asString(
+          payload.message,
+          "Your phone couldn't apply this change.",
+        ),
+      });
+      return;
+    }
     // `set_contact_photo` is NOT a write-back action either — it
     // carries an address, not a conversation, and made no optimistic
     // change to revert: the local choice STAYS applied on a refusal
@@ -3794,6 +5127,26 @@ export class SyncEngine {
           payload.message,
           "your phone couldn't save it.",
         )}`,
+      });
+      return;
+    }
+    // `set_category_muted` carries a category, not a conversation —
+    // it branches here, before the `conversation_id` guard below
+    // would drop it. `ok: true` needs nothing: the phone re-sends the
+    // full `category_mutes` set on change, which is the confirmation.
+    // A refusal reverts the optimistic toggle; the reply echoes the
+    // category, so the revert attributes to exactly one toggle.
+    if (action === "set_category_muted") {
+      if (asBool(payload.ok)) return;
+      const category = asCategory(payload.category);
+      this.callbacks.onActionReverted({
+        action,
+        ...(category !== null ? { category } : {}),
+        code: asString(payload.code, "internal"),
+        message: asString(
+          payload.message,
+          "Your phone couldn't apply this change.",
+        ),
       });
       return;
     }
@@ -3872,6 +5225,13 @@ export class SyncEngine {
     await upsertMessages([realMessage]);
     this.maxStoredId = maxId(this.maxStoredId, realMessage.id);
     await this.persistCursor();
+    // Round 35 — sticky: this desktop sent a message in the thread,
+    // so the conversation un-sticks (the live push for the same
+    // message takes the reconcile path in `onMessageNew` and never
+    // reaches the receive-time hook there).
+    await this.applyStickyForMessages(realMessage.conversationId, [
+      realMessage,
+    ]);
   }
 
   /**
@@ -3930,8 +5290,13 @@ export class SyncEngine {
   ): Promise<void> {
     const attachmentId = asString(payload.attachment_id, "");
     if (attachmentId === "") return;
+    // Round 36: a note attachment's chunks route under the namespaced
+    // id (the downloader's maps key on it).
+    const downloadId = this.noteAttachmentIds.has(attachmentId)
+      ? noteAttachmentId(attachmentId)
+      : attachmentId;
     await this.downloader.handleChunk(
-      attachmentId,
+      downloadId,
       asNumber(payload.offset, 0),
       asString(payload.data_base64url, ""),
       asBool(payload.final),
@@ -3942,7 +5307,11 @@ export class SyncEngine {
 
   private onAttachmentError(payload: Record<string, unknown>): void {
     const attachmentId = asString(payload.attachment_id, "");
-    if (attachmentId !== "") this.downloader.handleError(attachmentId);
+    if (attachmentId === "") return;
+    const downloadId = this.noteAttachmentIds.has(attachmentId)
+      ? noteAttachmentId(attachmentId)
+      : attachmentId;
+    this.downloader.handleError(downloadId);
   }
 
   private onUploadReady(payload: Record<string, unknown>): void {
@@ -4024,6 +5393,7 @@ export class SyncEngine {
     this.syncState = {
       ...this.syncState,
       globalLastMessageId: this.maxStoredId,
+      noteLastMessageId: this.maxStoredNoteId,
       lastSyncAt: Date.now(),
     };
     await saveSyncState(this.syncState);
@@ -4095,5 +5465,85 @@ export class SyncEngine {
   private async pushThread(conversationId: string): Promise<void> {
     const messages = await listMessages(conversationId).catch(() => []);
     this.callbacks.onThreadMessages(conversationId, messages);
+  }
+
+  // -------------------------------------------------------------------------
+  // Round 36: notes — gap-fill (mirror of the conversation walk, own queue)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Gap-fill for notes: after a full sync, notes with an unfinished
+   * history walk their entries from the phone (`note_messages_request`
+   * pages newest-first like the conversation walk). A note deleted
+   * mid-walk just ends its page with no rows.
+   */
+  private async startNoteGapFill(): Promise<void> {
+    if (this.noteGapFillActive) return;
+    const notes = await notesDb.listNotes().catch(() => []);
+    this.noteGapFillQueue = notes
+      .filter((n) => !n.historyComplete)
+      .map((n) => n.id);
+    if (this.noteGapFillQueue.length === 0) return;
+    this.noteGapFillActive = true;
+    await this.pumpNoteGapFill();
+  }
+
+  private async pumpNoteGapFill(): Promise<void> {
+    const noteId = this.noteGapFillQueue[0];
+    if (noteId === undefined) {
+      this.noteGapFillActive = false;
+      return;
+    }
+    const note = await notesDb.getNote(noteId).catch(() => null);
+    if (!note) {
+      // Deleted mid-walk: skip it.
+      this.noteGapFillQueue.shift();
+      await this.pumpNoteGapFill();
+      return;
+    }
+    await this.requestNotePage(noteId, note.minSyncedId ?? "0");
+  }
+
+  /** One gap-fill page for one note (the first page starts at "0"). */
+  private async requestNotePage(
+    noteId: string,
+    beforeId: string,
+  ): Promise<void> {
+    try {
+      await invokeRequestNoteMessages(noteId, beforeId, GAP_FILL_LIMIT);
+    } catch {
+      // The session dropped mid-walk: stop the walk (the next sync
+      // restarts it — the frontier rows say which notes are
+      // incomplete) instead of spinning on a dead socket.
+      this.noteGapFillQueue = [];
+      this.noteGapFillActive = false;
+    }
+  }
+
+  /**
+   * One fetch-on-open page for one note. The gap-fill queue and the
+   * fetch walk are separate: a fetch page is answered by the same
+   * `note_messages_batch` handler, which routes on the in-flight set
+   * (see `onNoteMessagesBatch`).
+   */
+  private async requestFetchNotePage(
+    noteId: string,
+    beforeId: string,
+  ): Promise<void> {
+    try {
+      await invokeRequestNoteMessages(noteId, beforeId, GAP_FILL_LIMIT);
+    } catch {
+      // The session dropped mid-fetch: stop the walk quietly — the
+      // next open retries (the in-flight entry clears so it can).
+      this.fetchNoteInFlight.delete(noteId);
+    }
+  }
+
+  /** Push one note's freshly fetched entries into React state. */
+  private async pushNoteThread(noteId: string): Promise<void> {
+    const messages = await notesDb
+      .listNoteMessages(noteId)
+      .catch(() => []);
+    this.callbacks.onNoteThreadMessages(noteId, messages);
   }
 }

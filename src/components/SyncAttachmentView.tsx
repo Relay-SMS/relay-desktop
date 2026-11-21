@@ -4,9 +4,12 @@ import {
   absolutePathFor,
   blobDisplayUrlFor,
   cachedDisplayUrl,
+  decryptNoteFileToTemp,
+  deleteAttachmentFile,
   displayUrlFor,
   readCachedFile,
 } from "../lib/attachments";
+import { decryptNoteBytes } from "../lib/notesCrypto";
 import { diag } from "../lib/diag";
 import { pngDimensions, stickerVerdictBySize } from "../lib/stickers";
 import type { SyncAttachment } from "../lib/types";
@@ -129,12 +132,32 @@ export function SyncAttachmentView({
   const localPath = attachment.localPath;
   // The display URL, from the cache when a previous mount resolved
   // it — leaving a conversation and coming back remounts with the
-  // URL already in hand (no null-src flash, no re-resolve).
+  // URL already in hand (no null-src flash, no re-resolve). Note
+  // images never take the cached URL: their cached file holds
+  // ciphertext, so the display URL is a Blob URL of DECRYPTED
+  // bytes, built fresh per mount (below).
   const [src, setSrc] = useState<string | null>(() =>
-    localPath !== null ? cachedDisplayUrl(localPath) : null,
+    localPath !== null && !attachment.isNote
+      ? cachedDisplayUrl(localPath)
+      : null,
   );
   const [loadFailed, setLoadFailed] = useState(false);
   const fallbackTriedRef = useRef(false);
+  // Round 36: a note file opens from a DECRYPTED temp file (the
+  // cached bytes are the envelope) — the temp is wiped 60s after
+  // the open, or on unmount, whichever comes first.
+  const tempWipeTimerRef = useRef<number | null>(null);
+  const tempPathRef = useRef<string | null>(null);
+  useEffect(() => {
+    return () => {
+      if (tempWipeTimerRef.current !== null) {
+        window.clearTimeout(tempWipeTimerRef.current);
+      }
+      if (tempPathRef.current !== null) {
+        void deleteAttachmentFile(tempPathRef.current);
+      }
+    };
+  }, []);
   // The captured video frame, once available — null while capturing
   // or when capture failed (the tile stays the plain dark tile).
   const [thumbnail, setThumbnail] = useState<string | null>(null);
@@ -159,13 +182,39 @@ export function SyncAttachmentView({
   // Resolve the display URL when the cached path lands (or changes).
   // Images only: video is a click-to-play tile (no <video> element,
   // no display URL) and audio reads the cached bytes itself.
+  // Round 36: a NOTE image resolves differently — its cached file
+  // holds the AES-256-GCM envelope, so the view reads the bytes,
+  // decrypts them in memory, and renders a Blob URL of the
+  // plaintext. The Blob URL is revoked on cleanup; it never enters
+  // the display-URL cache.
   useEffect(() => {
     let cancelled = false;
+    let noteBlobUrl: string | null = null;
     fallbackTriedRef.current = false;
     setLoadFailed(false);
     if (localPath === null || kind !== "image") {
       setSrc(null);
       return;
+    }
+    if (attachment.isNote) {
+      readCachedFile(localPath)
+        .then((envelope) => decryptNoteBytes(envelope))
+        .then((plaintext) => {
+          if (cancelled) return;
+          noteBlobUrl = URL.createObjectURL(
+            new Blob([plaintext as BlobPart], {
+              type: attachment.mimeType,
+            }),
+          );
+          setSrc(noteBlobUrl);
+        })
+        .catch(() => {
+          if (!cancelled) setSrc(null);
+        });
+      return () => {
+        cancelled = true;
+        if (noteBlobUrl !== null) URL.revokeObjectURL(noteBlobUrl);
+      };
     }
     displayUrlFor(localPath)
       .then((url) => {
@@ -177,7 +226,7 @@ export function SyncAttachmentView({
     return () => {
       cancelled = true;
     };
-  }, [localPath, kind]);
+  }, [localPath, kind, attachment.isNote, attachment.mimeType]);
 
   // Video thumbnail: the same discipline as the Videos tab — only
   // for a downloaded video whose tile is visible (the capture
@@ -185,9 +234,11 @@ export function SyncAttachmentView({
   // at a time across every tile). MP4/WebM probe the cached bytes
   // from a blob URL; 3GP/3GPP and anything else go to the ffmpeg
   // sidecar instead (out of process, never the webview probe).
-  // Null = capture failed — the plain dark tile stays.
+  // Null = capture failed — the plain dark tile stays. Round 36:
+  // note videos skip the capture entirely — their cached bytes are
+  // the encrypted envelope, which no probe can read.
   useEffect(() => {
-    if (localPath === null) return;
+    if (localPath === null || attachment.isNote) return;
     if (
       !shouldCaptureVideoThumbnail({
         isVideo: kind === "video",
@@ -214,6 +265,7 @@ export function SyncAttachmentView({
     nearViewport,
     attachment.id,
     attachment.mimeType,
+    attachment.isNote,
   ]);
 
   // The asset URL didn't serve (scope behavior is a device check):
@@ -221,8 +273,15 @@ export function SyncAttachmentView({
   // cache — shared with the tiles and the lightbox, revoked only
   // on eviction). When that fails too (an undecodable format, e.g.
   // HEIC), fall back to the file row — the system viewer may still
-  // open it.
+  // open it. Never for a note image: its `src` is already a Blob
+  // URL of decrypted bytes, and the fallback would read the cached
+  // ENVELOPE as the image — a failed note image goes straight to
+  // the file row.
   const handleMediaError = useCallback(async () => {
+    if (attachment.isNote) {
+      setLoadFailed(true);
+      return;
+    }
     if (fallbackTriedRef.current || localPath === null) {
       setLoadFailed(true);
       return;
@@ -233,7 +292,7 @@ export function SyncAttachmentView({
     } catch {
       setLoadFailed(true);
     }
-  }, [localPath, attachment.mimeType]);
+  }, [localPath, attachment.mimeType, attachment.isNote]);
 
   // A photo's real size, once it renders — a square PNG with no
   // text is a sticker (the metadata arms can't see incoming
@@ -242,9 +301,11 @@ export function SyncAttachmentView({
   // tab never opens: 512×512 outright, any other square size when
   // the file carries an alpha channel (photos are RGB). The thread
   // keeps showing it — the report only takes it out of the Photos
-  // tab and the lightbox list.
+  // tab and the lightbox list. Note photos skip the check: a note
+  // photo is a photo, never a sticker (and the byte check would
+  // read ciphertext).
   const handleImageLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
-    if (!onReportSticker) return;
+    if (!onReportSticker || attachment.isNote) return;
     const img = e.currentTarget;
     const verdict = stickerVerdictBySize(
       attachment.mimeType,
@@ -269,6 +330,31 @@ export function SyncAttachmentView({
 
   const openInSystemViewer = async () => {
     if (localPath === null) return;
+    // A note file opens from a DECRYPTED temp file — the cached
+    // file holds ciphertext, which no viewer can read. The temp
+    // wipes 60s after the open (above).
+    if (attachment.isNote) {
+      try {
+        const tempPath = await decryptNoteFileToTemp(localPath);
+        tempPathRef.current = tempPath;
+        await openPath(await absolutePathFor(tempPath));
+        if (tempWipeTimerRef.current !== null) {
+          window.clearTimeout(tempWipeTimerRef.current);
+        }
+        tempWipeTimerRef.current = window.setTimeout(() => {
+          if (tempPathRef.current !== null) {
+            void deleteAttachmentFile(tempPathRef.current);
+            tempPathRef.current = null;
+          }
+        }, 60_000);
+      } catch (e: unknown) {
+        diag(
+          "error",
+          `note media open failed: ${e instanceof Error ? e.message : "unknown"}`,
+        );
+      }
+      return;
+    }
     try {
       await openPath(await absolutePathFor(localPath));
     } catch (e: unknown) {

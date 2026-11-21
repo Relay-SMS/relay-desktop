@@ -13,6 +13,7 @@ import { Sidebar, type CategoryTabData } from "./components/Sidebar";
 import { Dialog } from "./components/Dialog";
 import { NewGroupDialog } from "./components/NewGroupDialog";
 import { NewMessageDialog } from "./components/NewMessageDialog";
+import { NewNoteDialog } from "./components/NewNoteDialog";
 import { CallPopup, useClosingCallPopup } from "./components/CallPopup";
 import { ContactPicker } from "./components/ContactPicker";
 import { IncomingCallPopup } from "./components/IncomingCallPopup";
@@ -24,6 +25,7 @@ import { deriveAccentVars, parseAccentColor } from "./lib/accent";
 import {
   absolutePathFor,
   base64urlDecode,
+  noteAttachmentId,
   readCachedFile,
 } from "./lib/attachments";
 import { useAttachmentSave } from "./lib/attachmentSave";
@@ -52,9 +54,12 @@ import type { SettingsSectionId } from "./lib/settingsSections";
 import { CATEGORY_ORDER, classifyConversation, type MessageCategory } from "./lib/categories";
 import {
   deleteConversation as deleteConversationFromDb,
+  getConversation,
   markConversationRead,
   updateConversationFlags,
+  updateNoteFields,
   type ConversationFlags,
+  type NoteFieldPatch,
 } from "./lib/db";
 import {
   DEFAULT_HUB_PORT,
@@ -74,6 +79,7 @@ import {
   type SyncUiState,
 } from "./lib/sync";
 import {
+  listenForNotificationCallActions,
   listenForNotificationClicks,
   notificationAvatarAddress,
   resolveNotificationIcon,
@@ -82,8 +88,14 @@ import {
   shouldNotify,
   shouldNotifyCall,
   syncBadgeCount,
+  syntheticConversationForMessage,
   type NotificationIconReason,
 } from "./lib/notifications";
+import {
+  ensureInitialsAvatarIcon,
+  initialsAvatarSpecForCall,
+  initialsAvatarSpecForMessage,
+} from "./lib/notificationAvatar";
 import { diag } from "./lib/diag"; // Error log (local-only, see src/lib/diag.ts)
 import {
   dismissCall,
@@ -93,7 +105,13 @@ import {
   useCallState,
   type CallParty,
 } from "./lib/calls";
-import { initHfp, useHfpStatus } from "./lib/hfp";
+import {
+  answerIncomingCall,
+  declineIncomingCall,
+  getHfpStatus,
+  initHfp,
+  useHfpStatus,
+} from "./lib/hfp";
 import { formatPhoneNumberForDisplay } from "./lib/phoneFormat";
 import { loadJson, loadStringArray, saveJson } from "./lib/prefs";
 import type {
@@ -101,6 +119,8 @@ import type {
   ListDensityOption,
   ListView,
   Message,
+  Note,
+  NoteMessage,
   PinnedEntry,
   PreviewModeOption,
   ScheduledMessage,
@@ -117,6 +137,7 @@ type View = "chat" | "settings";
 type DialogState =
   | { kind: "new-group" }
   | { kind: "new-message" }
+  | { kind: "new-note" }
   | { kind: "call-picker" }
   | { kind: "schedule"; conversationId: string }
   | { kind: "delete-conversation"; id: string }
@@ -169,7 +190,100 @@ const ACTION_ERROR_TITLES: Record<string, string> = {
   set_blocked: "Couldn't change the block",
   set_reaction: "Couldn't send the reaction",
   set_pinned_message: "Couldn't pin this message",
+  set_category_muted: "Couldn't change the category mute",
+  // Round 36, notes.
+  rename_note: "Couldn't rename the note",
+  delete_note: "Couldn't delete the note",
+  delete_note_message: "Couldn't delete the entry",
+  set_note_pin: "Couldn't change the pin",
+  set_note_archived: "Couldn't change the archive",
+  edit_note_message: "Couldn't edit the entry",
 };
+
+// ---- Round 36, notes: list-row mapping ----
+//
+// Notes share the conversation list with conversations, but the
+// phone's note ids and thread ids live in DIFFERENT id spaces that
+// both start at 1 — a note id WILL collide with a conversation id.
+// So a note's list-row id is namespaced (`note:<id>`), and every
+// selection / flag / category lookup keys on the ROW id. The engine
+// and the cache always take the RAW note id (the prefix is stripped
+// at the App boundary, in the handlers below).
+
+/** The list-row id for a note (namespaced — see above). */
+function noteRowId(noteId: string): string {
+  return `note:${noteId}`;
+}
+
+/** True when a list-row id is a note row. */
+function isNoteRowId(rowId: string): boolean {
+  return rowId.startsWith("note:");
+}
+
+/** The raw phone note id behind a list-row id. */
+function rawNoteId(rowId: string): string {
+  return rowId.slice("note:".length);
+}
+
+/**
+ * A note as a conversation-list row: the list renders it through
+ * `ConversationRow` with the note avatar, no unread badge, no mute
+ * icon. Never from the wire, never stored in the `conversations`
+ * table — built fresh from the `notes` state on every render. An
+ * empty note sorts by its update time (it has no last message).
+ */
+function noteToConversation(note: Note): Conversation {
+  return {
+    id: noteRowId(note.id),
+    title: note.title,
+    isGroup: false,
+    participants: [],
+    lastMessage: note.lastMessagePreview ?? "",
+    lastMessageAt: note.lastMessageAt ?? note.updatedAt,
+    unread: 0,
+    pinned: note.pinned,
+    archived: note.archived,
+    messageCount: note.messageCount,
+    historyComplete: note.historyComplete,
+    minSyncedId: note.minSyncedId,
+    isNote: true,
+  };
+}
+
+/**
+ * A note entry as a thread bubble: all entries are the user's own
+ * (`isOutgoing: true`, read), with no status lifecycle — a saved
+ * entry is `sent`, an in-flight save is `sending`, a refused save
+ * is `failed` with the phone's words under the bubble (never in
+ * `retryableIds` — notes have no retry UI this round).
+ */
+function noteMessageToMessage(noteId: string, entry: NoteMessage): Message {
+  return {
+    id: entry.id,
+    conversationId: noteRowId(noteId),
+    body: entry.body,
+    isOutgoing: true,
+    timestamp: entry.timestamp,
+    status:
+      entry.saveError !== undefined
+        ? "failed"
+        : entry.id.startsWith("local-")
+          ? "sending"
+          : "sent",
+    sendError: entry.saveError,
+    syncAttachments: entry.syncAttachments,
+    ...(entry.edited ? { edited: true } : {}),
+    clientMessageId: entry.clientMessageId,
+    read: true,
+  };
+}
+
+/** A note's chat color (ARGB from the phone) as a `#RRGGBB` accent. */
+function noteBubbleColorHex(note: Note | undefined): string | null {
+  const argb = note?.bubbleColorArgb;
+  if (argb === undefined || argb === null) return null;
+  return `#${(argb & 0xffffff).toString(16).padStart(6, "0").toUpperCase()}`;
+}
 
 const TEXT_SCALES: TextScaleOption[] = ["xs", "s", "medium", "l", "xl", "xxl"];
 const DENSITIES: ListDensityOption[] = ["comfort", "standard", "compact"];
@@ -334,6 +448,18 @@ function App() {
   // the download-time sticker check looks up the message body here.
   const messagesByIdRef = useRef(messagesById);
   messagesByIdRef.current = messagesById;
+  // Round 36, notes: the synced notes + their entries, keyed by the
+  // RAW phone note id (the list-row id is namespaced — see
+  // `noteRowId` above). Plaintext in memory; the cache stores them
+  // encrypted and `db.ts` decrypts on read.
+  const [notes, setNotes] = useState<Note[]>([]);
+  const [noteMessagesById, setNoteMessagesById] = useState<
+    Record<string, NoteMessage[]>
+  >({});
+  const notesRef = useRef(notes);
+  notesRef.current = notes;
+  const noteMessagesByIdRef = useRef(noteMessagesById);
+  noteMessagesByIdRef.current = noteMessagesById;
   // Nothing selected on load — the middle column shows the branded empty
   // state until the user picks a conversation.
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -406,7 +532,7 @@ function App() {
   const dialogCloseTimerRef = useRef<number | null>(null);
   const closeDialogWithExit = useCallback(() => {
     const kind = dialogRef.current?.kind;
-    if (kind !== "new-group" && kind !== "new-message") {
+    if (kind !== "new-group" && kind !== "new-message" && kind !== "new-note") {
       setDialog(null);
       return;
     }
@@ -436,6 +562,30 @@ function App() {
   const [createMessageError, setCreateMessageError] = useState<string | null>(
     null,
   );
+  // New note (round 36): the same refusal slot for the note create.
+  const [createNoteError, setCreateNoteError] = useState<string | null>(null);
+  /**
+   * Backups for reverting optimistic note changes (the note
+   * equivalents of `readBackupRef` / `reactionBackupRef`): the flag
+   * values before a pin/archive toggle, the title before a rename,
+   * the body before an edit, the row before an entry delete, and the
+   * whole note + thread before a note delete. Set only when absent
+   * (the FIRST in-flight action owns the backup, so a second
+   * toggle's failure can't restore the first one's optimistic
+   * value); consumed by `onNoteActionReverted`, cleared by the
+   * confirming live push (the push IS the phone's truth).
+   */
+  const noteFlagBackupRef = useRef<
+    Map<string, { pinned: boolean; archived: boolean }>
+  >(new Map());
+  const noteTitleBackupRef = useRef<Map<string, string>>(new Map());
+  const noteEditBackupRef = useRef<Map<string, string>>(new Map());
+  const noteMessageBackupRef = useRef<
+    Map<string, { noteId: string; message: NoteMessage }>
+  >(new Map());
+  const noteBackupRef = useRef<
+    Map<string, { note: Note; messages: NoteMessage[] }>
+  >(new Map());
   /**
    * The last contact-photo failure, by address (round 3, item 9): a
    * phone refusal, a dropped frame, or a bad pick. The detail pane
@@ -507,6 +657,13 @@ function App() {
   previewModeRef.current = previewMode;
   const mutedCategoriesRef = useRef(mutedCategories);
   mutedCategoriesRef.current = mutedCategories;
+  // Last phone-confirmed category mutes — updated ONLY by
+  // `category_mutes` frames, never by the optimistic toggle: a
+  // refused toggle reverts to this, not to a blind flip-back, so a
+  // second toggle in flight can't be undone by the first one's
+  // failure. Starts as the localStorage cache (the pre-sync truth).
+  const lastSyncedMutedCategoriesRef =
+    useRef<MessageCategory[]>(mutedCategories);
   const mutedIdsRef = useRef(mutedIds);
   mutedIdsRef.current = mutedIds;
   // The schedule-failure callback needs to know whether the record is
@@ -639,10 +796,18 @@ function App() {
         // localStorage lists are only the pre-sync store; after the
         // first sync the phone's values are the truth (and local
         // toggles write through to the cache, so the rows already
-        // reflect them).
-        setPinnedIds(list.filter((c) => c.pinned).map((c) => c.id));
+        // reflect them). Round 36: the NOTE rows (`note:<id>`) in
+        // the pin/archive lists survive — they come from the notes'
+        // own rows (`onNotes`), not from this list.
+        setPinnedIds((prev) => [
+          ...list.filter((c) => c.pinned).map((c) => c.id),
+          ...prev.filter((id) => isNoteRowId(id)),
+        ]);
         setMutedIds(list.filter((c) => c.muted).map((c) => c.id));
-        setArchivedIds(list.filter((c) => c.archived).map((c) => c.id));
+        setArchivedIds((prev) => [
+          ...list.filter((c) => c.archived).map((c) => c.id),
+          ...prev.filter((id) => isNoteRowId(id)),
+        ]);
         setBlockedIds(list.filter((c) => c.blocked).map((c) => c.id));
         // Same for pinned messages: the phone's rows are the truth. A
         // desktop-only pin from before the first sync is dropped here
@@ -667,6 +832,12 @@ function App() {
           }
           return changed ? next : prev;
         });
+      },
+      onCategoryMutes: (muted) => {
+        // Phone wins: the synced set replaces the desktop's list
+        // outright (the localStorage copy is only the pre-sync cache).
+        lastSyncedMutedCategoriesRef.current = muted;
+        setMutedCategories(muted);
       },
       onMessages: (byId) => setMessagesById(byId),
       onThreadMessages: (id, messages) => {
@@ -798,6 +969,331 @@ function App() {
           setCreateMessageError(messageCreateError(info.message));
         }
       },
+      // ---- Round 36, notes ----
+      onNotes: (list) => {
+        setNotes(list);
+        // Phone wins for the note flags too, like the conversation
+        // flags above — the note rows (`note:<id>`) in the
+        // pin/archive lists are replaced from the notes, the
+        // conversation ids survive untouched.
+        setPinnedIds((prev) => [
+          ...prev.filter((id) => !isNoteRowId(id)),
+          ...list.filter((n) => n.pinned).map((n) => noteRowId(n.id)),
+        ]);
+        setArchivedIds((prev) => [
+          ...prev.filter((id) => !isNoteRowId(id)),
+          ...list.filter((n) => n.archived).map((n) => noteRowId(n.id)),
+        ]);
+      },
+      onNoteMessages: (byId) => {
+        setNoteMessagesById((prev) => {
+          // Keep any optimistic (unsent) rows: they live in React
+          // state only, never in the cache, so a full refresh can't
+          // carry them — a save started mid-refresh must not vanish
+          // when the refresh lands (the ack / live push reconciles
+          // it after).
+          const next: Record<string, NoteMessage[]> = { ...byId };
+          for (const [noteId, list] of Object.entries(prev)) {
+            const optimistic = list.filter((m) =>
+              m.id.startsWith("local-"),
+            );
+            if (optimistic.length > 0) {
+              next[noteId] = [...(next[noteId] ?? []), ...optimistic];
+            }
+          }
+          return next;
+        });
+      },
+      onNoteThreadMessages: (noteId, messages) => {
+        setNoteMessagesById((prev) => {
+          const optimistic = (prev[noteId] ?? []).filter((m) =>
+            m.id.startsWith("local-"),
+          );
+          return { ...prev, [noteId]: [...messages, ...optimistic] };
+        });
+      },
+      onNoteUpsert: (note) => {
+        setNotes((prev) => {
+          const exists = prev.some((n) => n.id === note.id);
+          if (!exists) return [...prev, note];
+          return prev.map((n) => (n.id === note.id ? { ...n, ...note } : n));
+        });
+        // The push IS the phone's truth: a flag/title backup for
+        // this note is obsolete (a later revert must not resurrect
+        // a stale value). The delete backup stays — a stale push
+        // re-adding a note mid-delete is the same flicker class as
+        // the flags, and the `note_deleted` push (or the revert)
+        // settles it.
+        noteFlagBackupRef.current.delete(note.id);
+        noteTitleBackupRef.current.delete(note.id);
+        // The flag lists follow the push, like the conversation
+        // flags.
+        const rowId = noteRowId(note.id);
+        const syncList = (
+          setIds: React.Dispatch<React.SetStateAction<string[]>>,
+          value: boolean,
+        ) =>
+          setIds((prev) =>
+            value
+              ? prev.includes(rowId)
+                ? prev
+                : [...prev, rowId]
+              : prev.filter((v) => v !== rowId),
+          );
+        syncList(setPinnedIds, note.pinned);
+        syncList(setArchivedIds, note.archived);
+      },
+      onNoteDeleted: (id) => {
+        const rowId = noteRowId(id);
+        setNotes((prev) => prev.filter((n) => n.id !== id));
+        setNoteMessagesById((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        setPinnedIds((prev) => prev.filter((v) => v !== rowId));
+        setArchivedIds((prev) => prev.filter((v) => v !== rowId));
+        setSelectedId((prev) => (prev === rowId ? null : prev));
+        noteFlagBackupRef.current.delete(id);
+        noteTitleBackupRef.current.delete(id);
+        noteBackupRef.current.delete(id);
+      },
+      onNoteCreated: (noteId) => {
+        // The phone created the note — close the dialog (with its
+        // exit animation) and open it, like a created group.
+        closeDialogWithExitRef.current();
+        setCreateNoteError(null);
+        selectConversationRef.current(noteRowId(noteId));
+      },
+      onNoteCreateFailed: (info) => {
+        // A refusal for a dialog the user already closed is noise.
+        if (dialogRef.current?.kind === "new-note") {
+          setCreateNoteError(info.message);
+        }
+      },
+      onNoteMessageNew: (message) => {
+        setNoteMessagesById((prev) => {
+          const list = prev[message.noteId] ?? [];
+          // The live push can race a full refresh — dedupe by id.
+          if (list.some((m) => m.id === message.id)) return prev;
+          return { ...prev, [message.noteId]: [...list, message] };
+        });
+      },
+      onNoteMessageUpdated: (noteId, message) => {
+        noteEditBackupRef.current.delete(message.id);
+        setNoteMessagesById((prev) => ({
+          ...prev,
+          [noteId]: (prev[noteId] ?? []).map((m) =>
+            m.id === message.id ? { ...m, ...message } : m,
+          ),
+        }));
+      },
+      onNoteMessageDeleted: (noteId, messageId) => {
+        noteMessageBackupRef.current.delete(messageId);
+        setNoteMessagesById((prev) => ({
+          ...prev,
+          [noteId]: (prev[noteId] ?? []).filter((m) => m.id !== messageId),
+        }));
+      },
+      onOptimisticNoteMessage: (message) => {
+        setNoteMessagesById((prev) => ({
+          ...prev,
+          [message.noteId]: [...(prev[message.noteId] ?? []), message],
+        }));
+      },
+      onNoteMessageReconciled: (localId, message) => {
+        setNoteMessagesById((prev) => {
+          const list = prev[message.noteId] ?? [];
+          if (!list.some((m) => m.id === localId)) return prev;
+          return {
+            ...prev,
+            [message.noteId]: list.map((m) =>
+              m.id === localId ? message : m,
+            ),
+          };
+        });
+      },
+      onNoteMessageFailed: (failure) => {
+        // `unknown_note`: the note is gone on the phone — the row
+        // has nowhere to live, so drop it (the engine already
+        // dropped the pending save). Anything else: mark the row
+        // failed with the phone's words under the bubble — no retry
+        // UI for notes this round, so the entry is never added to
+        // `retryableIds`.
+        setNoteMessagesById((prev) => {
+          const list = prev[failure.noteId] ?? [];
+          if (!list.some((m) => m.id === failure.messageId)) return prev;
+          if (failure.code === "unknown_note") {
+            return {
+              ...prev,
+              [failure.noteId]: list.filter(
+                (m) => m.id !== failure.messageId,
+              ),
+            };
+          }
+          return {
+            ...prev,
+            [failure.noteId]: list.map((m) =>
+              m.id === failure.messageId
+                ? { ...m, saveError: failure.message }
+                : m,
+            ),
+          };
+        });
+      },
+      onNoteActionReverted: (info) => {
+        const { action } = info;
+        const rowId = noteRowId(info.noteId);
+        if (action === "set_note_pin" || action === "set_note_archived") {
+          // Revert from the backup, or from the row's current value
+          // when a stale push already cleared the backup (the push
+          // IS the phone's value then).
+          const backup = noteFlagBackupRef.current.get(info.noteId);
+          noteFlagBackupRef.current.delete(info.noteId);
+          const flag = action === "set_note_pin" ? "pinned" : "archived";
+          const row = notesRef.current.find((n) => n.id === info.noteId);
+          const value = backup ? backup[flag] : (row?.[flag] ?? false);
+          const setIds = flag === "pinned" ? setPinnedIds : setArchivedIds;
+          setIds((ids) =>
+            value
+              ? ids.includes(rowId)
+                ? ids
+                : [...ids, rowId]
+              : ids.filter((v) => v !== rowId),
+          );
+          setNotes((prev) =>
+            prev.map((n) =>
+              n.id === info.noteId
+                ? flag === "pinned"
+                  ? { ...n, pinned: value }
+                  : { ...n, archived: value }
+                : n,
+            ),
+          );
+          if (isTauri()) {
+            const patch: NoteFieldPatch =
+              flag === "pinned"
+                ? { pinned: value }
+                : { archived: value };
+            void updateNoteFields(info.noteId, patch).catch(() => {});
+          }
+        } else if (action === "rename_note") {
+          const backup = noteTitleBackupRef.current.get(info.noteId);
+          noteTitleBackupRef.current.delete(info.noteId);
+          if (backup !== undefined) {
+            setNotes((prev) =>
+              prev.map((n) =>
+                n.id === info.noteId ? { ...n, title: backup } : n,
+              ),
+            );
+            if (isTauri()) {
+              void updateNoteFields(info.noteId, { title: backup }).catch(
+                () => {},
+              );
+            }
+          }
+        } else if (action === "delete_note") {
+          const backup = noteBackupRef.current.get(info.noteId);
+          noteBackupRef.current.delete(info.noteId);
+          if (backup !== undefined) {
+            // Idempotent: a refresh may already have resurrected
+            // the note (the optimistic delete writes no cache row).
+            setNotes((prev) =>
+              prev.some((n) => n.id === info.noteId)
+                ? prev
+                : [...prev, backup.note],
+            );
+            setNoteMessagesById((prev) => {
+              if (info.noteId in prev) return prev;
+              return { ...prev, [info.noteId]: backup.messages };
+            });
+            const syncList = (
+              setIds: React.Dispatch<React.SetStateAction<string[]>>,
+              value: boolean,
+            ) =>
+              setIds((prev) =>
+                value
+                  ? prev.includes(rowId)
+                    ? prev
+                    : [...prev, rowId]
+                  : prev.filter((v) => v !== rowId),
+              );
+            syncList(setPinnedIds, backup.note.pinned);
+            syncList(setArchivedIds, backup.note.archived);
+          }
+        } else if (action === "delete_note_message" && info.messageId) {
+          const backup = noteMessageBackupRef.current.get(info.messageId);
+          noteMessageBackupRef.current.delete(info.messageId);
+          if (backup !== undefined) {
+            // Re-insert in timestamp order — the thread renders the
+            // list as stored.
+            setNoteMessagesById((prev) => {
+              const list = prev[backup.noteId] ?? [];
+              if (list.some((m) => m.id === info.messageId)) return prev;
+              const next = [...list, backup.message].sort(
+                (a, b) => a.timestamp - b.timestamp,
+              );
+              return { ...prev, [backup.noteId]: next };
+            });
+          }
+        } else if (action === "edit_note_message" && info.messageId) {
+          const backup = noteEditBackupRef.current.get(info.messageId);
+          noteEditBackupRef.current.delete(info.messageId);
+          if (backup !== undefined) {
+            const messageId = info.messageId;
+            setNoteMessagesById((prev) => ({
+              ...prev,
+              [info.noteId]: (prev[info.noteId] ?? []).map((m) =>
+                m.id === messageId ? { ...m, body: backup } : m,
+              ),
+            }));
+          }
+        }
+        setDialog({
+          kind: "action-error",
+          title: ACTION_ERROR_TITLES[action] ?? "Change not applied",
+          body: info.message,
+        });
+      },
+      onNoteAttachmentReady: (attachmentId, messageId, localPath) => {
+        // The downloader keys note attachments on `note:<id>` —
+        // clear the progress / failed / empty sets under the
+        // namespaced key.
+        const key = noteAttachmentId(attachmentId);
+        setFailedAttachmentIds((prev) => prev.filter((id) => id !== key));
+        setEmptyAttachmentIds((prev) => prev.filter((id) => id !== key));
+        setAttachmentProgress((prev) => {
+          if (!(key in prev)) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+        // Patch the entry's attachment in place (same shape as
+        // `onAttachmentReady`). No download-time sticker check: a
+        // note photo is never a sticker, and the cached bytes are
+        // the encrypted envelope — the PNG header check would read
+        // noise.
+        setNoteMessagesById((prev) => {
+          const ownerId = Object.keys(prev).find((id) =>
+            (prev[id] ?? []).some((m) => m.id === messageId),
+          );
+          if (ownerId === undefined) return prev;
+          return {
+            ...prev,
+            [ownerId]: (prev[ownerId] ?? []).map((m) =>
+              m.id === messageId
+                ? {
+                    ...m,
+                    syncAttachments: (m.syncAttachments ?? []).map((a) =>
+                      a.id === attachmentId ? { ...a, localPath } : a,
+                    ),
+                  }
+                : m,
+            ),
+          };
+        });
+      },
       // Round 3, item 9 — the phone answered a `set_contact_photo`:
       // a refusal shows under the contact's name in the detail pane
       // (the local choice stays applied); a save clears it.
@@ -830,9 +1326,10 @@ function App() {
         // sync.ts), so a long ring never repeats the popup.
         if (!isTauri()) return;
         // A caller with no conversation yet never had their avatar
-        // requested (no list row asked for it), so no icon can
+        // requested (no list row asked for it), so no PHOTO can
         // resolve for THIS call — ask now, fire-and-forget, so the
-        // next call from them can show it. Never blocks the
+        // next call from them can show it. (This call still gets an
+        // icon: the initials fallback below.) Never blocks the
         // notification; a no-op for unknown or photo-less numbers.
         void engineRef.current?.requestAvatar(party.phoneNumber);
         void (async () => {
@@ -862,9 +1359,10 @@ function App() {
           }
           // Notification avatars: same as messages — the caller's
           // photo when one is cached (Linux renders it; macOS and
-          // Windows ignore the `icon` field). A missing photo, or
-          // any failure resolving the path, just means no icon —
-          // the popup itself always shows.
+          // Windows ignore the `icon` field), else the rendered
+          // initials avatar. A failed render, or any failure
+          // resolving the path, just means no icon — the popup
+          // itself always shows.
           let icon: string | undefined;
           let iconReason: NotificationIconReason = "no-avatar";
           try {
@@ -875,6 +1373,24 @@ function App() {
             const outcome = resolveNotificationIcon(avatarPath, absolute);
             icon = outcome.icon;
             iconReason = outcome.reason;
+            if (outcome.reason === "no-avatar") {
+              // No photo — fall back to the rendered initials avatar
+              // (the same initials / person glyph the list shows).
+              // A failed render just means no icon.
+              const spec = initialsAvatarSpecForCall(
+                party,
+                conversation,
+                (address) =>
+                  engineRef.current?.resolveContactName(address) ?? null,
+              );
+              const initialsPath = await ensureInitialsAvatarIcon(
+                spec,
+              ).catch(() => null);
+              if (initialsPath !== null) {
+                icon = initialsPath;
+                iconReason = "initials";
+              }
+            }
           } catch {
             // absolutePathFor threw (no app data dir) — the popup
             // still shows, without an icon.
@@ -887,10 +1403,17 @@ function App() {
           // or the notification server drops the icon. Reasons only,
           // no addresses or paths.
           diag("info", `notification icon: call ${iconReason}`);
+          // Call actions: Answer + Decline buttons on the popup
+          // only while Bluetooth HFP is connected (both go over
+          // HFP, like the in-app popup). The module getter is
+          // always current — the `hfp` React state is stale inside
+          // this engine callback's closure. Without HFP the popup
+          // has no buttons and its body says to answer on the phone.
           sendCallNotification(
             party,
             conversation ? conversation.id : null,
             icon,
+            { canAnswer: getHfpStatus().connected },
           );
         })();
       },
@@ -937,12 +1460,38 @@ function App() {
         if (isTauri() && !message.isOutgoing) {
           void (async () => {
             // A live message for a conversation the list doesn't know
-            // yet (its `conversation_updated` hasn't landed) has no
-            // title, mute state, or category to decide on — skip it.
-            const conversation = conversationsRef.current.find(
+            // yet is usually a NEW thread: the phone's
+            // `conversation_updated` for it landed just before this
+            // frame, but the list ref only updates on the next render
+            // — so resolve instead of skipping. First the cache
+            // (frames dispatch in order and the row is already
+            // persisted there); if even the cache misses, decide from
+            // the message itself. Every gate below still applies.
+            let conversation = conversationsRef.current.find(
               (c) => c.id === message.conversationId,
             );
-            if (!conversation) return;
+            if (!conversation) {
+              conversation =
+                (await getConversation(message.conversationId).catch(
+                  () => null,
+                )) ?? undefined;
+            }
+            if (!conversation) {
+              const address = message.address ?? null;
+              const displayName =
+                address === null
+                  ? null
+                  : (engineRef.current?.resolveContactName(address) ??
+                    null);
+              conversation = syntheticConversationForMessage(message, {
+                displayName,
+                isGroup:
+                  engineRef.current?.isGroupConversation(
+                    message.conversationId,
+                  ) ?? false,
+                isContact: displayName !== null,
+              });
+            }
             const focused = await getCurrentWindow()
               .isFocused()
               .catch(() => false);
@@ -964,11 +1513,11 @@ function App() {
             }
             // Notification avatars: the popup shows the sender's photo
             // when one is cached — the contact's photo in a 1:1, the
-            // sender's in a group (see `notificationAvatarAddress`).
-            // Only Linux renders it; macOS and Windows ignore the
-            // `icon` field. A missing photo, or any failure resolving
-            // the path, just means no icon — the popup itself always
-            // shows.
+            // sender's in a group (see `notificationAvatarAddress`) —
+            // else the rendered initials avatar. Only Linux renders
+            // it; macOS and Windows ignore the `icon` field. A failed
+            // render, or any failure resolving the path, just means
+            // no icon — the popup itself always shows.
             let icon: string | undefined;
             let iconReason: NotificationIconReason = "no-avatar";
             try {
@@ -989,6 +1538,25 @@ function App() {
               const outcome = resolveNotificationIcon(avatarPath, absolute);
               icon = outcome.icon;
               iconReason = outcome.reason;
+              if (outcome.reason === "no-avatar") {
+                // No photo — fall back to the rendered initials avatar
+                // (the same initials / person glyph the list shows).
+                // A failed render just means no icon.
+                const spec = initialsAvatarSpecForMessage(
+                  message,
+                  conversation,
+                  avatarAddress,
+                  (address) =>
+                    engineRef.current?.resolveContactName(address) ?? null,
+                );
+                const initialsPath = await ensureInitialsAvatarIcon(
+                  spec,
+                ).catch(() => null);
+                if (initialsPath !== null) {
+                  icon = initialsPath;
+                  iconReason = "initials";
+                }
+              }
             } catch {
               // absolutePathFor threw (no app data dir) — the popup
               // still shows, without an icon.
@@ -1292,6 +1860,19 @@ function App() {
           );
           return;
         }
+        if (action === "set_category_muted") {
+          // Revert to the last phone-confirmed set — not a blind
+          // flip-back, so a second toggle in flight can't be undone
+          // by this one's failure. The echoed category attributes
+          // the failure; the set itself is phone truth either way.
+          setMutedCategories(lastSyncedMutedCategoriesRef.current);
+          setDialog({
+            kind: "action-error",
+            title: ACTION_ERROR_TITLES[action] ?? "Change not applied",
+            body: info.message,
+          });
+          return;
+        }
         if (
           action === "set_pin" ||
           action === "set_archived" ||
@@ -1450,11 +2031,15 @@ function App() {
   // the conversation opens (which also marks it read). A call click
   // restores the window the same way and opens the caller's thread
   // when one exists; with no thread it just restores the window, and
-  // the incoming-call popup is already on screen there.
+  // the incoming-call popup is already on screen there. The call
+  // ACTION listener lives in the same effect: an Answer/Decline
+  // tap on a call popup routes through the SAME handlers as the
+  // in-app popup's buttons — no second answer path.
   useEffect(() => {
     if (!isTauri()) return;
     let cancelled = false;
     let unlisten: (() => void) | undefined;
+    let unlistenCallActions: (() => void) | undefined;
     const restoreWindow = async () => {
       const win = getCurrentWindow();
       try {
@@ -1488,9 +2073,21 @@ function App() {
       .catch(() => {
         // No bridge — no click routing.
       });
+    listenForNotificationCallActions(
+      () => void answerIncomingCall(),
+      () => void declineIncomingCall(),
+    )
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenCallActions = fn;
+      })
+      .catch(() => {
+        // No bridge — no call-action routing.
+      });
     return () => {
       cancelled = true;
       unlisten?.();
+      unlistenCallActions?.();
     };
   }, []);
 
@@ -1804,13 +2401,29 @@ function App() {
   const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
 
   // Category per conversation, from its latest message (like the mobile app).
+  // Round 36: notes are always Personal — a note is the user's own
+  // writing, never a stranger's message. The row ids are namespaced
+  // (`note:<id>`), so they can't collide with conversation ids here.
   const categoryById = useMemo(() => {
     const map = new Map<string, MessageCategory>();
     for (const conversation of conversations) {
       map.set(conversation.id, classifyConversation(conversation));
     }
+    for (const note of notes) {
+      map.set(noteRowId(note.id), "personal");
+    }
     return map;
-  }, [conversations]);
+  }, [conversations, notes]);
+
+  // The list rows: conversations + notes interleaved by recency (the
+  // note rows are mapped fresh every render — see `noteToConversation`).
+  const displayConversations = useMemo(
+    () => [
+      ...conversations,
+      ...notes.map((note) => noteToConversation(note)),
+    ],
+    [conversations, notes],
+  );
 
   // Total unread across everything except archived conversations —
   // the app-icon badge total, and the sidebar's All tally.
@@ -1832,29 +2445,37 @@ function App() {
 
   // Sidebar rows: All plus every category with at least one visible
   // conversation, each with its unread tally (shown only when > 0).
+  // Notes count toward Personal (they're unread 0, so they add the
+  // tab, never a tally).
   const tabs = useMemo<CategoryTabData[]>(() => {
     const unreadByCategory = new Map<MessageCategory, number>();
-    for (const conversation of conversations) {
+    for (const conversation of displayConversations) {
       if (archivedSet.has(conversation.id)) continue;
       const cat = categoryById.get(conversation.id);
       if (cat) {
         unreadByCategory.set(cat, (unreadByCategory.get(cat) ?? 0) + conversation.unread);
       }
     }
-    const list: CategoryTabData[] = [{ category: null, unread: allUnread }];
+    const list: CategoryTabData[] = [
+      { category: null, unread: allUnread, muted: false },
+    ];
     for (const cat of CATEGORY_ORDER) {
       if (unreadByCategory.has(cat)) {
-        list.push({ category: cat, unread: unreadByCategory.get(cat) ?? 0 });
+        list.push({
+          category: cat,
+          unread: unreadByCategory.get(cat) ?? 0,
+          muted: mutedCategories.includes(cat),
+        });
       }
     }
     return list;
-  }, [conversations, categoryById, archivedSet, allUnread]);
+  }, [displayConversations, categoryById, archivedSet, allUnread, mutedCategories]);
 
   const sortedConversations = useMemo(() => {
     const visible =
       listView === "archived"
-        ? conversations.filter((c) => archivedSet.has(c.id))
-        : conversations.filter((c) => !archivedSet.has(c.id));
+        ? displayConversations.filter((c) => archivedSet.has(c.id))
+        : displayConversations.filter((c) => !archivedSet.has(c.id));
     const byTime = (a: Conversation, b: Conversation) => b.lastMessageAt - a.lastMessageAt;
     if (sort === "unread") {
       return [...visible].sort((a, b) => {
@@ -1864,16 +2485,38 @@ function App() {
       });
     }
     return [...visible].sort(byTime);
-  }, [conversations, listView, archivedSet, sort]);
+  }, [displayConversations, listView, archivedSet, sort]);
 
-  const selected = conversations.find((c) => c.id === selectedId) ?? null;
-  const selectedMessages = selectedId ? (messagesById[selectedId] ?? []) : [];
+  const selected = displayConversations.find((c) => c.id === selectedId) ?? null;
+  // The open thread's messages: a note thread maps its entries to
+  // bubbles (`noteMessageToMessage`); a conversation reads its
+  // synced messages. Both render through the same ThreadView.
+  const selectedMessages = useMemo(() => {
+    if (selectedId === null) return [];
+    if (isNoteRowId(selectedId)) {
+      const entries =
+        noteMessagesById[rawNoteId(selectedId)] ?? [];
+      return entries.map((entry) =>
+        noteMessageToMessage(rawNoteId(selectedId), entry),
+      );
+    }
+    return messagesById[selectedId] ?? [];
+  }, [selectedId, noteMessagesById, messagesById]);
   // The selected conversation's per-chat accent override (null = no
   // override = the app accent). Read fresh every render — the detail
   // pane bumps `chatColorVersion` after a pick, so a change lands on
-  // the next render with no other state to keep in sync.
+  // the next render with no other state to keep in sync. A note's
+  // color comes from the phone's row (`bubbleColorArgb`), not from a
+  // desktop override — the detail pane has no color picker in note
+  // mode.
   const selectedChatColor =
-    selected !== null ? getChatColor(selected.id) : null;
+    selected !== null
+      ? selected.isNote
+        ? noteBubbleColorHex(
+            notes.find((n) => noteRowId(n.id) === selected.id),
+          )
+        : getChatColor(selected.id)
+      : null;
   // The contact-photo failure for the SELECTED 1:1 conversation (the
   // detail pane shows it under the name): the stored error's address
   // and the conversation's address can differ in form (+1 or not),
@@ -2043,6 +2686,28 @@ function App() {
    */
   const openLightbox = useCallback(
     (attachmentId: string) => {
+      // Round 36: the open thread first — a note attachment id can
+      // collide with an MMS id in another thread, so the global
+      // search below could find the wrong file. A note photo opens
+      // directly: it is never a sticker, and the metadata arms
+      // would misread it.
+      const selId = selectedIdRef.current;
+      if (selId !== null && isNoteRowId(selId)) {
+        const entries =
+          noteMessagesByIdRef.current[rawNoteId(selId)] ?? [];
+        const noteAtt = entries
+          .flatMap((m) => m.syncAttachments ?? [])
+          .find((a) => a.id === attachmentId);
+        if (
+          noteAtt !== undefined &&
+          isLightboxMimeType(noteAtt.mimeType)
+        ) {
+          setLightboxAttachmentId(attachmentId);
+          return;
+        }
+        // Not a lightbox file in this note — fall through to the
+        // global search (a stale tap from the previous thread).
+      }
       const owner = Object.values(messagesByIdRef.current)
         .flat()
         .find((m) =>
@@ -2074,7 +2739,16 @@ function App() {
     [],
   );
   const retryAttachment = useCallback((attachmentId: string) => {
-    engineRef.current?.retryAttachment(attachmentId);
+    // Round 36: the downloader keys note attachments on `note:<id>`
+    // — the retry originates in the open thread, so the open
+    // thread decides the namespace (the raw id alone is ambiguous:
+    // the MMS and note id spaces collide).
+    const id =
+      selectedIdRef.current !== null &&
+      isNoteRowId(selectedIdRef.current)
+        ? noteAttachmentId(attachmentId)
+        : attachmentId;
+    engineRef.current?.retryAttachment(id);
   }, []);
 
   // Slice 5: stable wrappers for the engine's contact resolvers (the
@@ -2171,18 +2845,42 @@ function App() {
   // kept, so filtering resumes with it when the toggle comes back on.
   const effectiveCategory = showCategories ? category : null;
 
-  const toggleMutedCategory = (muted: MessageCategory) =>
+  /**
+   * Toggle a category mute (Settings → Notifications). Optimistic,
+   * like the conversation flags: the list updates at once and the
+   * toggle writes through to the phone, which is the source of truth
+   * — a refusal reverts via `onActionReverted`, and the phone's
+   * `category_mutes` frame confirms a success. Outside Tauri (web
+   * preview) there is no phone, so the toggle stays local-only.
+   */
+  const toggleMutedCategory = (category: MessageCategory) => {
+    const next = !mutedCategoriesRef.current.includes(category);
     setMutedCategories((prev) =>
-      prev.includes(muted)
-        ? prev.filter((c) => c !== muted)
-        : [...prev, muted],
+      prev.includes(category)
+        ? prev.filter((c) => c !== category)
+        : [...prev, category],
     );
+    if (isTauri()) {
+      void engineRef.current?.setCategoryMuted(category, next);
+    }
+  };
 
   const selectConversation = (id: string) => {
     setSelectedId(id);
     // TEMP-DIAG: id only, never the title or any message text.
     diag("info", `conversation selected ${id}`);
     setView("chat");
+    // Round 36: a note opens without the SMS machinery — no
+    // mark-read (notes are never unread), no thread fetch. An
+    // empty or incomplete note pulls its history from the phone
+    // instead of sitting empty (the engine no-ops when the note is
+    // complete, and refuses quietly when offline).
+    if (isNoteRowId(id)) {
+      if (isTauri()) {
+        void engineRef.current?.fetchNoteMessages(rawNoteId(id));
+      }
+      return;
+    }
     // Opening a thread marks it read on the phone (Slice 3 write-back),
     // once the unread count is backed up for a revert. The local clear
     // below is optimistic; the phone confirms via `conversation_updated`.
@@ -2553,6 +3251,13 @@ function App() {
   };
 
   const deleteMessage = (conversationId: string, messageId: string) => {
+    // Round 36: a note entry deletes through the note path (the
+    // phone deletes it too — unlike a conversation message, which
+    // is local-only).
+    if (isNoteRowId(conversationId)) {
+      deleteNoteMessage(conversationId, messageId);
+      return;
+    }
     setMessagesById((prev) => ({
       ...prev,
       [conversationId]: (prev[conversationId] ?? []).filter((m) => m.id !== messageId),
@@ -2592,6 +3297,12 @@ function App() {
   };
 
   const deleteConversation = (id: string) => {
+    // Round 36: a note deletes through the note path (the phone
+    // deletes it too — unlike a conversation, which is local-only).
+    if (isNoteRowId(id)) {
+      deleteNote(id);
+      return;
+    }
     setConversations((prev) => prev.filter((c) => c.id !== id));
     setMessagesById((prev) => {
       const next = { ...prev };
@@ -2641,10 +3352,17 @@ function App() {
   };
 
   const listActions: ConversationListActions = {
-    onTogglePin: (id) => toggleConversationFlag(pinnedIds, setPinnedIds, id, "pinned"),
+    onTogglePin: (id) =>
+      isNoteRowId(id)
+        ? toggleNoteFlag(id, "pinned")
+        : toggleConversationFlag(pinnedIds, setPinnedIds, id, "pinned"),
     onToggleArchive: (id) => {
       // Archiving the open conversation closes its thread.
       if (id === selectedId && !archivedIds.includes(id)) setSelectedId(null);
+      if (isNoteRowId(id)) {
+        toggleNoteFlag(id, "archived");
+        return;
+      }
       toggleConversationFlag(archivedIds, setArchivedIds, id, "archived");
     },
     onToggleMute: (id) => toggleConversationFlag(mutedIds, setMutedIds, id, "muted"),
@@ -2660,7 +3378,7 @@ function App() {
   };
 
   const deleteTarget = dialog?.kind === "delete-conversation"
-    ? conversations.find((c) => c.id === dialog.id)
+    ? displayConversations.find((c) => c.id === dialog.id)
     : undefined;
 
   const scheduleTarget = dialog?.kind === "schedule"
@@ -2778,6 +3496,276 @@ function App() {
       };
     }
     return { ok: true };
+  };
+
+  /**
+   * Create a note (the New Note dialog, round 36): the engine sends
+   * `create_note` to the phone, which answers asynchronously —
+   * success opens the note via `onNoteCreated`, a refusal shows in
+   * the dialog via `onNoteCreateFailed`. Like `createGroup`, this
+   * only reports whether the frame LEFT.
+   */
+  const createNote = async (
+    title: string,
+  ): Promise<{ ok: true } | { ok: false; message: string }> => {
+    setCreateNoteError(null);
+    if (!isTauri()) {
+      return {
+        ok: false,
+        message: "Creating a note needs the desktop app.",
+      };
+    }
+    const result = await engineRef.current?.createNote(title);
+    if (!result || !result.ok) {
+      return {
+        ok: false,
+        message:
+          result && !result.ok && result.message !== "not connected"
+            ? result.message
+            : "Couldn't reach your phone — the note wasn't created.",
+      };
+    }
+    return { ok: true };
+  };
+
+  /**
+   * Save an entry in a note (the note composer, round 36): the
+   * engine builds the optimistic row, sends the frame, and
+   * reconciles on the ack / live push. The row id arrives as the
+   * list-row id (`note:<id>`) — ThreadView passes
+   * `conversation.id` — so the prefix is stripped here. Outside
+   * the desktop app there is no phone and no note to open, so the
+   * preview never reaches this.
+   */
+  const saveNoteMessage = (rowId: string, body: string) => {
+    if (!isTauri()) return;
+    void engineRef.current?.saveNoteMessage(rawNoteId(rowId), body);
+  };
+
+  /**
+   * Edit one note entry's text (the note composer in edit mode).
+   * Optimistic: the bubble shows the new text at once, backed up
+   * for a revert. The engine does NOT revert on an invoke failure
+   * (it has no optimistic state to restore) — so a `{ok: false}`
+   * return reverts here, and the composer keeps the edit open with
+   * the phone's message. A later refusal (the frame left, the
+   * phone said no) reverts via `onNoteActionReverted`.
+   */
+  const editNoteMessage = async (
+    rowId: string,
+    messageId: string,
+    body: string,
+  ): Promise<{ ok: true } | { ok: false; message: string }> => {
+    const noteId = rawNoteId(rowId);
+    if (!isTauri()) {
+      return { ok: false, message: "Editing a note needs the desktop app." };
+    }
+    const current = (noteMessagesById[noteId] ?? []).find(
+      (m) => m.id === messageId,
+    );
+    if (current === undefined) {
+      return { ok: false, message: "That entry is gone." };
+    }
+    if (!noteEditBackupRef.current.has(messageId)) {
+      noteEditBackupRef.current.set(messageId, current.body);
+    }
+    setNoteMessagesById((prev) => ({
+      ...prev,
+      [noteId]: (prev[noteId] ?? []).map((m) =>
+        m.id === messageId ? { ...m, body: body.trim() } : m,
+      ),
+    }));
+    const result = await engineRef.current?.editNoteMessage(
+      noteId,
+      messageId,
+      body,
+    );
+    if (!result || !result.ok) {
+      const backup = noteEditBackupRef.current.get(messageId);
+      noteEditBackupRef.current.delete(messageId);
+      if (backup !== undefined) {
+        setNoteMessagesById((prev) => ({
+          ...prev,
+          [noteId]: (prev[noteId] ?? []).map((m) =>
+            m.id === messageId ? { ...m, body: backup } : m,
+          ),
+        }));
+      }
+      return {
+        ok: false,
+        message:
+          result && !result.ok && result.message !== "not connected"
+            ? result.message
+            : "Couldn't reach your phone — the edit wasn't saved.",
+      };
+    }
+    return { ok: true };
+  };
+
+  /**
+   * Rename a note (the detail pane's inline editor). Optimistic:
+   * the title changes at once (list + cache), backed up for a
+   * revert. The engine fires `onNoteActionReverted` on an invoke
+   * failure and on a phone refusal, so this only reports whether
+   * the frame LEFT — the pane shows the message and keeps the
+   * editor open when it didn't.
+   */
+  const renameNote = async (
+    rowId: string,
+    title: string,
+  ): Promise<{ ok: true } | { ok: false; message: string }> => {
+    const noteId = rawNoteId(rowId);
+    if (!isTauri()) {
+      return { ok: false, message: "Renaming a note needs the desktop app." };
+    }
+    const current = notes.find((n) => n.id === noteId);
+    if (current === undefined) {
+      return { ok: false, message: "That note is gone." };
+    }
+    if (!noteTitleBackupRef.current.has(noteId)) {
+      noteTitleBackupRef.current.set(noteId, current.title);
+    }
+    const name = title.trim();
+    setNotes((prev) =>
+      prev.map((n) => (n.id === noteId ? { ...n, title: name } : n)),
+    );
+    void updateNoteFields(noteId, { title: name }).catch(() => {});
+    const result = await engineRef.current?.renameNote(noteId, title);
+    if (!result || !result.ok) {
+      return {
+        ok: false,
+        message:
+          result && !result.ok && result.message !== "not connected"
+            ? result.message
+            : "Couldn't reach your phone — the note wasn't renamed.",
+      };
+    }
+    return { ok: true };
+  };
+
+  /**
+   * Delete one note entry (the bubble menu). An unsent (`local-`)
+   * row is dropped locally and its pending save is dropped with
+   * it — no frame, the phone never had it. A saved entry is
+   * removed optimistically (backed up for a revert) and the frame
+   * goes to the phone; the engine fires `onNoteActionReverted` on
+   * an invoke failure and on a phone refusal.
+   */
+  const deleteNoteMessage = (rowId: string, messageId: string) => {
+    const noteId = rawNoteId(rowId);
+    if (messageId.startsWith("local-")) {
+      setNoteMessagesById((prev) => ({
+        ...prev,
+        [noteId]: (prev[noteId] ?? []).filter((m) => m.id !== messageId),
+      }));
+      engineRef.current?.dropPendingNoteSave(messageId);
+      return;
+    }
+    const current = (noteMessagesById[noteId] ?? []).find(
+      (m) => m.id === messageId,
+    );
+    if (current === undefined) return;
+    if (!noteMessageBackupRef.current.has(messageId)) {
+      noteMessageBackupRef.current.set(messageId, {
+        noteId,
+        message: current,
+      });
+    }
+    setNoteMessagesById((prev) => ({
+      ...prev,
+      [noteId]: (prev[noteId] ?? []).filter((m) => m.id !== messageId),
+    }));
+    if (isTauri()) {
+      void engineRef.current?.deleteNoteMessage(noteId, messageId);
+    }
+  };
+
+  /**
+   * Delete a note (the delete dialog, round 36). Unlike a
+   * conversation delete — which is local-only — this deletes on
+   * the phone too: the frame goes to the phone, and the phone's
+   * `note_deleted` push confirms it. Optimistic: the note and its
+   * thread leave the state at once, backed up for a revert (the
+   * engine fires `onNoteActionReverted` on an invoke failure and
+   * on a phone refusal). No optimistic cache write — a full
+   * refresh landing between the tap and the push resurrects the
+   * note until the push arrives (a seconds-long flicker, the same
+   * class as the flag flicker).
+   */
+  const deleteNote = (rowId: string) => {
+    const noteId = rawNoteId(rowId);
+    const current = notes.find((n) => n.id === noteId);
+    if (current === undefined) return;
+    if (!noteBackupRef.current.has(noteId)) {
+      noteBackupRef.current.set(noteId, {
+        note: current,
+        messages: noteMessagesById[noteId] ?? [],
+      });
+    }
+    setNotes((prev) => prev.filter((n) => n.id !== noteId));
+    setNoteMessagesById((prev) => {
+      if (!(noteId in prev)) return prev;
+      const next = { ...prev };
+      delete next[noteId];
+      return next;
+    });
+    setPinnedIds((prev) => prev.filter((v) => v !== rowId));
+    setArchivedIds((prev) => prev.filter((v) => v !== rowId));
+    setSelectedId((prev) => (prev === rowId ? null : prev));
+    if (isTauri()) {
+      void engineRef.current?.deleteNote(noteId);
+    }
+  };
+
+  /**
+   * Toggle a note's pin / archive (the list menu, round 36):
+   * optimistic like the conversation flags — the row, the flag
+   * lists and the cache update at once, and the toggle writes
+   * through to the phone; a refusal reverts via
+   * `onNoteActionReverted`, and the live `note_updated` confirms
+   * it.
+   */
+  const toggleNoteFlag = (
+    rowId: string,
+    flag: "pinned" | "archived",
+  ) => {
+    const noteId = rawNoteId(rowId);
+    const current = notes.find((n) => n.id === noteId);
+    if (current === undefined) return;
+    const next = !current[flag];
+    if (!noteFlagBackupRef.current.has(noteId)) {
+      noteFlagBackupRef.current.set(noteId, {
+        pinned: current.pinned,
+        archived: current.archived,
+      });
+    }
+    setNotes((prev) =>
+      prev.map((n) =>
+        n.id === noteId
+          ? flag === "pinned"
+            ? { ...n, pinned: next }
+            : { ...n, archived: next }
+          : n,
+      ),
+    );
+    const setIds = flag === "pinned" ? setPinnedIds : setArchivedIds;
+    setIds((prev) =>
+      next
+        ? prev.includes(rowId)
+          ? prev
+          : [...prev, rowId]
+        : prev.filter((v) => v !== rowId),
+    );
+    if (isTauri()) {
+      const patch: NoteFieldPatch =
+        flag === "pinned" ? { pinned: next } : { archived: next };
+      void updateNoteFields(noteId, patch).catch(() => {});
+      void engineRef.current?.setNoteFlag(
+        flag === "pinned" ? "set_note_pin" : "set_note_archived",
+        noteId,
+        next,
+      );
+    }
   };
 
   /**
@@ -2958,6 +3946,7 @@ function App() {
           onMarkAllRead={markAllRead}
           onNewMessage={() => setDialog({ kind: "new-message" })}
           onNewGroup={() => setDialog({ kind: "new-group" })}
+          onNewNote={() => setDialog({ kind: "new-note" })}
           onStartCall={() => setDialog({ kind: "call-picker" })}
           onOpenScheduled={() => setListView("scheduled")}
           onOpenArchived={() => setListView("archived")}
@@ -3066,6 +4055,8 @@ function App() {
             autoConnectSuppressed={autoConnectSuppressed}
             onSend={sendMessage}
             onSendMedia={sendMediaMessage}
+            onSaveNoteMessage={saveNoteMessage}
+            onEditNoteMessage={editNoteMessage}
             attachmentProgress={attachmentProgress}
             failedAttachments={failedAttachmentSet}
             emptyAttachments={emptyAttachmentSet}
@@ -3159,6 +4150,7 @@ function App() {
               onDelete={() =>
                 selected && setDialog({ kind: "delete-conversation", id: selected.id })
               }
+              onRenameNote={renameNote}
             />
           </div>
         </>
@@ -3223,6 +4215,17 @@ function App() {
           closing={dialogClosing}
         />
       )}
+      {dialog?.kind === "new-note" && (
+        <NewNoteDialog
+          error={createNoteError}
+          onCreate={createNote}
+          onClose={() => {
+            setDialog(null);
+            setCreateNoteError(null);
+          }}
+          closing={dialogClosing}
+        />
+      )}
       {dialog?.kind === "call-picker" && (
         <ContactPicker
           contacts={engineRef.current?.listContacts() ?? []}
@@ -3242,8 +4245,14 @@ function App() {
       )}
       {dialog?.kind === "delete-conversation" && deleteTarget && (
         <Dialog
-          title="Delete conversation?"
-          body={`Delete the conversation with ${deleteTarget.title}? It will be removed from this device.`}
+          title={
+            deleteTarget.isNote ? "Delete note?" : "Delete conversation?"
+          }
+          body={
+            deleteTarget.isNote
+              ? `Delete the note “${deleteTarget.title}”? It will be deleted on all your devices.`
+              : `Delete the conversation with ${deleteTarget.title}? It will be removed from this device.`
+          }
           confirmLabel="Delete"
           destructive
           onConfirm={() => deleteConversation(deleteTarget.id)}

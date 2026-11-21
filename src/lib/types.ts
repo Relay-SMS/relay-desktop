@@ -1,3 +1,4 @@
+import type { MessageCategory } from "./categories";
 import type { KlipyGif } from "./klipy";
 
 export interface Conversation {
@@ -49,6 +50,147 @@ export interface Conversation {
   historyComplete?: boolean;
   /** Walk frontier: the lowest message id stored so far (newest-first walk). */
   minSyncedId?: string | null;
+  /**
+   * Round 35 — the sticky category, computed from the FULL body of
+   * the latest incoming message at receive time (see
+   * `classifyConversation`): once a stranger's conversation is
+   * Promotional it stays Promotional until the user replies. Stored
+   * in `relay.db` (`sticky_category`, schema v5); null/undefined
+   * means no sticky value and live classification applies. Never
+   * set for contacts or groups.
+   */
+  stickyCategory?: MessageCategory | null;
+  /**
+   * Desktop-only (round 36, notes): this row is a NOTE, mapped from
+   * a `Note` by App for the conversation list — never from the wire,
+   * never stored in the `conversations` table. Note rows render
+   * through `ConversationRow` with the note avatar, no unread badge,
+   * no mute icon; selection, flags and deletion branch on it, so a
+   * note never reaches an SMS path (mark-read, send, block).
+   */
+  isNote?: boolean;
+}
+
+// ---- Round 36: notes (phase 2 sync + desktop UI) ----
+
+/**
+ * A note, synced from the hub phone (the phone is the source of
+ * truth). Mirrors `Conversation` where the list needs it (id, title,
+ * last-message preview + time, pin/archive, message count) — the
+ * list renders notes interleaved with conversations, sorted by
+ * `lastMessageAt`. `title` / `lastMessagePreview` are PLAINTEXT in
+ * memory; the cache stores them encrypted (§3.3) and `db.ts`
+ * decrypts on read. Notes are never unread, never muted, never
+ * blocked; there is no thread id, no addresses, no participants.
+ */
+export interface Note {
+  /** The hub's notes.id, stringified (same convention as conversations.id). */
+  id: string;
+  title: string;
+  /** Unix milliseconds the note was created. */
+  createdAt: number;
+  /** Unix milliseconds the note was last changed. */
+  updatedAt: number;
+  /** Unix milliseconds of the latest note message, if any. */
+  lastMessageAt: number | null;
+  /** Preview of the latest note message, if any. */
+  lastMessagePreview: string | null;
+  pinned: boolean;
+  archived: boolean;
+  /** Total note-message count on the phone. */
+  messageCount: number;
+  /** The note's chat color (ARGB), when the phone set one. */
+  bubbleColorArgb?: number | null;
+  /** True once this note's full history has synced down. */
+  historyComplete?: boolean;
+  /** Walk frontier: the lowest note-message id stored so far (newest-first walk). */
+  minSyncedId?: string | null;
+}
+
+/**
+ * One entry in a note. All entries are the user's own (no direction,
+ * no status lifecycle — a local save has no delivery). Mirrors
+ * `Message` where the thread needs it: the note thread maps these
+ * to `Message` (`is_outgoing: true`, no status) for bubble
+ * rendering. `body` is PLAINTEXT in memory; the cache stores it
+ * encrypted and `db.ts` decrypts on read.
+ */
+export interface NoteMessage {
+  /** The hub's note_messages.id, stringified. */
+  id: string;
+  noteId: string;
+  body: string;
+  /** Unix milliseconds. */
+  timestamp: number;
+  /** True when this entry was edited after it was saved (the phone
+   * stamps it; the marker shows under the bubble). Omitted when
+   * false — the phone omits it on the wire too. */
+  edited?: boolean;
+  /** Synced note attachments (downloaded lazily, like MMS ones —
+   * `localPath` is set once the ENCRYPTED bytes are cached). */
+  syncAttachments?: SyncAttachment[];
+  /**
+   * The desktop's UUID v4 key for this save, present only on
+   * entries this desktop saved (the phone stamps it on the row at
+   * save time). Matched in memory, never stored in relay.db — it
+   * is what lets a live push reconcile with the optimistic row.
+   */
+  clientMessageId?: string;
+  /**
+   * Why a save failed, shown inline under the bubble (React state
+   * only — never written to relay.db). Set on
+   * `note_message_failed`; cleared on retry and on reconcile.
+   */
+  saveError?: string;
+}
+
+/**
+ * The phone refused a `create_note` request (`action_result` with
+ * `action: "create_note"`, `ok: false`) — or the frame never left
+ * (invoke failure). Unlike a write-back failure there is no `note_id`
+ * and no optimistic change to revert: the dialog stays open and shows
+ * the phone's `message`. `code` is the wire code (or the engine's
+ * own `not_connected` / `timeout`).
+ */
+export interface NoteCreateFailureInfo {
+  code: string;
+  message: string;
+}
+
+/**
+ * A note save the phone refused (`note_message_failed`) or that
+ * never reached the phone (invoke failure / disconnect). `messageId`
+ * is the optimistic row id (`local-<key>`) or the real id after
+ * reconcile; `noteId` locates the note thread. `code` is the wire
+ * code (`unknown_note`, or the engine's own `not_connected`);
+ * `message` is human-readable, never a stack trace.
+ */
+export interface NoteMessageFailureInfo {
+  messageId: string;
+  noteId: string;
+  code: string;
+  message: string;
+}
+
+/**
+ * A note action the phone did not apply (`action_result` with
+ * `ok: false`, or an invoke failure that means the frame never
+ * left). The app reverts its optimistic change from the phone's
+ * last-known row value. `messageId` is present for
+ * `delete_note_message` / `edit_note_message`.
+ */
+export interface NoteActionRevertInfo {
+  action:
+    | "rename_note"
+    | "delete_note"
+    | "delete_note_message"
+    | "set_note_pin"
+    | "set_note_archived"
+    | "edit_note_message";
+  noteId: string;
+  messageId?: string;
+  code: string;
+  message: string;
 }
 
 /** Theme choice in Settings: an explicit mode, or follow the OS. */
@@ -218,13 +360,20 @@ export interface Message {
    * alongside the GIF/sticker `attachment`.
    */
   syncAttachments?: SyncAttachment[];
+  /**
+   * True when a note entry was edited after it was saved (notes
+   * only — SMS has no editing). The marker shows under the bubble.
+   */
+  edited?: boolean;
 }
 
 /**
  * An MMS attachment synced from the hub phone. `localPath` stays null
  * until Slice 4's lazy download caches the bytes; until then the
  * thread shows a placeholder built from the MIME type, file name,
- * size, and dimensions.
+ * size, and dimensions. Reused for NOTE attachments (round 36):
+ * `isNote` marks one, and its cached bytes are the AES-256-GCM
+ * envelope (§3.3), decrypted on render — never served raw.
  */
 export interface SyncAttachment {
   id: string;
@@ -236,6 +385,14 @@ export interface SyncAttachment {
   height: number | null;
   durationMs: number | null;
   localPath: string | null;
+  /**
+   * Desktop-only (round 36, notes): this attachment belongs to a
+   * note message — its cached file holds ENCRYPTED bytes, and its
+   * id lives in the note-attachment id space (which can collide
+   * with MMS attachment ids, so the downloader + progress sets
+   * namespace it as `note:<id>`).
+   */
+  isNote?: boolean;
 }
 
 /** How much of the phone's history this desktop syncs (chosen once per hub). */
@@ -247,6 +404,13 @@ export interface SyncState {
   mode: SyncMode;
   /** Max message id durably stored — the incremental cursor (§7). */
   globalLastMessageId: string;
+  /**
+   * Max NOTE-message id durably stored — the note delta cursor
+   * (round 36, schema v6). Note messages live in their own id
+   * space, so they need their own cursor. Absent on pre-v6 rows
+   * (treated as "0").
+   */
+  noteLastMessageId?: string;
   initialSyncDone: boolean;
   /** Unix milliseconds of the last completed sync, if any. */
   lastSyncAt: number | null;
@@ -323,7 +487,8 @@ export type WriteBackAction =
   | "set_muted"
   | "set_blocked"
   | "set_reaction"
-  | "set_pinned_message";
+  | "set_pinned_message"
+  | "set_category_muted";
 
 /**
  * A send the phone refused (`message_failed`) or that never reached the
@@ -358,12 +523,16 @@ export interface CallDialFailureInfo {
  * reverts its optimistic change from the phone's last-known row value
  * (or its own backup for mark-read / reactions). `messageId` is present
  * for `set_reaction` / `set_pinned_message`; `conversationId` is
- * absent for `mark_all_read`, which has no single conversation.
+ * absent for `mark_all_read`, which has no single conversation; and
+ * `category` is present for `set_category_muted` (the phone echoes the
+ * toggled category in its `action_result`, like `conversation_id` for
+ * the flag actions).
  */
 export interface ActionRevertInfo {
   action: WriteBackAction;
   conversationId?: string;
   messageId?: string;
+  category?: MessageCategory;
   code: string;
   message: string;
 }

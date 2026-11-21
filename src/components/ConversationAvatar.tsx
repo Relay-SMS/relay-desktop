@@ -16,6 +16,9 @@ import { GroupAvatar } from "./GroupAvatar";
  *
  * The requests fire on render — the download manager dedupes and
  * checks the cache before anything goes on the wire.
+ *
+ * A note row (`conversation.isNote`, round 36) shows the note glyph
+ * on the pale green — no photo, no member logic, no avatar request.
  */
 export function ConversationAvatar({
   conversation,
@@ -58,10 +61,14 @@ export function ConversationAvatar({
     ...memberAddresses.map((m) => avatarFor?.(m)?.path ?? ""),
   ].join("\0");
   useEffect(() => {
+    if (conversation.isNote) return;
     if (address !== null) onRequestAvatar?.(address);
     for (const member of memberAddresses) onRequestAvatar?.(member);
-  }, [address, memberKey, avatarPathsKey, onRequestAvatar]);
+  }, [conversation.isNote, address, memberKey, avatarPathsKey, onRequestAvatar]);
 
+  if (conversation.isNote) {
+    return <Avatar title={conversation.title} size={size} note />;
+  }
   if (conversation.isGroup && memberAddresses.length > 0) {
     return (
       <GroupAvatar

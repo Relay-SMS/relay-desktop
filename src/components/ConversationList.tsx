@@ -251,6 +251,30 @@ export function ConversationList({
     const isPinned = pinnedSet.has(conversation.id);
     const isMuted = mutedSet.has(conversation.id);
     const isBlocked = blockedSet.has(conversation.id);
+    // Round 36: a note row's only actions are Pin, Archive, Delete —
+    // no Mute (notes never ring), no Mark unread (notes have no
+    // unread count), no Select Multiple (notes never bulk-select),
+    // no Block (there is nobody to block).
+    if (conversation.isNote) {
+      const archived = listView === "archived";
+      const items: ContextMenuItem[] = [];
+      if (!archived) {
+        items.push({
+          label: isPinned ? "Unpin" : "Pin",
+          onSelect: () => actions.onTogglePin(conversation.id),
+        });
+      }
+      items.push({
+        label: archived ? "Unarchive" : "Archive",
+        onSelect: () => actions.onToggleArchive(conversation.id),
+      });
+      items.push({
+        label: "Delete",
+        destructive: true,
+        onSelect: () => actions.onRequestDelete(conversation.id),
+      });
+      return items;
+    }
     // Mirror mobile: a blocked row's only two actions are explicit —
     // Unblock and Delete. No pin/archive/mute/select on a blocked row.
     if (isBlocked) {
@@ -334,21 +358,24 @@ export function ConversationList({
 
   const rowProps = (conversation: Conversation) => {
     // Mirror mobile: blocked rows use the plain row — no checkbox, no
-    // selection visuals — and a tap still opens the thread.
+    // selection visuals — and a tap still opens the thread. Notes
+    // never multi-select either (their menu has no Select Multiple,
+    // and a tap during a session opens the note, never checks it).
     const isBlocked = blockedSet.has(conversation.id);
+    const inMultiSelect = multiSelected !== null && !isBlocked && !conversation.isNote;
     return {
       conversation,
       selected: conversation.id === selectedId,
       blocked: isBlocked,
       muted: mutedSet.has(conversation.id),
       showAvatars,
-      multiSelect: multiSelected !== null && !isBlocked,
+      multiSelect: inMultiSelect,
       multiChecked: multiSelected?.has(conversation.id) ?? false,
       avatarFor,
       onRequestAvatar,
       resolveContactName,
       onClick: () => {
-        if (multiSelected !== null && !isBlocked) toggleMultiSelect(conversation.id);
+        if (inMultiSelect) toggleMultiSelect(conversation.id);
         else onSelect(conversation.id);
       },
       onContextMenu: (e: React.MouseEvent) => {

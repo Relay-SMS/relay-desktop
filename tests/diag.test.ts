@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import {
   diag,
   formatErrorForLog,
+  initDiagnostics,
   isDiagnosticsEnabled,
   sanitizeAttachmentId,
   setDiagnosticsEnabled,
@@ -126,6 +127,11 @@ describe("diagnostics toggle", () => {
     const store = new Map();
     globalThis.window = {
       __TAURI_INTERNALS__: {},
+      // initDiagnostics installs listeners + the heartbeat: no-op
+      // fakes (a real 30 s interval would keep the test process
+      // alive forever).
+      addEventListener: () => {},
+      setInterval: () => 0,
       localStorage: {
         getItem: (key) => store.get(key) ?? null,
         setItem: (key, value) => {
@@ -175,5 +181,60 @@ describe("diagnostics toggle", () => {
     coreStub.resetInvokeCalls(); // drop the "diagnostics disabled" line
     diag("error", "this must not be logged");
     assert.equal(loggedDiagCalls().length, 0);
+  });
+
+  test("enabling diagnostics pushes the new state to the Rust side", () => {
+    setDiagnosticsEnabled(false);
+    coreStub.resetInvokeCalls();
+    setDiagnosticsEnabled(true);
+    const calls = coreStub.getInvokeCalls();
+    const push = calls.find((call) => call.cmd === "set_diagnostics_enabled");
+    assert.ok(push, "expected a set_diagnostics_enabled invoke");
+    assert.deepEqual(push.args, { enabled: true });
+    // The push lands before the "diagnostics enabled" line, so the
+    // line itself is written (the Rust gate is open by then).
+    const enabledLine = calls.find(
+      (call) =>
+        call.cmd === "log_diag" && call.args.message === "diagnostics enabled",
+    );
+    assert.ok(enabledLine, "expected a diagnostics enabled line");
+    assert.ok(
+      calls.indexOf(push) < calls.indexOf(enabledLine),
+      "the push must come before the enabled line",
+    );
+  });
+
+  test("disabling diagnostics pushes the new state to the Rust side", () => {
+    setDiagnosticsEnabled(true);
+    coreStub.resetInvokeCalls();
+    setDiagnosticsEnabled(false);
+    const calls = coreStub.getInvokeCalls();
+    const push = calls.find((call) => call.cmd === "set_diagnostics_enabled");
+    assert.ok(push, "expected a set_diagnostics_enabled invoke");
+    assert.deepEqual(push.args, { enabled: false });
+    // The "diagnostics disabled" line goes out before the push, so
+    // it lands while the Rust gate is still open.
+    const disabledLine = calls.find(
+      (call) =>
+        call.cmd === "log_diag" && call.args.message === "diagnostics disabled",
+    );
+    assert.ok(disabledLine, "expected a diagnostics disabled line");
+    assert.ok(
+      calls.indexOf(disabledLine) < calls.indexOf(push),
+      "the disabled line must come before the push",
+    );
+  });
+
+  test("initDiagnostics pushes the stored toggle value at startup", () => {
+    // One-shot: initDiagnostics only runs once per module load, so
+    // this test owns it — set the state first, then init.
+    setDiagnosticsEnabled(true);
+    coreStub.resetInvokeCalls();
+    initDiagnostics();
+    const push = coreStub
+      .getInvokeCalls()
+      .find((call) => call.cmd === "set_diagnostics_enabled");
+    assert.ok(push, "expected a set_diagnostics_enabled invoke on init");
+    assert.deepEqual(push.args, { enabled: true });
   });
 });

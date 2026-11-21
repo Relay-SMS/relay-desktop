@@ -42,6 +42,11 @@ import {
 import { setAttachmentLocalPath } from "./db";
 import { diag, sanitizeAttachmentId } from "./diag"; // Error log (local-only, see src/lib/diag.ts)
 import { sha256Hex } from "./mediaPrep";
+import {
+  decryptNoteBytes,
+  encryptNoteBytes,
+  NOTE_ENVELOPE_OVERHEAD_BYTES,
+} from "./notesCrypto";
 import type { SyncAttachment } from "./types";
 
 /** Raw bytes per chunk, both directions (matches the phone's copy buffer). */
@@ -135,6 +140,70 @@ export function cacheRelativePath(
   mimeType: string,
 ): string {
   return `attachments/${hubId}/${attachmentId}.${extensionForMime(mimeType)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Round 36: note attachments on the shared download manager
+// ---------------------------------------------------------------------------
+
+/**
+ * Download ids for note attachments are namespaced: `note:<id>`.
+ * The note-attachment id space can collide with MMS attachment ids
+ * (both are phone Room ids from different tables), so the raw id
+ * alone is ambiguous in the downloader's maps and in App's
+ * progress/failed sets. The wire request carries the PREFIXED ids
+ * on BOTH fields — the phone routes on the `note:` prefix and
+ * strips it there (chunk frames echo the prefixed id).
+ */
+export const NOTE_ATTACHMENT_ID_PREFIX = "note:";
+
+/** True when a download id is a note-attachment transfer. */
+export function isNoteAttachmentId(id: string): boolean {
+  return id.startsWith(NOTE_ATTACHMENT_ID_PREFIX);
+}
+
+/** The namespaced download id for a note attachment's raw id. */
+export function noteAttachmentId(rawId: string): string {
+  return `${NOTE_ATTACHMENT_ID_PREFIX}${rawId}`;
+}
+
+/** The raw note-attachment id a namespaced download id carries. */
+export function rawNoteAttachmentId(id: string): string {
+  return id.slice(NOTE_ATTACHMENT_ID_PREFIX.length);
+}
+
+/**
+ * The relative cache path for a note attachment:
+ * `attachments/<hub>/note-<id>.<ext>` — a distinct file name (a
+ * note attachment and an MMS attachment can share the raw id, so
+ * they must not share the file), with a `-` instead of the `:`
+ * (a colon is illegal in a Windows file name). The file holds the
+ * AES-256-GCM envelope (§3.3), so it is `sizeBytes + 29` bytes.
+ */
+export function noteCacheRelativePath(
+  hubId: string,
+  rawId: string,
+  mimeType: string,
+): string {
+  return `attachments/${hubId}/note-${rawId}.${extensionForMime(mimeType)}`;
+}
+
+/**
+ * Decrypt a cached note-attachment file to a TEMPORARY plaintext
+ * file beside it (`<path>.plain`) — video/audio players need a file,
+ * not bytes. The caller wipes the temp file when playback closes
+ * (`deleteAttachmentFile`) — the plaintext window is transient by
+ * design, like the phone's cache-file playback. Images never use
+ * this: they decrypt to bytes in memory instead.
+ */
+export async function decryptNoteFileToTemp(
+  localPath: string,
+): Promise<string> {
+  const envelope = await readCachedFile(localPath);
+  const plaintext = await decryptNoteBytes(envelope);
+  const tempPath = `${localPath}.plain`;
+  await writeVerifiedFile(tempPath, plaintext);
+  return tempPath;
 }
 
 // ---------------------------------------------------------------------------
@@ -473,6 +542,13 @@ interface KnownDownload {
   hubId: string;
   attachment: SyncAttachment;
   attempts: number;
+  /**
+   * Round 36: a note attachment — its bytes are encrypted before
+   * the cache write, its cache file is `sizeBytes + 29`, and its
+   * `local_path` lives in `note_attachments` (the ENGINE persists
+   * it via `onReady`, not this manager's `setAttachmentLocalPath`).
+   */
+  note?: boolean;
 }
 
 interface ActiveDownload {
@@ -562,9 +638,17 @@ export class AttachmentDownloader {
    * cache check is existence + non-zero size (no metadata size is
    * known in advance), and the stale-path clear goes through the
    * `onReady(null)` callback — the engine owns the `contact_phones`
-   * write, not this manager.
+   * write, not this manager. Note attachments (round 36) pass
+   * `{ note: true }`: their cache file holds the AES-256-GCM
+   * envelope, so the expected size is `sizeBytes + 29`, and the
+   * `local_path` write belongs to the engine too (the
+   * `note_attachments` table, via `onReady`).
    */
-  async request(hubId: string, attachment: SyncAttachment): Promise<void> {
+  async request(
+    hubId: string,
+    attachment: SyncAttachment,
+    options?: { note?: boolean },
+  ): Promise<void> {
     const id = attachment.id;
     if (this.failed.has(id)) return;
     if (
@@ -582,20 +666,28 @@ export class AttachmentDownloader {
         hubId,
         attachment,
         attempts: previous?.attempts ?? 0,
+        ...(options?.note ? { note: true } : {}),
       });
       if (attachment.localPath) {
         const cached = isAvatarId(id)
           ? await cachedAvatarOk(attachment.localPath)
-          : await cachedFileOk(attachment.localPath, attachment.sizeBytes);
+          : await cachedFileOk(
+              attachment.localPath,
+              options?.note && attachment.sizeBytes > 0
+                ? attachment.sizeBytes + NOTE_ENVELOPE_OVERHEAD_BYTES
+                : attachment.sizeBytes,
+            );
         if (cached) return;
         // Stale path: clear it (React re-renders the placeholder /
         // initials) and fall through to the download. The stale file
         // itself is deleted too — a 0-byte or wrong-size file must
         // not linger on disk masquerading as a download if the
         // re-download then fails. Avatars skip the attachments-table
-        // write — there is no row for them.
+        // write — there is no row for them. Note attachments skip it
+        // too — their row is in `note_attachments`, and the engine
+        // clears it via `onReady(null)`.
         await deleteAttachmentFile(attachment.localPath);
-        if (!isAvatarId(id)) {
+        if (!isAvatarId(id) && !options?.note) {
           await setAttachmentLocalPath(id, null).catch(() => {});
         }
         this.callbacks.onReady(id, attachment.messageId, null);
@@ -830,21 +922,32 @@ export class AttachmentDownloader {
     // with the extension sniffed from the bytes — and the
     // `contact_phones` write belongs to the engine (via `onReady`),
     // not to this manager. Attachments keep the MIME-based path and
-    // the `local_path` write here.
+    // the `local_path` write here. Note attachments (round 36): the
+    // bytes are encrypted before the write (plaintext crosses the
+    // link, ciphertext rests on disk), the path is the distinct
+    // `note-<id>` name, and the `local_path` write belongs to the
+    // engine (the `note_attachments` table, via `onReady`).
     const relativePath = isAvatarId(attachmentId)
       ? await avatarRelativePath(
           entry.hubId,
           avatarNumber(attachmentId),
           extensionForAvatarBytes(bytes),
         )
-      : cacheRelativePath(
-          entry.hubId,
-          attachmentId,
-          entry.attachment.mimeType,
-        );
+      : entry.note
+        ? noteCacheRelativePath(
+            entry.hubId,
+            rawNoteAttachmentId(attachmentId),
+            entry.attachment.mimeType,
+          )
+        : cacheRelativePath(
+            entry.hubId,
+            attachmentId,
+            entry.attachment.mimeType,
+          );
     try {
-      await writeVerifiedFile(relativePath, bytes);
-      if (!isAvatarId(attachmentId)) {
+      const toWrite = entry.note ? await encryptNoteBytes(bytes) : bytes;
+      await writeVerifiedFile(relativePath, toWrite);
+      if (!isAvatarId(attachmentId) && !entry.note) {
         await setAttachmentLocalPath(attachmentId, relativePath);
       }
     } catch {

@@ -132,6 +132,15 @@ pub fn migrations() -> Vec<Migration> {
         // no photo) — the directory keeps the local photo while the
         // phone's version still equals the baseline, and the phone's
         // photo replaces it the moment the version moves.
+        Migration {
+            version: 4,
+            description: "round 3 item 9: local contact-photo override columns",
+            sql: "
+            ALTER TABLE contact_phones ADD COLUMN local_avatar INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE contact_phones ADD COLUMN local_avatar_baseline INTEGER;
+        ",
+            kind: MigrationKind::Up,
+        },
         // Round 35 — spam protection: the sticky category. Once a
         // stranger's conversation is Promotional it stays Promotional
         // until the user replies; the value is computed from the FULL

@@ -38,6 +38,7 @@ use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use tauri::Manager;
 
 /// Envelope version byte (v1 — the only version so far).
 const ENVELOPE_VERSION: u8 = 1;
@@ -159,7 +160,8 @@ fn file_store(data_dir: &Path, key: &[u8; 32]) -> Result<(), String> {
 /// Encrypt bytes under `key`: `[version][iv][ciphertext+tag]`, one
 /// random IV per encryption.
 fn encrypt_envelope(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, String> {
-    let cipher = Aes256Gcm::new_from_slice(key);
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|e| format!("cannot create cipher: {e}"))?;
     let mut iv = [0u8; 12];
     getrandom::fill(&mut iv).map_err(|e| format!("cannot generate nonce: {e}"))?;
     let nonce = Nonce::from_slice(&iv);
@@ -180,7 +182,8 @@ fn decrypt_envelope(key: &[u8; 32], envelope: &[u8]) -> Result<Vec<u8>, String> 
     if envelope.len() < ENVELOPE_OVERHEAD || envelope[0] != ENVELOPE_VERSION {
         return Err("cannot decrypt: invalid envelope".to_string());
     }
-    let cipher = Aes256Gcm::new_from_slice(key);
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|e| format!("cannot create cipher: {e}"))?;
     let nonce = Nonce::from_slice(&envelope[1..13]);
     cipher
         .decrypt(nonce, &envelope[13..])

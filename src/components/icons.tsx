@@ -1225,3 +1225,61 @@ export function NoteIcon(props: IconProps) {
     </Base>
   );
 }
+
+/*
+ * E2E phase 2 — Kristin's own encryption glyphs
+ * (~/workspace/user/files/send-encrypted.svg + lock-encrypted.svg,
+ * supplied 2026-11-20). Both are solid white shapes, not strokes —
+ * the white fill becomes `currentColor` here so the call site tints
+ * them (white on the brand-blue badge disc, the muted text color on
+ * a timestamp line). Path data is copied verbatim. Neither glyph is
+ * square, so — like `RelayLogo` — they render their own <svg> with
+ * the height scaled from the width instead of going through `Base`
+ * (which forces a square box and would squash them).
+ */
+
+/**
+ * Padlock — lock-encrypted.svg, 9x11 viewBox. The row badge, the
+ * timestamp lock, and the detail-pane encryption row. `size` is the
+ * WIDTH; the height scales to keep the 9:11 ratio.
+ */
+export function EncryptedLockIcon({ size = 9, className }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={(size * 11) / 9}
+      viewBox="0 0 9 11"
+      fill="currentColor"
+      className={className}
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path d="M6.6 4.03333H6.23333V2.2C6.23333 1.61652 6.00155 1.05695 5.58897 0.644365C5.17639 0.231785 4.61681 0 4.03333 0C3.44986 0 2.89028 0.231785 2.4777 0.644365C2.06512 1.05695 1.83333 1.61652 1.83333 2.2V4.03333H1.46667C1.07781 4.03376 0.705007 4.18842 0.430046 4.46338C0.155084 4.73834 0.000424613 5.11115 0 5.5V9.53333C0.000424613 9.92219 0.155084 10.295 0.430046 10.57C0.705007 10.8449 1.07781 10.9996 1.46667 11H6.6C6.98885 10.9996 7.36166 10.8449 7.63662 10.57C7.91158 10.295 8.06624 9.92219 8.06667 9.53333V5.5C8.06624 5.11115 7.91158 4.73834 7.63662 4.46338C7.36166 4.18842 6.98885 4.03376 6.6 4.03333ZM5.5 4.03333H2.56667V2.2C2.56667 1.81102 2.72119 1.43796 2.99624 1.16291C3.2713 0.887857 3.64435 0.733333 4.03333 0.733333C4.42232 0.733333 4.79537 0.887857 5.07042 1.16291C5.34548 1.43796 5.5 1.81102 5.5 2.2V4.03333Z" />
+    </svg>
+  );
+}
+
+/**
+ * Paper plane + padlock — send-encrypted.svg, 20x23 viewBox. The
+ * encrypted send button on mobile; the desktop composer has no
+ * physical send button (Enter sends), so this has no call site yet
+ * — it is converted here with the lock so the set is complete when
+ * the desktop gains a send affordance. `size` is the WIDTH; the
+ * height scales to keep the 20:23 ratio.
+ */
+export function SendEncryptedIcon({ size = 20, className }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={(size * 23) / 20}
+      viewBox="0 0 20 23"
+      fill="currentColor"
+      className={className}
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path d="M20 9L13.0654 12.1201C12.4263 11.4315 11.5136 11 10.5 11C8.56709 11 7.00013 12.5671 7 14.5V14.8496L0 18V11L13 9L0 7V0L20 9Z" />
+      <path d="M12.8666 16.0336H12.4999V14.2002C12.4999 13.6168 12.2682 13.0572 11.8556 12.6446C11.443 12.232 10.8834 12.0002 10.2999 12.0002C9.71646 12.0002 9.15688 12.232 8.7443 12.6446C8.33172 13.0572 8.09993 13.6168 8.09993 14.2002V16.0336H7.73327C7.34441 16.034 6.97161 16.1887 6.69665 16.4636C6.42169 16.7386 6.26703 17.1114 6.2666 17.5002V21.5336C6.26703 21.9224 6.42169 22.2952 6.69665 22.5702C6.97161 22.8452 7.34441 22.9998 7.73327 23.0002H12.8666C13.2555 22.9998 13.6283 22.8452 13.9032 22.5702C14.1782 22.2952 14.3328 21.9224 14.3333 21.5336V17.5002C14.3328 17.1114 14.1782 16.7386 13.9032 16.4636C13.6283 16.1887 13.2555 16.034 12.8666 16.0336ZM11.7666 16.0336H8.83327V14.2002C8.83327 13.8113 8.98779 13.4382 9.26285 13.1632C9.5379 12.8881 9.91095 12.7336 10.2999 12.7336C10.6889 12.7336 11.062 12.8881 11.337 13.1632C11.6121 13.4382 11.7666 13.8113 11.7666 14.2002V16.0336Z" />
+    </svg>
+  );
+}

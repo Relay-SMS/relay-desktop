@@ -78,6 +78,8 @@ interface ConversationRow {
   min_synced_id: string | null;
   /** Round 35 (schema v5) — absent on pre-migration rows. */
   sticky_category?: string | null;
+  /** E2E (schema v7) — absent on pre-migration rows. */
+  encrypted?: number | null;
 }
 
 /** Rows of the `messages` table, exactly as SQLite returns them. */
@@ -97,6 +99,10 @@ interface MessageRow {
   reply_to_message_id: string | null;
   reaction: string | null;
   attachments_count: number;
+  /** E2E (schema v7) — absent on pre-migration rows. */
+  encrypted?: number | null;
+  /** E2E (schema v7) — absent on pre-migration rows. */
+  decrypt_failed?: number | null;
 }
 
 /** Rows of the `attachments` table, exactly as SQLite returns them. */
@@ -220,6 +226,9 @@ function rowToConversation(row: ConversationRow): Conversation {
     // A stray stored value parses to null (see `parseStickyCategory`),
     // so a corrupt row never breaks the tab list.
     stickyCategory: parseStickyCategory(row.sticky_category),
+    // E2E (schema v7): absent on pre-migration rows — undefined
+    // reads as false everywhere the flag is consumed.
+    encrypted: row.encrypted === 1,
   };
 }
 
@@ -257,6 +266,10 @@ function rowToMessage(
     replyToMessageId: row.reply_to_message_id,
     ...(row.reaction !== null ? { reaction: row.reaction } : {}),
     ...(attachments.length > 0 ? { syncAttachments: attachments } : {}),
+    // E2E (schema v7): absent on pre-migration rows — undefined
+    // reads as false everywhere the flags are consumed.
+    encrypted: row.encrypted === 1,
+    decryptFailed: row.decrypt_failed === 1,
   };
 }
 
@@ -505,6 +518,11 @@ const CONVERSATION_COLUMNS = [
   "message_count",
   "pinned_message_id",
   "pinned_message_at",
+  // E2E (schema v7): the 1:1 peer state, from the wire — a
+  // `conversation_updated` carrying a flip overwrites it here, so
+  // the badge survives a restart. Unlike the walk frontier and the
+  // sticky category this one IS wire-owned, so the upsert writes it.
+  "encrypted",
 ];
 
 /**
@@ -546,6 +564,7 @@ export async function upsertConversations(
         c.messageCount ?? 0,
         c.pinnedMessageId ?? null,
         c.pinnedMessageAt ?? null,
+        c.encrypted ? 1 : 0,
       );
     }
     await db.execute(
@@ -573,6 +592,9 @@ const MESSAGE_COLUMNS = [
   "reply_to_message_id",
   "reaction",
   "attachments_count",
+  // E2E (schema v7): wire-owned, like the rest of the row.
+  "encrypted",
+  "decrypt_failed",
 ];
 
 /**
@@ -607,6 +629,8 @@ export async function upsertMessages(messages: Message[]): Promise<void> {
         m.replyToMessageId ?? null,
         m.reaction ?? null,
         m.syncAttachments?.length ?? 0,
+        m.encrypted ? 1 : 0,
+        m.decryptFailed ? 1 : 0,
       );
       if (m.syncAttachments) attachments.push(...m.syncAttachments);
     }

@@ -61,6 +61,15 @@ export interface Conversation {
    */
   stickyCategory?: MessageCategory | null;
   /**
+   * E2E (§9.1) — true when the 1:1 peer's state is ENCRYPTED on the
+   * hub (groups are never encrypted in v1). The hub pushes a
+   * `conversation_updated` when the state flips, so the row badge +
+   * composer placeholder re-render without a re-sync. Omitted by
+   * older hubs (treated as false) and stored in `relay.db`
+   * (`encrypted`, schema v7).
+   */
+  encrypted?: boolean;
+  /**
    * Desktop-only (round 36, notes): this row is a NOTE, mapped from
    * a `Note` by App for the conversation list — never from the wire,
    * never stored in the `conversations` table. Note rows render
@@ -365,6 +374,22 @@ export interface Message {
    * only — SMS has no editing). The marker shows under the bubble.
    */
   edited?: boolean;
+  /**
+   * E2E (§9.1) — true when this message was encrypted on the wire
+   * (Relay-to-Relay 1:1 text). The thread shows a lock on its
+   * timestamp line; plain messages (MMS, attachments, the first
+   * plain message) carry no lock. Omitted by older hubs (treated
+   * as false) and stored in `relay.db` (`encrypted`, schema v7).
+   */
+  encrypted?: boolean;
+  /**
+   * E2E (§9.1) — the ciphertext arrived but could not be decrypted
+   * on the hub: the thread renders the undecryptable placeholder
+   * row instead of a bubble. The hub never sends the ciphertext
+   * bytes — only this flag. Omitted by older hubs (treated as
+   * false) and stored in `relay.db` (`decrypt_failed`, schema v7).
+   */
+  decryptFailed?: boolean;
 }
 
 /**

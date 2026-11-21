@@ -621,7 +621,13 @@ function mapWireAttachment(
   };
 }
 
-function mapWireConversation(
+/**
+ * Wire conversation → desktop conversation. Exported for the node
+ * tests (`tests/e2eFlags.test.ts`) — the mapping is pure, and the
+ * flags are load-bearing (a dropped `encrypted` loses the lock
+ * badge and the "Relay message" placeholder).
+ */
+export function mapWireConversation(
   value: Record<string, unknown>,
   directory: ContactDirectory,
 ): Conversation | null {
@@ -666,10 +672,17 @@ function mapWireConversation(
     messageCount: asNumber(value.message_count, 0),
     pinnedMessageId: asStringOrNull(value.pinned_message_id),
     pinnedMessageAt: asNumberOrNull(value.pinned_message_at),
+    // E2E (§9.1): omitted by older hubs — `asBool` defaults to false.
+    encrypted: asBool(value.encrypted),
   };
 }
 
-function mapWireMessage(
+/**
+ * Wire message → desktop message. Exported for the node tests (see
+ * `mapWireConversation`) — a dropped `decrypt_failed` would render
+ * an empty bubble instead of the placeholder row.
+ */
+export function mapWireMessage(
   value: Record<string, unknown>,
   isGroup: boolean,
   directory: ContactDirectory,
@@ -720,6 +733,9 @@ function mapWireMessage(
     starred: asBool(value.starred),
     errorCode: asNumberOrNull(value.error_code),
     replyToMessageId: asStringOrNull(value.reply_to_message_id),
+    // E2E (§9.1): omitted by older hubs — `asBool` defaults to false.
+    encrypted: asBool(value.encrypted),
+    decryptFailed: asBool(value.decrypt_failed),
     // Slice 3 §2.3: present only on messages this desktop sent — the
     // key that reconciles a live push with its optimistic row.
     ...(asString(value.client_message_id, "") !== ""

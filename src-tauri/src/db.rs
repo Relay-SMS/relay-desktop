@@ -215,5 +215,22 @@ pub fn migrations() -> Vec<Migration> {
         ",
             kind: MigrationKind::Up,
         },
+        // E2E phase 2 (§9.1): the encryption flags, so they survive a
+        // restart. `conversations.encrypted` is the 1:1 peer state
+        // (the hub pushes `conversation_updated` when it flips);
+        // `messages.encrypted` marks a message encrypted on the wire
+        // and `messages.decrypt_failed` the undecryptable placeholder.
+        // The hub never sends ciphertext bytes, so there is no column
+        // for them. All three default to 0 — existing rows are plain.
+        Migration {
+            version: 7,
+            description: "e2e phase 2: encryption flags on conversations and messages",
+            sql: "
+            ALTER TABLE conversations ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE messages ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE messages ADD COLUMN decrypt_failed INTEGER NOT NULL DEFAULT 0;
+        ",
+            kind: MigrationKind::Up,
+        },
     ]
 }

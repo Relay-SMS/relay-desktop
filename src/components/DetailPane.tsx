@@ -35,6 +35,7 @@ import {
   CreateIcon,
   DocumentIcon,
   DownloadIcon,
+  EncryptedLockIcon,
   ExportToPdfIcon,
   FileTrayFullIcon,
   ImagesIcon,
@@ -526,6 +527,34 @@ export function DetailPane({
           </>
         )}
       </div>
+
+      {/* E2E (§9.3): the encryption status row — READ-ONLY, 1:1 only
+          (groups are never encrypted in v1, notes are not SMS).
+          Verification is phone-only in v1 (the keys live on the hub),
+          so the row carries the hint instead of a verify action and
+          shows no safety number. Not a button: nothing here is
+          tappable. */}
+      {!isNote && !conversation.isGroup && (
+        <section className="detail-section detail-encryption">
+          <div className="detail-status-row">
+            <span className="detail-action-icon">
+              <EncryptedLockIcon size={11} />
+            </span>
+            <span className="detail-status-text">
+              <span className="detail-status-title">
+                {conversation.encrypted
+                  ? "End-to-end encrypted"
+                  : "Not encrypted"}
+              </span>
+              <span className="detail-status-sub">
+                {conversation.encrypted
+                  ? "Verify on your phone."
+                  : "Encryption starts automatically when they use Relay."}
+              </span>
+            </span>
+          </div>
+        </section>
+      )}
 
       {conversation.isGroup && (
         <section className="detail-section">

@@ -22,7 +22,9 @@ const { getSqliteDb } = await import("./stubs/plugin-sql-sqlite.mjs");
 
 // The production schema, verbatim from `src-tauri/src/db.rs`
 // (migration 1: the table; migration 2: the sync-cache columns;
-// migration 5: the sticky-category column).
+// migration 5: the sticky-category column; migration 7: the E2E
+// flag column — `upsertConversations` writes it, so the schema
+// needs it even though this test never asserts on it).
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS conversations (
       id TEXT PRIMARY KEY,
@@ -46,6 +48,7 @@ const SCHEMA = `
   ALTER TABLE conversations ADD COLUMN history_complete INTEGER NOT NULL DEFAULT 0;
   ALTER TABLE conversations ADD COLUMN min_synced_id TEXT;
   ALTER TABLE conversations ADD COLUMN sticky_category TEXT;
+  ALTER TABLE conversations ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0;
 `;
 
 beforeEach(() => {

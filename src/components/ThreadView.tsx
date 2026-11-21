@@ -10,6 +10,11 @@ import type {
   StagedItem,
 } from "../lib/types";
 import { formatTime } from "../lib/dateGroups";
+import {
+  DECRYPT_FAILED_TEXT,
+  composerPlaceholderForConversation,
+  showComposerLock,
+} from "../lib/e2e";
 import { detectOtpCode } from "../lib/categories";
 import { noteAttachmentId } from "../lib/attachments";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
@@ -44,6 +49,7 @@ import {
   CloseCircleIcon,
   CopyIcon,
   EmojiIcon,
+  EncryptedLockIcon,
   GifIcon,
   MicIcon,
   MoreVertIcon,
@@ -1415,8 +1421,11 @@ export function ThreadView({
         : effectiveSendDisabledReason === "hub-not-default"
           ? "Set Relay as the default on your phone to send"
           : isNote
-            ? "Write in this note"
-            : "Relay message";
+            ? "Write a note"
+            : composerPlaceholderForConversation(conversation);
+  // E2E — the little lock at the end of the input box, on an
+  // encrypted 1:1 thread.
+  const composerLocked = showComposerLock(conversation);
   const composerDisabled = effectiveSendDisabledReason !== null;
   const popupMessage = popup
     ? messages.find((m) => m.id === popup.messageId)
@@ -1670,6 +1679,26 @@ export function ThreadView({
           </div>
         )}
         {windowedMessages.map((message) => {
+          // E2E (§6.5): an undecryptable message renders as a
+          // centered notice-style row, not a bubble — its body is
+          // empty (the hub never sends the ciphertext) and there is
+          // nothing to copy, react to, or retry. Tapping it does
+          // nothing in v1 (the hub already re-probed
+          // automatically). It keeps its `message-<id>` anchor so
+          // jump-to-message still lands on it.
+          if (message.decryptFailed) {
+            return (
+              <div
+                key={message.id}
+                id={`message-${message.id}`}
+                className="message-row decrypt-failed-row"
+              >
+                <span className="decrypt-failed-text">
+                  {DECRYPT_FAILED_TEXT}
+                </span>
+              </div>
+            );
+          }
           // Round 17 — a message that is only emoji (1–3) renders big
           // with no bubble background; the timestamp stays below the
           // emoji. Media messages never take the big-emoji path (mobile
@@ -1875,6 +1904,23 @@ export function ThreadView({
                           : statusLabel(message.status)}
                       </span>
                     )}
+                  {/* E2E (§6.3): the lock on the timestamp/status
+                      line of an encrypted message — sent and
+                      received alike ("8:10 PM · Delivered 🔒").
+                      Plain messages (MMS, attachments, the first
+                      plain message) carry no lock. On the overlay
+                      variant the glyph inherits the white scrim
+                      text color. */}
+                  {message.encrypted && (
+                    <span
+                      className="bubble-meta-lock"
+                      title="End-to-end encrypted"
+                      aria-label="End-to-end encrypted"
+                    >
+                      {" "}
+                      <EncryptedLockIcon size={7} />
+                    </span>
+                  )}
                 </div>
               </div>
               {/* The reaction emoji lives OUTSIDE the bubble but
@@ -2361,16 +2407,31 @@ export function ThreadView({
                 <EmojiIcon size={26} />
               )}
             </button>
-            <input
-              ref={inputRef}
-              className="composer-input"
-              type="text"
-              placeholder={composerPlaceholder}
-              value={draft}
-              onChange={(e) => setDraft(e.currentTarget.value)}
-              disabled={composerDisabled}
-              aria-label="Relay message"
-            />
+            {/* The input box wraps the text field and, on an
+                encrypted 1:1 thread, the little lock at its end
+                (inside the pill, right end) — the desktop has no
+                send button for the plane+lock mark to live on. */}
+            <div className="composer-input-wrap">
+              <input
+                ref={inputRef}
+                className={`composer-input${composerLocked ? " with-lock" : ""}`}
+                type="text"
+                placeholder={composerPlaceholder}
+                value={draft}
+                onChange={(e) => setDraft(e.currentTarget.value)}
+                disabled={composerDisabled}
+                aria-label="Relay message"
+              />
+              {composerLocked && (
+                <span
+                  className={`composer-lock${composerDisabled ? " disabled" : ""}`}
+                  title="End-to-end encrypted"
+                  aria-label="End-to-end encrypted"
+                >
+                  <EncryptedLockIcon size={16} />
+                </span>
+              )}
+            </div>
             {/* No mic and no schedule button in note mode: voice
                 recording isn't available for notes, and notes don't
                 schedule — Enter saves the entry (the form submits). */}

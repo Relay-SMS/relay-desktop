@@ -320,16 +320,17 @@ describe("call frames", () => {
     assert.equal(callStore.getSnapshot().state, "outgoing");
   });
 
-  test("call_state dialing connects the outgoing call without Bluetooth", async () => {
-    // No answer signal exists without Bluetooth — the dial is the
-    // best available, so the popup says "Connected" from the dial.
+  test("call_state dialing leaves the outgoing call on Calling without Bluetooth", async () => {
+    // No answer signal exists without Bluetooth — the popup stays
+    // "Calling" until the call ends rather than claiming
+    // "Connected" for a call that may still be ringing.
     startOutgoingCall(MAYA_PARTY);
     await linkStub.emitSyncMessage({
       type: "call_state",
       state: "dialing",
       number: "",
     });
-    assert.equal(callStore.getSnapshot().state, "active");
+    assert.equal(callStore.getSnapshot().state, "outgoing");
   });
 
   test("call_state dialing is ignored for an incoming call", async () => {

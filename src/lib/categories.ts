@@ -171,6 +171,47 @@ const PITCH_FOLLOWUP_SIGNALS = [
   "following up again",
 ];
 
+/**
+ * Spam follow-up — the street-address detector for the real-estate
+ * address pairs (see `isRealEstatePitch`): a house number, one to
+ * three street-name words, and a street suffix, on the folded body
+ * ("3220 upper valley rd"). It never fires alone — only paired with
+ * "getting rid of" or "your place" — so a loose match ("5 guys in
+ * st louis" reads as an address) cannot misfile a message on its
+ * own. Same pattern as the Android classifier's STREET_ADDRESS_REGEX.
+ */
+const STREET_ADDRESS_REGEX =
+  / \d{1,6}( [a-z]+){1,3} (rd|road|st|street|ave|avenue|dr|drive|ln|lane|blvd|boulevard|ct|court|way|ter|terrace|pl|place|hwy|highway|cir|circle) /;
+
+/**
+ * Spam follow-up — opt-out footer variants the first spam round did
+ * not cover: "Stop to stop" and "Text STOP to quit". Unlike "stop
+ * to end" (ungated), these are stranger-gated — "I had to stop to
+ * stop the bleeding" is a real sentence, so a contact saying it
+ * stays Personal.
+ */
+const OPT_OUT_FOOTER_PHRASES = ["stop to stop", "stop to quit"];
+
+/**
+ * Spam follow-up — the subscription-expiry scam family ("Dear
+ * Customer, Your Roku TV subscription will expire… call us").
+ * Stranger-gated: "my subscription will expire next week" is
+ * ordinary personal language from a friend, so a contact saying it
+ * stays Personal; from a stranger's number it is the scam template.
+ * "dear customer" is the generic-greeting marker — a real person
+ * never opens a personal text with it.
+ */
+const SCAM_PHRASES = ["dear customer", "subscription will expire"];
+
+/**
+ * Spam follow-up — the "stop=end" opt-out footer ("Stop=End",
+ * "stop = end"), matched on the RAW body: folding turns "=" into a
+ * space, so the folded "stop end" would also match "Stop. End of
+ * story." The equals sign is what makes this a footer, not a
+ * sentence.
+ */
+const STOP_END_FOOTER_REGEX = /stop\s*=\s*end/i;
+
 /** Cold-pitch offer markers and home-service nouns (EN). */
 const COLD_PITCH_OFFER_MARKERS = [
   "no cost",
@@ -307,7 +348,13 @@ function isPoliticalVote(paddedBody: string): boolean {
   return containsAny(paddedBody, voteWords) && containsAny(paddedBody, partyWords);
 }
 
-/** Round 35 — the real-estate pitch family (see the lists above). */
+/** Round 35 — the real-estate pitch family (see the lists above).
+ * Spam follow-up — the address pairs: the pitch names the property
+ * by its street address instead of a noun ("getting rid of 3220
+ * Upper Valley Rd", "curious about your place at 3220 Upper Valley
+ * Rd"). Either phrase alone is ordinary language ("getting rid of
+ * my old couch", "come to your place"), so only the pair with a
+ * street address counts. */
 function isRealEstatePitch(paddedBody: string): boolean {
   if (containsAny(paddedBody, REAL_ESTATE_PITCH_PHRASES)) return true;
   if (
@@ -318,9 +365,16 @@ function isRealEstatePitch(paddedBody: string): boolean {
   }
   // "cash offer" counts only with a real-estate noun — a bare cash
   // offer ("I'll give you a cash offer for the bike") is not a pitch.
-  return (
+  if (
     paddedBody.includes(" cash offer ") &&
     containsAny(paddedBody, REAL_ESTATE_NOUNS)
+  ) {
+    return true;
+  }
+  return (
+    STREET_ADDRESS_REGEX.test(paddedBody) &&
+    (paddedBody.includes(" getting rid of ") ||
+      paddedBody.includes(" your place "))
   );
 }
 
@@ -337,8 +391,24 @@ function isPitchFollowup(paddedBody: string): boolean {
   return containsAny(paddedBody, PITCH_FOLLOWUP_SIGNALS);
 }
 
+/** Spam follow-up — an opt-out footer variant. */
+function isOptOutFooter(paddedBody: string): boolean {
+  return containsAny(paddedBody, OPT_OUT_FOOTER_PHRASES);
+}
+
+/** Spam follow-up — a subscription-scam marker. */
+function isScamPhrase(paddedBody: string): boolean {
+  return containsAny(paddedBody, SCAM_PHRASES);
+}
+
+/** Spam follow-up — the "stop=end" footer on the raw body. */
+function hasStopEndFooter(rawBody: string | null): boolean {
+  return rawBody !== null && STOP_END_FOOTER_REGEX.test(rawBody);
+}
+
 function isStrangerOnlyPromo(
   paddedBody: string,
+  rawBody: string | null,
   isContact: boolean,
   isGroup: boolean,
 ): boolean {
@@ -349,7 +419,10 @@ function isStrangerOnlyPromo(
     isColdSalesPitch(paddedBody) ||
     isRealEstatePitch(paddedBody) ||
     isSurveySpam(paddedBody) ||
-    isPitchFollowup(paddedBody)
+    isPitchFollowup(paddedBody) ||
+    isOptOutFooter(paddedBody) ||
+    isScamPhrase(paddedBody) ||
+    hasStopEndFooter(rawBody)
   );
 }
 
@@ -392,7 +465,7 @@ export function classifyMessage(
   if (containsAny(paddedBody, TRANSACTION_KEYWORDS)) return "transactions";
   if (
     containsAny(paddedBody, PROMOTIONAL_KEYWORDS) ||
-    isStrangerOnlyPromo(paddedBody, isContact, isGroup) ||
+    isStrangerOnlyPromo(paddedBody, body, isContact, isGroup) ||
     isShortCode(digits) ||
     isAlphanumericSender(sender)
   ) {

@@ -72,7 +72,7 @@ import {
   type StaleAvatar,
 } from "./contacts";
 import { diag } from "./diag"; // Error log (local-only, see src/lib/diag.ts)
-import { dialViaHfp, getHfpStatus } from "./hfp";
+import { dialViaHfp } from "./hfp";
 import {
   countMessages,
   clearLocalAvatar,
@@ -4455,8 +4455,8 @@ export class SyncEngine {
    * and talking alike), so with Bluetooth the true answer comes
    * from the HFP `active` event and `dialing` changes nothing;
    * without Bluetooth there is no answer signal at all, so the
-   * dial is treated as connected (the best available — the popup
-   * says "Connected" from the dial, as before). The HFP
+   * popup stays "Calling" until the call ends — it never claims
+   * "Connected" for a call that may still be ringing. The HFP
    * `hfp-call-state` event drives the same transitions, and the
    * reducer no-ops the duplicates when both sources agree.
    */
@@ -4471,11 +4471,7 @@ export class SyncEngine {
     }
     if (state === "active") connectCall();
     else if (state === "ended") remoteEndCall();
-    else if (
-      callStore.getSnapshot().state === "outgoing" &&
-      !getHfpStatus().connected
-    )
-      connectCall();
+    // `dialing` changes nothing — see the doc comment above.
   }
 
   /**

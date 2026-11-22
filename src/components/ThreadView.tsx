@@ -3,18 +3,24 @@ import { createPortal } from "react-dom";
 import type {
   AvatarSource,
   Conversation,
+  E2eNotice,
   Message,
   MessageAttachment,
   PinnedEntry,
   SendDisabledReason,
   StagedItem,
 } from "../lib/types";
-import { formatTime } from "../lib/dateGroups";
+import { formatTime, startOfDay, threadDateLabel } from "../lib/dateGroups";
 import {
   DECRYPT_FAILED_TEXT,
   composerPlaceholderForConversation,
+  e2eNoticeText,
   showComposerLock,
 } from "../lib/e2e";
+import {
+  computeThreadPrefixes,
+  type ThreadPrefixRow,
+} from "../lib/threadRows";
 import { detectOtpCode } from "../lib/categories";
 import { noteAttachmentId } from "../lib/attachments";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
@@ -34,6 +40,7 @@ import {
 import { Avatar } from "./Avatar";
 import { BubbleHoverActions } from "./BubbleHoverActions";
 import { Dialog } from "./Dialog";
+import { ThreadPill } from "./ThreadPill";
 import { LinkPreviewCard } from "./LinkPreviewCard";
 import { ScheduleDialog } from "./ScheduleDialog";
 import { SyncAttachmentView, syncAttachmentLabel } from "./SyncAttachmentView";
@@ -217,6 +224,14 @@ interface ThreadViewProps {
     messageId: string,
     body: string,
   ) => Promise<{ ok: true } | { ok: false; message: string }>;
+  /**
+   * Round 42: this conversation's E2E notices (App-owned — the
+   * phone's `e2e_notices` set, filtered to the open thread). They
+   * render as centered system pills in the thread at their date
+   * position, merged into the message flow like mobile. Absent
+   * outside the desktop app (the preview has no sync).
+   */
+  e2eNotices?: E2eNotice[];
 }
 
 const RECENT_REACTIONS_KEY = "relay.recentReactions";
@@ -398,6 +413,7 @@ export function ThreadView({
   liveCallDismissed = false,
   onSaveNoteMessage,
   onEditNoteMessage,
+  e2eNotices = [],
 }: ThreadViewProps) {
   // Round 36: note mode — the open row is a note, not a conversation.
   // The composer saves entries, the bubble menu offers Edit instead
@@ -466,6 +482,98 @@ export function ThreadView({
   // effect read it — a scroll gesture away from the bottom clears it
   // immediately, so a user reading older messages is never yanked.
   const pinnedToBottomRef = useRef(true);
+  // Round 42 — the floating date pill (mobile's StickyDatePill):
+  // the label is the date of the topmost visible message's day
+  // (shared `threadDateLabel` with the inline separators, so they
+  // can never drift). It shows while scrolling and slides up +
+  // fades out 1s after scrolling stops (the CSS transition does the
+  // animation; the timer only flips `floatingVisible`). The label
+  // ref mirrors the state so the scroll handler re-renders only
+  // when the label changes, like mobile's derivedStateOf.
+  const [floatingLabel, setFloatingLabel] = useState<string | null>(null);
+  const [floatingVisible, setFloatingVisible] = useState(false);
+  const floatingLabelRef = useRef<string | null>(null);
+  const floatingPillTimerRef = useRef<number | null>(null);
+  // The pinned banner's measured height — the pill sits 8px below
+  // the banner when one shows (the banner's height varies with the
+  // preview text, so it is measured, not assumed).
+  const bannerRef = useRef<HTMLDivElement>(null);
+  const [bannerHeight, setBannerHeight] = useState(0);
+  // Mirror of the search state for the scroll listener (its effect
+  // only re-runs on conversation change, so it must not close over
+  // stale state) — while searching no separators render, so no pill
+  // either.
+  const searchActiveRef = useRef(false);
+  const hideFloatingPill = () => {
+    if (floatingPillTimerRef.current !== null) {
+      window.clearTimeout(floatingPillTimerRef.current);
+      floatingPillTimerRef.current = null;
+    }
+    setFloatingVisible(false);
+  };
+  // Recompute the floating pill from the scroll container + the row
+  // positions (the `message-<id>` rows carry `data-timestamp`). Runs
+  // on scroll only — never on mount, so opening a thread never
+  // shows the pill unprompted. Cheap: one pass over the mounted
+  // rows (at most MAX_WINDOW) plus one separator lookup.
+  const updateFloatingPill = () => {
+    const el = listRef.current;
+    if (!el || searchActiveRef.current) {
+      hideFloatingPill();
+      return;
+    }
+    // Pinned to the bottom: the user is at the latest messages, and
+    // a new message's auto-scroll must not flash the pill — the
+    // pill is for reading history, not for the live edge.
+    if (pinnedToBottomRef.current) {
+      hideFloatingPill();
+      return;
+    }
+    const listRect = el.getBoundingClientRect();
+    // The pinned banner (when shown) covers the list's top rows —
+    // the "topmost visible" message is the first one below it.
+    const bannerBottom =
+      bannerRef.current?.getBoundingClientRect().bottom ?? listRect.top;
+    const threshold = Math.max(listRect.top, bannerBottom);
+    const rows = el.querySelectorAll(".message-row[data-timestamp]");
+    let topTimestamp: number | null = null;
+    for (const row of rows) {
+      if (row.getBoundingClientRect().bottom > threshold + 1) {
+        topTimestamp = Number(row.getAttribute("data-timestamp"));
+        break;
+      }
+    }
+    if (topTimestamp === null || !Number.isFinite(topTimestamp)) {
+      hideFloatingPill();
+      return;
+    }
+    // Hidden while this day's own inline separator is still on
+    // screen, so the two never stack.
+    const dayStart = startOfDay(new Date(topTimestamp));
+    const separator = document.getElementById(`day-sep-${dayStart}`);
+    if (separator !== null) {
+      const sepRect = separator.getBoundingClientRect();
+      if (sepRect.bottom > threshold && sepRect.top < listRect.bottom) {
+        hideFloatingPill();
+        return;
+      }
+    }
+    const label = threadDateLabel(topTimestamp, new Date());
+    if (floatingLabelRef.current !== label) {
+      floatingLabelRef.current = label;
+      setFloatingLabel(label);
+    }
+    setFloatingVisible(true);
+    // 1s after scrolling stops the pill slides up and fades out
+    // (mobile's 1000ms idle delay); the timer restarts on every
+    // scroll, so scrolling again keeps it up.
+    if (floatingPillTimerRef.current !== null) {
+      window.clearTimeout(floatingPillTimerRef.current);
+    }
+    floatingPillTimerRef.current = window.setTimeout(() => {
+      setFloatingVisible(false);
+    }, 1000);
+  };
   // The scroll height at the previous commit, for the anchoring
   // polyfill below.
   const prevScrollHeightRef = useRef(0);
@@ -639,11 +747,26 @@ export function ThreadView({
       }
     };
     updatePinned();
-    el.addEventListener("scroll", updatePinned, { passive: true });
+    // Round 42: the floating pill updates on scroll only — the
+    // initial `updatePinned()` call above deliberately does NOT
+    // update it, so opening a thread never shows the pill
+    // unprompted (it appears on the first real scroll).
+    const onScroll = () => {
+      updatePinned();
+      updateFloatingPill();
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
     return () => {
-      el.removeEventListener("scroll", updatePinned);
+      el.removeEventListener("scroll", onScroll);
     };
   }, [conversation?.id]);
+
+  // Mirror the search state for the scroll listener (see
+  // `searchActiveRef` — the listener's effect only re-runs on
+  // conversation change). No dep array, like the window mirror.
+  useEffect(() => {
+    searchActiveRef.current = searchQuery.trim() !== "";
+  });
 
   // Close the attach menu on an outside click or Escape.
   useEffect(() => {
@@ -720,12 +843,24 @@ export function ThreadView({
     setEditError(null);
     preEditDraftRef.current = null;
     pendingJumpRef.current = null;
+    // Round 42: the floating pill belongs to the old thread — a
+    // stale label must never float over the new one.
+    if (floatingPillTimerRef.current !== null) {
+      window.clearTimeout(floatingPillTimerRef.current);
+      floatingPillTimerRef.current = null;
+    }
+    floatingLabelRef.current = null;
+    setFloatingLabel(null);
+    setFloatingVisible(false);
   }, [conversation?.id]);
 
   useEffect(() => {
     return () => {
       if (highlightTimer.current !== null) {
         window.clearTimeout(highlightTimer.current);
+      }
+      if (floatingPillTimerRef.current !== null) {
+        window.clearTimeout(floatingPillTimerRef.current);
       }
     };
   }, []);
@@ -800,6 +935,59 @@ export function ThreadView({
     () => visibleMessages.slice(effectiveStart, effectiveEnd),
     [visibleMessages, effectiveStart, effectiveEnd],
   );
+
+  // Round 42 — the date separators + E2E notice pills above each
+  // mounted message (computed over the rendered window, like mobile
+  // computes over its loaded window). While searching the list shows
+  // matches, not the thread flow — no separators, no notices (they
+  // aren't messages).
+  const threadPrefixes = useMemo(() => {
+    if (searchQuery.trim() !== "") {
+      return {
+        byMessageId: new Map<string, ThreadPrefixRow[]>(),
+        trailing: [] as ThreadPrefixRow[],
+      };
+    }
+    return computeThreadPrefixes(windowedMessages, e2eNotices, new Date());
+  }, [windowedMessages, e2eNotices, searchQuery]);
+
+  // The contact name for E2E notice wordings (`%1$s` — resolved
+  // locally, never sent over the wire). Null-safe: this runs before
+  // the empty-state return below, when no conversation is selected
+  // yet. The title is the fallback — for a 1:1 it IS the contact
+  // name or the number.
+  const noticeContactName =
+    conversation == null
+      ? ""
+      : (threadAddress !== null
+          ? resolveContactName?.(threadAddress)
+          : null) ?? conversation.title;
+
+  // One prefix row (a day separator or an E2E notice pill): both go
+  // through the shared ThreadPill, so the inline rows and the
+  // floating pill can never drift apart. The separator carries its
+  // day's DOM id, so the floating pill can tell whether this day's
+  // separator is still on screen.
+  const renderPrefixRow = (row: ThreadPrefixRow, key: string) => {
+    if (row.kind === "separator") {
+      return (
+        <div
+          key={key}
+          id={`day-sep-${row.dayStart}`}
+          className="thread-pill-row"
+        >
+          <ThreadPill label={row.label} />
+        </div>
+      );
+    }
+    return (
+      <div key={key} className="thread-pill-row">
+        <ThreadPill
+          label={e2eNoticeText(row.notice.kind, noticeContactName)}
+        />
+      </div>
+    );
+  };
 
   // Mirror the live window for the scroll listener: its effect only
   // re-runs on conversation change, so the listener reads this ref
@@ -988,6 +1176,12 @@ export function ThreadView({
       }
     };
   }, [bannerVisible, pinnedMessage, pinnedAt]);
+
+  // Round 42: measure the pinned banner so the floating date pill
+  // can sit 8px below it (its height varies with the preview text).
+  useLayoutEffect(() => {
+    setBannerHeight(bannerRef.current?.offsetHeight ?? 0);
+  }, [shownPinned]);
 
   // Empty state — AFTER all hooks. It used to sit above the banner
   // effect and the OTP memo, so the first render (no conversation) ran
@@ -1618,6 +1812,7 @@ export function ThreadView({
             drawn through the exit animation. Hidden while searching. */}
         {shownPinned && (
           <div
+            ref={bannerRef}
             className={`pinned-banner${pinExiting ? " exiting" : ""}`}
             onClick={() => jumpToPinned(shownPinned.message)}
             onKeyDown={(e) => {
@@ -1679,6 +1874,14 @@ export function ThreadView({
           </div>
         )}
         {windowedMessages.map((message) => {
+          // Round 42: the day separator + E2E notice pills above
+          // this bubble (separator first, then notices, then the
+          // bubble). The row carries `data-timestamp` so the
+          // floating pill can find the topmost visible message.
+          const prefix = threadPrefixes.byMessageId.get(message.id);
+          const prefixRows = prefix?.map((row, i) =>
+            renderPrefixRow(row, `${message.id}-p${i}`),
+          );
           // E2E (§6.5): an undecryptable message renders as a
           // centered notice-style row, not a bubble — its body is
           // empty (the hub never sends the ciphertext) and there is
@@ -1688,15 +1891,18 @@ export function ThreadView({
           // jump-to-message still lands on it.
           if (message.decryptFailed) {
             return (
-              <div
-                key={message.id}
-                id={`message-${message.id}`}
-                className="message-row decrypt-failed-row"
-              >
-                <span className="decrypt-failed-text">
-                  {DECRYPT_FAILED_TEXT}
-                </span>
-              </div>
+              <Fragment key={message.id}>
+                {prefixRows}
+                <div
+                  id={`message-${message.id}`}
+                  data-timestamp={message.timestamp}
+                  className="message-row decrypt-failed-row"
+                >
+                  <span className="decrypt-failed-text">
+                    {DECRYPT_FAILED_TEXT}
+                  </span>
+                </div>
+              </Fragment>
             );
           }
           // Round 17 — a message that is only emoji (1–3) renders big
@@ -1740,9 +1946,11 @@ export function ThreadView({
           // then; copy only with text, react only with a phone id.
           const hover = hoverActionsFor(message);
           return (
+          <Fragment key={message.id}>
+            {prefixRows}
           <div
-            key={message.id}
             id={`message-${message.id}`}
+            data-timestamp={message.timestamp}
             className={`message-row${message.isOutgoing ? " outgoing" : " incoming"}${highlightedId === message.id ? " flash" : ""}${message.sendError ? " has-send-error" : ""}`}
           >
             <div className="message-row-bubble-wrap">
@@ -1896,7 +2104,13 @@ export function ThreadView({
                   {message.isOutgoing &&
                     (message.id === lastOutgoing?.id ||
                       message.status === "failed") && (
-                      <span className="bubble-status">
+                      <span
+                        className={
+                          message.status === "failed"
+                            ? "bubble-status bubble-status-failed"
+                            : "bubble-status"
+                        }
+                      >
                         {" · "}
                         {message.status === "failed" &&
                         retryableIds.has(message.id)
@@ -1917,7 +2131,6 @@ export function ThreadView({
                       title="End-to-end encrypted"
                       aria-label="End-to-end encrypted"
                     >
-                      {" "}
                       <EncryptedLockIcon size={7} />
                     </span>
                   )}
@@ -1976,10 +2189,33 @@ export function ThreadView({
               </div>
             )}
           </div>
+          </Fragment>
           );
         })}
+        {/* Round 42: notices dated after the last message (or all of
+            them, when the thread has no messages yet) render after
+            the flow, with their own day separators. */}
+        {threadPrefixes.trailing.map((row, i) =>
+          renderPrefixRow(row, `trailing-${i}`),
+        )}
         </div>
         </div>
+        {/* Round 42 — the floating date pill (mobile's
+            StickyDatePill): pinned top-center, 8px below the pinned
+            banner when one shows. It labels the topmost visible
+            message's day while scrolling and slides up + fades out
+            1s after scrolling stops (the `.hidden` transition).
+            Decorative duplication of the inline separator, so it is
+            aria-hidden and never intercepts clicks. */}
+        {floatingLabel !== null && (
+          <div
+            className={`floating-date-pill${floatingVisible ? "" : " hidden"}`}
+            style={{ top: shownPinned ? 12 + bannerHeight : 8 }}
+            aria-hidden="true"
+          >
+            <ThreadPill label={floatingLabel} />
+          </div>
+        )}
       </div>
 
       {/* Portaled to #overlay-root (a direct child of .app): the popup

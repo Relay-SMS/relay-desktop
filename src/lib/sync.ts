@@ -110,6 +110,11 @@ import {
 // regardless, and the note handlers only run when a note frame
 // arrives (no existing test sends one). New tests use a stub that
 // provides the note functions (see `tests/stubs/sync-notes-db.mjs`).
+// Round 42: the E2E cache functions ride the same namespace import
+// for the same reason (see `tests/stubs/sync-e2e-db.mjs`) — and
+// `loadCache` guards them with a `typeof` check, because the older
+// engine-test stubs resolve `./db` to a stub without the E2E
+// functions (the launch load must not throw there).
 import * as notesDb from "./db";
 import {
   cancelScheduled as invokeCancelScheduled,
@@ -131,10 +136,12 @@ import {
   requestContacts as invokeRequestContacts,
   requestMessages,
   requestNoteMessages as invokeRequestNoteMessages,
+  retryE2eProbe as invokeRetryE2eProbe,
   saveNoteMessage as invokeSaveNoteMessage,
   scheduleMessage as invokeScheduleMessage,
   sendMessage,
   setCategoryMuted as invokeSetCategoryMuted,
+  setE2eVerified as invokeSetE2eVerified,
   setContactPhoto as invokeSetContactPhoto,
   setPinnedMessage as invokeSetPinnedMessage,
   setReaction as invokeSetReaction,
@@ -164,6 +171,10 @@ import type {
   ContactPhotoFailureInfo,
   Conversation,
   ConversationCreateFailureInfo,
+  E2eNotice,
+  E2eNoticeKind,
+  E2ePeer,
+  E2ePeerState,
   Message,
   MessageAttachment,
   MessageStatus,
@@ -270,6 +281,96 @@ export function parseCategoryMutes(
     if (typeof value === "string") found.add(value);
   }
   return CATEGORY_ORDER.filter((category) => found.has(category));
+}
+
+/** The wire peer states (`e2e_safety_numbers`), lowercase. */
+const E2E_PEER_STATES: ReadonlySet<string> = new Set([
+  "encrypted",
+  "probing",
+  "unknown",
+  "not_relay",
+]);
+
+/** The wire notice kinds (`e2e_notices`), lowercase. */
+const E2E_NOTICE_KINDS: ReadonlySet<string> = new Set([
+  "activated",
+  "key_changed",
+  "key_changed_verified",
+  "deactivated",
+]);
+
+/**
+ * Parse an `e2e_safety_numbers` frame payload: the phone's full set
+ * of per-peer safety numbers. The wire field is `peers` (an array
+ * of `{address, state, safety_number, verified}`). Rows without an
+ * address are dropped; an unknown state reads as "unknown"; the
+ * safety number is stored VERBATIM — the formatted string the phone
+ * derived (12 groups of 5 digits) or null — the desktop never
+ * derives or reformats it, so the desktop number is guaranteed to
+ * match the phone's. Sorted by address, so the state is comparable
+ * by value. Anything malformed yields an empty set — never a throw
+ * (a bad frame must not kill the engine).
+ */
+export function parseE2eSafetyNumbers(
+  payload: Record<string, unknown>,
+): E2ePeer[] {
+  const list = payload["peers"];
+  if (!Array.isArray(list)) return [];
+  const peers: E2ePeer[] = [];
+  for (const value of list) {
+    if (!isRecord(value)) continue;
+    const address = asString(value.address, "");
+    if (address === "") continue;
+    const state = asString(value.state, "");
+    peers.push({
+      address,
+      state: (E2E_PEER_STATES.has(state)
+        ? state
+        : "unknown") as E2ePeerState,
+      safetyNumber: asStringOrNull(value.safety_number),
+      verified: asBool(value.verified),
+    });
+  }
+  peers.sort((a, b) => (a.address < b.address ? -1 : a.address > b.address ? 1 : 0));
+  return peers;
+}
+
+/**
+ * Parse an `e2e_notices` frame payload: the phone's full set of
+ * in-thread E2E notices. The wire field is `notices` (an array of
+ * `{id, conversation_id, kind, date}` — ids are decimal strings,
+ * `date` is epoch millis and positions the notice in the thread).
+ * Rows without an id, a conversation, or a finite date are dropped;
+ * an unknown kind reads as "activated" (mobile's fallback rule).
+ * Sorted by date, so the thread merge can assume the order.
+ * Anything malformed yields an empty set — never a throw.
+ */
+export function parseE2eNotices(
+  payload: Record<string, unknown>,
+): E2eNotice[] {
+  const list = payload["notices"];
+  if (!Array.isArray(list)) return [];
+  const notices: E2eNotice[] = [];
+  for (const value of list) {
+    if (!isRecord(value)) continue;
+    const id = asString(value.id, "");
+    if (id === "") continue;
+    const conversationId = asString(value.conversation_id, "");
+    if (conversationId === "") continue;
+    const date = value.date;
+    if (typeof date !== "number" || !Number.isFinite(date)) continue;
+    const kind = asString(value.kind, "");
+    notices.push({
+      id,
+      conversationId,
+      kind: (E2E_NOTICE_KINDS.has(kind)
+        ? kind
+        : "activated") as E2eNoticeKind,
+      date,
+    });
+  }
+  notices.sort((a, b) => a.date - b.date);
+  return notices;
 }
 
 /** A wire category name, or null when the value isn't a known one. */
@@ -398,6 +499,22 @@ export interface SyncEngineCallbacks {
    * localStorage copy is only the pre-sync cache.
    */
   onCategoryMutes: (muted: MessageCategory[]) => void;
+  // ---- Round 42: E2E safety numbers + in-thread notices ----
+  /**
+   * The phone's full set of per-peer safety numbers
+   * (`e2e_safety_numbers` frame, sent after `sync_complete` and on
+   * every change). The phone is the source of truth — this replaces
+   * the desktop's set outright. The safety numbers are the
+   * phone's formatted strings, verbatim.
+   */
+  onE2eSafetyNumbers: (peers: E2ePeer[]) => void;
+  /**
+   * The phone's full set of in-thread E2E notices (`e2e_notices`
+   * frame, sent after `sync_complete` and on every change). The
+   * phone is the source of truth — this replaces the desktop's set
+   * outright.
+   */
+  onE2eNotices: (notices: E2eNotice[]) => void;
   // ---- Phase 2: scheduled messages ----
   /**
    * The phone stored a schedule (`message_scheduled`): the local
@@ -578,6 +695,12 @@ const WRITE_BACK_ACTIONS: ReadonlySet<string> = new Set([
   "set_reaction",
   "set_pinned_message",
   "set_category_muted",
+  // Round 42: the E2E actions — they branch before the
+  // `conversation_id` guard in `onActionResult` (they carry an
+  // address, not a conversation), but they are write-backs all the
+  // same, so the set mirrors the `WriteBackAction` type.
+  "set_e2e_verified",
+  "retry_e2e_probe",
 ]);
 
 function isWriteBackAction(value: string): value is WriteBackAction {
@@ -1203,6 +1326,10 @@ export class SyncEngine {
       "onNoteMessageFailed",
       "onNoteActionReverted",
       "onNoteAttachmentReady",
+      // Round 42: the same for the E2E callbacks — older tests
+      // predate them.
+      "onE2eSafetyNumbers",
+      "onE2eNotices",
     ] as const) {
       if (typeof cb[key] !== "function") cb[key] = () => {};
     }
@@ -1372,6 +1499,20 @@ export class SyncEngine {
     const allNoteMessages = await notesDb
       .listAllNoteMessages()
       .catch(() => ({}));
+    // Round 42: the E2E cache loads the same way (the safety
+    // numbers + notices survive a restart). The `typeof` guard is
+    // for the older engine-test stubs, which resolve `./db` to a
+    // stub without the E2E functions — a missing export must not
+    // take the launch load down (the phone re-sends both full sets
+    // on connect anyway).
+    const e2ePeers =
+      typeof notesDb.listE2ePeers === "function"
+        ? await notesDb.listE2ePeers().catch(() => [] as E2ePeer[])
+        : ([] as E2ePeer[]);
+    const e2eNotices =
+      typeof notesDb.listE2eNotices === "function"
+        ? await notesDb.listE2eNotices().catch(() => [] as E2eNotice[])
+        : ([] as E2eNotice[]);
     for (const list of Object.values(allNoteMessages)) {
       for (const message of list) {
         for (const attachment of message.syncAttachments ?? []) {
@@ -1398,6 +1539,8 @@ export class SyncEngine {
     this.callbacks.onMessages(allMessages);
     this.callbacks.onNotes(notes);
     this.callbacks.onNoteMessages(allNoteMessages);
+    this.callbacks.onE2eSafetyNumbers(e2ePeers);
+    this.callbacks.onE2eNotices(e2eNotices);
     this.notifyContactsChanged();
   }
 
@@ -1510,6 +1653,11 @@ export class SyncEngine {
         this.callbacks.onMessages({});
         this.callbacks.onNotes([]);
         this.callbacks.onNoteMessages({});
+        // Round 42: the wipe took the E2E tables too — the old
+        // hub's safety numbers + notices must not linger until the
+        // new phone's full sets arrive.
+        this.callbacks.onE2eSafetyNumbers([]);
+        this.callbacks.onE2eNotices([]);
       }
       this.hubId = hubId;
       // A different hub is a different phone: any live call UI
@@ -3240,6 +3388,54 @@ export class SyncEngine {
   }
 
   /**
+   * Mark a 1:1 peer's safety number verified (or clear the
+   * verification) on the phone. Same immediate-revert rule as
+   * `setFlag`: when the frame never leaves (invoke failure / not
+   * connected) the optimistic toggle reverts at once instead of
+   * waiting for an `action_result` that never comes. A refusal
+   * from the phone reverts through `onActionResult`.
+   */
+  async setE2eVerified(address: string, verified: boolean): Promise<void> {
+    try {
+      await invokeSetE2eVerified(address, verified);
+    } catch (err) {
+      this.callbacks.onActionReverted({
+        action: "set_e2e_verified",
+        address,
+        code: "not_connected",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      });
+    }
+  }
+
+  /**
+   * Ask the phone to re-probe a 1:1 peer for Relay E2E (the desktop
+   * can't send SMS — the probe is the phone's job). No optimistic
+   * change to revert, but a frame that never leaves still reports
+   * through `onActionReverted`, so the app can say so instead of
+   * leaving the tap silent. A refusal from the phone reports the
+   * same way, through `onActionResult`.
+   */
+  async retryE2eProbe(address: string): Promise<void> {
+    try {
+      await invokeRetryE2eProbe(address);
+    } catch (err) {
+      this.callbacks.onActionReverted({
+        action: "retry_e2e_probe",
+        address,
+        code: "not_connected",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      });
+    }
+  }
+
+  /**
    * React to a message on the phone (`emoji: null` removes the
    * reaction). Same immediate-revert rule as `setFlag`.
    */
@@ -3453,6 +3649,12 @@ export class SyncEngine {
           break;
         case "category_mutes":
           this.onCategoryMutes(payload);
+          break;
+        case "e2e_safety_numbers":
+          await this.onE2eSafetyNumbers(payload);
+          break;
+        case "e2e_notices":
+          await this.onE2eNotices(payload);
           break;
         case "sync_error":
           this.onSyncError(payload);
@@ -4137,6 +4339,31 @@ export class SyncEngine {
    */
   private onCategoryMutes(payload: Record<string, unknown>): void {
     this.callbacks.onCategoryMutes(parseCategoryMutes(payload));
+  }
+
+  /**
+   * The phone's full set of per-peer safety numbers — the phone is
+   * the source of truth, so the set replaces the cache wholesale
+   * (a peer the phone no longer lists must disappear, not linger)
+   * and the app's state outright.
+   */
+  private async onE2eSafetyNumbers(
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const peers = parseE2eSafetyNumbers(payload);
+    await notesDb.replaceE2ePeers(peers);
+    this.callbacks.onE2eSafetyNumbers(peers);
+  }
+
+  /**
+   * The phone's full set of in-thread E2E notices — same wholesale
+   * rule as the safety numbers: the cache mirrors the phone's set
+   * exactly, and the app's state follows.
+   */
+  private async onE2eNotices(payload: Record<string, unknown>): Promise<void> {
+    const notices = parseE2eNotices(payload);
+    await notesDb.replaceE2eNotices(notices);
+    this.callbacks.onE2eNotices(notices);
   }
 
   private async onConversationDeleted(
@@ -5154,6 +5381,28 @@ export class SyncEngine {
       this.callbacks.onActionReverted({
         action,
         ...(category !== null ? { category } : {}),
+        code: asString(payload.code, "internal"),
+        message: asString(
+          payload.message,
+          "Your phone couldn't apply this change.",
+        ),
+      });
+      return;
+    }
+    // Round 42: `set_e2e_verified` / `retry_e2e_probe` carry an
+    // address, not a conversation — they branch here, before the
+    // `conversation_id` guard below would drop them. `ok: true`
+    // needs nothing: the phone re-sends the full
+    // `e2e_safety_numbers` set on change, which is the confirmation.
+    // A refusal reverts the optimistic toggle (verify) or reports
+    // the failed retry; the reply echoes the address, so the revert
+    // attributes to exactly one peer.
+    if (action === "set_e2e_verified" || action === "retry_e2e_probe") {
+      if (asBool(payload.ok)) return;
+      const address = asString(payload.address, "");
+      this.callbacks.onActionReverted({
+        action,
+        ...(address !== "" ? { address } : {}),
         code: asString(payload.code, "internal"),
         message: asString(
           payload.message,

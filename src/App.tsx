@@ -11,6 +11,7 @@ import { MediaLightbox, type ForwardTarget } from "./components/MediaLightbox";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar, type CategoryTabData } from "./components/Sidebar";
 import { Dialog } from "./components/Dialog";
+import { SafetyNumberDialog } from "./components/SafetyNumberDialog";
 import { NewGroupDialog } from "./components/NewGroupDialog";
 import { NewMessageDialog } from "./components/NewMessageDialog";
 import { NewNoteDialog } from "./components/NewNoteDialog";
@@ -116,6 +117,8 @@ import { formatPhoneNumberForDisplay } from "./lib/phoneFormat";
 import { loadJson, loadStringArray, saveJson } from "./lib/prefs";
 import type {
   Conversation,
+  E2eNotice,
+  E2ePeer,
   ListDensityOption,
   ListView,
   Message,
@@ -141,7 +144,10 @@ type DialogState =
   | { kind: "call-picker" }
   | { kind: "schedule"; conversationId: string }
   | { kind: "delete-conversation"; id: string }
-  | { kind: "action-error"; title: string; body: string };
+  | { kind: "action-error"; title: string; body: string }
+  // Round 42: the safety-number view for a 1:1 peer — the dialog
+  // reads the peer from App state by address.
+  | { kind: "safety-number"; address: string };
 
 const THEME_STORAGE_KEY = "relay.theme";
 const ACCENT_STORAGE_KEY = "relay.accent";
@@ -191,6 +197,9 @@ const ACTION_ERROR_TITLES: Record<string, string> = {
   set_reaction: "Couldn't send the reaction",
   set_pinned_message: "Couldn't pin this message",
   set_category_muted: "Couldn't change the category mute",
+  // Round 42, E2E.
+  set_e2e_verified: "Couldn't change the verification",
+  retry_e2e_probe: "Couldn't retry encryption",
   // Round 36, notes.
   rename_note: "Couldn't rename the note",
   delete_note: "Couldn't delete the note",
@@ -489,6 +498,15 @@ function App() {
   const [mutedCategories, setMutedCategories] = useState<MessageCategory[]>(
     loadMutedCategories,
   );
+  // Round 42 — E2E safety numbers (by peer address) + in-thread
+  // notices (by conversation id), from the phone's full sets. The
+  // phone is the source of truth: both replace wholesale on every
+  // frame, and the cache (not localStorage) is the pre-sync copy —
+  // the engine's launch load seeds these before the first sync.
+  const [e2ePeers, setE2ePeers] = useState<Record<string, E2ePeer>>({});
+  const [e2eNotices, setE2eNotices] = useState<Record<string, E2eNotice[]>>(
+    {},
+  );
   const [sort, setSort] = useState<SortOrder>(() =>
     loadJson<SortOrder>(SORT_STORAGE_KEY, "recent") === "unread" ? "unread" : "recent",
   );
@@ -664,6 +682,14 @@ function App() {
   // failure. Starts as the localStorage cache (the pre-sync truth).
   const lastSyncedMutedCategoriesRef =
     useRef<MessageCategory[]>(mutedCategories);
+  const e2ePeersRef = useRef(e2ePeers);
+  e2ePeersRef.current = e2ePeers;
+  // Last phone-confirmed safety numbers — updated ONLY by
+  // `e2e_safety_numbers` frames, never by the optimistic verify
+  // toggle: a refused toggle reverts to this, not to a blind
+  // flip-back, so a second toggle in flight can't be undone by the
+  // first one's failure.
+  const lastSyncedE2ePeersRef = useRef<Record<string, E2ePeer>>({});
   const mutedIdsRef = useRef(mutedIds);
   mutedIdsRef.current = mutedIds;
   // The schedule-failure callback needs to know whether the record is
@@ -838,6 +864,23 @@ function App() {
         // outright (the localStorage copy is only the pre-sync cache).
         lastSyncedMutedCategoriesRef.current = muted;
         setMutedCategories(muted);
+      },
+      onE2eSafetyNumbers: (peers) => {
+        // Phone wins: the synced set replaces the desktop's map
+        // outright (the cache is only the pre-sync copy).
+        const next: Record<string, E2ePeer> = {};
+        for (const peer of peers) next[peer.address] = peer;
+        lastSyncedE2ePeersRef.current = next;
+        setE2ePeers(next);
+      },
+      onE2eNotices: (notices) => {
+        // Phone wins: the synced set replaces the desktop's map
+        // outright, grouped by conversation for the thread.
+        const next: Record<string, E2eNotice[]> = {};
+        for (const notice of notices) {
+          (next[notice.conversationId] ??= []).push(notice);
+        }
+        setE2eNotices(next);
       },
       onMessages: (byId) => setMessagesById(byId),
       onThreadMessages: (id, messages) => {
@@ -1873,6 +1916,46 @@ function App() {
           });
           return;
         }
+        if (action === "set_e2e_verified") {
+          // Revert the peer's verified flag to the last
+          // phone-confirmed value — not a blind flip-back, for the
+          // same reason as the category mutes. The echoed address
+          // attributes the failure; the dialog closes over the
+          // safety-number view (it replaces it — the user reopens
+          // it from the detail pane).
+          const address = info.address ?? "";
+          const last = lastSyncedE2ePeersRef.current[address];
+          if (address !== "") {
+            setE2ePeers((prev) => {
+              const current = prev[address];
+              if (!current) return prev;
+              return {
+                ...prev,
+                [address]: {
+                  ...current,
+                  verified: last?.verified ?? false,
+                },
+              };
+            });
+          }
+          setDialog({
+            kind: "action-error",
+            title: ACTION_ERROR_TITLES[action] ?? "Change not applied",
+            body: info.message,
+          });
+          return;
+        }
+        if (action === "retry_e2e_probe") {
+          // No optimistic change to revert — the retry just didn't
+          // go through. Tell the user; they can retry from the
+          // detail pane.
+          setDialog({
+            kind: "action-error",
+            title: ACTION_ERROR_TITLES[action] ?? "Change not applied",
+            body: info.message,
+          });
+          return;
+        }
         if (
           action === "set_pin" ||
           action === "set_archived" ||
@@ -2533,6 +2616,33 @@ function App() {
     samePhoneNumber(selectedContactAddress, contactPhotoError.address)
       ? contactPhotoError.message
       : null;
+  // Round 42 — the selected 1:1 peer's safety-number row + this
+  // thread's E2E notices. The peer lookup is by the conversation's
+  // address; the phone keys its set on the same addresses, but the
+  // forms can differ (+1 or not — the contact-photo match has the
+  // same problem), so an exact miss falls back to the normalized
+  // comparison. A group or a note has neither (E2E is 1:1 only).
+  // The resolved address (the peer map's key) is what the dialog
+  // opens with, so its lookup can't miss.
+  const selectedE2eAddress =
+    selected !== null &&
+    !selected.isGroup &&
+    !selected.isNote &&
+    selectedContactAddress !== undefined
+      ? selectedContactAddress in e2ePeers
+        ? selectedContactAddress
+        : (Object.keys(e2ePeers).find((address) =>
+            samePhoneNumber(selectedContactAddress, address),
+          ) ?? selectedContactAddress)
+      : undefined;
+  const selectedE2ePeer =
+    selectedE2eAddress !== undefined
+      ? (e2ePeers[selectedE2eAddress] ?? null)
+      : null;
+  const selectedE2eNotices =
+    selected !== null && !selected.isNote
+      ? (e2eNotices[selected.id] ?? [])
+      : [];
 
   /**
    * PDF export: a snapshot of the selected conversation + its messages
@@ -2862,6 +2972,38 @@ function App() {
     );
     if (isTauri()) {
       void engineRef.current?.setCategoryMuted(category, next);
+    }
+  };
+
+  /**
+   * Round 42 — mark a 1:1 peer's safety number verified (or clear
+   * it). Optimistic, like the category mutes: the dialog flips at
+   * once and the toggle writes through to the phone, which is the
+   * source of truth — a refusal reverts via `onActionReverted`,
+   * and the phone's `e2e_safety_numbers` frame confirms a success.
+   * Outside Tauri (web preview) there is no phone, so the toggle
+   * stays local-only.
+   */
+  const setE2eVerified = (address: string, verified: boolean) => {
+    setE2ePeers((prev) => {
+      const current = prev[address];
+      if (!current) return prev;
+      return { ...prev, [address]: { ...current, verified } };
+    });
+    if (isTauri()) {
+      void engineRef.current?.setE2eVerified(address, verified);
+    }
+  };
+
+  /**
+   * Round 42 — ask the phone to re-probe a 1:1 peer for Relay E2E.
+   * No optimistic change (there is nothing to flip — the phone's
+   * `e2e_safety_numbers` frame carries the result); a refusal
+   * reports via `onActionReverted`.
+   */
+  const retryE2eProbe = (address: string) => {
+    if (isTauri()) {
+      void engineRef.current?.retryE2eProbe(address);
     }
   };
 
@@ -4078,6 +4220,7 @@ function App() {
             pinnedByConversation={pinnedByConversation}
             onPinMessage={pinMessage}
             onUnpinMessage={unpinMessage}
+            e2eNotices={selectedE2eNotices}
             avatarFor={avatarFor}
             onRequestAvatar={requestAvatar}
             resolveContactName={resolveContactName}
@@ -4151,6 +4294,21 @@ function App() {
                 selected && setDialog({ kind: "delete-conversation", id: selected.id })
               }
               onRenameNote={renameNote}
+              e2ePeer={selectedE2ePeer}
+              onOpenSafetyNumber={
+                selectedE2eAddress !== undefined
+                  ? () =>
+                      setDialog({
+                        kind: "safety-number",
+                        address: selectedE2eAddress,
+                      })
+                  : undefined
+              }
+              onRetryEncryption={
+                selectedContactAddress !== undefined
+                  ? () => retryE2eProbe(selectedContactAddress)
+                  : undefined
+              }
             />
           </div>
         </>
@@ -4263,6 +4421,24 @@ function App() {
         <Dialog
           title={dialog.title}
           body={dialog.body}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog?.kind === "safety-number" && (
+        <SafetyNumberDialog
+          contactName={
+            resolveContactName(dialog.address) ??
+            selected?.title ??
+            formatPhoneNumberForDisplay(dialog.address)
+          }
+          safetyNumber={e2ePeers[dialog.address]?.safetyNumber ?? null}
+          verified={e2ePeers[dialog.address]?.verified ?? false}
+          onToggleVerified={() =>
+            setE2eVerified(
+              dialog.address,
+              !(e2ePeers[dialog.address]?.verified ?? false),
+            )
+          }
           onClose={() => setDialog(null)}
         />
       )}

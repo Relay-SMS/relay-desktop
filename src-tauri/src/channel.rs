@@ -168,6 +168,18 @@ const SYNC_MESSAGE_TYPES: &[&str] = &[
     "note_created",
     "note_message_saved",
     "note_message_failed",
+    // Round 42: E2E safety numbers + in-thread notices — the
+    // phone's full sets, sent after `sync_complete` and on every
+    // change. A missing type is SILENTLY DROPPED: the frontend has
+    // the cases, but Rust never forwards the frames. The
+    // client→server commands (`set_e2e_verified`,
+    // `retry_e2e_probe`) travel desktop→phone through the lib.rs
+    // commands, not this list, and are listed here only so the pair
+    // stays together (inert, like `set_category_muted` above).
+    "e2e_safety_numbers",
+    "e2e_notices",
+    "set_e2e_verified",
+    "retry_e2e_probe",
 ];
 
 /// The live WebSocket to the hub (TLS stream over TCP).
@@ -1376,6 +1388,11 @@ mod tests {
             // (`set_category_muted` is client→server, so it stays
             // out of this server→client list).
             "category_mutes",
+            // Round 42: the E2E full sets (`set_e2e_verified` /
+            // `retry_e2e_probe` are client→server, so they stay out
+            // of this server→client list).
+            "e2e_safety_numbers",
+            "e2e_notices",
         ] {
             assert!(SYNC_MESSAGE_TYPES.contains(&t), "{t} is not forwarded");
         }

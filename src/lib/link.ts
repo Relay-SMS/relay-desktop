@@ -509,6 +509,40 @@ export async function setCategoryMuted(
 }
 
 /**
+ * Round 42 — ask the hub to mark a 1:1 peer's safety number verified
+ * or clear the verification (the phone owns the keys; the desktop
+ * only records the user's manual check). The phone answers with
+ * `action_result` (the address echoed) and re-sends the full
+ * `e2e_safety_numbers` set on change. Rejects with "not connected"
+ * when no session is live.
+ */
+export async function setE2eVerified(
+  address: string,
+  verified: boolean,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("set_e2e_verified", {
+    address,
+    verified,
+  });
+}
+
+/**
+ * Round 42 — ask the hub to re-probe a 1:1 peer for Relay E2E
+ * (the desktop can't send SMS — the probe is the phone's job). The
+ * phone answers with `action_result` (the address echoed); a
+ * successful probe re-sends the full `e2e_safety_numbers` set and
+ * may add an `e2e_notices` entry. Rejects with "not connected" when
+ * no session is live.
+ */
+export async function retryE2eProbe(address: string): Promise<void> {
+  requireTauri();
+  return invoke<void>("retry_e2e_probe", {
+    address,
+  });
+}
+
+/**
  * Ask the hub to react to a message (Slice 3, second tier). `emoji:
  * null` removes the reaction — null is sent explicitly, so the phone
  * can tell "remove" from "no emoji given". Rejects with "not

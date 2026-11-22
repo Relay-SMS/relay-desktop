@@ -17,6 +17,10 @@ const requestAvatarCalls = [];
 const noteHubTunnelIpCalls = [];
 /** `setCategoryMuted` calls, in order — the category-mute tests assert on them. */
 const setCategoryMutedCalls = [];
+/** Round 42: E2E command calls, in order — the E2E tests assert on them. */
+const setE2eVerifiedCalls = [];
+const retryE2eProbeCalls = [];
+let failNextE2eCommandCount = 0;
 /** `requestAttachment` calls, in order — the notes tests assert the prefixed ids. */
 const requestAttachmentCalls = [];
 /** Round 36: note command calls, in order — the notes tests assert on them. */
@@ -45,6 +49,9 @@ export function resetSyncLink() {
   requestAvatarCalls.length = 0;
   noteHubTunnelIpCalls.length = 0;
   setCategoryMutedCalls.length = 0;
+  setE2eVerifiedCalls.length = 0;
+  retryE2eProbeCalls.length = 0;
+  failNextE2eCommandCount = 0;
   requestAttachmentCalls.length = 0;
   createNoteCalls.length = 0;
   saveNoteMessageCalls.length = 0;
@@ -173,6 +180,43 @@ export function getSetCategoryMutedCalls() {
 }
 
 export async function setPinnedMessage() {}
+
+// ---------------------------------------------------------------------------
+// Round 42: E2E commands. Each records its calls (the E2E tests assert on
+// them) and resolves; `failNextE2eCommand` makes the next one throw, for the
+// offline path (the engine reverts the optimistic toggle at once).
+// ---------------------------------------------------------------------------
+
+export function failNextE2eCommand() {
+  failNextE2eCommandCount += 1;
+}
+
+function maybeFailE2eCommand() {
+  if (failNextE2eCommandCount > 0) {
+    failNextE2eCommandCount -= 1;
+    throw new Error("not connected");
+  }
+}
+
+export async function setE2eVerified(address, verified) {
+  setE2eVerifiedCalls.push({ address, verified });
+  maybeFailE2eCommand();
+}
+
+/** `{ address, verified }` pairs `setE2eVerified` was called with, in order. */
+export function getSetE2eVerifiedCalls() {
+  return setE2eVerifiedCalls.map((call) => ({ ...call }));
+}
+
+export async function retryE2eProbe(address) {
+  retryE2eProbeCalls.push({ address });
+  maybeFailE2eCommand();
+}
+
+/** `{ address }` pairs `retryE2eProbe` was called with, in order. */
+export function getRetryE2eProbeCalls() {
+  return retryE2eProbeCalls.map((call) => ({ ...call }));
+}
 
 export async function setContactPhoto() {}
 

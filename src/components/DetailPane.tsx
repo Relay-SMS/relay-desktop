@@ -20,7 +20,13 @@ import {
   pngDimensions,
   stickerVerdictBySize,
 } from "../lib/stickers";
-import type { AvatarSource, Conversation, Message, SyncAttachment } from "../lib/types";
+import type {
+  AvatarSource,
+  Conversation,
+  E2ePeer,
+  Message,
+  SyncAttachment,
+} from "../lib/types";
 import { isEmojiOnlyMessage } from "../lib/twemoji";
 import { getVideoThumbnail } from "../lib/videoThumbnails";
 import { useNearViewport } from "../lib/useNearViewport";
@@ -30,6 +36,7 @@ import { GroupAvatar } from "./GroupAvatar";
 import {
   BlockIcon,
   CameraIcon,
+  ChevronRightIcon,
   CloudDownloadIcon,
   ColorPaletteIcon,
   CreateIcon,
@@ -172,6 +179,28 @@ interface DetailPaneProps {
     noteId: string,
     title: string,
   ) => Promise<{ ok: true } | { ok: false; message: string }>;
+  /**
+   * Round 42: the open 1:1 peer's safety-number row (from the
+   * phone's `e2e_safety_numbers` set) — null when the phone hasn't
+   * sent one for this peer yet (an older phone build, or pre-sync).
+   * Drives the verified marker on the encryption row; the row is
+   * tappable from `conversation.encrypted` alone, so an encrypted
+   * peer without a row yet still opens the dialog (which says so).
+   */
+  e2ePeer?: E2ePeer | null;
+  /**
+   * Round 42: open the safety-number view for the open 1:1 peer
+   * (App-owned — the dialog reads the peer from App state). Absent
+   * outside the desktop app; the encryption row stays read-only
+   * then, as in v1.
+   */
+  onOpenSafetyNumber?: () => void;
+  /**
+   * Round 42: ask the phone to re-probe the open 1:1 peer for Relay
+   * E2E (App-owned — the desktop can't send SMS). Absent outside
+   * the desktop app; the Retry control hides then.
+   */
+  onRetryEncryption?: () => void;
 }
 
 /**
@@ -223,6 +252,9 @@ export function DetailPane({
   onSetContactPhoto,
   contactPhotoError,
   onRenameNote,
+  e2ePeer = null,
+  onOpenSafetyNumber,
+  onRetryEncryption,
 }: DetailPaneProps) {
   // Round 36: note mode — the open row is a note, not a conversation.
   const isNote = conversation?.isNote === true;
@@ -528,31 +560,73 @@ export function DetailPane({
         )}
       </div>
 
-      {/* E2E (§9.3): the encryption status row — READ-ONLY, 1:1 only
+      {/* E2E (§9.3, round 42): the encryption status row, 1:1 only
           (groups are never encrypted in v1, notes are not SMS).
-          Verification is phone-only in v1 (the keys live on the hub),
-          so the row carries the hint instead of a verify action and
-          shows no safety number. Not a button: nothing here is
-          tappable. */}
+          Tappable while the peer is ENCRYPTED — it opens the
+          safety-number view, as on mobile — and the Retry control
+          sits next to it while NOT encrypted (every non-ENCRYPTED
+          state, including NOT_RELAY, like mobile's Details-panel
+          button): it asks the phone to re-probe the peer. */}
       {!isNote && !conversation.isGroup && (
         <section className="detail-section detail-encryption">
-          <div className="detail-status-row">
-            <span className="detail-action-icon">
-              <EncryptedLockIcon size={11} />
-            </span>
-            <span className="detail-status-text">
-              <span className="detail-status-title">
-                {conversation.encrypted
-                  ? "End-to-end encrypted"
-                  : "Not encrypted"}
+          {conversation.encrypted && onOpenSafetyNumber ? (
+            <button
+              type="button"
+              className="detail-status-row tappable"
+              onClick={onOpenSafetyNumber}
+              aria-label="View safety number"
+            >
+              <span className="detail-action-icon">
+                <EncryptedLockIcon size={11} />
               </span>
-              <span className="detail-status-sub">
-                {conversation.encrypted
-                  ? "Verify on your phone."
-                  : "Encryption starts automatically when they use Relay."}
+              <span className="detail-status-text">
+                <span className="detail-status-title">
+                  End-to-end encrypted
+                </span>
+                <span className="detail-status-sub">
+                  {e2ePeer?.verified
+                    ? "Verified — tap to view the safety number."
+                    : "Tap to view the safety number."}
+                </span>
               </span>
-            </span>
-          </div>
+              <span className="detail-status-chevron">
+                <ChevronRightIcon size={16} />
+              </span>
+            </button>
+          ) : (
+            <div className="detail-status-row">
+              <span className="detail-action-icon">
+                <EncryptedLockIcon size={11} />
+              </span>
+              <span className="detail-status-text">
+                <span className="detail-status-title">
+                  {conversation.encrypted
+                    ? "End-to-end encrypted"
+                    : "Not encrypted"}
+                </span>
+                <span className="detail-status-sub">
+                  {conversation.encrypted
+                    ? "Verify on your phone."
+                    : "Encryption starts automatically when they use Relay."}
+                </span>
+              </span>
+            </div>
+          )}
+          {!conversation.encrypted && onRetryEncryption && (
+            <button
+              type="button"
+              className="detail-retry-button"
+              onClick={onRetryEncryption}
+              disabled={!isConnected}
+              title={
+                isConnected
+                  ? "Ask your phone to check again whether this contact uses Relay"
+                  : "Connect your phone to retry"
+              }
+            >
+              Retry encryption
+            </button>
+          )}
         </section>
       )}
 

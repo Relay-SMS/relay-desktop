@@ -80,6 +80,58 @@ export interface Conversation {
   isNote?: boolean;
 }
 
+// ---- Round 42: E2E safety numbers + in-thread notices ----
+
+/**
+ * A 1:1 peer's encryption state, as the hub reports it (lowercase
+ * wire names). The phone is the source of truth — the desktop
+ * stores and renders these verbatim, never deriving them.
+ */
+export type E2ePeerState = "encrypted" | "probing" | "unknown" | "not_relay";
+
+/**
+ * One peer's safety number, synced from the hub phone
+ * (`e2e_safety_numbers` frame — the full set, replaced wholesale).
+ * `safetyNumber` is the FORMATTED string (12 groups of 5 digits) as
+ * the phone derived it, or null when the peer has none (not
+ * ENCRYPTED yet) — the desktop stores and displays it verbatim and
+ * never derives or reformats it, so the desktop number is
+ * guaranteed to match the phone's. `verified` is the user's
+ * manual-verification marker (TOFU: messaging works encrypted
+ * whether or not a peer is verified).
+ */
+export interface E2ePeer {
+  address: string;
+  state: E2ePeerState;
+  safetyNumber: string | null;
+  verified: boolean;
+}
+
+/**
+ * An in-thread E2E notice kind, as the hub reports it (lowercase
+ * wire names). Unknown kinds parse as "activated" (mobile's
+ * fallback rule).
+ */
+export type E2eNoticeKind =
+  | "activated"
+  | "key_changed"
+  | "key_changed_verified"
+  | "deactivated";
+
+/**
+ * One in-thread E2E notice, synced from the hub phone
+ * (`e2e_notices` frame — the full set, replaced wholesale). `id`
+ * is a decimal string (the phone's row id); `date` is epoch millis
+ * and positions the notice in the thread flow. The contact name in
+ * the rendered text is resolved locally, never sent over the wire.
+ */
+export interface E2eNotice {
+  id: string;
+  conversationId: string;
+  kind: E2eNoticeKind;
+  date: number;
+}
+
 // ---- Round 36: notes (phase 2 sync + desktop UI) ----
 
 /**
@@ -513,7 +565,13 @@ export type WriteBackAction =
   | "set_blocked"
   | "set_reaction"
   | "set_pinned_message"
-  | "set_category_muted";
+  | "set_category_muted"
+  // Round 42: the E2E actions — both carry an `address` (not a
+  // conversation), echoed by `action_result`, so they branch before
+  // the `conversation_id` guard in `onActionResult` like
+  // `set_category_muted`.
+  | "set_e2e_verified"
+  | "retry_e2e_probe";
 
 /**
  * A send the phone refused (`message_failed`) or that never reached the
@@ -551,13 +609,16 @@ export interface CallDialFailureInfo {
  * absent for `mark_all_read`, which has no single conversation; and
  * `category` is present for `set_category_muted` (the phone echoes the
  * toggled category in its `action_result`, like `conversation_id` for
- * the flag actions).
+ * the flag actions). `address` is present for the round-42 E2E
+ * actions (`set_e2e_verified` / `retry_e2e_probe`) — the phone
+ * echoes the peer address the same way.
  */
 export interface ActionRevertInfo {
   action: WriteBackAction;
   conversationId?: string;
   messageId?: string;
   category?: MessageCategory;
+  address?: string;
   code: string;
   message: string;
 }

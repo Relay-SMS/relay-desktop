@@ -1,4 +1,7 @@
-import type { Conversation } from "./types";
+import type {
+  Conversation,
+  E2eNoticeKind,
+} from "./types";
 
 /**
  * E2E phase 2 (§9.3) — the rendering rules driven by the synced
@@ -51,4 +54,29 @@ export function composerPlaceholderForConversation(
   conversation: Conversation,
 ): string {
   return conversation.encrypted === true ? "Relay message" : "Message";
+}
+
+/**
+ * Round 42 — the in-thread E2E notice text for one notice kind.
+ * Wordings match mobile's English strings exactly (`%1$s` is the
+ * contact name, resolved locally — no name crosses the wire).
+ * Unknown kinds render as ACTIVATED (mobile's fallback rule); the
+ * parser maps them there too, so this is defense in depth.
+ */
+export function e2eNoticeText(
+  kind: E2eNoticeKind,
+  contactName: string,
+): string {
+  switch (kind) {
+    case "activated":
+      return "Messages are now end-to-end encrypted.";
+    case "key_changed":
+      return `${contactName}'s security code changed. Messages are still end-to-end encrypted.`;
+    case "key_changed_verified":
+      return `${contactName}'s security code changed. ${contactName} was verified — compare the safety number again to confirm it's still them.`;
+    case "deactivated":
+      return `Encryption ended — ${contactName} no longer uses Relay`;
+    default:
+      return "Messages are now end-to-end encrypted.";
+  }
 }

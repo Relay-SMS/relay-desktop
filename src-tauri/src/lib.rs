@@ -583,6 +583,50 @@ async fn set_category_muted(
     manager.send_sync_message(json).await
 }
 
+/// Round 42 — ask the hub to mark a 1:1 peer's safety number
+/// verified or clear the verification (the phone owns the keys; the
+/// desktop only records the user's manual check). The phone answers
+/// with `action_result` (the address echoed) and re-sends the full
+/// `e2e_safety_numbers` set on change. Errors with "not connected"
+/// when no session is live.
+#[tauri::command]
+async fn set_e2e_verified(
+    address: String,
+    verified: bool,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "set_e2e_verified",
+        "address": address,
+        "verified": verified,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode e2e verified request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Round 42 — ask the hub to re-probe a 1:1 peer for Relay E2E (the
+/// desktop can't send SMS — the probe is the phone's job). The phone
+/// answers with `action_result` (the address echoed); a successful
+/// probe re-sends the full `e2e_safety_numbers` set and may add an
+/// `e2e_notices` entry. Errors with "not connected" when no session
+/// is live.
+#[tauri::command]
+async fn retry_e2e_probe(
+    address: String,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "retry_e2e_probe",
+        "address": address,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode e2e probe request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
 /// Ask the hub to react to a message (Slice 3, second tier). `emoji:
 /// null` removes the reaction — the field is always sent, null when
 /// removing, so the phone can tell "remove" from "no emoji given".
@@ -1077,6 +1121,9 @@ pub fn run() {
             mark_all_read,
             conversation_action,
             set_category_muted,
+            // Round 42: E2E safety-number verification + re-probe.
+            set_e2e_verified,
+            retry_e2e_probe,
             set_reaction,
             set_pinned_message,
             create_conversation,

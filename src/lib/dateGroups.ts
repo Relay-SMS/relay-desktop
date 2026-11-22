@@ -30,6 +30,74 @@ export function groupFor(timestamp: number, now: Date = new Date()): DateGroup {
   return "Older";
 }
 
+/**
+ * Round 42 — the THREAD date-separator label, mirroring mobile's
+ * `daySeparatorLabel` (DateTimeFormatters.kt). This is a DIFFERENT
+ * mechanism from the conversation-list buckets above: the list
+ * groups rows into Today / Yesterday / This week / This month /
+ * Older, while the thread labels each calendar day in the message
+ * flow. The ladder: Today → "Today"; Yesterday → "Yesterday"; same
+ * calendar week → the full weekday name ("Tuesday"); same year →
+ * day + short month, DAY FIRST ("27 Mar" — mobile's pattern is
+ * `d MMM`, not "Mar 27"); earlier → weekday + day + full month +
+ * year with NO comma ("Tuesday 27 March 2024" — mobile's pattern
+ * is `EEEE d MMMM yyyy`). The parts are composed manually:
+ * `toLocaleDateString` inserts a comma and US month-first order.
+ * The inline separator and the floating date pill share this one
+ * function, so they can never drift apart.
+ *
+ * Same-week rule: mobile uses the locale's WEEK_OF_YEAR /
+ * firstDayOfWeek — the desktop is English-only, so this uses a
+ * Sunday-start calendar week (en-US). Like mobile, the week must
+ * be in the same year: a week straddling New Year shows the full
+ * date, not the weekday name.
+ */
+export function threadDateLabel(
+  timestamp: number,
+  now: Date = new Date(),
+): string {
+  const date = new Date(timestamp);
+  const todayStart = startOfDay(now);
+  const dayStart = startOfDay(date);
+  if (dayStart === todayStart) return "Today";
+  // Yesterday via calendar components, not todayStart - 24h: fixed-day
+  // arithmetic is off by an hour across a DST transition (mobile uses
+  // Calendar.add(DATE, -1) for the same reason).
+  const yesterdayStart = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate() - 1,
+  ).getTime();
+  if (dayStart === yesterdayStart) return "Yesterday";
+  // Sunday-start calendar week (en-US): the week's first day is the
+  // Sunday on or before the date, via calendar components (DST-safe).
+  const weekStart = (d: Date): number =>
+    new Date(d.getFullYear(), d.getMonth(), d.getDate() - d.getDay()).getTime();
+  if (
+    date.getFullYear() === now.getFullYear() &&
+    weekStart(date) === weekStart(now)
+  ) {
+    return date.toLocaleDateString("en-US", { weekday: "long" });
+  }
+  if (date.getFullYear() === now.getFullYear()) {
+    const month = date.toLocaleDateString("en-US", { month: "short" });
+    return `${date.getDate()} ${month}`;
+  }
+  const weekday = date.toLocaleDateString("en-US", { weekday: "long" });
+  const month = date.toLocaleDateString("en-US", { month: "long" });
+  return `${weekday} ${date.getDate()} ${month} ${date.getFullYear()}`;
+}
+
+/** Local-midnight epoch millis for the calendar day holding `date`. */
+export function startOfDay(date: Date): number {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+}
+
+/** Whether two epoch-millis timestamps fall on the same local calendar day. */
+export function isSameDay(a: number, b: number): boolean {
+  return startOfDay(new Date(a)) === startOfDay(new Date(b));
+}
+
 /** 12-hour clock, like the mobile app ("3:42 PM"). */
 export function formatTime(date: Date): string {
   return date.toLocaleTimeString(undefined, {

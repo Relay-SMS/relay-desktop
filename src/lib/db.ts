@@ -1,6 +1,6 @@
 /**
  * SQLite cache API. The local cache lives in `relay.db` (schema in
- * `src-tauri/src/db.rs`, v6). The hub phone is the source of truth; this
+ * `src-tauri/src/db.rs`, v8). The hub phone is the source of truth; this
  * database only ever holds copies synced down from it.
  *
  * All SQL goes through this module — no component queries the database
@@ -37,6 +37,10 @@ import {
 import type {
   ContactEntry,
   Conversation,
+  E2eNotice,
+  E2eNoticeKind,
+  E2ePeer,
+  E2ePeerState,
   Message,
   MessageStatus,
   Note,
@@ -928,8 +932,9 @@ export async function saveSyncState(state: SyncState): Promise<void> {
 
 /**
  * Wipe the whole local cache (conversations, messages, attachments,
- * contacts, notes) plus this hub's sync state — the "Re-sync messages"
- * action. The next connect re-prompts for the sync mode.
+ * contacts, notes, E2E peers + notices) plus this hub's sync state —
+ * the "Re-sync messages" action. The next connect re-prompts for the
+ * sync mode.
  */
 export async function wipeCache(hubId: string): Promise<void> {
   const db = await getDb();
@@ -940,7 +945,151 @@ export async function wipeCache(hubId: string): Promise<void> {
   await db.execute("DELETE FROM note_messages");
   await db.execute("DELETE FROM notes");
   await db.execute("DELETE FROM contact_phones");
+  await db.execute("DELETE FROM e2e_peers");
+  await db.execute("DELETE FROM e2e_notices");
   await db.execute("DELETE FROM sync_state WHERE hub_id = $1", [hubId]);
+}
+
+// ---------------------------------------------------------------------------
+// Round 42: E2E safety numbers + in-thread notices (schema v8)
+// ---------------------------------------------------------------------------
+
+/** Rows of the `e2e_peers` table, exactly as SQLite returns them. */
+interface E2ePeerRow {
+  address: string;
+  state: string;
+  safety_number: string | null;
+  verified: number;
+}
+
+/** Rows of the `e2e_notices` table, exactly as SQLite returns them. */
+interface E2eNoticeRow {
+  id: string;
+  conversation_id: string;
+  kind: string;
+  date: number;
+}
+
+const E2E_PEER_STATES: ReadonlySet<string> = new Set([
+  "encrypted",
+  "probing",
+  "unknown",
+  "not_relay",
+]);
+
+const E2E_NOTICE_KINDS: ReadonlySet<string> = new Set([
+  "activated",
+  "key_changed",
+  "key_changed_verified",
+  "deactivated",
+]);
+
+function rowToE2ePeer(row: E2ePeerRow): E2ePeer {
+  return {
+    address: row.address,
+    // A state written by a newer build the desktop doesn't know
+    // reads as "unknown" — never a crash, never a wrong badge.
+    state: (E2E_PEER_STATES.has(row.state)
+      ? row.state
+      : "unknown") as E2ePeerState,
+    // Stored verbatim, read verbatim — the formatted string is never
+    // derived or reformatted on this side.
+    safetyNumber: row.safety_number,
+    verified: row.verified === 1,
+  };
+}
+
+function rowToE2eNotice(row: E2eNoticeRow): E2eNotice {
+  return {
+    id: row.id,
+    conversationId: row.conversation_id,
+    // An unknown kind reads as "activated" (mobile's fallback rule).
+    kind: (E2E_NOTICE_KINDS.has(row.kind)
+      ? row.kind
+      : "activated") as E2eNoticeKind,
+    date: row.date,
+  };
+}
+
+/** All cached E2E peers, by address. */
+export async function listE2ePeers(): Promise<E2ePeer[]> {
+  const db = await getDb();
+  const rows = await db.select<E2ePeerRow[]>(
+    "SELECT * FROM e2e_peers ORDER BY address ASC",
+  );
+  return rows.map(rowToE2ePeer);
+}
+
+/** All cached E2E notices, oldest first. */
+export async function listE2eNotices(): Promise<E2eNotice[]> {
+  const db = await getDb();
+  const rows = await db.select<E2eNoticeRow[]>(
+    "SELECT * FROM e2e_notices ORDER BY date ASC, CAST(id AS INTEGER) ASC",
+  );
+  return rows.map(rowToE2eNotice);
+}
+
+/** One thread's cached E2E notices, oldest first. */
+export async function listE2eNoticesForConversation(
+  conversationId: string,
+): Promise<E2eNotice[]> {
+  const db = await getDb();
+  const rows = await db.select<E2eNoticeRow[]>(
+    "SELECT * FROM e2e_notices WHERE conversation_id = $1 " +
+      "ORDER BY date ASC, CAST(id AS INTEGER) ASC",
+    [conversationId],
+  );
+  return rows.map(rowToE2eNotice);
+}
+
+/**
+ * Replace the whole E2E peer set — the phone is the source of truth
+ * and sends the full set on connect and on every change, so a
+ * wholesale replace (delete + insert) is the only correct write: a
+ * peer the phone no longer lists must disappear, not linger. No
+ * transaction API exists on the plugin-sql JS side (see the module
+ * header); the delete lands first and the inserts follow in 100-row
+ * chunks, and the next full set heals a half-written replace.
+ */
+export async function replaceE2ePeers(peers: E2ePeer[]): Promise<void> {
+  const db = await getDb();
+  await db.execute("DELETE FROM e2e_peers");
+  if (peers.length === 0) return;
+  for (let i = 0; i < peers.length; i += 100) {
+    const chunk = peers.slice(i, i + 100);
+    const values: unknown[] = [];
+    for (const p of chunk) {
+      values.push(p.address, p.state, p.safetyNumber, p.verified ? 1 : 0);
+    }
+    await db.execute(
+      "INSERT INTO e2e_peers (address, state, safety_number, verified) " +
+        `VALUES ${placeholders(chunk.length, 4)}`,
+      values,
+    );
+  }
+}
+
+/**
+ * Replace the whole E2E notice set — same wholesale rule as
+ * `replaceE2ePeers`: the phone sends the full set, so the cache
+ * mirrors it exactly.
+ */
+export async function replaceE2eNotices(notices: E2eNotice[]): Promise<void> {
+  const db = await getDb();
+  await db.execute("DELETE FROM e2e_notices");
+  if (notices.length === 0) return;
+  for (let i = 0; i < notices.length; i += 100) {
+    const chunk = notices.slice(i, i + 100);
+    const values: unknown[] = [];
+    for (const n of chunk) {
+      values.push(n.id, n.conversationId, n.kind, n.date);
+    }
+    await db.execute(
+      "INSERT INTO e2e_notices (id, conversation_id, kind, date) " +
+        `VALUES ${placeholders(chunk.length, 4)}`,
+      values,
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------

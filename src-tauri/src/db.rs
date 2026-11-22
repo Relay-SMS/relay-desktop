@@ -232,5 +232,37 @@ pub fn migrations() -> Vec<Migration> {
         ",
             kind: MigrationKind::Up,
         },
+        // Round 42: the E2E safety numbers + in-thread notices. The
+        // hub phone is the source of truth; these tables only ever
+        // hold copies of its full sets (`e2e_safety_numbers` /
+        // `e2e_notices`), replaced wholesale on every frame. The
+        // safety number is stored VERBATIM — the formatted string
+        // the phone derived (12 groups of 5 digits) or NULL when
+        // the peer has none — so the desktop number is guaranteed
+        // to match the phone's. No foreign key on
+        // `e2e_notices.conversation_id`: the notice set arrives
+        // independently of the conversation sync, and a notice for
+        // a conversation not yet cached must still land.
+        Migration {
+            version: 8,
+            description: "round 42 e2e: safety-number peers + in-thread notices",
+            sql: "
+            CREATE TABLE IF NOT EXISTS e2e_peers (
+                address TEXT PRIMARY KEY,
+                state TEXT NOT NULL,
+                safety_number TEXT,
+                verified INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS e2e_notices (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                date INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS e2e_notices_conversation_idx
+                ON e2e_notices(conversation_id, date);
+        ",
+            kind: MigrationKind::Up,
+        },
     ]
 }

@@ -117,7 +117,7 @@ export function ConversationAvatar({
         }
       />
       {/* E2E (§9.3): the lock badge overlapping the avatar's
-          bottom-left, per the mobile list. A brand-blue disc (the
+          bottom-right, per the mobile list. A brand-blue disc (the
           glyph is white) — the badge is decorative, the row title
           carries the accessible name. */}
       {showEncryptedBadge(conversation) && (

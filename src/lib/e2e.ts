@@ -1,7 +1,9 @@
 import type {
   Conversation,
   E2eNoticeKind,
+  E2ePeer,
 } from "./types";
+import { samePhoneNumber } from "./contacts";
 
 /**
  * E2E phase 2 (§9.3) — the rendering rules driven by the synced
@@ -79,4 +81,35 @@ export function e2eNoticeText(
     default:
       return "Messages are now end-to-end encrypted.";
   }
+}
+
+/**
+ * Round 48 — the selected 1:1 peer's safety-number row, resolved
+ * from the peer map by the conversation's address. Returns the
+ * peer map's key, or null when nothing matches.
+ *
+ * The exact key wins. On a miss the normalized / NANP comparison
+ * (`samePhoneNumber`) falls back — and when several keys match (a
+ * legacy pre-round-46 row under the +1 form plus the canonical
+ * row), the match WITH a safety number wins over the first match,
+ * so a keyless legacy row can never hide the number the phone
+ * synced (device-proven 2026-11-23: the partner showed "No safety
+ * number yet" while the phone showed the number). The phone
+ * dedupes at the sync boundary too (`RepositoryE2eSyncSource`);
+ * this is belt-and-braces for any duplicate it misses. When no
+ * match holds a number, the first match wins, as before.
+ */
+export function resolveE2ePeerAddress(
+  selectedAddress: string,
+  peers: Record<string, E2ePeer>,
+): string | null {
+  if (selectedAddress in peers) return selectedAddress;
+  const matches = Object.keys(peers).filter((address) =>
+    samePhoneNumber(selectedAddress, address),
+  );
+  return (
+    matches.find((address) => peers[address]?.safetyNumber != null) ??
+    matches[0] ??
+    null
+  );
 }

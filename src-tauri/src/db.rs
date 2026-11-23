@@ -264,5 +264,23 @@ pub fn migrations() -> Vec<Migration> {
         ",
             kind: MigrationKind::Up,
         },
+        // Round 43: the phone now sends full-resolution contact
+        // photos for `avatar_request` (it used to send the ~96px
+        // thumbnail). The cached avatar files are the old
+        // thumbnails, and their `photo_updated_at` hasn't changed,
+        // so the engine would keep serving them. Clearing every
+        // synced-photo path forces a one-time re-download of each
+        // avatar (hi-res bytes). Locally picked photos (`.local.jpg`,
+        // already 512px) are kept. The old thumbnail files are
+        // orphaned on disk (small; a Re-sync wipe removes them).
+        Migration {
+            version: 9,
+            description: "round 43 avatars: clear synced avatar paths to re-download hi-res photos",
+            sql: "
+            UPDATE contact_phones SET avatar_local_path = NULL
+                WHERE avatar_local_path NOT LIKE '%.local.jpg';
+        ",
+            kind: MigrationKind::Up,
+        },
     ]
 }

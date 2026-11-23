@@ -155,13 +155,22 @@ describe("deriveAccentVars", () => {
         assert.match(value, HEX_PATTERN, `${accent} ${name}`);
       }
       assert.equal(vars["--pill-blue"], vars["--brand"]);
+      // Round 48 — the plain-outgoing green follows the accent too,
+      // so a custom color replaces the green as well as the blue.
+      assert.equal(vars["--brand-plain"], vars["--brand"]);
+      assert.equal(
+        vars["--brand-plain-pressed"],
+        vars["--brand-pressed"],
+      );
     }
   });
 
-  test("returns exactly the six brand variables", () => {
+  test("returns exactly the eight brand variables", () => {
     const keys = Object.keys(deriveAccentVars(DEFAULT_ACCENT)).sort();
     assert.deepEqual(keys, [
       "--brand",
+      "--brand-plain",
+      "--brand-plain-pressed",
       "--brand-pressed",
       "--brand-tint",
       "--on-brand",

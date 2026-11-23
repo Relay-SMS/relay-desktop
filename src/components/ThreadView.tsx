@@ -1912,6 +1912,18 @@ export function ThreadView({
           const bigEmoji =
             message.attachment === undefined &&
             isEmojiOnlyMessage(message.body);
+          // Round 48 — the plain-outgoing bubble color (green): an
+          // outgoing message that is NOT end-to-end encrypted.
+          // Notes are encrypted by definition, but their entries
+          // never carry the flag — `isNote` excludes them (a green
+          // note entry would be wrong). Big-emoji and stickers float
+          // on the thread background with no bubble color at all.
+          const bubblePlain =
+            !isNote &&
+            message.isOutgoing &&
+            !message.encrypted &&
+            !bigEmoji &&
+            message.attachment?.kind !== "sticker";
           // Visual media from either source: the local attachment (the
           // optimistic row of a desktop send) or synced MMS attachments
           // (images/video — audio and files keep the normal bubble, like
@@ -1955,7 +1967,7 @@ export function ThreadView({
           >
             <div className="message-row-bubble-wrap">
               <div
-                className={`bubble${bigEmoji ? " big-emoji" : ""}${hasVisualMedia ? " bubble-media" : ""}${message.attachment?.kind === "sticker" ? " bubble-sticker" : ""}`}
+                className={`bubble${bigEmoji ? " big-emoji" : ""}${hasVisualMedia ? " bubble-media" : ""}${message.attachment?.kind === "sticker" ? " bubble-sticker" : ""}${bubblePlain ? " bubble-plain" : ""}`}
                 onClick={(e) => handleBubbleClick(message, e.currentTarget)}
               >
                 {message.senderName && (
@@ -2670,12 +2682,16 @@ export function ThreadView({
             </div>
             {/* No mic and no schedule button in note mode: voice
                 recording isn't available for notes, and notes don't
-                schedule — Enter saves the entry (the form submits). */}
+                schedule — Enter saves the entry (the form submits).
+                Round 48 — the button is green on a plain thread and
+                blue on an encrypted one (composerLocked), like
+                mobile's send button; groups are never encrypted, so
+                they're green. */}
             {!isNote &&
               (showMic ? (
               <button
                 type="button"
-                className="mic-button"
+                className={`mic-button${composerLocked ? "" : " composer-btn-plain"}`}
                 onClick={() => setVoiceOpen(true)}
                 disabled={composerDisabled}
                 aria-label="Voice message"
@@ -2691,7 +2707,7 @@ export function ThreadView({
                  long-press on send. */
               <button
                 type="button"
-                className="schedule-button"
+                className={`schedule-button${composerLocked ? "" : " composer-btn-plain"}`}
                 onClick={() => setScheduleOpen(true)}
                 disabled={composerDisabled}
                 aria-label="Schedule message"

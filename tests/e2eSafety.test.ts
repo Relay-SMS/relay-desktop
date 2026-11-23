@@ -22,7 +22,9 @@ import assert from "node:assert/strict";
 const { parseE2eSafetyNumbers, parseE2eNotices, SyncEngine } = await import(
   "../src/lib/sync.ts"
 );
-const { e2eNoticeText } = await import("../src/lib/e2e.ts");
+const { e2eNoticeText, resolveE2ePeerAddress } = await import(
+  "../src/lib/e2e.ts"
+);
 const dbStub = await import("./stubs/sync-e2e-db.mjs");
 const linkStub = await import("./stubs/sync-link.mjs");
 const cacheHubStub = await import("./stubs/sync-cache-hub.mjs");
@@ -297,6 +299,64 @@ describe("e2eNoticeText", () => {
     assert.equal(
       e2eNoticeText("rekeyed", "Alice"),
       "Messages are now end-to-end encrypted.",
+    );
+  });
+});
+
+describe("resolveE2ePeerAddress (round 48)", () => {
+  const keyed = (address) => ({
+    address,
+    state: "encrypted",
+    safetyNumber: NUMBER,
+    verified: true,
+  });
+  const keyless = (address) => ({
+    address,
+    state: "encrypted",
+    safetyNumber: null,
+    verified: false,
+  });
+
+  test("an exact key wins, as before", () => {
+    assert.equal(
+      resolveE2ePeerAddress("6108423232", {
+        "6108423232": keyed("6108423232"),
+        "+16108423232": keyless("+16108423232"),
+      }),
+      "6108423232",
+    );
+  });
+
+  test("the fallback prefers the match WITH a safety number over the first match", () => {
+    // The legacy +1 row sorts first in the phone's DAO order, so a
+    // first-match fallback resolves the keyless row and shows "No
+    // safety number yet" for an encrypted peer (device-proven
+    // 2026-11-23). The keyed canonical row must win instead.
+    assert.equal(
+      resolveE2ePeerAddress("(610) 842-3232", {
+        "+16108423232": keyless("+16108423232"),
+        "6108423232": keyed("6108423232"),
+      }),
+      "6108423232",
+    );
+  });
+
+  test("the fallback takes the first match when none holds a number", () => {
+    assert.equal(
+      resolveE2ePeerAddress("(610) 842-3232", {
+        "+16108423232": keyless("+16108423232"),
+        "6108423232": keyless("6108423232"),
+      }),
+      "+16108423232",
+    );
+  });
+
+  test("no match answers null", () => {
+    assert.equal(
+      resolveE2ePeerAddress("6108423232", {
+        "+33611111111": keyed("+33611111111"),
+      }),
+      null,
     );
   });
 });

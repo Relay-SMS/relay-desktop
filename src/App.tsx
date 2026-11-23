@@ -45,6 +45,7 @@ import { prepareContactPhoto } from "./lib/contactPhoto";
 import { DIALOG_EXIT_MS, prefersReducedMotion } from "./lib/dialogExit";
 import { isDownloadedSticker, isStickerAttachment } from "./lib/stickers";
 import { samePhoneNumber } from "./lib/contacts";
+import { resolveE2ePeerAddress } from "./lib/e2e";
 import {
   findDirectConversation,
   isLightboxMimeType,
@@ -2621,7 +2622,10 @@ function App() {
   // address; the phone keys its set on the same addresses, but the
   // forms can differ (+1 or not — the contact-photo match has the
   // same problem), so an exact miss falls back to the normalized
-  // comparison. A group or a note has neither (E2E is 1:1 only).
+  // comparison. Round 48 — when several keys match, the one WITH
+  // a safety number wins over the first match (a keyless legacy
+  // +1 row must not hide the number — see resolveE2ePeerAddress).
+  // A group or a note has neither (E2E is 1:1 only).
   // The resolved address (the peer map's key) is what the dialog
   // opens with, so its lookup can't miss.
   const selectedE2eAddress =
@@ -2629,11 +2633,8 @@ function App() {
     !selected.isGroup &&
     !selected.isNote &&
     selectedContactAddress !== undefined
-      ? selectedContactAddress in e2ePeers
-        ? selectedContactAddress
-        : (Object.keys(e2ePeers).find((address) =>
-            samePhoneNumber(selectedContactAddress, address),
-          ) ?? selectedContactAddress)
+      ? (resolveE2ePeerAddress(selectedContactAddress, e2ePeers) ??
+        selectedContactAddress)
       : undefined;
   const selectedE2ePeer =
     selectedE2eAddress !== undefined
@@ -3094,6 +3095,13 @@ function App() {
     replyTo?: Message["replyTo"],
     attachment?: Message["attachment"],
   ) => {
+    // Round 48 — the optimistic row carries the conversation's
+    // encrypted flag, so a message sent in an encrypted thread
+    // renders blue with its lock at once instead of flashing green
+    // until the phone's echo reconciles it.
+    const encryptedThread =
+      conversations.find((c) => c.id === conversationId)?.encrypted ===
+      true;
     if (!isTauri()) {
       const now = Date.now();
       // Mirror mobile (SendSmsUseCase): a non-blank signature is
@@ -3113,6 +3121,7 @@ function App() {
         isOutgoing: true,
         timestamp: now,
         status: "sent",
+        ...(encryptedThread ? { encrypted: true } : {}),
         ...(replyTo !== undefined ? { replyTo } : {}),
         ...(attachment !== undefined ? { attachment } : {}),
       };
@@ -3144,6 +3153,7 @@ function App() {
       body,
       replyToMessageId,
       replyTo,
+      encryptedThread,
     );
   };
 
@@ -3162,6 +3172,12 @@ function App() {
     replyToMessageId?: string,
     replyTo?: Message["replyTo"],
   ): Promise<{ ok: true } | { ok: false; message: string }> => {
+    // Round 48 — the optimistic row carries the conversation's
+    // encrypted flag (see `sendMessage`): media sent in an
+    // encrypted thread renders blue at once.
+    const encryptedThread =
+      conversations.find((c) => c.id === conversationId)?.encrypted ===
+      true;
     if (!isTauri()) {
       const attachment = staged
         .map(stagedAttachment)
@@ -3174,6 +3190,7 @@ function App() {
         isOutgoing: true,
         timestamp: now,
         status: "sent",
+        ...(encryptedThread ? { encrypted: true } : {}),
         ...(replyTo !== undefined ? { replyTo } : {}),
         ...(attachment !== undefined ? { attachment } : {}),
       };
@@ -3214,6 +3231,7 @@ function App() {
       staged,
       replyToMessageId,
       replyTo,
+      encryptedThread,
     );
   };
   // Keep the engine-callback mirror current (see its declaration

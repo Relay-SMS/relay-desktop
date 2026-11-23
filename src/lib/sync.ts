@@ -1882,6 +1882,11 @@ export class SyncEngine {
     body: string,
     replyToMessageId?: string,
     replyTo?: Message["replyTo"],
+    // Round 48 — the conversation's encrypted flag (App looks it
+    // up): stamped on the optimistic row so a message sent in an
+    // encrypted thread renders blue with its lock at once, instead
+    // of flashing green until the phone's echo reconciles it.
+    encrypted = false,
   ): Promise<void> {
     const trimmed = body.trim();
     if (trimmed === "") return;
@@ -1894,6 +1899,7 @@ export class SyncEngine {
       timestamp: Date.now(),
       status: "sending",
       clientMessageId: key,
+      ...(encrypted ? { encrypted: true } : {}),
       ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
       ...(replyTo !== undefined ? { replyTo } : {}),
     };
@@ -2581,6 +2587,10 @@ export class SyncEngine {
     staged: StagedItem[],
     replyToMessageId?: string,
     replyTo?: Message["replyTo"],
+    // Round 48 — the conversation's encrypted flag (App looks it
+    // up): stamped on the optimistic row so media sent in an
+    // encrypted thread renders blue at once (see `send`).
+    encrypted = false,
   ): Promise<SendMediaResult> {
     if (staged.length === 0) {
       return { ok: false, message: "Nothing to send." };
@@ -2601,6 +2611,7 @@ export class SyncEngine {
       status: "sending",
       clientMessageId: key,
       attachment: optimisticAttachment(prepared.items[0]),
+      ...(encrypted ? { encrypted: true } : {}),
       ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
       ...(replyTo !== undefined ? { replyTo } : {}),
     };

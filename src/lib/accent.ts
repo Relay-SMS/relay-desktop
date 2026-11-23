@@ -131,7 +131,9 @@ function lightTint(hex: string): string {
  *
  * Only the brand family is overridden — every other variable keeps
  * its theme.css value, so the accent works identically in light
- * and dark themes.
+ * and dark themes. The plain-outgoing pair (`--brand-plain`,
+ * round 48) follows the accent as well, so a custom color replaces
+ * the plain green too: custom still overrides green/blue.
  */
 export function deriveAccentVars(hex: string): Record<string, string> {
   const accent = parseAccentColor(hex) ?? DEFAULT_ACCENT;
@@ -146,5 +148,7 @@ export function deriveAccentVars(hex: string): Record<string, string> {
     "--on-brand": onBrand,
     "--on-brand-tint": ON_BRAND_TINT,
     "--pill-blue": accent,
+    "--brand-plain": accent,
+    "--brand-plain-pressed": pressedShade(accent),
   };
 }

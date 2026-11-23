@@ -20,6 +20,12 @@
   --outline: #e0e0e0;
   --brand: #1e4fd8;
   --brand-pressed: #1740a8;
+  /* Round 48 — the plain (not end-to-end encrypted) outgoing
+     color: green #3BA803, like mobile; encrypted stays brand
+     blue. A custom accent overrides both — deriveAccentVars sets
+     --brand-plain to the accent too. */
+  --brand-plain: #3ba803;
+  --brand-plain-pressed: #2f8602;
   --on-brand: #ffffff;
   /* Menu links (sidebar + detail actions): muted grey by default, the
      on-surface colour on hover, white on the blue pill. The dark
@@ -69,6 +75,10 @@
   --outline: #383838;
   --brand: #1e4fd8;
   --brand-pressed: #1740a8;
+  /* Round 48 — the plain (not end-to-end encrypted) outgoing
+     color: green #3BA803, like mobile (see the light block). */
+  --brand-plain: #3ba803;
+  --brand-plain-pressed: #2f8602;
   --on-brand: #ffffff;
   /* Menu links (sidebar + detail actions): muted grey by default, white
      on hover, white on the blue pill. Sampled from Kristin's mockup
@@ -1177,6 +1187,14 @@ button.list-banner {
   border-bottom-right-radius: 6px;
 }
 
+/* Round 48 — outgoing + plain (not encrypted): green, white text
+   (Kristin's call, like mobile). Encrypted stays brand blue;
+   incoming is unchanged. A custom accent overrides both
+   (--brand-plain is set by deriveAccentVars). */
+.message-row.outgoing .bubble.bubble-plain {
+  background: var(--brand-plain);
+}
+
 .message-row.incoming .bubble {
   background: var(--bubble-incoming);
   color: var(--on-surface);
@@ -1249,14 +1267,15 @@ button.list-banner {
   color: var(--bubble-status);
 }
 
-/* Round 41 — on a blue outgoing bubble in light mode the status
+/* Round 41 — on a colored outgoing bubble in light mode the status
    keeps the light meta color: #404040 would be invisible on blue
-   (mobile keeps metaColor on colored bubbles for the same reason).
-   Big-emoji, media and sticker bubbles carry no blue background,
-   so they keep the grey. */
+   or green (mobile keeps metaColor on colored bubbles for the same
+   reason). Big-emoji and sticker bubbles carry no background, so
+   they keep the grey. Round 48: media bubbles now carry the bubble
+   color behind the caption, so they take the light meta color too. */
 .app[data-theme="light"]
   .message-row.outgoing
-  .bubble:not(.big-emoji):not(.bubble-media):not(.bubble-sticker)
+  .bubble:not(.big-emoji):not(.bubble-sticker)
   .bubble-meta
   .bubble-status {
   color: var(--bubble-meta-outgoing);
@@ -1312,23 +1331,30 @@ button.list-banner {
   background: transparent;
 }
 
-/* Media bubbles carry no blue/grey background at all, like mobile's
-   MediaAttachmentBubble: the image IS the bubble (rounded corners via
-   overflow), and a transparent sticker PNG floats on the thread
-   background. Captions and the non-overlay time read in the surface
-   colour instead of white-on-blue. The outgoing/incoming bubble
-   backgrounds are 3-class selectors, so these match that specificity. */
-.message-row.outgoing .bubble.bubble-media,
+/* Round 48 — an outgoing media bubble carries the bubble color
+   behind its caption (plain → green, encrypted → blue, like a text
+   bubble); the image itself covers the top, so a caption-less media
+   bubble looks unchanged. Incoming media stays transparent — the
+   image IS the bubble (rounded corners via overflow) — and a
+   transparent sticker PNG floats on the thread background (the
+   sticker rules below re-assert transparent for those). The
+   outgoing/incoming bubble backgrounds are 3-class selectors, so
+   these match that specificity. */
 .message-row.incoming .bubble.bubble-media {
   background: transparent;
 }
 
 .message-row.outgoing .bubble.bubble-media {
-  color: var(--on-surface);
+  background: var(--brand);
+  color: var(--on-brand);
+}
+
+.message-row.outgoing .bubble.bubble-media.bubble-plain {
+  background: var(--brand-plain);
 }
 
 .message-row.outgoing .bubble.bubble-media .bubble-meta:not(.overlay) {
-  color: var(--bubble-meta-incoming);
+  color: var(--bubble-meta-outgoing);
 }
 
 .bubble-image {
@@ -1759,6 +1785,13 @@ button.list-banner {
 
 .floating-date-pill .thread-pill {
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+  /* The floating container is shrink-to-fit (absolute, no width), so
+     the shared pill's max-width: 80% resolves against the container's
+     own content width and forces a short label ("15 Nov") to wrap to
+     two lines — which renders as a circle, not a pill. A floating
+     date label never wraps (mobile's StickyDatePill doesn't either). */
+  max-width: none;
+  white-space: nowrap;
 }
 
 /* Jump-to-pinned flash: a brief brand ring around the bubble. */
@@ -2003,6 +2036,21 @@ button.list-banner {
 .schedule-button:hover,
 .mic-button:hover {
   background: var(--brand-pressed);
+}
+
+/* Round 48 — plain (not encrypted) composer: the mic/schedule
+   button goes green, like mobile's send button; encrypted stays
+   brand blue. Groups are never encrypted, so they're green; notes
+   have no mic/schedule button. A custom accent overrides both
+   (--brand-plain is set by deriveAccentVars). */
+.schedule-button.composer-btn-plain,
+.mic-button.composer-btn-plain {
+  background: var(--brand-plain);
+}
+
+.schedule-button.composer-btn-plain:hover,
+.mic-button.composer-btn-plain:hover {
+  background: var(--brand-plain-pressed);
 }
 
 .schedule-button:active,

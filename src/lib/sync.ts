@@ -47,6 +47,7 @@ import {
   rawNoteAttachmentId,
   writeVerifiedFile,
 } from "./attachments";
+import { findRestoredNoteTwins } from "./backup";
 import { loadCacheHubId, saveCacheHubId } from "./cacheHub";
 import {
   CATEGORY_ORDER,
@@ -1078,6 +1079,18 @@ const GAP_FILL_LIMIT = 200;
  */
 const CREATE_TIMEOUT_MS = 20_000;
 
+/**
+ * Round 50 — repair re-walk: how long a live `conversation_updated`
+ * that reports more messages than the cache holds waits before the
+ * engine re-checks the counts. An ordinary new message bumps the
+ * wire count BEFORE its `message_new` lands (the phone sends the
+ * update first), so an immediate re-walk would re-fetch the whole
+ * thread on every incoming message — the delay lets the live push
+ * close the gap, and only a gap that survives it re-walks.
+ * Exported for the node tests (`tests/syncRepairRewalk.test.ts`).
+ */
+export const REPAIR_RECHECK_DELAY_MS = 4000;
+
 export class SyncEngine {
   private readonly callbacks: SyncEngineCallbacks;
   private unlisten: (() => void) | null = null;
@@ -1181,6 +1194,13 @@ export class SyncEngine {
   // Gap-fill (runs after sync_complete, silent background work).
   private gapFillQueue: string[] = [];
   private gapFillActive = false;
+  // Round 50 — repair re-walk: pending delayed count re-checks, one
+  // timer per conversation (see `scheduleRepairRecheck`). Cleared on
+  // dispose and when the conversation is deleted.
+  private repairRecheckTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
   // Round 36: the note gap-fill queue — same shape, walked with
   // `note_messages_request` after the conversation queue drains.
   private noteGapFillQueue: string[] = [];
@@ -1476,6 +1496,10 @@ export class SyncEngine {
     this.disposed = true;
     this.clearCreateTimeout();
     this.clearCreateNoteTimeout();
+    for (const timer of this.repairRecheckTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.repairRecheckTimers.clear();
     this.unlisten?.();
     this.unlisten = null;
   }
@@ -3875,7 +3899,38 @@ export class SyncEngine {
       // conversations: a `new_only` run streams no note messages, so
       // gap-fill on the next FULL run is what walks them.
       await notesDb.pruneNotes([...this.snapshotNoteIds]);
+      // Round 50 backups: a synced note claims its restored twin
+      // (same title + created-at) — the phone is the source of
+      // truth, so the restored copy goes (rows + files) and the
+      // phone's row + gap-fill supply the content.
+      await this.mergeRestoredNoteTwins();
       this.callbacks.onNotes(await notesDb.listNotes());
+    }
+  }
+
+  /**
+   * Round 50 backups — drop restored notes the phone's snapshot
+   * just claimed by twin (same title + created-at; see
+   * `findRestoredNoteTwins`). The phone's row is the source of
+   * truth; the restored copy's rows go with its cached attachment
+   * files (a plain `deleteNote` would orphan them). No-op when
+   * nothing was restored — the common case costs one list read per
+   * snapshot.
+   */
+  private async mergeRestoredNoteTwins(): Promise<void> {
+    const cached = await notesDb.listNotes();
+    const restored = cached.filter((n) => n.restored === true);
+    if (restored.length === 0) return;
+    const synced = cached.filter((n) => n.restored !== true);
+    const twins = findRestoredNoteTwins(synced, restored);
+    for (const twin of twins) {
+      const paths = await notesDb
+        .getNoteAttachmentPaths(twin.id)
+        .catch(() => []);
+      await notesDb.deleteNote(twin.id);
+      for (const path of paths) {
+        await deleteAttachmentFile(path).catch(() => {});
+      }
     }
   }
 
@@ -4086,6 +4141,33 @@ export class SyncEngine {
     }
   }
 
+  /**
+   * Round 50 — repair re-walk, sync-run half: after a sync run, a
+   * COMPLETE conversation whose wire `message_count` exceeds its
+   * cached messages is missing messages the desktop never received
+   * — the phone re-filed them here from another conversation (a
+   * group repair re-parents old ids, below the walk frontier, so no
+   * live push or delta ever carries them and gap-fill skips the
+   * complete thread). Reset the frontier to "0" (a FULL re-walk:
+   * reparented ids interleave anywhere in the id range) so the
+   * gap-fill below re-walks the thread; the upserts move the
+   * messages. A wire count BELOW the cached count is a phone-side
+   * deletion, never a trigger. `new_only` runs never reach here
+   * (their snapshot rows stay incomplete by design).
+   */
+  private async resetRepairMismatches(
+    conversations: Conversation[],
+    allMessages: Record<string, Message[]>,
+  ): Promise<void> {
+    for (const conversation of conversations) {
+      if (!conversation.historyComplete) continue;
+      const cached = allMessages[conversation.id]?.length ?? 0;
+      if ((conversation.messageCount ?? 0) > cached) {
+        await setConversationFrontier(conversation.id, null, false);
+      }
+    }
+  }
+
   private async onSyncComplete(): Promise<void> {
     if (this.syncState) {
       this.syncState = {
@@ -4115,6 +4197,7 @@ export class SyncEngine {
     // gap-fill. Its snapshot rows stay incomplete, so a later FULL
     // run's gap-fill walks them then.
     if (this.runMode !== "new_only") {
+      await this.resetRepairMismatches(conversations, allMessages);
       await this.startGapFill();
       await this.startNoteGapFill();
     }
@@ -4350,6 +4433,68 @@ export class SyncEngine {
       await markConversationRead(conversation.id);
       this.callbacks.onConversationRead(conversation.id);
     }
+    // Round 50 — repair re-walk, live half: the same count mismatch
+    // as the sync-run scan, but it must NOT fire at once — an
+    // ordinary new message bumps the wire count before its
+    // `message_new` lands, so the check is debounced (see
+    // `scheduleRepairRecheck`). Mid-run the `sync_complete` scan
+    // covers it, so this only schedules in the live phase.
+    if (this.phase === "live") {
+      const cached = await countMessages(conversation.id).catch(() => 0);
+      if ((conversation.messageCount ?? 0) > cached) {
+        this.scheduleRepairRecheck(conversation.id);
+      }
+    }
+  }
+
+  /**
+   * Round 50 — repair re-walk, live half: schedule (or reschedule)
+   * the delayed count re-check for one conversation. The timer
+   * exists so an ordinary `conversation_updated`-then-`message_new`
+   * pair never re-walks: by the time it fires, the live push has
+   * landed and the counts agree.
+   */
+  private scheduleRepairRecheck(conversationId: string): void {
+    this.clearRepairRecheck(conversationId);
+    const timer = setTimeout(() => {
+      this.repairRecheckTimers.delete(conversationId);
+      void this.recheckRepair(conversationId);
+    }, REPAIR_RECHECK_DELAY_MS);
+    this.repairRecheckTimers.set(conversationId, timer);
+  }
+
+  private clearRepairRecheck(conversationId: string): void {
+    const timer = this.repairRecheckTimers.get(conversationId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.repairRecheckTimers.delete(conversationId);
+    }
+  }
+
+  /**
+   * Round 50 — repair re-walk, live half: the debounced re-check.
+   * Only a gap that SURVIVED the delay re-walks — a live push that
+   * landed in the meantime closed it. The walk joins gap-fill's
+   * queue when a fill is already running (the post-sync fill runs
+   * in the live phase too) instead of re-pumping, so no duplicate
+   * page request goes out for the conversation in flight.
+   */
+  private async recheckRepair(conversationId: string): Promise<void> {
+    if (this.disposed || this.phase !== "live") return;
+    const conversation = await getConversation(conversationId).catch(
+      () => null,
+    );
+    if (!conversation || !conversation.historyComplete) return;
+    const cached = await countMessages(conversationId).catch(() => 0);
+    if ((conversation.messageCount ?? 0) <= cached) return;
+    await setConversationFrontier(conversationId, null, false);
+    if (this.gapFillActive) {
+      if (!this.gapFillQueue.includes(conversationId)) {
+        this.gapFillQueue.push(conversationId);
+      }
+    } else {
+      await this.startGapFill();
+    }
   }
 
   /**
@@ -4394,6 +4539,7 @@ export class SyncEngine {
     if (id === "") return;
     await deleteConversation(id);
     this.isGroupById.delete(id);
+    this.clearRepairRecheck(id);
     this.callbacks.onConversationDeleted(id);
   }
 

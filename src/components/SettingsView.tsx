@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { toDataURL } from "qrcode";
 import {
@@ -6,7 +7,11 @@ import {
   DEFAULT_ACCENT,
   parseAccentColor,
 } from "../lib/accent";
-import { deleteHubAttachments, deleteHubAvatars } from "../lib/attachments";
+import {
+  deleteHubAttachments,
+  deleteHubAvatars,
+  deleteRestoredAttachments,
+} from "../lib/attachments";
 import {
   AUTO_LINK_MAX_WAIT_MS,
   AUTO_LINK_SCAN_TIMEOUT_SECS,
@@ -20,6 +25,13 @@ import {
   type AutoLinkViewState,
 } from "../lib/autoLink";
 import { loadCacheHubId } from "../lib/cacheHub";
+import {
+  exportNotesBackup,
+  exportSmsBackup,
+  restoreNotesBackup,
+  restoreSmsBackup,
+  userFacingBackupError,
+} from "../lib/backup";
 import { CATEGORY_LABELS, CATEGORY_ORDER, type MessageCategory } from "../lib/categories";
 import {
   audioDeviceOptions,
@@ -75,6 +87,7 @@ import {
   type ThemePreference,
 } from "../lib/types";
 import { ArrowBackIcon, ChevronRightIcon, LockIcon } from "./icons";
+import { Dialog } from "./Dialog";
 import {
   SETTINGS_SECTIONS,
   settingsSectionTitle,
@@ -132,6 +145,8 @@ interface SettingsViewProps {
   onResync: () => void;
   /** Forget the linked phone: disconnect, delete its pin, wipe the cache. */
   onForget: () => void;
+  /** A backup restore landed — App reloads the lists from the cache. */
+  onBackupRestored?: () => void;
   onBack: () => void;
   /**
    * Open straight into a sub-screen instead of the landing (the
@@ -223,6 +238,7 @@ export function SettingsView({
   onRetryContacts,
   onResync,
   onForget,
+  onBackupRestored,
   onBack,
   initialSection,
 }: SettingsViewProps) {
@@ -541,6 +557,8 @@ export function SettingsView({
               })}
             </div>
           </>
+        ) : section === "backup" ? (
+          <BackupSection onBackupRestored={onBackupRestored} />
         ) : section === "about" ? (
           <div className="settings-card">
             <SettingRow title="Relay Desktop" subtitle="Version 1.0.0" />
@@ -938,6 +956,288 @@ function ErrorLogSection() {
         </div>
         {logText.length > 0 && <pre className="diag-log">{logText}</pre>}
       </div>
+    </section>
+  );
+}
+
+/**
+ * Settings → Backup (round 50): encrypted export + restore of
+ * messages (.smsbk) and notes (.notebk) in the phone's exact file
+ * formats, so a backup made on one device restores on the other.
+ * The passphrase is never stored or logged — it only exists in this
+ * component's state for the one operation, then is cleared.
+ *
+ * Restored rows stay on this computer only (they are never pushed to
+ * the phone), and Re-sync / forget-the-phone removes them — the
+ * backup file is the archive, so keep it. See `src/lib/backup.ts`
+ * for the restore semantics in full.
+ */
+function BackupSection({
+  onBackupRestored,
+}: {
+  onBackupRestored?: () => void;
+}) {
+  const [prompt, setPrompt] = useState<{
+    kind: "sms" | "notes";
+    mode: "export" | "restore";
+    filePath?: string;
+  } | null>(null);
+  const [passphrase, setPassphrase] = useState("");
+  const [confirmPassphrase, setConfirmPassphrase] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [result, setResult] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const closePrompt = () => {
+    setPrompt(null);
+    setPassphrase("");
+    setConfirmPassphrase("");
+  };
+
+  const runExport = async (kind: "sms" | "notes", pw: string) => {
+    const label = kind === "sms" ? "messages" : "notes";
+    setBusy(`Exporting ${label}…`);
+    setError(null);
+    setResult(null);
+    try {
+      const stamp = new Date().toISOString().slice(0, 10);
+      const ext = kind === "sms" ? "smsbk" : "notebk";
+      const path = await save({
+        defaultPath: `relay-${label}-${stamp}.${ext}`,
+        filters: [{ name: `Relay ${label} backup`, extensions: [ext] }],
+      });
+      if (path === null) return; // Cancelled — nothing to do.
+      if (kind === "sms") {
+        const res = await exportSmsBackup(path, pw);
+        const skippedNote =
+          res.skippedMessages > 0
+            ? ` (${res.skippedMessages} unconfirmed sends skipped — the phone syncs them as real messages)`
+            : "";
+        setResult(
+          `Exported ${res.conversations} conversations and ${res.messages} messages${skippedNote}.`,
+        );
+      } else {
+        const res = await exportNotesBackup(path, pw);
+        setResult(
+          `Exported ${res.notes} notes, ${res.messages} entries and ${res.attachments} attachments.`,
+        );
+      }
+    } catch (err) {
+      setError(userFacingBackupError(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const runRestore = async (kind: "sms" | "notes", filePath: string, pw: string) => {
+    const label = kind === "sms" ? "messages" : "notes";
+    setBusy(`Restoring ${label}…`);
+    setError(null);
+    setResult(null);
+    try {
+      if (kind === "sms") {
+        const res = await restoreSmsBackup(filePath, pw);
+        const already = res.conversationsReused + res.messagesSkipped;
+        const alreadyNote =
+          already > 0 ? ` (${already} already here)` : "";
+        const attachmentsNote =
+          res.messagesWithoutAttachments > 0
+            ? ` ${res.messagesWithoutAttachments} of them arrived without attachments — .smsbk carries no attachment bytes.`
+            : "";
+        const foreignNote = res.foreignIds
+          ? " This backup came from another phone, so its conversations stay separate and local-only."
+          : "";
+        setResult(
+          `Restored ${res.conversationsCreated} new conversations and ${res.messagesImported} messages${alreadyNote}.${attachmentsNote}${foreignNote}`,
+        );
+      } else {
+        const res = await restoreNotesBackup(filePath, pw);
+        const already = res.notesReused + res.messagesSkipped;
+        const alreadyNote =
+          already > 0 ? ` (${already} already here)` : "";
+        setResult(
+          `Restored ${res.notesCreated} new notes, ${res.messagesImported} entries and ${res.attachmentsImported} attachments${alreadyNote}.`,
+        );
+      }
+      onBackupRestored?.();
+    } catch (err) {
+      setError(userFacingBackupError(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const startExport = (kind: "sms" | "notes") => {
+    setPrompt({ kind, mode: "export" });
+  };
+
+  const startRestore = async (kind: "sms" | "notes") => {
+    const ext = kind === "sms" ? "smsbk" : "notebk";
+    const label = kind === "sms" ? "messages" : "notes";
+    const file = await open({
+      multiple: false,
+      filters: [{ name: `Relay ${label} backup`, extensions: [ext] }],
+    });
+    if (typeof file === "string") {
+      setPrompt({ kind, mode: "restore", filePath: file });
+    }
+  };
+
+  const confirmPrompt = () => {
+    if (prompt === null) return;
+    const pw = passphrase;
+    const current = prompt;
+    closePrompt();
+    if (current.mode === "export") {
+      void runExport(current.kind, pw);
+    } else if (current.filePath !== undefined) {
+      void runRestore(current.kind, current.filePath, pw);
+    }
+  };
+
+  const passphraseMismatch =
+    prompt !== null &&
+    prompt.mode === "export" &&
+    confirmPassphrase.length > 0 &&
+    passphrase !== confirmPassphrase;
+  const confirmDisabled =
+    prompt === null ||
+    passphrase.length === 0 ||
+    (prompt.mode === "export" && passphrase !== confirmPassphrase);
+
+  return (
+    <section className="settings-group">
+      <p className="settings-group-note">
+        Backups use the same encrypted files as your phone (.smsbk and
+        .notebk) — a backup made here restores on the phone, and vice
+        versa. Restored items stay on this computer only and are never
+        pushed to the phone; Re-sync or forgetting the phone removes
+        them, so keep the backup file.
+      </p>
+      <div className="settings-card">
+        <CardLabel>Messages</CardLabel>
+        <button
+          type="button"
+          className="settings-row settings-nav-row"
+          onClick={() => startExport("sms")}
+          disabled={busy !== null}
+          aria-label="Export messages to a .smsbk backup file"
+        >
+          <span className="settings-row-text">
+            <span className="settings-row-title">Export messages</span>
+            <span className="settings-row-subtitle">
+              Save all conversations as an encrypted .smsbk file
+            </span>
+          </span>
+        </button>
+        <button
+          type="button"
+          className="settings-row settings-nav-row"
+          onClick={() => void startRestore("sms")}
+          disabled={busy !== null}
+          aria-label="Restore messages from a .smsbk backup file"
+        >
+          <span className="settings-row-text">
+            <span className="settings-row-title">Restore messages</span>
+            <span className="settings-row-subtitle">
+              Import conversations from an encrypted .smsbk file
+            </span>
+          </span>
+        </button>
+        <CardLabel>Notes</CardLabel>
+        <button
+          type="button"
+          className="settings-row settings-nav-row"
+          onClick={() => startExport("notes")}
+          disabled={busy !== null}
+          aria-label="Export notes to a .notebk backup file"
+        >
+          <span className="settings-row-text">
+            <span className="settings-row-title">Export notes</span>
+            <span className="settings-row-subtitle">
+              Save all notes as an encrypted .notebk file
+            </span>
+          </span>
+        </button>
+        <button
+          type="button"
+          className="settings-row settings-nav-row"
+          onClick={() => void startRestore("notes")}
+          disabled={busy !== null}
+          aria-label="Restore notes from a .notebk backup file"
+        >
+          <span className="settings-row-text">
+            <span className="settings-row-title">Restore notes</span>
+            <span className="settings-row-subtitle">
+              Import notes from an encrypted .notebk file
+            </span>
+          </span>
+        </button>
+      </div>
+      {busy !== null && (
+        <p className="settings-group-note" role="status">
+          {busy}
+        </p>
+      )}
+      {result !== null && (
+        <p className="settings-group-note" role="status">
+          {result}
+        </p>
+      )}
+      {error !== null && (
+        <p className="settings-group-note settings-error-note" role="alert">
+          {error}
+        </p>
+      )}
+      {prompt !== null && (
+        <Dialog
+          title={
+            prompt.mode === "export"
+              ? `Export ${prompt.kind === "sms" ? "messages" : "notes"}`
+              : `Restore ${prompt.kind === "sms" ? "messages" : "notes"}`
+          }
+          confirmLabel={prompt.mode === "export" ? "Export" : "Restore"}
+          confirmDisabled={confirmDisabled}
+          onConfirm={confirmPrompt}
+          onClose={closePrompt}
+        >
+          <p className="dialog-body">
+            {prompt.mode === "export"
+              ? "Choose a passphrase for this backup. You will need it to restore — it is never stored anywhere."
+              : "Enter the passphrase this backup was exported with."}
+          </p>
+          <label className="settings-dialog-label">
+            Passphrase
+            <input
+              className="settings-text-input"
+              type="password"
+              value={passphrase}
+              autoComplete="off"
+              autoFocus
+              aria-label="Backup passphrase"
+              onChange={(e) => setPassphrase(e.currentTarget.value)}
+            />
+          </label>
+          {prompt.mode === "export" && (
+            <label className="settings-dialog-label">
+              Confirm passphrase
+              <input
+                className="settings-text-input"
+                type="password"
+                value={confirmPassphrase}
+                autoComplete="off"
+                aria-label="Confirm backup passphrase"
+                onChange={(e) => setConfirmPassphrase(e.currentTarget.value)}
+              />
+            </label>
+          )}
+          {passphraseMismatch && (
+            <p className="dialog-body settings-error-note">
+              The passphrases do not match.
+            </p>
+          )}
+        </Dialog>
+      )}
     </section>
   );
 }
@@ -1618,11 +1918,13 @@ function LinkedDevicesSection({
     // A wiped cache must not leave orphaned files: the hub's
     // attachments and avatars dirs go with its rows (fire-and-forget
     // — a missing dir is already wiped, and the resync doesn't wait
-    // on disk IO).
+    // on disk IO). Restored note attachments go too — their rows
+    // went with the wipe.
     if (connection.hub_id) {
       void deleteHubAttachments(connection.hub_id).catch(() => {});
       void deleteHubAvatars(connection.hub_id).catch(() => {});
     }
+    void deleteRestoredAttachments().catch(() => {});
     onResync();
   };
 
@@ -1646,6 +1948,7 @@ function LinkedDevicesSection({
     // The hub's cached files go with its rows (same split as Re-sync).
     void deleteHubAttachments(hubId).catch(() => {});
     void deleteHubAvatars(hubId).catch(() => {});
+    void deleteRestoredAttachments().catch(() => {});
     onForget();
     onConnectionChange({ state: "disconnected" });
   };

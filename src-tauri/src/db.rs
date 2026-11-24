@@ -298,5 +298,24 @@ pub fn migrations() -> Vec<Migration> {
         ",
             kind: MigrationKind::Up,
         },
+        // Round 50, part 5 — desktop backups: the `restored` flag.
+        // A conversation/note restored from a `.smsbk` / `.notebk`
+        // file is local-only until the phone claims it: the snapshot
+        // prune (`pruneConversations` / `pruneNotes` in
+        // `src/lib/db.ts`) keeps flagged rows the phone no longer
+        // has, and clears the flag the moment the phone's snapshot
+        // includes the id — so a restored row is never silently
+        // wiped by the next sync, and never kept forever once the
+        // phone owns it again. 0 on every existing row: synced
+        // content is never restored content.
+        Migration {
+            version: 11,
+            description: "round 50 backups: restored flag on conversations and notes",
+            sql: "
+            ALTER TABLE conversations ADD COLUMN restored INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE notes ADD COLUMN restored INTEGER NOT NULL DEFAULT 0;
+        ",
+            kind: MigrationKind::Up,
+        },
     ]
 }

@@ -70,6 +70,14 @@ export interface Conversation {
    */
   encrypted?: boolean;
   /**
+   * Round 50 backups — true when this row was restored from a
+   * `.smsbk` file and the phone hasn't claimed it yet (schema v11
+   * `restored`): the snapshot prune keeps it instead of deleting
+   * it, and clears the flag the moment the phone's snapshot
+   * includes the id. Never set by the sync engine.
+   */
+  restored?: boolean;
+  /**
    * Desktop-only (round 36, notes): this row is a NOTE, mapped from
    * a `Note` by App for the conversation list — never from the wire,
    * never stored in the `conversations` table. Note rows render
@@ -177,6 +185,15 @@ export interface Note {
   historyComplete?: boolean;
   /** Walk frontier: the lowest note-message id stored so far (newest-first walk). */
   minSyncedId?: string | null;
+  /**
+   * Round 50 backups — true when this note was restored from a
+   * `.notebk` file and the phone hasn't claimed it yet (schema v11
+   * `restored`, same rule as `Conversation.restored`). A restored
+   * note keeps its backup UUID as its id, so the phone can only
+   * claim it by the title + created-at match in the sync engine —
+   * never by id.
+   */
+  restored?: boolean;
 }
 
 /**

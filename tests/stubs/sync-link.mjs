@@ -2,9 +2,10 @@
  * Stub for `./link` (as imported by `sync.ts`): `startSync` records
  * its calls — the reconnect tests assert on them — and
  * `onSyncMessage` captures the engine's frame handler so tests can
- * feed sync frames with `emitSyncMessage`. Every other command
- * resolves: the engine paths under test never call them, but the
- * constructor and `handleConnection` reference them.
+ * feed sync frames with `emitSyncMessage`. `requestMessages` records
+ * its calls — the repair re-walk tests assert on them. Every other
+ * command resolves: the engine paths under test never call them, but
+ * the constructor and `handleConnection` reference them.
  */
 let syncMessageHandler = null;
 const startSyncCalls = [];
@@ -32,6 +33,8 @@ const deleteNoteCalls = [];
 const deleteNoteMessageCalls = [];
 const noteActionCalls = [];
 const requestNoteMessagesCalls = [];
+/** `requestMessages` calls, in order — the repair re-walk tests assert on them. */
+const requestMessagesCalls = [];
 /**
  * Round 36: the note cursor each `startSync` call carried, in order —
  * kept SEPARATE from `startSyncCalls` so the reconnect tests' exact
@@ -61,6 +64,7 @@ export function resetSyncLink() {
   deleteNoteMessageCalls.length = 0;
   noteActionCalls.length = 0;
   requestNoteMessagesCalls.length = 0;
+  requestMessagesCalls.length = 0;
   startSyncNoteCursors.length = 0;
   failNextNoteCommandCount = 0;
 }
@@ -143,7 +147,14 @@ export async function createConversation() {
   return {};
 }
 
-export async function requestMessages() {}
+export async function requestMessages(conversationId, beforeId, limit) {
+  requestMessagesCalls.push({ conversationId, beforeId, limit });
+}
+
+/** `{ conversationId, beforeId, limit }` triples `requestMessages` was called with, in order. */
+export function getRequestMessagesCalls() {
+  return requestMessagesCalls.map((call) => ({ ...call }));
+}
 
 export async function requestAttachment(attachmentId, messageId) {
   requestAttachmentCalls.push({ attachmentId, messageId });

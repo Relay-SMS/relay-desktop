@@ -21,9 +21,10 @@ const { getSqliteDb } = await import("./stubs/plugin-sql-sqlite.mjs");
 const { setInvokeImpl } = await import("./stubs/tauri-api-core.mjs");
 
 // The production schema, verbatim from `src-tauri/src/db.rs`
-// (migration 6: the notes tables; `sync_state` carries the note
-// cursor — its v1 shape is inlined here, the notes tests only need
-// the cursor column).
+// (migration 6: the notes tables; migration 11: the `restored`
+// flag on notes; `sync_state` carries the note cursor — its v1
+// shape is inlined here, the notes tests only need the cursor
+// column).
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS notes (
       id TEXT PRIMARY KEY,
@@ -39,6 +40,7 @@ const SCHEMA = `
       history_complete INTEGER NOT NULL DEFAULT 0,
       min_synced_id TEXT
   );
+  ALTER TABLE notes ADD COLUMN restored INTEGER NOT NULL DEFAULT 0;
   CREATE TABLE IF NOT EXISTS note_messages (
       id TEXT PRIMARY KEY,
       note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,

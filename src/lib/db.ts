@@ -1,7 +1,11 @@
 /**
  * SQLite cache API. The local cache lives in `relay.db` (schema in
- * `src-tauri/src/db.rs`, v10). The hub phone is the source of truth; this
- * database only ever holds copies synced down from it.
+ * `src-tauri/src/db.rs`, v11). The hub phone is the source of truth; this
+ * database only ever holds copies synced down from it — except rows
+ * restored from a backup file (round 50, part 5), which are local-only
+ * until the phone claims them (see the `restored` flag, schema v11:
+ * the snapshot prune keeps flagged rows and clears the flag the
+ * moment the phone's snapshot includes the id).
  *
  * All SQL goes through this module — no component queries the database
  * directly. Upserts are idempotent (INSERT ... ON CONFLICT DO UPDATE),
@@ -84,6 +88,8 @@ interface ConversationRow {
   sticky_category?: string | null;
   /** E2E (schema v7) — absent on pre-migration rows. */
   encrypted?: number | null;
+  /** Round 50 backups (schema v11) — absent on pre-migration rows. */
+  restored?: number | null;
 }
 
 /** Rows of the `messages` table, exactly as SQLite returns them. */
@@ -149,6 +155,8 @@ interface NoteRow {
   bubble_color_argb: number | null;
   history_complete: number;
   min_synced_id: string | null;
+  /** Round 50 backups (schema v11) — absent on pre-migration rows. */
+  restored?: number | null;
 }
 
 /** Rows of the `note_messages` table — `body` holds base64 ciphertext. */
@@ -233,6 +241,9 @@ function rowToConversation(row: ConversationRow): Conversation {
     // E2E (schema v7): absent on pre-migration rows — undefined
     // reads as false everywhere the flag is consumed.
     encrypted: row.encrypted === 1,
+    // Round 50 backups (schema v11): a row restored from a backup
+    // file, local-only until the phone claims it.
+    restored: row.restored === 1,
   };
 }
 
@@ -729,30 +740,225 @@ export async function deleteConversation(id: string): Promise<void> {
 /**
  * Delete every local conversation NOT in `keepIds` (with its messages
  * and attachments) — the prune step once a full conversation snapshot
- * has landed. An empty keep list wipes all conversations.
+ * has landed. An empty keep list wipes all non-restored conversations.
+ *
+ * Round 50 backups: rows restored from a `.smsbk` file (`restored =
+ * 1`) are KEPT — the phone no longer has them by definition, so
+ * pruning them would silently wipe the restore on the next sync.
+ * The flag clears for every id the phone's snapshot DOES include
+ * (the phone claims the row again, so it needs no protection), so
+ * a restored row the phone later deletes is pruned like any other.
  */
 export async function pruneConversations(keepIds: string[]): Promise<void> {
   const db = await getDb();
   if (keepIds.length === 0) {
-    await db.execute("DELETE FROM attachments");
-    await db.execute("DELETE FROM messages");
-    await db.execute("DELETE FROM conversations");
+    await db.execute(
+      "DELETE FROM attachments WHERE message_id IN " +
+        "(SELECT id FROM messages WHERE conversation_id IN " +
+        "(SELECT id FROM conversations WHERE restored = 0))",
+    );
+    await db.execute(
+      "DELETE FROM messages WHERE conversation_id IN " +
+        "(SELECT id FROM conversations WHERE restored = 0)",
+    );
+    await db.execute("DELETE FROM conversations WHERE restored = 0");
     return;
   }
   const params = keepIds.map((_, i) => `$${i + 1}`).join(", ");
+  // The phone claims these rows — they need no restore protection.
+  await db.execute(
+    `UPDATE conversations SET restored = 0 WHERE id IN (${params})`,
+    keepIds,
+  );
   await db.execute(
     "DELETE FROM attachments WHERE message_id IN " +
-      `(SELECT id FROM messages WHERE conversation_id NOT IN (${params}))`,
+      `(SELECT id FROM messages WHERE conversation_id NOT IN (${params}) ` +
+      "AND conversation_id NOT IN (SELECT id FROM conversations WHERE restored = 1))",
     keepIds,
   );
   await db.execute(
-    `DELETE FROM messages WHERE conversation_id NOT IN (${params})`,
+    `DELETE FROM messages WHERE conversation_id NOT IN (${params}) ` +
+      "AND conversation_id NOT IN (SELECT id FROM conversations WHERE restored = 1)",
     keepIds,
   );
   await db.execute(
-    `DELETE FROM conversations WHERE id NOT IN (${params})`,
+    `DELETE FROM conversations WHERE id NOT IN (${params}) AND restored = 0`,
     keepIds,
   );
+}
+
+/**
+ * Round 50 backups — insert conversations, skipping ids that already
+ * exist (`ON CONFLICT(id) DO NOTHING`). A restore reuses an existing
+ * row as-is — it must never overwrite live state (title, flags,
+ * unread) with an older snapshot. Like `upsertConversations`, this
+ * never touches `history_complete` / `min_synced_id` /
+ * `sticky_category` / `restored`. Returns the number of rows
+ * actually inserted.
+ */
+export async function insertConversationsIgnore(
+  conversations: Conversation[],
+): Promise<number> {
+  if (conversations.length === 0) return 0;
+  const db = await getDb();
+  let imported = 0;
+  for (let i = 0; i < conversations.length; i += 100) {
+    const chunk = conversations.slice(i, i + 100);
+    const values: unknown[] = [];
+    for (const c of chunk) {
+      values.push(
+        c.id,
+        c.title,
+        c.isGroup ? 1 : 0,
+        c.lastMessage,
+        c.lastMessageAt,
+        c.unread,
+        c.threadId ?? null,
+        JSON.stringify(c.addresses ?? []),
+        c.displayName ?? null,
+        c.customName ?? null,
+        c.pinned ? 1 : 0,
+        c.archived ? 1 : 0,
+        c.muted ? 1 : 0,
+        c.blocked ? 1 : 0,
+        c.messageCount ?? 0,
+        c.pinnedMessageId ?? null,
+        c.pinnedMessageAt ?? null,
+        c.encrypted ? 1 : 0,
+      );
+    }
+    const result = await db.execute(
+      `INSERT INTO conversations (${CONVERSATION_COLUMNS.join(", ")}) ` +
+        `VALUES ${placeholders(chunk.length, CONVERSATION_COLUMNS.length)} ` +
+        `ON CONFLICT(id) DO NOTHING`,
+      values,
+    );
+    imported += result.rowsAffected;
+  }
+  return imported;
+}
+
+/**
+ * Round 50 backups — the ids in `ids` that already have a message
+ * row. The restore counts imported vs skipped exactly (and merges
+ * local-only flags onto the existing rows) without trusting
+ * `rowsAffected` alone.
+ */
+export async function findExistingMessageIds(
+  ids: string[],
+): Promise<Set<string>> {
+  const found = new Set<string>();
+  if (ids.length === 0) return found;
+  const db = await getDb();
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    const params = chunk.map((_, j) => `$${j + 1}`).join(", ");
+    const rows = await db.select<{ id: string }[]>(
+      `SELECT id FROM messages WHERE id IN (${params})`,
+      chunk,
+    );
+    for (const row of rows) found.add(row.id);
+  }
+  return found;
+}
+
+/**
+ * Round 50 backups — mark conversations as restored (local-only
+ * until the phone claims them; see `pruneConversations`). Only the
+ * restore path sets this flag; the sync engine only clears it, when
+ * the phone's snapshot includes the id.
+ */
+export async function markConversationsRestored(ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  const db = await getDb();
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    const params = chunk.map((_, j) => `$${j + 1}`).join(", ");
+    await db.execute(
+      `UPDATE conversations SET restored = 1 WHERE id IN (${params})`,
+      chunk,
+    );
+  }
+}
+
+/**
+ * Round 50 backups — insert messages, skipping rows whose id already
+ * exists (`ON CONFLICT(id) DO NOTHING`). A restore must never
+ * overwrite live state with an older snapshot: the sync upsert
+ * (`upsertMessages`) would clobber newer read/starred/status values
+ * with the backup's. Returns the number of rows actually inserted
+ * (the rest were already present). Attachments are never ridden
+ * along — a `.smsbk` carries no attachment bytes, so every restored
+ * message lands with `attachments_count` 0, like the phone's
+ * restore (which zeroes the counter for the same reason).
+ */
+export async function insertMessagesIgnore(messages: Message[]): Promise<number> {
+  if (messages.length === 0) return 0;
+  const db = await getDb();
+  let imported = 0;
+  for (let i = 0; i < messages.length; i += 100) {
+    const chunk = messages.slice(i, i + 100);
+    const values: unknown[] = [];
+    for (const m of chunk) {
+      values.push(
+        m.id,
+        m.conversationId,
+        m.body,
+        m.isOutgoing ? 1 : 0,
+        m.timestamp,
+        m.status,
+        m.address ?? "",
+        m.type ?? "sms",
+        m.dateSent ?? null,
+        m.read ? 1 : 0,
+        m.starred ? 1 : 0,
+        m.errorCode ?? null,
+        m.replyToMessageId ?? null,
+        m.reaction ?? null,
+        0,
+        m.encrypted ? 1 : 0,
+        m.decryptFailed ? 1 : 0,
+      );
+    }
+    const result = await db.execute(
+      `INSERT INTO messages (${MESSAGE_COLUMNS.join(", ")}) ` +
+        `VALUES ${placeholders(chunk.length, MESSAGE_COLUMNS.length)} ` +
+        `ON CONFLICT(id) DO NOTHING`,
+      values,
+    );
+    imported += result.rowsAffected;
+  }
+  return imported;
+}
+
+/**
+ * Round 50 backups — merge the local-only flags a restore carries
+ * onto rows that already exist (the phone's system store knows
+ * neither flag, so the backup is their only carrier — the phone's
+ * `fusionnerDrapeauxLocaux`, same compromise: starred OR-merges, a
+ * reaction lands only when the row has none). Safe to run for every
+ * backup message with a flag: on a freshly inserted row both
+ * updates are no-ops (the insert already carried the values).
+ */
+export async function mergeRestoredMessageFlags(
+  starredIds: string[],
+  reactions: { id: string; reaction: string }[],
+): Promise<void> {
+  const db = await getDb();
+  for (let i = 0; i < starredIds.length; i += 500) {
+    const chunk = starredIds.slice(i, i + 500);
+    const params = chunk.map((_, j) => `$${j + 1}`).join(", ");
+    await db.execute(
+      `UPDATE messages SET starred = 1 WHERE id IN (${params}) AND starred = 0`,
+      chunk,
+    );
+  }
+  for (const { id, reaction } of reactions) {
+    await db.execute(
+      "UPDATE messages SET reaction = $1 WHERE id = $2 AND reaction IS NULL",
+      [reaction, id],
+    );
+  }
 }
 
 /** Mark a conversation read: unread count to 0, all its messages read. */
@@ -1139,6 +1345,7 @@ export async function listNotes(): Promise<Note[]> {
     bubbleColorArgb: row.bubble_color_argb,
     historyComplete: row.history_complete === 1,
     minSyncedId: row.min_synced_id,
+    restored: row.restored === 1,
   }));
 }
 
@@ -1168,6 +1375,7 @@ export async function getNote(noteId: string): Promise<Note | null> {
     bubbleColorArgb: row.bubble_color_argb,
     historyComplete: row.history_complete === 1,
     minSyncedId: row.min_synced_id,
+    restored: row.restored === 1,
   };
 }
 
@@ -1494,27 +1702,246 @@ export async function deleteNoteMessage(
 /**
  * Delete every local note NOT in `keepIds` (with its messages and
  * attachments) — the prune step once a full notes snapshot has
- * landed. An empty keep list wipes all notes.
+ * landed. An empty keep list wipes all non-restored notes.
+ *
+ * Round 50 backups: restored notes (`restored = 1`) are KEPT, and
+ * the flag clears for ids the phone's snapshot includes — same rule
+ * as `pruneConversations`. (A restored note keeps its backup UUID
+ * as its id, so the phone's snapshot — Room ids — never includes
+ * it; the sync engine merges restored notes by title + created-at
+ * instead, see `findRestoredNoteTwins`.)
  */
 export async function pruneNotes(keepIds: string[]): Promise<void> {
   const db = await getDb();
   if (keepIds.length === 0) {
-    await db.execute("DELETE FROM note_attachments");
-    await db.execute("DELETE FROM note_messages");
-    await db.execute("DELETE FROM notes");
+    await db.execute(
+      "DELETE FROM note_attachments WHERE note_message_id IN " +
+        "(SELECT id FROM note_messages WHERE note_id IN " +
+        "(SELECT id FROM notes WHERE restored = 0))",
+    );
+    await db.execute(
+      "DELETE FROM note_messages WHERE note_id IN " +
+        "(SELECT id FROM notes WHERE restored = 0)",
+    );
+    await db.execute("DELETE FROM notes WHERE restored = 0");
     return;
   }
   const params = keepIds.map((_, i) => `$${i + 1}`).join(", ");
+  // The phone claims these notes — they need no restore protection.
+  await db.execute(
+    `UPDATE notes SET restored = 0 WHERE id IN (${params})`,
+    keepIds,
+  );
   await db.execute(
     "DELETE FROM note_attachments WHERE note_message_id IN " +
-      `(SELECT id FROM note_messages WHERE note_id NOT IN (${params}))`,
+      `(SELECT id FROM note_messages WHERE note_id NOT IN (${params}) ` +
+      "AND note_id NOT IN (SELECT id FROM notes WHERE restored = 1))",
     keepIds,
   );
   await db.execute(
-    `DELETE FROM note_messages WHERE note_id NOT IN (${params})`,
+    `DELETE FROM note_messages WHERE note_id NOT IN (${params}) ` +
+      "AND note_id NOT IN (SELECT id FROM notes WHERE restored = 1)",
     keepIds,
   );
-  await db.execute(`DELETE FROM notes WHERE id NOT IN (${params})`, keepIds);
+  await db.execute(
+    `DELETE FROM notes WHERE id NOT IN (${params}) AND restored = 0`,
+    keepIds,
+  );
+}
+
+/**
+ * Round 50 backups — insert notes, skipping ids that already exist
+ * (`ON CONFLICT(id) DO NOTHING`). A restore reuses an existing row
+ * as-is — it must never overwrite live state with an older
+ * snapshot. Titles + previews are encrypted before the write, like
+ * `upsertNotes`, and the walk frontier is untouched. Returns the
+ * number of rows actually inserted.
+ */
+export async function insertNotesIgnore(notes: Note[]): Promise<number> {
+  if (notes.length === 0) return 0;
+  const db = await getDb();
+  let imported = 0;
+  for (let i = 0; i < notes.length; i += 100) {
+    const chunk = notes.slice(i, i + 100);
+    const encrypted = await Promise.all(
+      chunk.map(async (n) => ({
+        title: await encryptNoteText(n.title),
+        preview:
+          n.lastMessagePreview === null
+            ? null
+            : await encryptNoteText(n.lastMessagePreview),
+      })),
+    );
+    const values: unknown[] = [];
+    for (let j = 0; j < chunk.length; j++) {
+      const n = chunk[j];
+      values.push(
+        n.id,
+        encrypted[j].title,
+        n.createdAt,
+        n.updatedAt,
+        n.lastMessageAt,
+        encrypted[j].preview,
+        n.pinned ? 1 : 0,
+        n.archived ? 1 : 0,
+        n.messageCount,
+        n.bubbleColorArgb ?? null,
+      );
+    }
+    const result = await db.execute(
+      `INSERT INTO notes (${NOTE_COLUMNS.join(", ")}) ` +
+        `VALUES ${placeholders(chunk.length, NOTE_COLUMNS.length)} ` +
+        `ON CONFLICT(id) DO NOTHING`,
+      values,
+    );
+    imported += result.rowsAffected;
+  }
+  return imported;
+}
+
+/**
+ * Round 50 backups — mark notes as restored (local-only until the
+ * phone claims them; see `pruneNotes`). Only the restore path sets
+ * this flag; the sync engine merges restored notes by title +
+ * created-at instead (a restored note keeps its backup UUID as its
+ * id, so the phone's snapshot never includes it).
+ */
+export async function markNotesRestored(ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  const db = await getDb();
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    const params = chunk.map((_, j) => `$${j + 1}`).join(", ");
+    await db.execute(
+      `UPDATE notes SET restored = 1 WHERE id IN (${params})`,
+      chunk,
+    );
+  }
+}
+
+/**
+ * Round 50 backups — insert note messages, skipping rows whose id
+ * already exists (`ON CONFLICT(id) DO NOTHING`), same rule as
+ * `insertMessagesIgnore`: a restore never overwrites live state.
+ * Bodies are encrypted before the write, like `upsertNoteMessages`.
+ * Attachments are NOT ridden along — the restore writes their files
+ * first, then inserts rows via `insertNoteAttachmentsIgnore`.
+ * Returns the number of rows actually inserted.
+ */
+export async function insertNoteMessagesIgnore(
+  messages: NoteMessage[],
+): Promise<number> {
+  if (messages.length === 0) return 0;
+  const db = await getDb();
+  let imported = 0;
+  for (let i = 0; i < messages.length; i += 100) {
+    const chunk = messages.slice(i, i + 100);
+    const encryptedBodies = await Promise.all(
+      chunk.map((m) => encryptNoteText(m.body)),
+    );
+    const values: unknown[] = [];
+    for (let j = 0; j < chunk.length; j++) {
+      const m = chunk[j];
+      values.push(
+        m.id,
+        m.noteId,
+        encryptedBodies[j],
+        m.timestamp,
+        m.syncAttachments?.length ?? 0,
+        m.edited ? 1 : 0,
+      );
+    }
+    const result = await db.execute(
+      `INSERT INTO note_messages (${NOTE_MESSAGE_COLUMNS.join(", ")}) ` +
+        `VALUES ${placeholders(chunk.length, NOTE_MESSAGE_COLUMNS.length)} ` +
+        `ON CONFLICT(id) DO NOTHING`,
+      values,
+    );
+    imported += result.rowsAffected;
+  }
+  return imported;
+}
+
+/**
+ * Round 50 backups — insert note attachment rows, skipping ids that
+ * already exist. The caller writes the encrypted file first and
+ * passes its `localPath`; an existing row keeps its own file (the
+ * upsert's `COALESCE` rule does not apply here — a restore never
+ * overwrites). Returns the number of rows actually inserted.
+ */
+export async function insertNoteAttachmentsIgnore(
+  attachments: SyncAttachment[],
+): Promise<number> {
+  if (attachments.length === 0) return 0;
+  const db = await getDb();
+  let imported = 0;
+  for (let i = 0; i < attachments.length; i += 100) {
+    const chunk = attachments.slice(i, i + 100);
+    const values: unknown[] = [];
+    for (const a of chunk) {
+      values.push(
+        a.id,
+        a.messageId,
+        a.mimeType,
+        a.fileName,
+        a.sizeBytes,
+        a.width,
+        a.height,
+        a.durationMs,
+        a.localPath,
+      );
+    }
+    const result = await db.execute(
+      `INSERT INTO note_attachments (${NOTE_ATTACHMENT_COLUMNS.join(", ")}) ` +
+        `VALUES ${placeholders(chunk.length, NOTE_ATTACHMENT_COLUMNS.length)} ` +
+        `ON CONFLICT(id) DO NOTHING`,
+      values,
+    );
+    imported += result.rowsAffected;
+  }
+  return imported;
+}
+
+/**
+ * Round 50 backups — the ids in `ids` that already have a
+ * note-attachment row. The restore writes a file only for
+ * attachments without a row: rewriting a file for an existing row
+ * would orphan the bytes the row already points at (and a re-run
+ * of the same restore must be a cheap no-op, not a full rewrite).
+ */
+export async function findExistingNoteAttachmentIds(
+  ids: string[],
+): Promise<Set<string>> {
+  const found = new Set<string>();
+  if (ids.length === 0) return found;
+  const db = await getDb();
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    const params = chunk.map((_, j) => `$${j + 1}`).join(", ");
+    const rows = await db.select<{ id: string }[]>(
+      `SELECT id FROM note_attachments WHERE id IN (${params})`,
+      chunk,
+    );
+    for (const row of rows) found.add(row.id);
+  }
+  return found;
+}
+
+/**
+ * Round 50 backups — the cached file paths of one note's
+ * attachments. The sync-time merge deletes a restored note's files
+ * along with its rows (a plain `deleteNote` would orphan them).
+ */
+export async function getNoteAttachmentPaths(noteId: string): Promise<string[]> {
+  const db = await getDb();
+  const rows = await db.select<{ local_path: string | null }[]>(
+    "SELECT a.local_path FROM note_attachments a " +
+      "JOIN note_messages m ON m.id = a.note_message_id WHERE m.note_id = $1",
+    [noteId],
+  );
+  return rows
+    .map((row) => row.local_path)
+    .filter((path): path is string => path !== null);
 }
 
 /** Fields a note row patch can change (partial — only present fields). */

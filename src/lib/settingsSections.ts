@@ -1,19 +1,18 @@
 /**
  * The Settings landing: the sections shown as tappable rows, in order.
  *
- * This mirrors the mobile Settings landing, minus the four sections
+ * This mirrors the mobile Settings landing, minus the three sections
  * that have no genuine desktop content yet — Security & Privacy (the
  * mobile section is all phone-side: app lock, vault, panic code,
  * emergency mode, smishing detection; desktop has per-conversation
  * Block in the detail pane but no lock, no blocked-list manager and no
- * permissions to show), Backup (the phone holds the messages; desktop
- * has only a disposable local cache and a print-to-PDF transcript,
- * neither of which is a backup), App language (the desktop UI is
- * English-only with no i18n infrastructure — a picker would be fake),
- * and Help (no desktop help content exists; the mobile recipes all
- * describe phone gestures and phone-only features). A section joins
- * this list only when it has real content behind it — never add a row
- * for a section with nothing in it.
+ * permissions to show), App language (the desktop UI is English-only
+ * with no i18n infrastructure — a picker would be fake), and Help (no
+ * desktop help content exists; the mobile recipes all describe phone
+ * gestures and phone-only features). Backup joined the list in round
+ * 50 (desktop `.smsbk` / `.notebk` export + restore, same formats as
+ * the phone). A section joins this list only when it has real content
+ * behind it — never add a row for a section with nothing in it.
  *
  * Pure module — covered by `tests/settingsSections.test.ts`.
  */
@@ -23,6 +22,7 @@ export type SettingsSectionId =
   | "appearance"
   | "sending"
   | "notifications"
+  | "backup"
   | "advanced"
   | "about";
 
@@ -37,6 +37,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   { id: "appearance", title: "Appearance" },
   { id: "sending", title: "Sending" },
   { id: "notifications", title: "Notifications" },
+  { id: "backup", title: "Backup" },
   { id: "advanced", title: "Advanced" },
   { id: "about", title: "About" },
 ];

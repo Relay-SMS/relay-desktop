@@ -15,13 +15,15 @@ import {
 } from "../src/lib/settingsSections.ts";
 
 /** The landing order, matching the mobile Settings landing minus the
- * four sections with no genuine desktop content (Security & Privacy,
- * Backup, App language, Help — see settingsSections.ts). */
+ * three sections with no genuine desktop content (Security & Privacy,
+ * App language, Help — see settingsSections.ts). Backup joined the
+ * list in round 50. */
 const EXPECTED_ORDER: SettingsSectionId[] = [
   "linked-devices",
   "appearance",
   "sending",
   "notifications",
+  "backup",
   "advanced",
   "about",
 ];
@@ -31,6 +33,7 @@ const EXPECTED_TITLES: Record<SettingsSectionId, string> = {
   appearance: "Appearance",
   sending: "Sending",
   notifications: "Notifications",
+  backup: "Backup",
   advanced: "Advanced",
   about: "About",
 };
@@ -61,7 +64,6 @@ describe("SETTINGS_SECTIONS", () => {
     const ids = SETTINGS_SECTIONS.map((section) => section.id);
     for (const omitted of [
       "security",
-      "backup",
       "language",
       "help",
     ]) {

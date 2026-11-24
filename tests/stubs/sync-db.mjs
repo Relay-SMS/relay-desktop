@@ -9,8 +9,16 @@
  * conversation like the real query. Conversations are seedable via
  * `setStoredConversations` (round 35: the sticky-category tests drive
  * the engine's receive-time hook through them); `setStickyCategory`
- * updates the seeded row like the real UPDATE. Every other table is
- * empty. No SQLite in node.
+ * updates the seeded row like the real UPDATE. Round 50: the
+ * conversation write path is real too — `upsertConversations` stores
+ * rows (preserving the walk frontier + sticky category like the real
+ * upsert), `countMessages` counts stored messages per conversation,
+ * `setConversationFrontier` updates the stored row,
+ * `deleteConversation` removes the row + its messages, and
+ * `pruneConversations` removes non-kept rows + their messages (kept
+ * rows lose their restore protection, restored rows survive) — the
+ * repair re-walk tests drive the engine through them. Every other
+ * table is empty. No SQLite in node.
  */
 let storedSyncStates = new Map();
 let storedContactPhones = [];
@@ -105,7 +113,34 @@ export async function listContactPhones() {
   return storedContactPhones.map((row) => ({ ...row }));
 }
 
-export async function upsertConversations() {}
+/**
+ * Round 50: the real upsert, against the stored rows — like the real
+ * one, the wire row never touches the walk frontier or the sticky
+ * category (those are owned by `setConversationFrontier` /
+ * `setStickyCategory`), and a new row takes the DB defaults for the
+ * frontier columns (incomplete, no min id).
+ */
+export async function upsertConversations(conversations) {
+  for (const conversation of conversations ?? []) {
+    const at = storedConversations.findIndex((c) => c.id === conversation.id);
+    if (at >= 0) {
+      const existing = storedConversations[at];
+      storedConversations[at] = {
+        ...existing,
+        ...conversation,
+        historyComplete: existing.historyComplete ?? false,
+        minSyncedId: existing.minSyncedId ?? null,
+        stickyCategory: existing.stickyCategory ?? null,
+      };
+    } else {
+      storedConversations.push({
+        ...conversation,
+        historyComplete: false,
+        minSyncedId: null,
+      });
+    }
+  }
+}
 
 export async function upsertMessages(messages) {
   for (const message of messages ?? []) {
@@ -129,11 +164,42 @@ export async function hasOutgoingMessage(conversationId, body, fromTs, toTs) {
 
 export async function upsertContactPhones() {}
 
-export async function pruneConversations() {}
+/**
+ * Round 50: the real prune, against the stored rows — every
+ * conversation NOT in the keep set goes with its messages, except
+ * restored rows (round 50 backups: the phone no longer has them by
+ * definition, so pruning them would wipe the restore); a kept row
+ * loses its restore protection (the phone claims it again).
+ */
+export async function pruneConversations(keepIds) {
+  const keep = new Set(keepIds ?? []);
+  storedConversations = storedConversations.filter((c) => {
+    if (keep.has(c.id)) {
+      if (c.restored) c.restored = false;
+      return true;
+    }
+    return c.restored === true;
+  });
+  const keptIds = new Set(storedConversations.map((c) => c.id));
+  // Like the real DELETEs: a message survives when its conversation
+  // is kept (or restored) — including an orphan whose conversation
+  // row never existed.
+  storedMessages = storedMessages.filter(
+    (m) =>
+      keep.has(m.conversationId) ||
+      (keptIds.has(m.conversationId) &&
+        storedConversations.find((c) => c.id === m.conversationId)?.restored ===
+          true),
+  );
+}
 
 export async function pruneContactPhones() {}
 
-export async function deleteConversation() {}
+/** Round 50: the real delete — the row goes with its messages. */
+export async function deleteConversation(id) {
+  storedConversations = storedConversations.filter((c) => c.id !== id);
+  storedMessages = storedMessages.filter((m) => m.conversationId !== id);
+}
 
 export async function deleteContactPhones() {}
 
@@ -143,7 +209,14 @@ export async function getMessageById() {
 
 export async function markConversationRead() {}
 
-export async function setConversationFrontier() {}
+/** Round 50: the real UPDATE, against the stored row (a missing row is a no-op, like the real UPDATE affecting 0 rows). */
+export async function setConversationFrontier(id, minSyncedId, historyComplete) {
+  const row = storedConversations.find((c) => c.id === id);
+  if (row !== undefined) {
+    row.minSyncedId = minSyncedId;
+    row.historyComplete = historyComplete;
+  }
+}
 
 export async function setAttachmentLocalPath() {}
 
@@ -155,8 +228,10 @@ export async function clearLocalAvatar() {}
 
 export async function updateMessageFields() {}
 
-export async function countMessages() {
-  return 0;
+/** Round 50: the real COUNT, over the stored messages. */
+export async function countMessages(conversationId) {
+  return storedMessages.filter((m) => m.conversationId === conversationId)
+    .length;
 }
 
 export async function wipeCache(hubId) {

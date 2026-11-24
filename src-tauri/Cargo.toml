@@ -42,6 +42,12 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", features = ["ring", "tls12"] }
+# Round 50, part 5 — desktop backups (see `src/backup.rs`): PBKDF2-HMAC-SHA512
+# for the `.smsbk` / `.notebk` passphrase KDF. Already in the tree via rustls
+# (same 0.17.x line), so this direct dependency adds no new crate or version —
+# only the dependency edge. Do NOT add the `pbkdf2` crate: `ring::pbkdf2` is
+# the KDF, and a second KDF implementation would be pure duplication.
+ring = "0.17"
 sha2 = "0.10"
 mdns-sd = "0.21"
 ed25519-dalek = "2"

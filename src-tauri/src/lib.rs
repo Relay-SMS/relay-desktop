@@ -1,6 +1,7 @@
 #[cfg(target_os = "linux")]
 mod aec;
 mod audio;
+mod backup;
 mod badge;
 #[cfg(target_os = "windows")]
 mod badge_icons_data;
@@ -1009,6 +1010,93 @@ fn read_picked_photo(path: String) -> Result<String, String> {
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
+// ---------------------------------------------------------------------------
+// Round 50, part 5 — desktop backups (`.smsbk` / `.notebk`).
+// ---------------------------------------------------------------------------
+
+/// The backup magic for a frontend `magic` string ("SMBK" / "NTBK").
+/// The string comes from the frontend's constants, never from user
+/// input, so an unknown value is a bug, not a user error.
+fn parse_backup_magic(magic: &str) -> Result<&'static [u8; 4], String> {
+    match magic {
+        "SMBK" => Ok(backup::MAGIC_SMSBK),
+        "NTBK" => Ok(backup::MAGIC_NOTBK),
+        _ => Err(format!("unknown backup format: {magic}")),
+    }
+}
+
+/// Write an encrypted backup file: the envelope is built in
+/// `backup.rs` (same bytes as the phone writes), the size cap is
+/// enforced BEFORE opening the destination (opening truncates — a
+/// too-large backup must not destroy the previous file), and the
+/// written size is re-read afterwards, mirroring the phone's
+/// write-then-verify: a truncated file passes the header check and
+/// only fails at AEAD open, which the user would read as a wrong
+/// passphrase. Returns the bytes written. The passphrase is never
+/// logged or persisted.
+#[tauri::command]
+fn backup_write_file(
+    path: String,
+    magic: String,
+    plaintext: String,
+    password: String,
+) -> Result<u64, String> {
+    let magic = parse_backup_magic(&magic)?;
+    let cap = backup::max_restore_bytes(magic).unwrap_or(0);
+    let file_bytes = backup::encrypt_backup(magic, plaintext.as_bytes(), &password)?;
+    if file_bytes.len() > cap {
+        return Err(format!(
+            "backup would be {} B, above the {} B cap its own reader enforces",
+            file_bytes.len(),
+            cap
+        ));
+    }
+    std::fs::write(&path, &file_bytes)
+        .map_err(|e| format!("could not write the backup file: {e}"))?;
+    let written = std::fs::metadata(&path)
+        .map(|meta| meta.len())
+        .map_err(|e| format!("could not verify the backup file: {e}"))?;
+    if written != file_bytes.len() as u64 {
+        return Err(format!(
+            "backup written incompletely: {written} B on disk, {} B expected",
+            file_bytes.len()
+        ));
+    }
+    Ok(written)
+}
+
+/// Read + decrypt a backup file back to its JSON plaintext (the
+/// frontend parses and imports it). The read is chunked with a hard
+/// cap — a hostile file is cut off as soon as it exceeds the cap,
+/// without allocating the rest first (same rule as the phone's
+/// `readBackupFile`). A bad UTF-8 plaintext reads as "invalid JSON
+/// payload", like the phone's parse failure.
+#[tauri::command]
+fn backup_read_file(path: String, magic: String, password: String) -> Result<String, String> {
+    use std::io::Read;
+
+    let magic = parse_backup_magic(&magic)?;
+    let cap = backup::max_restore_bytes(magic).unwrap_or(0);
+    let mut file =
+        std::fs::File::open(&path).map_err(|e| format!("could not read the backup file: {e}"))?;
+    let mut bytes = Vec::with_capacity(64 * 1024);
+    let mut chunk = [0u8; 8 * 1024];
+    loop {
+        let read = file
+            .read(&mut chunk)
+            .map_err(|e| format!("could not read the backup file: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        if bytes.len() + read > cap {
+            return Err(format!("backup file too large (>{cap} bytes)"));
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    let plain = backup::decrypt_backup(magic, &bytes, &password)?;
+    String::from_utf8(plain).map_err(|_| "invalid JSON payload".to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // AppImage desktop integration (Linux only): a first launch from an
@@ -1146,6 +1234,9 @@ pub fn run() {
             list_linked_devices,
             save_cached_file,
             read_picked_photo,
+            // Round 50, part 5 — desktop backups (`.smsbk` / `.notebk`).
+            backup_write_file,
+            backup_read_file,
             // Voice playback (native rodio player — see `audio.rs`).
             audio::audio_play,
             audio::audio_pause,

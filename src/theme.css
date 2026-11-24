@@ -4447,6 +4447,25 @@ button.list-banner {
   color: var(--on-surface-variant);
 }
 
+/* Label wrapping a dialog input (Backup passphrase): the label text
+   sits above the full-width input, with room between fields. */
+.settings-dialog-label {
+  display: block;
+  margin: 0 0 12px;
+  font-size: 13px;
+  color: var(--on-surface-variant);
+}
+
+.settings-dialog-label .settings-text-input {
+  margin-top: 6px;
+}
+
+/* Error line under a settings group (Backup failures): same size as
+   the group note, in the danger color. */
+.settings-error-note {
+  color: var(--danger);
+}
+
 .switch {
   width: 52px;
   height: 32px;
@@ -5577,20 +5596,15 @@ button.sync-attachment.failed:hover {
 }
 
 /* The lock badge overlapping the avatar's bottom-right (per the
-   mobile list). Round 49 — blended: no disc, no ring, only the lock
-   glyph shows (the background and the border are the background
-   itself). The glyph is the initials color, NOT `--on-surface`: the
-   initial disc is the pale `--brand-tint` in BOTH themes, so the
-   dark-mode white on-surface would vanish on the most common
-   avatar, while `--on-brand-tint` (near-black navy, same in both
-   themes) reads on the pale disc light and dark, and on the light
-   unknown-grey disc. A 1px white halo keeps the dark glyph legible
-   where it would otherwise disappear — a dark photo, or the dark
-   unknown-grey disc — and is invisible on the light discs. Trade-off
-   (unavoidable without the disc): on a mid-tone photo the glyph
-   leans on the halo alone, so it reads softer than the old disc
-   did; the badge is decorative (aria-hidden), the row title carries
-   the meaning. */
+   mobile list). Round 50 — disc badge, matching mobile: the disc
+   is the theme surface and the glyph the on-surface colour, so it
+   reads in both themes (light: near-white disc, near-black glyph;
+   dark: near-black disc, white glyph). Round 49's blended badge
+   (transparent, navy glyph, white halo) vanished in dark mode on
+   device — the navy glyph disappeared on dark photos and on the
+   dark unknown-grey disc, and the 1px halo was not enough to save
+   it — so the halo goes with it. The badge is decorative
+   (aria-hidden), the row title carries the meaning. */
 .row-encrypted-badge {
   position: absolute;
   right: -2px;
@@ -5598,13 +5612,12 @@ button.sync-attachment.failed:hover {
   width: 16px;
   height: 16px;
   border-radius: 50%;
-  background: transparent;
+  background: var(--surface);
   border: none;
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--on-brand-tint);
-  filter: drop-shadow(0 0 1px rgba(255, 255, 255, 0.85));
+  color: var(--on-surface);
 }
 
 /* The lock on a bubble's timestamp/status line: inline with the

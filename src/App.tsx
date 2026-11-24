@@ -57,6 +57,10 @@ import { CATEGORY_ORDER, classifyConversation, type MessageCategory } from "./li
 import {
   deleteConversation as deleteConversationFromDb,
   getConversation,
+  listAllMessages,
+  listAllNoteMessages,
+  listConversations,
+  listNotes,
   markConversationRead,
   updateConversationFlags,
   updateNoteFields,
@@ -2395,6 +2399,19 @@ function App() {
     void engineRef.current?.forgetHub();
   };
 
+  // Round 50 backups: a restore landed in the cache while Settings
+  // was open — reload the lists (and the open thread's messages, via
+  // the same maps the engine callbacks feed) so the restored rows
+  // show without a restart.
+  const handleBackupRestored = () => {
+    void (async () => {
+      setConversations(await listConversations());
+      setMessagesById(await listAllMessages());
+      setNotes(await listNotes());
+      setNoteMessagesById(await listAllNoteMessages());
+    })();
+  };
+
   // Follow the OS theme live while the System choice is active.
   useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
@@ -4183,6 +4200,7 @@ function App() {
           onRetryContacts={retryContacts}
           onResync={handleResync}
           onForget={handleForget}
+          onBackupRestored={handleBackupRestored}
           onBack={() => setView("chat")}
           initialSection={settingsSection}
         />

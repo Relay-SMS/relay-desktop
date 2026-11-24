@@ -153,6 +153,21 @@ export async function deleteNote(noteId) {
   }
 }
 
+/** Round 50 backups — the cached file paths of one note's
+ * attachments (the sync-time merge deletes them with the rows). */
+export async function getNoteAttachmentPaths(noteId) {
+  const paths = [];
+  for (const row of storedNoteMessages.values()) {
+    if (row.noteId !== noteId) continue;
+    for (const a of row.syncAttachments ?? []) {
+      if (a.localPath !== null && a.localPath !== undefined) {
+        paths.push(a.localPath);
+      }
+    }
+  }
+  return paths;
+}
+
 export async function deleteNoteMessage(noteId, messageId) {
   const row = storedNoteMessages.get(messageId);
   if (row !== undefined && row.noteId === noteId) {

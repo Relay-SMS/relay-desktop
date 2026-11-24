@@ -117,10 +117,9 @@ export function ConversationAvatar({
         }
       />
       {/* E2E (§9.3): the lock badge overlapping the avatar's
-          bottom-right, per the mobile list. Round 49 — blended: no
-          disc, no ring, only the lock glyph shows (see
-          `.row-encrypted-badge`). The badge is decorative, the row
-          title carries the accessible name. */}
+          bottom-right, per the mobile list. Round 50 — disc badge
+          (see `.row-encrypted-badge`). The badge is decorative,
+          the row title carries the accessible name. */}
       {showEncryptedBadge(conversation) && (
         <span className="row-encrypted-badge" aria-hidden="true">
           <EncryptedLockIcon size={8} />

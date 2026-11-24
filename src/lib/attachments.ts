@@ -502,6 +502,23 @@ export async function deleteHubAttachments(hubId: string): Promise<void> {
   }
 }
 
+/**
+ * Round 50 backups — delete the restored note-attachment dir (the
+ * Re-sync / forget wipe path: restored rows go with `wipeCache`, so
+ * their files go too — otherwise the wipe would orphan them, since
+ * the dir belongs to no hub).
+ */
+export async function deleteRestoredAttachments(): Promise<void> {
+  try {
+    await remove("attachments/restored", {
+      baseDir: BaseDirectory.AppData,
+      recursive: true,
+    });
+  } catch {
+    // A missing dir is already wiped — nothing to do.
+  }
+}
+
 /** Delete one cached file (a local message delete). Missing is fine. */
 export async function deleteAttachmentFile(relativePath: string): Promise<void> {
   try {

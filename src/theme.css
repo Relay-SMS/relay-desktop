@@ -1270,12 +1270,14 @@ button.list-banner {
 /* Round 41 — on a colored outgoing bubble in light mode the status
    keeps the light meta color: #404040 would be invisible on blue
    or green (mobile keeps metaColor on colored bubbles for the same
-   reason). Big-emoji and sticker bubbles carry no background, so
-   they keep the grey. Round 48: media bubbles now carry the bubble
-   color behind the caption, so they take the light meta color too. */
+   reason). Big-emoji, sticker and media bubbles carry no
+   background, so they keep the grey. (Round 48 gave media bubbles
+   the bubble color behind the caption; round 49 took it away again
+   — the color showed through transparent stickers — so media is
+   back on the grey status.) */
 .app[data-theme="light"]
   .message-row.outgoing
-  .bubble:not(.big-emoji):not(.bubble-sticker)
+  .bubble:not(.big-emoji):not(.bubble-sticker):not(.bubble-media)
   .bubble-meta
   .bubble-status {
   color: var(--bubble-meta-outgoing);
@@ -1321,40 +1323,48 @@ button.list-banner {
   border-left-color: var(--brand);
 }
 
-/* Media bubble (GIF / sticker), like mobile's MediaAttachmentBubble: the
-   image fills the bubble edge to edge in mobile's 240×320 box, with the
-   caption below it. No padding on the bubble itself; the text parts
-   carry their own. */
+/* Media bubble (GIF / sticker), like mobile's MediaAttachmentBubble:
+   the image sits in mobile's 240×320 box — contained, never cropped
+   (round 49) — with the caption below it. No padding on the bubble
+   itself; the text parts carry their own. */
 .bubble.bubble-media {
   padding: 0;
   overflow: hidden;
   background: transparent;
 }
 
-/* Round 48 — an outgoing media bubble carries the bubble color
-   behind its caption (plain → green, encrypted → blue, like a text
-   bubble); the image itself covers the top, so a caption-less media
-   bubble looks unchanged. Incoming media stays transparent — the
-   image IS the bubble (rounded corners via overflow) — and a
-   transparent sticker PNG floats on the thread background (the
-   sticker rules below re-assert transparent for those). The
-   outgoing/incoming bubble backgrounds are 3-class selectors, so
-   these match that specificity. */
-.message-row.incoming .bubble.bubble-media {
+/* Round 49 — a media bubble carries NO bubble color at all, either
+   side. Round 48 painted the outgoing media bubble blue (green when
+   plain) behind the caption, but the color showed through
+   transparent stickers and around narrow GIFs — the image does not
+   always fill the box. The image IS the bubble now, and the caption,
+   sender and quote read in the surface colour (the sticker pattern
+   below — white-on-blue text would be invisible on the thread
+   background in light mode). The lock on the timestamp line carries
+   the encryption signal, so no color is needed on media. The plain
+   variant is listed explicitly so a plain outgoing media bubble
+   stays transparent too: the base `.bubble-plain` rule would
+   otherwise paint it green at equal specificity. */
+.message-row.incoming .bubble.bubble-media,
+.message-row.outgoing .bubble.bubble-media,
+.message-row.outgoing .bubble.bubble-media.bubble-plain {
   background: transparent;
 }
 
 .message-row.outgoing .bubble.bubble-media {
-  background: var(--brand);
-  color: var(--on-brand);
-}
-
-.message-row.outgoing .bubble.bubble-media.bubble-plain {
-  background: var(--brand-plain);
+  color: var(--on-surface);
 }
 
 .message-row.outgoing .bubble.bubble-media .bubble-meta:not(.overlay) {
-  color: var(--bubble-meta-outgoing);
+  color: var(--bubble-meta-incoming);
+}
+
+/* The quote's accent edge is white on an outgoing (blue) bubble;
+   on a transparent media bubble it takes the brand blue instead,
+   like big-emoji — white would vanish on the thread background
+   in light mode. */
+.message-row.outgoing .bubble.bubble-media .bubble-quote {
+  border-left-color: var(--brand);
 }
 
 .bubble-image {
@@ -1362,7 +1372,18 @@ button.list-banner {
   width: 240px;
   max-width: 100%;
   max-height: 320px;
-  object-fit: cover;
+  /* Round 49 — `contain`, not `cover`: the box's aspect comes from
+     the synced metadata (or the 4:3 fallback when there is none),
+     and the 320px cap binds tall images, so `cover` cropped
+     whenever the box and the image disagreed — a square sticker in
+     a taller box lost its sides, a tall photo lost its top and
+     bottom. `contain` shows the whole sticker/GIF inside the same
+     240×320 box; the letterbox bars are invisible against the
+     transparent media bubble, and the reserved box never moves (the
+     placeholder reserves the same box, so the swap still grows
+     nothing). A square sticker with no metadata renders 180×180 in
+     the 4:3 fallback box — smaller, but whole. */
+  object-fit: contain;
   /* No native image drag: a drag start swallows the click, so tapping
      a GIF/sticker never opened the bubble popup (see ThreadView). */
   -webkit-user-drag: none;
@@ -1387,7 +1408,10 @@ button.list-banner {
 
 /* The outgoing/incoming bubble backgrounds are 3-class selectors, so
    the 2-class rule above loses to them and stickers kept their blue
-   (or grey) bubble. These match the big-emoji rules' specificity. */
+   (or grey) bubble. These match the big-emoji rules' specificity.
+   Round 49 made ALL media bubbles transparent, so these now restate
+   the media rules — kept so a sticker stays transparent even if a
+   media bubble ever regains a color. */
 .message-row.outgoing .bubble.bubble-sticker,
 .message-row.incoming .bubble.bubble-sticker {
   background: transparent;
@@ -3156,7 +3180,9 @@ button.list-banner {
 .safety-number-verified {
   display: flex;
   align-items: center;
-  justify-content: center;
+  /* Round 49 — left-aligned, like the rest of the dialog's content
+     (it was centered, floating mid-card under the number). */
+  justify-content: flex-start;
   gap: 6px;
   font-size: 13px;
   color: var(--on-surface-variant);
@@ -3243,7 +3269,8 @@ button.list-banner {
 }
 
 /* The X close button, top-right of a dialog card (New group, the
-   lightbox) — a 32px circle, grey until hovered. */
+   lightbox, the safety-number dialog) — a 32px circle, grey until
+   hovered. */
 .dialog-close {
   position: absolute;
   top: 12px;
@@ -5550,8 +5577,20 @@ button.sync-attachment.failed:hover {
 }
 
 /* The lock badge overlapping the avatar's bottom-right (per the
-   mobile list): a brand-blue disc — the glyph is white — with a
-   surface-colored ring so it reads against a photo avatar. */
+   mobile list). Round 49 — blended: no disc, no ring, only the lock
+   glyph shows (the background and the border are the background
+   itself). The glyph is the initials color, NOT `--on-surface`: the
+   initial disc is the pale `--brand-tint` in BOTH themes, so the
+   dark-mode white on-surface would vanish on the most common
+   avatar, while `--on-brand-tint` (near-black navy, same in both
+   themes) reads on the pale disc light and dark, and on the light
+   unknown-grey disc. A 1px white halo keeps the dark glyph legible
+   where it would otherwise disappear — a dark photo, or the dark
+   unknown-grey disc — and is invisible on the light discs. Trade-off
+   (unavoidable without the disc): on a mid-tone photo the glyph
+   leans on the halo alone, so it reads softer than the old disc
+   did; the badge is decorative (aria-hidden), the row title carries
+   the meaning. */
 .row-encrypted-badge {
   position: absolute;
   right: -2px;
@@ -5559,12 +5598,13 @@ button.sync-attachment.failed:hover {
   width: 16px;
   height: 16px;
   border-radius: 50%;
-  background: var(--brand);
-  border: 2px solid var(--surface);
+  background: transparent;
+  border: none;
   display: flex;
   align-items: center;
   justify-content: center;
-  color: #ffffff;
+  color: var(--on-brand-tint);
+  filter: drop-shadow(0 0 1px rgba(255, 255, 255, 0.85));
 }
 
 /* The lock on a bubble's timestamp/status line: inline with the

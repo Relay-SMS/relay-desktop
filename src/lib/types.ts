@@ -110,13 +110,18 @@ export interface E2ePeer {
 /**
  * An in-thread E2E notice kind, as the hub reports it (lowercase
  * wire names). Unknown kinds parse as "activated" (mobile's
- * fallback rule).
+ * fallback rule). Round 49 adds the group kinds: the group
+ * activation / deactivation / key-change notices (design §13).
  */
 export type E2eNoticeKind =
   | "activated"
   | "key_changed"
   | "key_changed_verified"
-  | "deactivated";
+  | "deactivated"
+  | "group_activated"
+  | "group_deactivated"
+  | "group_key_changed"
+  | "group_key_changed_verified";
 
 /**
  * One in-thread E2E notice, synced from the hub phone
@@ -124,12 +129,18 @@ export type E2eNoticeKind =
  * is a decimal string (the phone's row id); `date` is epoch millis
  * and positions the notice in the thread flow. The contact name in
  * the rendered text is resolved locally, never sent over the wire.
+ * Round 49: `subject` is the canonical address of the member the
+ * notice is about (the group kinds only) — the name resolves from
+ * it locally; absent for the 1:1 kinds and for GROUP_ACTIVATED
+ * (which names nobody), and for rows cached before the phone
+ * started sending it.
  */
 export interface E2eNotice {
   id: string;
   conversationId: string;
   kind: E2eNoticeKind;
   date: number;
+  subject?: string;
 }
 
 // ---- Round 36: notes (phase 2 sync + desktop UI) ----

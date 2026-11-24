@@ -1,6 +1,6 @@
 /**
  * SQLite cache API. The local cache lives in `relay.db` (schema in
- * `src-tauri/src/db.rs`, v8). The hub phone is the source of truth; this
+ * `src-tauri/src/db.rs`, v10). The hub phone is the source of truth; this
  * database only ever holds copies synced down from it.
  *
  * All SQL goes through this module — no component queries the database
@@ -951,7 +951,8 @@ export async function wipeCache(hubId: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Round 42: E2E safety numbers + in-thread notices (schema v8)
+// Round 42: E2E safety numbers + in-thread notices (schema v8; round 49
+// adds the `subject` column on `e2e_notices`, schema v10)
 // ---------------------------------------------------------------------------
 
 /** Rows of the `e2e_peers` table, exactly as SQLite returns them. */
@@ -968,6 +969,9 @@ interface E2eNoticeRow {
   conversation_id: string;
   kind: string;
   date: number;
+  // Round 49 (schema v10) — the subject address, or null for the
+  // 1:1 kinds and for rows cached before the migration.
+  subject: string | null;
 }
 
 const E2E_PEER_STATES: ReadonlySet<string> = new Set([
@@ -982,6 +986,10 @@ const E2E_NOTICE_KINDS: ReadonlySet<string> = new Set([
   "key_changed",
   "key_changed_verified",
   "deactivated",
+  "group_activated",
+  "group_deactivated",
+  "group_key_changed",
+  "group_key_changed_verified",
 ]);
 
 function rowToE2ePeer(row: E2ePeerRow): E2ePeer {
@@ -1000,7 +1008,7 @@ function rowToE2ePeer(row: E2ePeerRow): E2ePeer {
 }
 
 function rowToE2eNotice(row: E2eNoticeRow): E2eNotice {
-  return {
+  const notice: E2eNotice = {
     id: row.id,
     conversationId: row.conversation_id,
     // An unknown kind reads as "activated" (mobile's fallback rule).
@@ -1009,6 +1017,10 @@ function rowToE2eNotice(row: E2eNoticeRow): E2eNotice {
       : "activated") as E2eNoticeKind,
     date: row.date,
   };
+  // A null subject (pre-migration rows, 1:1 kinds) reads as
+  // absent — the renderer falls back to subject-less wording.
+  if (row.subject != null && row.subject !== "") notice.subject = row.subject;
+  return notice;
 }
 
 /** All cached E2E peers, by address. */
@@ -1082,11 +1094,11 @@ export async function replaceE2eNotices(notices: E2eNotice[]): Promise<void> {
     const chunk = notices.slice(i, i + 100);
     const values: unknown[] = [];
     for (const n of chunk) {
-      values.push(n.id, n.conversationId, n.kind, n.date);
+      values.push(n.id, n.conversationId, n.kind, n.date, n.subject ?? null);
     }
     await db.execute(
-      "INSERT INTO e2e_notices (id, conversation_id, kind, date) " +
-        `VALUES ${placeholders(chunk.length, 4)}`,
+      "INSERT INTO e2e_notices (id, conversation_id, kind, date, subject) " +
+        `VALUES ${placeholders(chunk.length, 5)}`,
       values,
     );
   }

@@ -14,6 +14,7 @@ import { formatTime, startOfDay, threadDateLabel } from "../lib/dateGroups";
 import {
   DECRYPT_FAILED_TEXT,
   composerPlaceholderForConversation,
+  e2eNoticeName,
   e2eNoticeText,
   showComposerLock,
 } from "../lib/e2e";
@@ -955,7 +956,9 @@ export function ThreadView({
   // locally, never sent over the wire). Null-safe: this runs before
   // the empty-state return below, when no conversation is selected
   // yet. The title is the fallback — for a 1:1 it IS the contact
-  // name or the number.
+  // name or the number. Round 49: a GROUP notice names its subject
+  // member instead (see `e2eNoticeName`) — this name is only the
+  // 1:1 fallback.
   const noticeContactName =
     conversation == null
       ? ""
@@ -983,7 +986,10 @@ export function ThreadView({
     return (
       <div key={key} className="thread-pill-row">
         <ThreadPill
-          label={e2eNoticeText(row.notice.kind, noticeContactName)}
+          label={e2eNoticeText(
+            row.notice.kind,
+            e2eNoticeName(row.notice, noticeContactName, resolveContactName),
+          )}
         />
       </div>
     );

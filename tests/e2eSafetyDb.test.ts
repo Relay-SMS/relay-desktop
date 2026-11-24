@@ -1,6 +1,7 @@
 /**
  * node:test for the round-42 E2E cache tables in `src/lib/db.ts`
- * (schema v8): the `e2e_peers` / `e2e_notices` tables round-trip
+ * (schema v8, v10 for the `e2e_notices.subject` column): the
+ * `e2e_peers` / `e2e_notices` tables round-trip
  * through the replace + list accessors, a wholesale replace drops
  * rows the phone no longer lists, and `wipeCache` clears both
  * tables. The test exercises the REAL `db.ts` SQL against a real
@@ -22,8 +23,9 @@ const { getSqliteDb } = await import("./stubs/plugin-sql-sqlite.mjs");
 
 // The production schema, verbatim from `src-tauri/src/db.rs` — the
 // tables `wipeCache` deletes from (migrations 1, 2, 3, 6) plus the
-// round-42 E2E tables (migration 8). The v4/v5/v7 columns touch
-// other concerns and are not needed here.
+// round-42 E2E tables (migration 8) and the round-49 `subject`
+// column on `e2e_notices` (migration 10). The v4/v5/v7 columns
+// touch other concerns and are not needed here.
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS conversations (
       id TEXT PRIMARY KEY,
@@ -117,7 +119,8 @@ const SCHEMA = `
       id TEXT PRIMARY KEY,
       conversation_id TEXT NOT NULL,
       kind TEXT NOT NULL,
-      date INTEGER NOT NULL
+      date INTEGER NOT NULL,
+      subject TEXT
   );
   CREATE INDEX IF NOT EXISTS e2e_notices_conversation_idx
       ON e2e_notices(conversation_id, date);
@@ -240,7 +243,7 @@ describe("e2e_peers (schema v8)", () => {
   });
 });
 
-describe("e2e_notices (schema v8)", () => {
+describe("e2e_notices (schema v10)", () => {
   test("round-trips through replace + list, oldest first", async () => {
     await db.replaceE2eNotices([
       { id: "9", conversationId: "7", kind: "key_changed", date: 2000 },
@@ -251,6 +254,57 @@ describe("e2e_notices (schema v8)", () => {
       { id: "3", conversationId: "7", kind: "activated", date: 1000 },
       { id: "5", conversationId: "8", kind: "deactivated", date: 1500 },
       { id: "9", conversationId: "7", kind: "key_changed", date: 2000 },
+    ]);
+  });
+
+  test("round 49: group notices round-trip with their subject", async () => {
+    await db.replaceE2eNotices([
+      { id: "1", conversationId: "7", kind: "group_activated", date: 1000 },
+      {
+        id: "2",
+        conversationId: "7",
+        kind: "group_deactivated",
+        date: 2000,
+        subject: "6105551234",
+      },
+      {
+        id: "3",
+        conversationId: "7",
+        kind: "group_key_changed_verified",
+        date: 3000,
+        subject: "6105555678",
+      },
+    ]);
+    assert.deepEqual(await db.listE2eNotices(), [
+      { id: "1", conversationId: "7", kind: "group_activated", date: 1000 },
+      {
+        id: "2",
+        conversationId: "7",
+        kind: "group_deactivated",
+        date: 2000,
+        subject: "6105551234",
+      },
+      {
+        id: "3",
+        conversationId: "7",
+        kind: "group_key_changed_verified",
+        date: 3000,
+        subject: "6105555678",
+      },
+    ]);
+  });
+
+  test("round 49: a NULL subject (pre-migration row) reads as absent", async () => {
+    // A row written before the v10 migration has NULL in the
+    // subject column — it reads back with no subject key at all,
+    // so the renderer falls back to subject-less wording.
+    getSqliteDb()
+      .prepare(
+        "INSERT INTO e2e_notices (id, conversation_id, kind, date, subject) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run("2", "7", "group_deactivated", 2000, null);
+    assert.deepEqual(await db.listE2eNotices(), [
+      { id: "2", conversationId: "7", kind: "group_deactivated", date: 2000 },
     ]);
   });
 

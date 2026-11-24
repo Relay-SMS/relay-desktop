@@ -22,7 +22,7 @@ import assert from "node:assert/strict";
 const { parseE2eSafetyNumbers, parseE2eNotices, SyncEngine } = await import(
   "../src/lib/sync.ts"
 );
-const { e2eNoticeText, resolveE2ePeerAddress } = await import(
+const { e2eNoticeName, e2eNoticeText, resolveE2ePeerAddress } = await import(
   "../src/lib/e2e.ts"
 );
 const dbStub = await import("./stubs/sync-e2e-db.mjs");
@@ -264,6 +264,86 @@ describe("parseE2eNotices", () => {
     });
     assert.equal(notice.kind, "activated");
   });
+
+  test("round 49: the group kinds parse, with their subject", () => {
+    assert.deepEqual(
+      parseE2eNotices({
+        type: "e2e_notices",
+        notices: [
+          { id: "1", conversation_id: "7", kind: "group_activated", date: 1000 },
+          {
+            id: "2",
+            conversation_id: "7",
+            kind: "group_deactivated",
+            date: 2000,
+            subject: "6105551234",
+          },
+          {
+            id: "3",
+            conversation_id: "7",
+            kind: "group_key_changed",
+            date: 3000,
+            subject: "6105555678",
+          },
+          {
+            id: "4",
+            conversation_id: "7",
+            kind: "group_key_changed_verified",
+            date: 4000,
+            subject: "6105551234",
+          },
+        ],
+      }),
+      [
+        { id: "1", conversationId: "7", kind: "group_activated", date: 1000 },
+        {
+          id: "2",
+          conversationId: "7",
+          kind: "group_deactivated",
+          date: 2000,
+          subject: "6105551234",
+        },
+        {
+          id: "3",
+          conversationId: "7",
+          kind: "group_key_changed",
+          date: 3000,
+          subject: "6105555678",
+        },
+        {
+          id: "4",
+          conversationId: "7",
+          kind: "group_key_changed_verified",
+          date: 4000,
+          subject: "6105551234",
+        },
+      ],
+    );
+  });
+
+  test("round 49: a blank or non-string subject reads as absent", () => {
+    const [blank, numeric] = parseE2eNotices({
+      type: "e2e_notices",
+      notices: [
+        {
+          id: "2",
+          conversation_id: "7",
+          kind: "group_deactivated",
+          date: 2000,
+          subject: "",
+        },
+        {
+          id: "3",
+          conversation_id: "7",
+          kind: "group_deactivated",
+          date: 3000,
+          subject: 42,
+        },
+      ],
+    });
+    assert.equal(blank.subject, undefined);
+    assert.equal(numeric.subject, undefined);
+  });
 });
 
 describe("e2eNoticeText", () => {
@@ -295,10 +375,112 @@ describe("e2eNoticeText", () => {
     );
   });
 
+  test("group_activated names nobody", () => {
+    assert.equal(
+      e2eNoticeText("group_activated", "Alice"),
+      "Messages in this group are now end-to-end encrypted.",
+    );
+    assert.equal(
+      e2eNoticeText("group_activated", null),
+      "Messages in this group are now end-to-end encrypted.",
+    );
+  });
+
+  test("group_deactivated", () => {
+    assert.equal(
+      e2eNoticeText("group_deactivated", "Alice"),
+      "Encryption ended in this group — Alice no longer uses Relay",
+    );
+  });
+
+  test("group_deactivated without a subject reads subject-less", () => {
+    assert.equal(
+      e2eNoticeText("group_deactivated", null),
+      "Encryption ended in this group.",
+    );
+  });
+
+  test("group_key_changed", () => {
+    assert.equal(
+      e2eNoticeText("group_key_changed", "Alice"),
+      "Alice's security code changed. Messages in this group are still end-to-end encrypted.",
+    );
+  });
+
+  test("group_key_changed without a subject reads subject-less", () => {
+    assert.equal(
+      e2eNoticeText("group_key_changed", null),
+      "A member's security code changed. Messages in this group are still end-to-end encrypted.",
+    );
+  });
+
+  test("group_key_changed_verified", () => {
+    assert.equal(
+      e2eNoticeText("group_key_changed_verified", "Alice"),
+      "Alice's security code changed. Alice was verified — compare the safety number again to confirm it's still them.",
+    );
+  });
+
+  test("group_key_changed_verified without a subject reads subject-less", () => {
+    assert.equal(
+      e2eNoticeText("group_key_changed_verified", null),
+      "A member's security code changed. They were verified — compare the safety number again to confirm it's still them.",
+    );
+  });
+
   test("an unknown kind renders as activated", () => {
     assert.equal(
       e2eNoticeText("rekeyed", "Alice"),
       "Messages are now end-to-end encrypted.",
+    );
+  });
+});
+
+describe("e2eNoticeName (round 49)", () => {
+  const resolve = (address) =>
+    address === "6105551234" ? "Alice" : null;
+
+  test("a group notice names its subject member", () => {
+    assert.equal(
+      e2eNoticeName(
+        { id: "2", conversationId: "7", kind: "group_deactivated", date: 2000, subject: "6105551234" },
+        "Group title",
+        resolve,
+      ),
+      "Alice",
+    );
+  });
+
+  test("an unknown subject falls back to the formatted number", () => {
+    assert.equal(
+      e2eNoticeName(
+        { id: "2", conversationId: "7", kind: "group_deactivated", date: 2000, subject: "6105555678" },
+        "Group title",
+        resolve,
+      ),
+      "(610) 555-5678",
+    );
+  });
+
+  test("a group notice without a subject answers null (subject-less wording)", () => {
+    assert.equal(
+      e2eNoticeName(
+        { id: "2", conversationId: "7", kind: "group_deactivated", date: 2000 },
+        "Group title",
+        resolve,
+      ),
+      null,
+    );
+  });
+
+  test("a 1:1 notice uses the thread's contact name", () => {
+    assert.equal(
+      e2eNoticeName(
+        { id: "2", conversationId: "7", kind: "deactivated", date: 2000 },
+        "Alice",
+        resolve,
+      ),
+      "Alice",
     );
   });
 });
@@ -444,6 +626,51 @@ describe("e2e engine plumbing", () => {
     ]);
     assert.deepEqual(dbStub.getStoredE2eNotices(), [
       { id: "3", conversationId: "7", kind: "activated", date: 1000 },
+    ]);
+  });
+
+  test("round 49: an e2e_notices frame with a group notice carries its subject", async () => {
+    const received = [];
+    const engine = new SyncEngine(
+      makeCallbacks({ onE2eNotices: (notices) => received.push(notices) }),
+    );
+    assert.equal(await engine.init(), true);
+    await driveToLive(engine);
+    received.length = 0;
+    await linkStub.emitSyncMessage({
+      type: "e2e_notices",
+      notices: [
+        { id: "1", conversation_id: "7", kind: "group_activated", date: 1000 },
+        {
+          id: "2",
+          conversation_id: "7",
+          kind: "group_deactivated",
+          date: 2000,
+          subject: "6105551234",
+        },
+      ],
+    });
+    assert.deepEqual(received, [
+      [
+        { id: "1", conversationId: "7", kind: "group_activated", date: 1000 },
+        {
+          id: "2",
+          conversationId: "7",
+          kind: "group_deactivated",
+          date: 2000,
+          subject: "6105551234",
+        },
+      ],
+    ]);
+    assert.deepEqual(dbStub.getStoredE2eNotices(), [
+      { id: "1", conversationId: "7", kind: "group_activated", date: 1000 },
+      {
+        id: "2",
+        conversationId: "7",
+        kind: "group_deactivated",
+        date: 2000,
+        subject: "6105551234",
+      },
     ]);
   });
 

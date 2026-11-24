@@ -282,5 +282,21 @@ pub fn migrations() -> Vec<Migration> {
         ",
             kind: MigrationKind::Up,
         },
+        // Round 49: the group-notice subject. The `e2e_notices`
+        // frame now carries an optional `subject` — the canonical
+        // address of the member a group notice is about — and the
+        // cache must keep it, or a group notice would render with
+        // the wrong (or no) name after a restart, until the next
+        // frame arrives. NULL for the 1:1 kinds and for rows
+        // cached before this migration; the renderer falls back
+        // to subject-less wording for those.
+        Migration {
+            version: 10,
+            description: "round 49 e2e groups: subject column on e2e_notices",
+            sql: "
+            ALTER TABLE e2e_notices ADD COLUMN subject TEXT;
+        ",
+            kind: MigrationKind::Up,
+        },
     ]
 }

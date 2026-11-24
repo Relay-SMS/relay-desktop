@@ -57,6 +57,18 @@ export function SafetyNumberDialog({
         aria-modal="true"
         aria-label="Verify safety number"
       >
+        {/* Round 49 — the shared top-right X (`.dialog-close`, like
+            New group / New message): the bottom Close button stays,
+            this is the second way out. No closing animation here, so
+            it calls `onClose` directly. */}
+        <button
+          type="button"
+          className="dialog-close"
+          onClick={onClose}
+          aria-label="Close"
+        >
+          ×
+        </button>
         <h2 className="dialog-title">Verify safety number</h2>
         <p className="dialog-body">
           This number identifies {contactName}&rsquo;s device. Compare it

@@ -560,14 +560,19 @@ export function DetailPane({
         )}
       </div>
 
-      {/* E2E (§9.3, round 42): the encryption status row, 1:1 only
-          (groups are never encrypted in v1, notes are not SMS).
-          Tappable while the peer is ENCRYPTED — it opens the
-          safety-number view, as on mobile — and the Retry control
-          sits next to it while NOT encrypted (every non-ENCRYPTED
-          state, including NOT_RELAY, like mobile's Details-panel
-          button): it asks the phone to re-probe the peer. */}
-      {!isNote && !conversation.isGroup && (
+      {/* E2E (§9.3, round 42): the encryption status row (notes are
+          not SMS, so they get none). Round 49: groups get the row
+          too — read-only (no group safety sheet in v1, so the
+          tappable branch and the Retry control stay 1:1-only: the
+          callbacks are undefined for groups). Tappable while the
+          peer is ENCRYPTED — it opens the safety-number view, as
+          on mobile — and the Retry control sits next to it while
+          NOT encrypted (every non-ENCRYPTED state, including
+          NOT_RELAY, like mobile's Details-panel button): it asks
+          the phone to re-probe the peer. The plain subtitle is
+          generic for a group: the desktop only gets the boolean
+          flag, not the reason (which member blocks it). */}
+      {!isNote && (
         <section className="detail-section detail-encryption">
           {conversation.encrypted && onOpenSafetyNumber ? (
             <button
@@ -607,7 +612,9 @@ export function DetailPane({
                 <span className="detail-status-sub">
                   {conversation.encrypted
                     ? "Verify on your phone."
-                    : "Encryption starts automatically when they use Relay."}
+                    : conversation.isGroup
+                      ? "Encryption starts automatically when every member uses Relay."
+                      : "Encryption starts automatically when they use Relay."}
                 </span>
               </span>
             </div>

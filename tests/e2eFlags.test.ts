@@ -148,11 +148,19 @@ describe("showEncryptedBadge", () => {
     assert.equal(showEncryptedBadge({ ...base, encrypted: false }), false);
   });
 
-  test("no badge on a group, even with a stray flag", () => {
+  test("badges an encrypted group (round 49: every member uses Relay)", () => {
     assert.equal(
       showEncryptedBadge({ ...base, isGroup: true, encrypted: true }),
+      true,
+    );
+  });
+
+  test("no badge on a plain group", () => {
+    assert.equal(
+      showEncryptedBadge({ ...base, isGroup: true, encrypted: false }),
       false,
     );
+    assert.equal(showEncryptedBadge({ ...base, isGroup: true }), false);
   });
 
   test("no badge on a note, even with a stray flag", () => {
@@ -183,9 +191,16 @@ describe("showComposerLock", () => {
     assert.equal(showComposerLock({ ...base, encrypted: false }), false);
   });
 
-  test("no lock on a group, even with a stray flag", () => {
+  test("locks an encrypted group (round 49)", () => {
     assert.equal(
       showComposerLock({ ...base, isGroup: true, encrypted: true }),
+      true,
+    );
+  });
+
+  test("no lock on a plain group", () => {
+    assert.equal(
+      showComposerLock({ ...base, isGroup: true, encrypted: false }),
       false,
     );
   });
@@ -221,6 +236,17 @@ describe("composerPlaceholderForConversation", () => {
     assert.equal(
       composerPlaceholderForConversation({ ...base, encrypted: false }),
       "Message",
+    );
+  });
+
+  test("Relay message for an encrypted group (round 49)", () => {
+    assert.equal(
+      composerPlaceholderForConversation({
+        ...base,
+        isGroup: true,
+        encrypted: true,
+      }),
+      "Relay message",
     );
   });
 });

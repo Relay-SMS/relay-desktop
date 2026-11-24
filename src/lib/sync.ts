@@ -297,6 +297,10 @@ const E2E_NOTICE_KINDS: ReadonlySet<string> = new Set([
   "key_changed",
   "key_changed_verified",
   "deactivated",
+  "group_activated",
+  "group_deactivated",
+  "group_key_changed",
+  "group_key_changed_verified",
 ]);
 
 /**
@@ -339,11 +343,14 @@ export function parseE2eSafetyNumbers(
  * Parse an `e2e_notices` frame payload: the phone's full set of
  * in-thread E2E notices. The wire field is `notices` (an array of
  * `{id, conversation_id, kind, date}` — ids are decimal strings,
- * `date` is epoch millis and positions the notice in the thread).
- * Rows without an id, a conversation, or a finite date are dropped;
- * an unknown kind reads as "activated" (mobile's fallback rule).
- * Sorted by date, so the thread merge can assume the order.
- * Anything malformed yields an empty set — never a throw.
+ * `date` is epoch millis and positions the notice in the thread;
+ * round 49 adds an optional `subject`, the canonical address of
+ * the member a group notice is about). Rows without an id, a
+ * conversation, or a finite date are dropped; an unknown kind
+ * reads as "activated" (mobile's fallback rule). A blank subject
+ * reads as absent. Sorted by date, so the thread merge can assume
+ * the order. Anything malformed yields an empty set — never a
+ * throw.
  */
 export function parseE2eNotices(
   payload: Record<string, unknown>,
@@ -360,14 +367,17 @@ export function parseE2eNotices(
     const date = value.date;
     if (typeof date !== "number" || !Number.isFinite(date)) continue;
     const kind = asString(value.kind, "");
-    notices.push({
+    const notice: E2eNotice = {
       id,
       conversationId,
       kind: (E2E_NOTICE_KINDS.has(kind)
         ? kind
         : "activated") as E2eNoticeKind,
       date,
-    });
+    };
+    const subject = asString(value.subject, "");
+    if (subject !== "") notice.subject = subject;
+    notices.push(notice);
   }
   notices.sort((a, b) => a.date - b.date);
   return notices;

@@ -155,8 +155,14 @@ function toSafeHttpsTargetOrNull(raw: string): string | null {
   return `https://${raw}`;
 }
 
-/** The preview for `url`, or `null` when none can be built. Only http/https URLs are fetched. */
-export async function fetchLinkPreview(url: string): Promise<LinkPreview | null> {
+/** The preview for `url`, or `null` when none can be built. Only http/https URLs are fetched.
+ * `userAgent` overrides the fetch UA (Apple Maps serves its Open
+ * Graph tags to a Safari UA — see `mapPreview.ts` — while the
+ * default Chrome UA serves every other site its real page). */
+export async function fetchLinkPreview(
+  url: string,
+  userAgent: string = USER_AGENT,
+): Promise<LinkPreview | null> {
   const clean = url.trim();
   const scheme = clean.slice(0, clean.indexOf("://")).toLowerCase();
   if (scheme !== "http" && scheme !== "https") return null;
@@ -167,7 +173,7 @@ export async function fetchLinkPreview(url: string): Promise<LinkPreview | null>
   const promise = (async () => {
     let preview: LinkPreview | null = null;
     try {
-      preview = await resolvePreview(clean);
+      preview = await resolvePreview(clean, userAgent);
     } catch {
       preview = null;
     }
@@ -342,33 +348,41 @@ export function warmPreviewImage(imageUrl: string): void {
  * The preview for `url`, per platform (see the module doc): YouTube goes
  * to oEmbed first, X post URLs get their Open Graph tags reshaped to the
  * post, TikTok suppresses its generic shell, and everything else takes
- * the plain Open Graph fetch.
+ * the plain Open Graph fetch. `userAgent` is the fetch UA (see
+ * `fetchLinkPreview`).
  */
-async function resolvePreview(url: string): Promise<LinkPreview | null> {
+async function resolvePreview(url: string, userAgent: string): Promise<LinkPreview | null> {
   const host = hostOf(url);
   if (isYouTubeHost(host)) {
-    return (await fetchOEmbed(url, YOUTUBE_OEMBED_URL)) ?? (await fetchOpenGraph(url));
+    return (
+      (await fetchOEmbed(url, YOUTUBE_OEMBED_URL, userAgent)) ??
+      (await fetchOpenGraph(url, userAgent))
+    );
   }
   if (isXHost(host) && url.includes("/status/")) {
-    const preview = await fetchOpenGraph(url);
+    const preview = await fetchOpenGraph(url, userAgent);
     return preview ? shapeXPost(preview) : null;
   }
   if (isTikTokHost(host)) {
-    const preview = await fetchOpenGraph(url);
+    const preview = await fetchOpenGraph(url, userAgent);
     return preview && preview.imageUrl ? preview : null;
   }
-  return fetchOpenGraph(url);
+  return fetchOpenGraph(url, userAgent);
 }
 
 /** The page's Open Graph preview, or `null` when the page yields none. */
-async function fetchOpenGraph(url: string): Promise<LinkPreview | null> {
-  const html = await fetchHtml(url);
+async function fetchOpenGraph(url: string, userAgent: string): Promise<LinkPreview | null> {
+  const html = await fetchHtml(url, userAgent);
   return html === null ? null : parseOpenGraph(html, url);
 }
 
 /** The oEmbed preview for `pageUrl` (`title` + author + thumbnail), or `null`. */
-async function fetchOEmbed(pageUrl: string, endpoint: string): Promise<LinkPreview | null> {
-  const json = await fetchOEmbedJson(pageUrl, endpoint);
+async function fetchOEmbed(
+  pageUrl: string,
+  endpoint: string,
+  userAgent: string,
+): Promise<LinkPreview | null> {
+  const json = await fetchOEmbedJson(pageUrl, endpoint, userAgent);
   return json === null ? null : parseOEmbed(json, pageUrl);
 }
 
@@ -378,14 +392,18 @@ async function fetchOEmbed(pageUrl: string, endpoint: string): Promise<LinkPrevi
  * channel or playlist URL, which has no video to embed) is a plain
  * miss, not an error: the caller falls back to Open Graph.
  */
-async function fetchOEmbedJson(pageUrl: string, endpoint: string): Promise<string | null> {
+async function fetchOEmbedJson(
+  pageUrl: string,
+  endpoint: string,
+  userAgent: string,
+): Promise<string | null> {
   const target = `${endpoint}?url=${encodeURIComponent(pageUrl)}&format=json`;
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), READ_TIMEOUT_MS);
   try {
     const response = await tauriFetch(target, {
       method: "GET",
-      headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
+      headers: { "User-Agent": userAgent, Accept: "application/json" },
       redirect: "follow",
       connectTimeout: CONNECT_TIMEOUT_MS,
       signal: controller.signal,
@@ -406,14 +424,14 @@ async function fetchOEmbedJson(pageUrl: string, endpoint: string): Promise<strin
  * (Open Graph tags live there) or at `MAX_HTML_CHARS` — a page body is
  * never needed.
  */
-async function fetchHtml(pageUrl: string): Promise<string | null> {
+async function fetchHtml(pageUrl: string, userAgent: string): Promise<string | null> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), READ_TIMEOUT_MS);
   try {
     const response = await tauriFetch(pageUrl, {
       method: "GET",
       headers: {
-        "User-Agent": USER_AGENT,
+        "User-Agent": userAgent,
         Accept: "text/html,application/xhtml+xml",
       },
       redirect: "follow",

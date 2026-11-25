@@ -27,6 +27,7 @@ import { splitPastedFiles } from "../lib/composerPaste";
 import { findFirstAddress, type MapsProvider } from "../lib/smartActions";
 import { noteAttachmentId } from "../lib/attachments";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
+import { reactionByLabel } from "../lib/reactions";
 import { isEmojiOnlyMessage, stickerSvgUrl } from "../lib/twemoji";
 import { loadJson, saveJson } from "../lib/prefs";
 import { startOutgoingCall, type CallParty } from "../lib/calls";
@@ -148,7 +149,12 @@ interface ThreadViewProps {
   onRequestAttachment: (attachmentId: string, messageId: string) => void;
   /** Tap-to-retry a failed download. */
   onRetryAttachment: (attachmentId: string, messageId: string) => void;
-  onReact: (conversationId: string, messageId: string, emoji: string) => void;
+  /**
+   * React to a message. Returns whether the tap applied — a tap on
+   * someone else's same emoji is a no-op (round 54) and the caller
+   * must not record it as a recent or close the picker.
+   */
+  onReact: (conversationId: string, messageId: string, emoji: string) => boolean;
   /** Open an image/video in the in-app lightbox (App-owned). */
   onOpenLightbox?: (attachmentId: string) => void;
   /** Report a synced attachment as a sticker (App-owned). */
@@ -209,9 +215,11 @@ interface ThreadViewProps {
   onCall?: (party: CallParty) => void;
   /**
    * Round 53: where an address opens (Settings → Maps app) — the
-   * smart-action spans and the map preview card's "Open in Maps"
-   * both use it. The map preview image itself is always
-   * OpenStreetMap.
+   * smart-action spans and the map card's "Get directions" button
+   * both use it. Round 54: the card follows the provider — Apple
+   * Maps gets an Open Graph preview of the Apple Maps link, every
+   * other provider gets just the button (no free keyless static
+   * image exists for any of them).
    */
   mapsProvider: MapsProvider;
   /**
@@ -1486,7 +1494,10 @@ export function ThreadView({
   };
 
   const pickReaction = (messageId: string, emoji: string) => {
-    onReact(conversation.id, messageId, emoji);
+    // A no-op tap (someone else's same emoji, round 54) records
+    // nothing and leaves the picker open — the user can still pick
+    // a different emoji.
+    if (!onReact(conversation.id, messageId, emoji)) return;
     setRecents((prev) => {
       const next = [emoji, ...prev.filter((e) => e !== emoji)].slice(0, 6);
       saveJson(RECENT_REACTIONS_KEY, next);
@@ -1669,12 +1680,24 @@ export function ThreadView({
             ? "Write a note"
             : composerPlaceholderForConversation(conversation);
   // E2E — the little lock at the end of the input box, on an
-  // encrypted 1:1 thread.
+  // encrypted thread (1:1 or group — every member uses Relay).
   const composerLocked = showComposerLock(conversation);
   const composerDisabled = effectiveSendDisabledReason !== null;
   const popupMessage = popup
     ? messages.find((m) => m.id === popup.messageId)
     : undefined;
+  // Round 54 — who reacted, for the picker header ("❤️ by Curt",
+  // "❤️ by you", null when the owner is unknown). Reuses the
+  // existing `resolveContactName` prop (the engine's directory).
+  const popupReactedBy =
+    popupMessage !== undefined
+      ? reactionByLabel(
+          popupMessage.reaction,
+          popupMessage.reactionBy,
+          popupMessage.reactionIsOwn,
+          resolveContactName ?? (() => null),
+        )
+      : null;
   const popupPinned =
     conversation !== null &&
     popupMessage !== undefined &&
@@ -1690,7 +1713,9 @@ export function ThreadView({
         <button
           key={emoji}
           type="button"
-          className={`quick-reaction${target.reaction === emoji ? " active" : ""}`}
+          // Only the user's own reaction highlights: a peer's badge
+          // must never read as selected (round 54).
+          className={`quick-reaction${target.reaction === emoji && target.reactionIsOwn === true ? " active" : ""}`}
           onClick={() => pickReaction(target.id, emoji)}
           aria-label={`React ${emoji}`}
         >
@@ -2125,9 +2150,11 @@ export function ThreadView({
                     resolveContactName={resolveContactName}
                   />
                 )}
-                {/* Round 53 — the tap-to-load map preview for the
-                    first detected address: a "Show map" pill under
-                    the text (nothing fetches until tapped — see
+                {/* Round 53, reworked round 54 — the map card for the
+                    first detected address, following the Settings
+                    maps-provider choice: an Apple Maps OG preview
+                    (tap-to-load) for Apple, just a "Get directions"
+                    button for every other provider (see
                     MapPreviewCard). Text bubbles only, like the
                     link preview card above, and skipped on FAILED
                     messages for the same reason. */}
@@ -2352,6 +2379,14 @@ export function ThreadView({
                 </button>
                 <span className="bubble-picker-title">React</span>
               </div>
+              {/* Round 54 — who reacted, at the top of the emojis:
+                  "❤️ by Curt", "❤️ by you", or nothing when the owner
+                  is unknown. */}
+              {popupReactedBy !== null && (
+                <div className="bubble-picker-reacted-by">
+                  {popupReactedBy}
+                </div>
+              )}
               <div className="bubble-picker-search-wrap">
                 <input
                   className="picker-search bubble-picker-search"
@@ -2730,7 +2765,7 @@ export function ThreadView({
               )}
             </button>
             {/* The input box wraps the text field and, on an
-                encrypted 1:1 thread, the little lock at its end
+                encrypted thread (1:1 or group), the little lock at its end
                 (inside the pill, right end) — the desktop has no
                 send button for the plane+lock mark to live on. */}
             <div className="composer-input-wrap">
@@ -2760,8 +2795,7 @@ export function ThreadView({
                 schedule — Enter saves the entry (the form submits).
                 Round 48 — the button is green on a plain thread and
                 blue on an encrypted one (composerLocked), like
-                mobile's send button; groups are never encrypted, so
-                they're green. */}
+                mobile's send button; a plain group stays green. */}
             {!isNote &&
               (showMic ? (
               <button

@@ -433,8 +433,26 @@ export interface Message {
   status: MessageStatus;
   /** Sender name on incoming group messages; omitted otherwise. */
   senderName?: string;
-  /** The user's own quick reaction on this message, if any. */
+  /**
+   * The reaction on this message, whoever set it — the old "the
+   * user's own quick reaction" reading died in round 54, when the
+   * badge learned to carry a peer's tapback too. Ownership rides
+   * alongside ([reactionBy] / [reactionIsOwn]).
+   */
   reaction?: string;
+  /**
+   * Round 54 — who set [reaction]: the reactor's raw address for a
+   * peer's tapback, synced from the phone. Absent when the reaction
+   * is the user's own or its owner is unknown (an older hub, or a
+   * row stored before the phone's author columns existed).
+   */
+  reactionBy?: string | null;
+  /**
+   * Round 54 — `true` only when the reaction is the user's own
+   * (set on the phone or from this desktop). Absent reads as
+   * not-mine: tapping the same emoji is a no-op, never a removal.
+   */
+  reactionIsOwn?: boolean;
   /** Image attachment (GIF or sticker), if any. */
   attachment?: MessageAttachment;
   /**

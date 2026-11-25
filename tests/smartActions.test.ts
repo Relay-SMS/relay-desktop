@@ -19,10 +19,10 @@ import {
   detectPhoneNumbers,
   detectSmartSpans,
   detectTrackingNumbers,
+  directionsUrl,
   findFirstAddress,
   isValidUpsNumber,
   mapsUrl,
-  mapsUrlForCoords,
   parseMapsProvider,
   segmentBubbleText,
   trackingUrl,
@@ -478,16 +478,20 @@ describe("maps providers", () => {
     );
   });
 
-  test("mapsUrlForCoords builds the provider URL", () => {
+  test("directionsUrl builds the provider directions URL", () => {
     assert.equal(
-      mapsUrlForCoords("google", 40.1, -75.2),
-      "https://www.google.com/maps/search/?api=1&query=40.1,-75.2",
+      directionsUrl("google", "123 Main St"),
+      "https://www.google.com/maps/dir/?api=1&destination=123%20Main%20St",
     );
     assert.equal(
-      mapsUrlForCoords("osm", 40.1, -75.2),
-      "https://www.openstreetmap.org/?mlat=40.1&mlon=-75.2#map=15/40.1/-75.2",
+      directionsUrl("apple", "123 Main St"),
+      "https://maps.apple.com/?daddr=123%20Main%20St",
     );
-    assert.equal(mapsUrlForCoords("system", 40.1, -75.2), "geo:40.1,-75.2");
+    assert.equal(
+      directionsUrl("osm", "123 Main St"),
+      "https://www.openstreetmap.org/directions?to=123%20Main%20St",
+    );
+    assert.equal(directionsUrl("system", "123 Main St"), "geo:0,0?q=123%20Main%20St");
   });
 });
 

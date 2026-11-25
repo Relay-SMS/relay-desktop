@@ -108,6 +108,10 @@ interface MessageRow {
   error_code: number | null;
   reply_to_message_id: string | null;
   reaction: string | null;
+  /** Round 54 — the reactor's raw address. Absent on pre-migration rows. */
+  reaction_by?: string | null;
+  /** Round 54 — 1 when the reaction is the user's own. Absent on pre-migration rows. */
+  reaction_is_own?: number | null;
   attachments_count: number;
   /** E2E (schema v7) — absent on pre-migration rows. */
   encrypted?: number | null;
@@ -280,6 +284,12 @@ function rowToMessage(
     errorCode: row.error_code,
     replyToMessageId: row.reply_to_message_id,
     ...(row.reaction !== null ? { reaction: row.reaction } : {}),
+    // Round 54 — absent on pre-migration rows: no `reactionBy` key
+    // (unknown owner) and `reactionIsOwn` false (not-mine).
+    ...(row.reaction_by !== null && row.reaction_by !== undefined
+      ? { reactionBy: row.reaction_by }
+      : {}),
+    reactionIsOwn: row.reaction_is_own === 1,
     ...(attachments.length > 0 ? { syncAttachments: attachments } : {}),
     // E2E (schema v7): absent on pre-migration rows — undefined
     // reads as false everywhere the flags are consumed.
@@ -606,6 +616,9 @@ const MESSAGE_COLUMNS = [
   "error_code",
   "reply_to_message_id",
   "reaction",
+  // Round 54 (schema v12): the reaction's author, synced from the phone.
+  "reaction_by",
+  "reaction_is_own",
   "attachments_count",
   // E2E (schema v7): wire-owned, like the rest of the row.
   "encrypted",
@@ -643,6 +656,8 @@ export async function upsertMessages(messages: Message[]): Promise<void> {
         m.errorCode ?? null,
         m.replyToMessageId ?? null,
         m.reaction ?? null,
+        m.reactionBy ?? null,
+        m.reactionIsOwn ? 1 : 0,
         m.syncAttachments?.length ?? 0,
         m.encrypted ? 1 : 0,
         m.decryptFailed ? 1 : 0,
@@ -915,6 +930,8 @@ export async function insertMessagesIgnore(messages: Message[]): Promise<number>
         m.errorCode ?? null,
         m.replyToMessageId ?? null,
         m.reaction ?? null,
+        m.reactionBy ?? null,
+        m.reactionIsOwn ? 1 : 0,
         0,
         m.encrypted ? 1 : 0,
         m.decryptFailed ? 1 : 0,
@@ -1060,6 +1077,10 @@ export async function markConversationsComplete(ids: string[]): Promise<void> {
 export interface MessageFieldPatch {
   status?: MessageStatus;
   reaction?: string | null;
+  /** Round 54 — the reactor's raw address (null clears it with the reaction). */
+  reactionBy?: string | null;
+  /** Round 54 — true only when the reaction is the user's own. */
+  reactionIsOwn?: boolean;
   read?: boolean;
   starred?: boolean;
 }
@@ -1078,6 +1099,14 @@ export async function updateMessageFields(
   if (patch.reaction !== undefined) {
     sets.push(`reaction = $${n++}`);
     values.push(patch.reaction);
+  }
+  if (patch.reactionBy !== undefined) {
+    sets.push(`reaction_by = $${n++}`);
+    values.push(patch.reactionBy);
+  }
+  if (patch.reactionIsOwn !== undefined) {
+    sets.push(`reaction_is_own = $${n++}`);
+    values.push(patch.reactionIsOwn ? 1 : 0);
   }
   if (patch.read !== undefined) {
     sets.push(`read = $${n++}`);

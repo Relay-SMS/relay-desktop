@@ -914,22 +914,27 @@ export function mapsUrl(provider: MapsProvider, address: string): string {
   }
 }
 
-/** The URL a coordinate pair opens in, for `provider` (the map
- * preview card's "Open" link). */
-export function mapsUrlForCoords(
-  provider: MapsProvider,
-  lat: number,
-  lon: number,
-): string {
+/** The directions URL for `address`, for `provider` — the "Get
+ * directions" button's target (round 54: no provider has a free
+ * keyless static preview image, so the card is a button, not an
+ * image — see `mapPreview.ts`). Google uses the keyless Maps URLs
+ * directions form (`dir/?api=1&destination=`), Apple the `daddr`
+ * destination parameter (no `saddr`, so the route starts from the
+ * user's location), OpenStreetMap the `?to=` destination form; the
+ * `geo:` URI has no directions mode, so System default is the
+ * address search (the opener falls back to OSM directions on the
+ * web when nothing handles `geo:`). */
+export function directionsUrl(provider: MapsProvider, address: string): string {
+  const query = encodeURIComponent(address);
   switch (provider) {
     case "google":
-      return `https://www.google.com/maps/search/?api=1&query=${lat},${lon}`;
+      return `https://www.google.com/maps/dir/?api=1&destination=${query}`;
     case "apple":
-      return `https://maps.apple.com/?ll=${lat},${lon}`;
+      return `https://maps.apple.com/?daddr=${query}`;
     case "osm":
-      return `https://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}#map=15/${lat}/${lon}`;
+      return `https://www.openstreetmap.org/directions?to=${query}`;
     case "system":
-      return `geo:${lat},${lon}`;
+      return `geo:0,0?q=${query}`;
   }
 }
 

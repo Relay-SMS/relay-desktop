@@ -67,6 +67,8 @@ const SCHEMA = `
   ALTER TABLE messages ADD COLUMN error_code INTEGER;
   ALTER TABLE messages ADD COLUMN reply_to_message_id TEXT;
   ALTER TABLE messages ADD COLUMN reaction TEXT;
+  ALTER TABLE messages ADD COLUMN reaction_by TEXT;
+  ALTER TABLE messages ADD COLUMN reaction_is_own INTEGER NOT NULL DEFAULT 0;
   ALTER TABLE messages ADD COLUMN attachments_count INTEGER NOT NULL DEFAULT 0;
   ALTER TABLE messages ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0;
   ALTER TABLE messages ADD COLUMN decrypt_failed INTEGER NOT NULL DEFAULT 0;

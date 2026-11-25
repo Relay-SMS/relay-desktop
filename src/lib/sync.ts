@@ -489,7 +489,17 @@ export interface SyncEngineCallbacks {
   onMessageUpdated: (
     conversationId: string,
     messageId: string,
-    patch: Partial<Pick<Message, "status" | "reaction" | "read" | "starred">>,
+    patch: Partial<
+      Pick<
+        Message,
+        | "status"
+        | "reaction"
+        | "reactionBy"
+        | "reactionIsOwn"
+        | "read"
+        | "starred"
+      >
+    >,
   ) => void;
   /** The phone marked a whole conversation read (`unread: 0`). */
   onConversationRead: (conversationId: string) => void;
@@ -891,6 +901,13 @@ export function mapWireMessage(
     ...(asString(value.reaction, "") !== ""
       ? { reaction: asString(value.reaction, "") }
       : {}),
+    // Round 54 — the reaction's author, synced from the phone.
+    // Absent on older hubs: no `reactionBy` key (unknown owner)
+    // and `reactionIsOwn` false (not-mine — the safe default).
+    ...(asString(value.reaction_by, "") !== ""
+      ? { reactionBy: asString(value.reaction_by, "") }
+      : {}),
+    reactionIsOwn: asBool(value.reaction_is_own),
     ...(syncAttachments.length > 0 ? { syncAttachments } : {}),
   };
 }
@@ -4421,10 +4438,20 @@ export class SyncEngine {
     // The phone omits a null `reaction` on encode, so a removal is
     // signalled by its own flag — `reaction_removed: true` clears the
     // reaction (null → the column is cleared by updateMessageFields).
+    // Round 54 — the author rides with the reaction: a set carries
+    // the hub's author (absent = the hub user's own or unknown — both
+    // read as the frame says), a removal clears the author with the
+    // emoji. An author-only frame (no reaction change) cannot occur —
+    // the hub only sends the author when the reaction changes — but
+    // if one ever arrives, the stored author is left alone.
     if (payload.reaction_removed === true) {
       patch.reaction = null;
+      patch.reactionBy = null;
+      patch.reactionIsOwn = false;
     } else if ("reaction" in payload) {
       patch.reaction = asStringOrNull(payload.reaction);
+      patch.reactionBy = asStringOrNull(payload.reaction_by);
+      patch.reactionIsOwn = payload.reaction_is_own === true;
     }
     if (typeof payload.read === "boolean") patch.read = payload.read;
     if (typeof payload.starred === "boolean") patch.starred = payload.starred;
@@ -4433,7 +4460,11 @@ export class SyncEngine {
     this.callbacks.onMessageUpdated(conversationId, messageId, {
       ...(patch.status !== undefined ? { status: patch.status } : {}),
       ...(patch.reaction !== undefined
-        ? { reaction: patch.reaction ?? undefined }
+        ? {
+            reaction: patch.reaction ?? undefined,
+            reactionBy: patch.reactionBy ?? undefined,
+            reactionIsOwn: patch.reactionIsOwn,
+          }
         : {}),
       ...(patch.read !== undefined ? { read: patch.read } : {}),
       ...(patch.starred !== undefined ? { starred: patch.starred } : {}),

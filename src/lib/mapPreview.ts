@@ -1,44 +1,68 @@
 /**
- * Map previews for detected addresses (round 53): the same open
- * stack as the phone — Nominatim geocoding
- * (nominatim.openstreetmap.org, free, no key) into a staticmap
- * (staticmap.openstreetmap.de) PNG. The preview image is ALWAYS
- * OpenStreetMap, whatever the user's "Open in" provider choice
- * (see `smartActions.ts` — the choice affects "Open in" only).
+ * Map actions for detected addresses (round 53, reworked round 54):
+ * the card under an address is a "Get directions" button opening
+ * the address in the user's Settings maps-provider choice — EXCEPT
+ * for the Apple Maps provider, where the card is a preview: Relay
+ * unfurls an Apple Maps link (`maps.apple.com/?q=ADDRESS&ll=LAT,LON`)
+ * through the link-preview Open Graph machinery (og:image, og:title
+ * — Apple's own map card in the bubble; free, no key, Relay
+ * doesn't own or host the image).
  *
- * TAP-TO-LOAD only: geocoding sends the address to OSM's server,
- * and addresses can be home addresses — so nothing is fetched
- * until the user taps "Show map" on the card (`MapPreviewCard`).
- * The fetch goes through `@tauri-apps/plugin-http`, the same
- * Rust-side fetch the link previews use (the webview cannot fetch
- * arbitrary URLs — CORS); the static image itself loads as a plain
- * remote `<img>`, like an Open Graph image.
+ * The verdicts, verified by web search 2026-11-25:
+ * - Apple static images: NO keyless method exists (MapKit JS needs
+ *   a paid Developer account + signed JWTs; Maps Web Snapshots need
+ *   a signed URL from the same private key). The OG unfurl is the
+ *   keyless Apple preview instead.
+ * - Google static images: NO keyless method (Static Maps API needs
+ *   a billed API key). Button only.
+ * - OpenStreetMap: the round-53 static service
+ *   (staticmap.openstreetmap.de) is dead (DNS NXDOMAIN, verified
+ *   twice). Per Kristin's explicit preference: no preview, button
+ *   only.
+ * - System default: no provider to preview from. Button only.
  *
- * Nominatim's usage policy is BINDING and this module honors it:
- * - Max 1 request/second per app: geocode requests are serialized
- *   through one queue, each starting ≥1000 ms after the previous
- *   one started (a burst of taps queues instead of hammering).
- * - An identifying User-Agent naming Relay + a contact.
- * - Results MUST be cached: geocodes are cached in memory per
- *   normalized address (256 entries, eldest evicted — the link
- *   preview cache's shape). Failures are NOT cached (unlike the
- *   link preview's cached "no preview"): a transient Nominatim or
- *   static-service outage must not stick for the session, since
- *   the card offers a retry.
+ * The Apple OG preview is HONESTLY UNCONFIRMED: the live fetch of
+ * a maps.apple.com place page serves the page, but the fetch
+ * returned rendered text, not head meta tags, so og:image/og:title
+ * were never directly observed. The balance of evidence says they
+ * exist and are UA-gated (Clerk.AI's docs: Apple Maps URLs render
+ * a map-snapshot card, "pull Open Graph data for title and image",
+ * "scrape with a Safari user agent — a Firefox user agent is
+ * rejected"; Apple's TN3156 documents the OG image rules — 900px
+ * minimum width, 1 MB page limit — and iMessage unfurls
+ * maps.apple.com links into map cards in the real world). One
+ * counterpoint: a SwiftLinkPreview issue reports Apple Maps
+ * previews failing (title came back as "Google maps") — possibly
+ * the same UA issue. So the fetch uses a Safari User-Agent, and
+ * the card FAILS SOFT: no og:image (or any fetch/geocode failure)
+ * → the Apple card is just the "Get directions" button, exactly
+ * like OSM. Do NOT present the Apple preview as working until
+ * Kristin sees the card on a device — the device test is the final
+ * confirmation. A failed OG fetch is cached as "no preview" by the
+ * link-preview cache, like every other link, so it sticks for the
+ * session; the button still works.
  *
- * Fail-soft everywhere: any failure is a `null` geocode, never a
- * throw — the address stays tappable ("Open in Maps") with no
- * preview. The static service is volunteer-run and has had
- * downtime; the card's `<img>` error state covers that side.
+ * Tap-to-load, Apple only: the geocode (Nominatim) and the Apple
+ * page fetch happen ONLY after the user taps "Show map" — the
+ * address is sent to nobody until then. The other providers fetch
+ * nothing at all: their button needs no geocode, since every
+ * directions URL takes the address string directly.
+ *
+ * Nominatim's usage policy is BINDING and this module honors it
+ * (same as round 53): max 1 request/second per app (serialized
+ * queue), an identifying User-Agent naming Relay + a contact, and
+ * results cached (256 entries, eldest evicted). Failures are NOT
+ * cached, so a retry can succeed.
  */
 
 import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
-  mapsUrl,
-  mapsUrlForCoords,
-  type MapsProvider,
-} from "./smartActions";
+  fetchLinkPreview,
+  getCachedLinkPreview,
+  type LinkPreview,
+} from "./linkPreview";
+import { directionsUrl, mapsUrl, type MapsProvider } from "./smartActions";
 
 /** A geocoded address: the coordinates + the name Nominatim resolved. */
 export interface GeocodeResult {
@@ -63,6 +87,13 @@ const pendingGeocodes = new Map<string, Promise<GeocodeResult | null>>();
  * previous request started. */
 let throttleChain: Promise<void> = Promise.resolve();
 let lastGeocodeStartMs = 0;
+
+// Apple serves its maps pages' Open Graph tags to a Safari UA and
+// rejects other UAs (see the module doc) — the Apple preview fetch
+// must use this, not the link preview's default Chrome UA.
+const SAFARI_USER_AGENT =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 " +
+  "(KHTML, like Gecko) Version/18.0 Safari/605.1.15";
 
 /** The cache key for `address`: lowercased, whitespace collapsed,
  * surrounding punctuation trimmed — "123 Main St" and " 123  MAIN
@@ -92,31 +123,71 @@ export function geocodeCacheSize(): number {
   return geocodeCache.size;
 }
 
-/**
- * The static map image URL for a coordinate pair: the
- * staticmap.openstreetmap.de PNG, 600×300 at zoom 15 with a red
- * pushpin on the spot. `width`/`height` are the requested pixel
- * size (the card renders it at its own width — the image is a
- * fixed-size raster, so a larger request just sharpens it).
- */
-export function staticMapUrl(
-  lat: number,
-  lon: number,
-  width = 600,
-  height = 300,
-): string {
-  const center = `${lat},${lon}`;
-  return (
-    `https://staticmap.openstreetmap.de/staticmap.php` +
-    `?center=${center}&zoom=15&size=${width}x${height}` +
-    `&markers=${center},red-pushpin`
-  );
-}
-
 /** The Nominatim search URL for `address` (exported for tests — the
  * fetch itself runs through the Tauri HTTP plugin). */
 export function nominatimSearchUrl(address: string): string {
   return `${NOMINATIM_URL}?format=jsonv2&limit=1&q=${encodeURIComponent(address)}`;
+}
+
+/**
+ * The Apple Maps link Relay unfurls for the preview: the address as
+ * the search query plus the geocoded coordinates as the pin
+ * (`ll`). Coordinates are fixed to 6 decimals so the URL is
+ * deterministic for the cache key.
+ */
+export function appleMapsPreviewUrl(
+  address: string,
+  lat: number,
+  lon: number,
+): string {
+  return (
+    `https://maps.apple.com/?q=${encodeURIComponent(address)}` +
+    `&ll=${lat.toFixed(6)},${lon.toFixed(6)}`
+  );
+}
+
+/**
+ * The Apple Maps preview for `address`: geocode it (Nominatim),
+ * then unfurl the Apple Maps link through the link-preview OG
+ * machinery with a Safari User-Agent. Returns the preview, or
+ * `null` when there is no preview to show (geocode failure, page
+ * fetch failure, or a page with no usable OG tags) — the caller
+ * falls back to the "Get directions" button. Never throws. The
+ * preview is only usable as a card when it carries an image
+ * (`imageUrl`); a title-only preview is also `null` here, so the
+ * card never renders a text-only box for Apple.
+ */
+export async function fetchAppleMapsPreview(
+  address: string,
+): Promise<LinkPreview | null> {
+  const found = await geocodeAddress(address);
+  if (found === null) return null;
+  const preview = await fetchLinkPreview(
+    appleMapsPreviewUrl(address, found.lat, found.lon),
+    SAFARI_USER_AGENT,
+  );
+  return preview !== null && preview.imageUrl !== undefined ? preview : null;
+}
+
+/**
+ * The cached Apple preview for `address`, if this process already
+ * resolved it — a preview with an image, `null` for a cached "no
+ * preview" (or a cached preview with no image), or `undefined`
+ * when uncached. Lets a card render its cached preview on first
+ * paint instead of popping in after mount (the pop-in grows the
+ * thread and shifts the view up). Same key cleaning as the
+ * geocode cache.
+ */
+export function getCachedAppleMapsPreview(
+  address: string,
+): LinkPreview | null | undefined {
+  const found = getCachedGeocode(address);
+  if (found === undefined) return undefined;
+  const cached = getCachedLinkPreview(
+    appleMapsPreviewUrl(address, found.lat, found.lon),
+  );
+  if (cached === undefined) return undefined;
+  return cached !== null && cached.imageUrl !== undefined ? cached : null;
 }
 
 /**
@@ -242,25 +313,24 @@ export async function openMapsAddress(
 }
 
 /**
- * Open a coordinate pair in the user's maps provider (the map
- * preview card's "Open" link): same System-default rule as
- * `openMapsAddress` — `geo:lat,lon` first, OpenStreetMap on the
- * web when nothing handles it.
+ * Open directions to an address in the user's maps provider
+ * (`directionsUrl`, the map card's "Get directions" button): same
+ * System-default rule as `openMapsAddress` — `geo:` first,
+ * OpenStreetMap directions on the web when nothing handles it.
  */
-export async function openMapsCoords(
+export async function openMapsDirections(
   provider: MapsProvider,
-  lat: number,
-  lon: number,
+  address: string,
 ): Promise<void> {
   if (provider === "system") {
     try {
-      await openUrl(mapsUrlForCoords("system", lat, lon));
+      await openUrl(directionsUrl("system", address));
       return;
     } catch {
       // No geo: handler — fall through to the web fallback.
     }
-    await openUrl(mapsUrlForCoords("osm", lat, lon));
+    await openUrl(directionsUrl("osm", address));
     return;
   }
-  await openUrl(mapsUrlForCoords(provider, lat, lon));
+  await openUrl(directionsUrl(provider, address));
 }

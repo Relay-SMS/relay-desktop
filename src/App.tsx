@@ -123,6 +123,7 @@ import {
   useHfpStatus,
 } from "./lib/hfp";
 import { formatPhoneNumberForDisplay } from "./lib/phoneFormat";
+import { toggleReaction } from "./lib/reactions";
 import { loadJson, loadStringArray, saveJson } from "./lib/prefs";
 import type {
   Conversation,
@@ -779,9 +780,20 @@ function App() {
    * (unread 0 arrives) or the revert consumes them.
    */
   const readBackupRef = useRef<Map<string, number>>(new Map());
-  const reactionBackupRef = useRef<Map<string, string | undefined>>(
-    new Map(),
-  );
+  // Round 54 — the optimistic reaction backup is the whole triple:
+  // the emoji, its author, and whether it is the user's own. A
+  // revert must restore all three, or a reverted set would leave a
+  // stale author on the badge.
+  const reactionBackupRef = useRef<
+    Map<
+      string,
+      {
+        reaction: string | undefined;
+        reactionBy: string | null | undefined;
+        reactionIsOwn: boolean | undefined;
+      }
+    >
+  >(new Map());
 
   // Slice 3: ids of messages this session sent (optimistic `local-` ids
   // and their reconciled real ids) — a failed one is tappable to retry.
@@ -1520,10 +1532,16 @@ function App() {
           // carries the signed body + server date, where the
           // reconciled row still has the body as typed. Replace — but
           // keep a reaction the user set optimistically that the push
-          // doesn't know about yet.
+          // doesn't know about yet (the whole triple — emoji, author,
+          // ownership — round 54).
           const merged =
             existing.reaction && !message.reaction
-              ? { ...message, reaction: existing.reaction }
+              ? {
+                  ...message,
+                  reaction: existing.reaction,
+                  reactionBy: existing.reactionBy,
+                  reactionIsOwn: existing.reactionIsOwn,
+                }
               : message;
           return {
             ...prev,
@@ -2079,7 +2097,14 @@ function App() {
           setMessagesById((prev) => ({
             ...prev,
             [conversationId]: (prev[conversationId] ?? []).map((m) =>
-              m.id === messageId ? { ...m, reaction: prevReaction } : m,
+              m.id === messageId
+                ? {
+                    ...m,
+                    reaction: prevReaction?.reaction,
+                    reactionBy: prevReaction?.reactionBy,
+                    reactionIsOwn: prevReaction?.reactionIsOwn,
+                  }
+                : m,
             ),
           }));
           setDialog({
@@ -3464,29 +3489,57 @@ function App() {
     sendMessage(conversationId, body, undefined, undefined, attachment);
   };
 
-  // Tapping the same emoji again removes the reaction. In the linked
-  // app the toggle writes through to the phone (a reaction is one SMS,
-  // exactly as reacting on the phone); the previous reaction is backed
-  // up so a refusal can revert it.
-  const reactToMessage = (conversationId: string, messageId: string, emoji: string) => {
+  // Tapping the same emoji again removes the reaction — but only
+  // the user's own (round 54): a tap on someone else's same emoji
+  // is a no-op and the picker stays open, so the user can pick a
+  // different emoji instead. In the linked app the toggle writes
+  // through to the phone (a reaction is one SMS, exactly as
+  // reacting on the phone); the previous reaction is backed up so
+  // a refusal can revert it. Returns whether the tap applied.
+  const reactToMessage = (
+    conversationId: string,
+    messageId: string,
+    emoji: string,
+  ): boolean => {
     const current = (messagesById[conversationId] ?? []).find(
       (m) => m.id === messageId,
-    )?.reaction;
-    reactionBackupRef.current.set(messageId, current);
-    const next = current === emoji ? undefined : emoji;
+    );
+    if (!current) return false;
+    const { reaction, changed } = toggleReaction(
+      current.reaction,
+      emoji,
+      current.reactionIsOwn === true,
+    );
+    if (!changed) return false;
+    // The hub is the source of truth: the phone's `setReaction`
+    // choke point stores the new reaction as the user's own. The
+    // optimistic set mirrors that — own, authorless.
+    reactionBackupRef.current.set(messageId, {
+      reaction: current.reaction,
+      reactionBy: current.reactionBy,
+      reactionIsOwn: current.reactionIsOwn,
+    });
     setMessagesById((prev) => ({
       ...prev,
       [conversationId]: (prev[conversationId] ?? []).map((m) =>
-        m.id === messageId ? { ...m, reaction: next } : m,
+        m.id === messageId
+          ? {
+              ...m,
+              reaction,
+              reactionBy: undefined,
+              reactionIsOwn: reaction === undefined ? undefined : true,
+            }
+          : m,
       ),
     }));
     if (isTauri()) {
       void engineRef.current?.setReaction(
         conversationId,
         messageId,
-        next ?? null,
+        reaction ?? null,
       );
     }
+    return true;
   };
 
   const deleteMessage = (conversationId: string, messageId: string) => {

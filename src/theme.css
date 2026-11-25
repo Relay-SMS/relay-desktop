@@ -1641,6 +1641,17 @@ button.list-banner {
   font-weight: 600;
 }
 
+/* Round 54 — who reacted, at the top of the emoji picker
+   ("❤️ by Curt"): secondary text, one line, above the search. */
+.bubble-picker-reacted-by {
+  font-size: 13px;
+  color: var(--on-surface-variant);
+  padding: 0 4px 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .bubble-picker-search-wrap {
   padding: 0 2px 8px;
 }
@@ -5122,12 +5133,14 @@ button.sync-attachment.failed:hover {
   opacity: 0.8;
 }
 
-/* Round 53 — the tap-to-load map preview: the "Show map" pill
-   (same shape as the OTP pill above), the loading line, and the
-   loaded card (same box as the link preview card). */
+/* Round 53, reworked round 54 — the map card is just a "Get
+   directions" button (no preview image: no provider offers a free
+   keyless static map — see MapPreviewCard), except Apple Maps,
+   which gets a tap-to-load Open Graph preview: the "Show map" pill
+   and loading line below, and the preview itself reuses the link
+   preview card classes with a directions footer. Pill shape, same
+   as the OTP pill above. */
 .map-preview-load {
-  margin-top: 12px;
-  align-self: flex-start;
   display: inline-flex;
   align-items: center;
   padding: 9px 15px;
@@ -5146,70 +5159,34 @@ button.sync-attachment.failed:hover {
 }
 
 .map-preview-loading {
-  margin-top: 12px;
   font-size: 14px;
   opacity: 0.8;
 }
 
-.map-preview-card {
-  display: block;
-  width: 100%;
-  margin-top: 8px;
-  border-radius: 12px;
-  border: 1px solid var(--outline);
-  background: var(--surface);
-  overflow: hidden;
+.map-preview-apple-footer {
+  padding: 0 12px 12px;
+}
+.map-preview-directions-wrap {
+  margin-top: 12px;
+  align-self: flex-start;
 }
 
-.map-preview-image {
-  display: block;
-  width: 100%;
-  aspect-ratio: 2 / 1;
-  object-fit: cover;
-  -webkit-user-drag: none;
-  user-select: none;
-}
-
-.map-preview-text {
-  padding: 12px;
-}
-
-.map-preview-name {
-  font-size: 14px;
-  font-weight: 600;
-  line-height: 1.35;
+.map-preview-directions {
+  display: inline-flex;
+  align-items: center;
+  padding: 9px 15px;
+  border-radius: 999px;
+  border: 1px solid var(--on-surface-60);
+  background: transparent;
   color: var(--on-surface);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-.map-preview-footer {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-  margin-top: 6px;
-}
-
-.map-preview-attribution {
-  font-size: 11px;
-  line-height: 1.35;
-  color: var(--on-surface-variant);
-}
-
-.map-preview-open {
-  flex-shrink: 0;
-  background: none;
-  border: none;
-  padding: 0;
   font: inherit;
-  font-size: 13px;
-  color: var(--on-surface);
-  text-decoration: underline;
-  text-underline-offset: 2px;
+  font-size: 14px;
+  line-height: 1.2;
   cursor: pointer;
+}
+
+.map-preview-directions:hover {
+  background: rgba(128, 128, 128, 0.12);
 }
 
 .map-preview-error {

@@ -317,5 +317,22 @@ pub fn migrations() -> Vec<Migration> {
         ",
             kind: MigrationKind::Up,
         },
+        // Round 54 — ownership-aware reactions: the reaction's
+        // author, synced from the phone. `reaction_by` is the
+        // reactor's raw address (NULL when the reaction is the
+        // user's own or its owner is unknown); `reaction_is_own`
+        // is 1 only for the user's own reaction. NULL / 0 on every
+        // existing row: unknown ownership, read as not-mine — a
+        // pre-migration badge can be replaced but never removed by
+        // tapping the same emoji.
+        Migration {
+            version: 12,
+            description: "round 54 reactions: author columns on messages",
+            sql: "
+            ALTER TABLE messages ADD COLUMN reaction_by TEXT;
+            ALTER TABLE messages ADD COLUMN reaction_is_own INTEGER NOT NULL DEFAULT 0;
+        ",
+            kind: MigrationKind::Up,
+        },
     ]
 }

@@ -5828,16 +5828,24 @@ button.sync-attachment.failed:hover {
    black pane like every other raised surface there — the text and
    icons stay fully readable. */
 .detail-encryption {
-  padding: 0 0 8px;
+  /* Measured from Kristin's mockup (1453×974, ~1:1 with the 315px
+     pane): phone-number bottom y195 → box top y247 ≈ 50px above the
+     box (contact padding-bottom 16px + 34px here); box bottom y319
+     → Schedule row top ≈348 ≈ 30px below it — set to 32px to match
+     the menu→media-tabs gap in code (actions padding-bottom 16px +
+     section padding-top 16px). */
+  padding: 34px 0 24px;
 }
 
 .detail-encrypt-box {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 18px;
   width: 100%;
-  padding: 12px;
-  border-radius: 12px;
+  padding: 14px 16px;
+  /* 20px corners, like the other rounded desktop elements
+     (Kristin 2026-11-24; the mockup's corner arc measures ~19px). */
+  border-radius: 20px;
   background: var(--surface-high);
   color: var(--on-surface);
   text-align: left;
@@ -5852,18 +5860,26 @@ button.sync-attachment.failed:hover {
 .detail-encrypt-text {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   min-width: 0;
   flex: 1;
 }
 
 .detail-encrypt-title {
-  font-size: 14px;
+  /* 13px, measured from the mockup: "Not encrypted" spans 87px,
+     and the width calibration (name 18px → 97px, Schedule 14px →
+     61px) puts 13px at 87px; 14px would be 93px. */
+  font-size: 13px;
   font-weight: 700;
+  line-height: 1.25;
 }
 
 .detail-encrypt-sub {
-  font-size: 12px;
+  /* 11px, measured from the mockup: "Encryption starts
+     automatically" spans 169px (11px → 172px by the same
+     calibration; 12px → 187px). Two-line pitch 13px. */
+  font-size: 11px;
+  line-height: 1.2;
   color: var(--on-surface-variant);
 }
 

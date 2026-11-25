@@ -301,8 +301,11 @@ export function DetailPane({
     y: number;
   } | null>(null);
   // The box's RETRYING state: set when a popup method is tapped, so
-  // the box shows the tap took effect ("Retrying…" / "Checking if
-  // … uses Relay…"). It clears on the peer-state update, on the
+  // the box shows the tap took effect. The title stays "Not
+  // encrypted" in every non-encrypted state (Kristin 2026-11-24) —
+  // RETRYING only swaps the subtitle to the checking text, and the
+  // box stops being tappable (the tap already took effect — the box
+  // IS the feedback). It clears on the peer-state update, on the
   // phone's `action_result` (via `e2eProbeResultKey`), or on the
   // timeout below — whichever comes first.
   const [retrying, setRetrying] = useState(false);

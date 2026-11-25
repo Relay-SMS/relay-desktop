@@ -201,15 +201,15 @@ export function resolveE2eBoxState(
 }
 
 /**
- * The box's title / subtitle / icon for one state. Wordings match
- * mobile's English strings: the PROBING title is
- * `e2e_details_setting_up` ("Checking if %1$s uses Relay…"), the
- * RETRYING title is `e2e_details_retrying` ("Retrying…"), and the
- * auto-start subtitle is the desktop's "they" form of
- * `e2e_details_auto_start` (the mockup's wording). `name` is the
- * contact's display name; a group names nobody (its subtitle is
- * the every-member form, its checking title mobile's
- * `e2e_details_group_checking`).
+ * The box's title / subtitle / icon for one state. The title is
+ * "Not encrypted" in EVERY non-encrypted state (Kristin 2026-11-24
+ * — the checking text is the subtitle, never the title). Checking
+ * (PROBING, or RETRYING after a method tap) uses her wording
+ * "Checking to see if %1$s uses Relay…" as the subtitle; the
+ * not-checked subtitle is the mockup's auto-start text. The
+ * ENCRYPTED title/subtitle are unchanged. `name` is the contact's
+ * display name; a group names nobody (its subtitle is the
+ * every-member form, its checking subtitle the everyone form).
  */
 export function e2eBoxContent(
   state: E2ePeerState,
@@ -223,10 +223,10 @@ export function e2eBoxContent(
   const { name, isGroup, verified, retrying } = options;
   if (retrying) {
     return {
-      title: "Retrying…",
+      title: "Not encrypted",
       subtitle: isGroup
-        ? "Checking if everyone uses Relay…"
-        : `Checking if ${name} uses Relay…`,
+        ? "Checking to see if everyone uses Relay…"
+        : `Checking to see if ${name} uses Relay…`,
       icon: "open",
     };
   }
@@ -243,12 +243,10 @@ export function e2eBoxContent(
       };
     case "probing":
       return {
-        title: isGroup
-          ? "Checking if everyone uses Relay…"
-          : `Checking if ${name} uses Relay…`,
+        title: "Not encrypted",
         subtitle: isGroup
-          ? "Encryption starts automatically when every member uses Relay."
-          : "Encryption starts automatically when they use Relay.",
+          ? "Checking to see if everyone uses Relay…"
+          : `Checking to see if ${name} uses Relay…`,
         icon: "open",
       };
     case "unknown":

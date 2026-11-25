@@ -1282,3 +1282,50 @@ export function SendEncryptedIcon({ size = 20, className }: IconProps) {
     </svg>
   );
 }
+
+/*
+ * Encryption box (2026-11-24) — Kristin's Ionicons-style outlines
+ * (~/workspace/user/files/lock-open-outline.svg +
+ * chevron-forward-outline.svg, supplied 2026-11-24) for the
+ * detail-pane encryption box. Path data is copied verbatim; the
+ * #999999 strokes become `currentColor` so the call site tints
+ * them from the theme (the grey would vanish on a light pane).
+ * Ionicons are MIT — see THIRD_PARTY_NOTICES.md.
+ */
+
+/** Open padlock — lock-open-outline.svg, 21x21 viewBox. The box's
+ * icon in every non-encrypted state. */
+export function LockOpenIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 21 21" fill="none" stroke="currentColor">
+      <path
+        d="M13.7812 4.59375C13.7812 3.72351 13.4355 2.88891 12.8202 2.27356C12.2048 1.6582 11.3702 1.3125 10.5 1.3125C9.62976 1.3125 8.79516 1.6582 8.17981 2.27356C7.56445 2.88891 7.21875 3.72351 7.21875 4.59375V8.53125"
+        strokeWidth="1.4375"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M5.90625 8.53125H15.0938C16.1811 8.53125 17.0625 9.41269 17.0625 10.5V17.7188C17.0625 18.8061 16.1811 19.6875 15.0938 19.6875H5.90625C4.81894 19.6875 3.9375 18.8061 3.9375 17.7188V10.5C3.9375 9.41269 4.81894 8.53125 5.90625 8.53125Z"
+        strokeWidth="1.4375"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </Base>
+  );
+}
+
+/** Chevron pointing right — chevron-forward-outline.svg, 18x18
+ * viewBox. The box's trailing affordance. Differs from
+ * ChevronRightIcon (the 24x24 Material chevron, strokeWidth 2). */
+export function ChevronForwardIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 18 18" fill="none" stroke="currentColor">
+      <path
+        d="M6.46875 3.9375L11.5312 9L6.46875 14.0625"
+        strokeWidth="1.6875"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </Base>
+  );
+}

@@ -21,6 +21,7 @@ const {
   dialRequest,
   disconnectFromPhone,
   editNoteMessage,
+  endCallRequest,
   forgetPhone,
   formatLastSeen,
   hfpAnswer,
@@ -116,6 +117,13 @@ describe("link wrappers", () => {
     await assert.rejects(dialRequest("+15550142343"), /not available/);
     assert.deepEqual(coreStub.getInvokeCalls(), [
       { cmd: "dial_request", args: { number: "+15550142343" } },
+    ]);
+  });
+
+  test("end_call_request sends no arguments", async () => {
+    await assert.rejects(endCallRequest(), /not available/);
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      { cmd: "end_call_request", args: undefined },
     ]);
   });
 

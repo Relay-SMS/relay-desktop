@@ -1,13 +1,14 @@
 /**
  * node:test for the live-calling frames in `src/lib/sync.ts`: the
- * `incoming_call` / `call_state` / `dial_result` frames drive the
- * call store, `onIncomingCall` fires exactly once per incoming call
- * (the OS-notification hook), and `dialCall` dials over Wi-Fi first
- * with the HFP fallback. The engine runs against in-memory `./db` /
- * `./link` stubs (see `tests/sync-reconnect-hooks.mjs`, registered
- * below — the shared hook file is untouched), and the HFP side is
- * driven through the test-only status setter + the stubbed `invoke`.
- * Run with plain node:
+ * `incoming_call` / `call_state` / `dial_result` /
+ * `end_call_result` frames drive the call store, `onIncomingCall`
+ * fires exactly once per incoming call (the OS-notification hook),
+ * and `dialCall` dials over Wi-Fi first with the HFP fallback.
+ * The engine runs against in-memory `./db` / `./link` stubs (see
+ * `tests/sync-reconnect-hooks.mjs`, registered below — the shared
+ * hook file is untouched), and the HFP side is driven through the
+ * test-only status setter + the stubbed `invoke`. Run with plain
+ * node:
  *
  *   node --test --import ./tests/register-hooks.mjs tests/syncCalls.test.ts
  */
@@ -23,7 +24,9 @@ const {
   callStore,
   declineCall,
   hangupCall,
+  requestEndCallViaSync,
   resetCall,
+  resolveEndCallResult,
   startIncomingCall,
   startOutgoingCall,
 } = await import("../src/lib/calls.ts");
@@ -140,6 +143,10 @@ describe("call frames", () => {
   afterEach(() => {
     engine.dispose();
     resetCallStore();
+    // A leftover pending sync hangup (a failed test) must not
+    // hold its single-flight slot into the next test. A no-op
+    // when nothing is pending.
+    resolveEndCallResult(false, "failed");
     delete globalThis.window;
     coreStub.resetInvokeImpl();
   });
@@ -483,6 +490,56 @@ describe("call frames", () => {
     });
     assert.equal(callStore.getSnapshot().state, "idle");
     assert.equal(dialFailures.length, 0);
+  });
+
+  test("end_call_result ok=true resolves the pending hangup as ended", async () => {
+    // The sync hangup sends over the real link wrapper (the
+    // engine's `./link` stub is only for `sync.ts` itself), so
+    // the invoke needs an answering impl instead of the default
+    // reject — otherwise the send fails at once.
+    coreStub.setInvokeImpl(() => undefined);
+    const pending = requestEndCallViaSync();
+    await linkStub.emitSyncMessage({ type: "end_call_result", ok: true });
+    assert.equal(await pending, "ended");
+  });
+
+  test("end_call_result permission_denied resolves the pending hangup", async () => {
+    coreStub.setInvokeImpl(() => undefined);
+    const pending = requestEndCallViaSync();
+    await linkStub.emitSyncMessage({
+      type: "end_call_result",
+      ok: false,
+      error: "permission_denied",
+    });
+    assert.equal(await pending, "permission_denied");
+  });
+
+  test("end_call_result no_call resolves the pending hangup", async () => {
+    coreStub.setInvokeImpl(() => undefined);
+    const pending = requestEndCallViaSync();
+    await linkStub.emitSyncMessage({
+      type: "end_call_result",
+      ok: false,
+      error: "no_call",
+    });
+    assert.equal(await pending, "no_call");
+  });
+
+  test("end_call_result ok=false without an error code resolves failed", async () => {
+    coreStub.setInvokeImpl(() => undefined);
+    const pending = requestEndCallViaSync();
+    await linkStub.emitSyncMessage({ type: "end_call_result", ok: false });
+    assert.equal(await pending, "failed");
+  });
+
+  test("a late end_call_result with no pending hangup is ignored", async () => {
+    await linkStub.emitSyncMessage({ type: "end_call_result", ok: true });
+    await linkStub.emitSyncMessage({
+      type: "end_call_result",
+      ok: false,
+      error: "permission_denied",
+    });
+    assert.equal(callStore.getSnapshot().state, "idle");
   });
 
   test("dialCall sends dial_request over Wi-Fi and stays ringing", async () => {

@@ -718,12 +718,14 @@ describe("e2e engine plumbing", () => {
     await engine.setE2eVerified("+33611111111", true);
     await engine.setE2eVerified("+33611111111", false);
     await engine.retryE2eProbe("+33622222222");
+    await engine.retryE2eProbe("+33622222222", "alternate");
     assert.deepEqual(linkStub.getSetE2eVerifiedCalls(), [
       { address: "+33611111111", verified: true },
       { address: "+33611111111", verified: false },
     ]);
     assert.deepEqual(linkStub.getRetryE2eProbeCalls(), [
-      { address: "+33622222222" },
+      { address: "+33622222222", method: "standard" },
+      { address: "+33622222222", method: "alternate" },
     ]);
   });
 
@@ -797,6 +799,102 @@ describe("e2e engine plumbing", () => {
       ok: true,
     });
     assert.deepEqual(reverted, []);
+  });
+
+  test("an accepted retry with budget_exhausted reports the probe result, never a revert", async () => {
+    const reverted = [];
+    const results = [];
+    const engine = new SyncEngine(
+      makeCallbacks({
+        onActionReverted: (info) => reverted.push(info),
+        onE2eProbeResult: (info) => results.push(info),
+      }),
+    );
+    assert.equal(await engine.init(), true);
+    await driveToLive(engine);
+    await linkStub.emitSyncMessage({
+      type: "action_result",
+      action: "retry_e2e_probe",
+      address: "+33622222222",
+      ok: true,
+      budget_exhausted: true,
+    });
+    // The retry SUCCEEDED — nothing reverts. The budget flag rides
+    // the probe result so the app can show its own notice.
+    assert.deepEqual(reverted, []);
+    assert.deepEqual(results, [
+      {
+        address: "+33622222222",
+        ok: true,
+        budgetExhausted: true,
+      },
+    ]);
+  });
+
+  test("an accepted retry without the flag reports budgetExhausted false", async () => {
+    const results = [];
+    const engine = new SyncEngine(
+      makeCallbacks({
+        onE2eProbeResult: (info) => results.push(info),
+      }),
+    );
+    assert.equal(await engine.init(), true);
+    await driveToLive(engine);
+    await linkStub.emitSyncMessage({
+      type: "action_result",
+      action: "retry_e2e_probe",
+      address: "+33622222222",
+      ok: true,
+    });
+    assert.deepEqual(results, [
+      {
+        address: "+33622222222",
+        ok: true,
+        budgetExhausted: false,
+      },
+    ]);
+  });
+
+  test("a refused retry reports the probe result AND the revert, with the phone's code and message", async () => {
+    const reverted = [];
+    const results = [];
+    const engine = new SyncEngine(
+      makeCallbacks({
+        onActionReverted: (info) => reverted.push(info),
+        onE2eProbeResult: (info) => results.push(info),
+      }),
+    );
+    assert.equal(await engine.init(), true);
+    await driveToLive(engine);
+    await linkStub.emitSyncMessage({
+      type: "action_result",
+      action: "retry_e2e_probe",
+      address: "+33622222222",
+      ok: false,
+      code: "rate_limited",
+      message: "Too many encryption checks for this contact — try again later.",
+    });
+    // Both readers fire: the result clears the box's RETRYING state,
+    // the revert drives the failure dialog with the phone's message.
+    assert.deepEqual(results, [
+      {
+        address: "+33622222222",
+        ok: false,
+        code: "rate_limited",
+        message:
+          "Too many encryption checks for this contact — try again later.",
+        budgetExhausted: false,
+      },
+    ]);
+    assert.deepEqual(reverted, [
+      {
+        action: "retry_e2e_probe",
+        address: "+33622222222",
+        code: "rate_limited",
+        message:
+          "Too many encryption checks for this contact — try again later.",
+      },
+    ]);
   });
 
   test("a frame that never leaves reverts at once with not_connected", async () => {

@@ -219,12 +219,12 @@ export function getSetE2eVerifiedCalls() {
   return setE2eVerifiedCalls.map((call) => ({ ...call }));
 }
 
-export async function retryE2eProbe(address) {
-  retryE2eProbeCalls.push({ address });
+export async function retryE2eProbe(address, method = "standard") {
+  retryE2eProbeCalls.push({ address, method });
   maybeFailE2eCommand();
 }
 
-/** `{ address }` pairs `retryE2eProbe` was called with, in order. */
+/** `{ address, method }` pairs `retryE2eProbe` was called with, in order. */
 export function getRetryE2eProbeCalls() {
   return retryE2eProbeCalls.map((call) => ({ ...call }));
 }

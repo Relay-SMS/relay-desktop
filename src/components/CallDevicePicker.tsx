@@ -68,6 +68,15 @@ export function CallDevicePicker({
         aria-modal="true"
         aria-label="Audio devices"
       >
+        {/* The shared top-right X, like the other dialogs. */}
+        <button
+          type="button"
+          className="dialog-close"
+          onClick={onClose}
+          aria-label="Close"
+        >
+          ×
+        </button>
         <h2 className="call-device-title">Audio devices</h2>
         <div className="call-device-row">
           <label className="call-device-label" htmlFor="call-mic-select">

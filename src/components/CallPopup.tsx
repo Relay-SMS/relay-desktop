@@ -27,14 +27,14 @@
  * the store only once the HFP command went through, and hangup
  * ends the UI only once the hangup went through — a failed command
  * leaves the popup up for a retry instead of pretending the call
- * ended, and shows a note saying so. Without HFP the mute AND
- * hangup buttons are disabled (there is no desktop audio to mute,
- * and Wi-Fi cannot end a call) with a note below the buttons to
- * end it on the phone. Without HFP the popup also shows a close
- * button next to the gear (Kristin's filled close-circle icon) —
- * it hides the popup only, the call continues on the phone; with
- * HFP the hangup button ends the call, so no close button renders
- * and the gear stays in its current spot.
+ * ended, and shows a note saying so. Hangup works without
+ * Bluetooth too (the sync link ends the call on the phone), so the
+ * red button is always enabled; only the mute buttons disable
+ * without HFP (there is no desktop audio to mute). After a failed
+ * hangup the popup shows a close button next to the gear
+ * (Kristin's filled close-circle icon) — it hides the popup only,
+ * the call continues on the phone; otherwise no close button
+ * renders and the gear stays in its current spot.
  * The message button navigates to the thread (App-owned) — it
  * disables when that thread is already open.
  */
@@ -240,7 +240,7 @@ export function CallPopup({
   onMessage: (party: CallParty) => void;
   /** Hide the popup only — the call continues on the phone
    * (App-owned, `dismissCall`). The close button that calls it
-   * renders only without Bluetooth (see
+   * renders only after a failed hangup (see
    * `callCloseButtonVisible`); a closing popup takes no clicks, so
    * it never fires from the exit slide. */
   onDismiss: () => void;
@@ -260,17 +260,24 @@ export function CallPopup({
     reset: resetPickerExit,
   } = useDialogExit(() => setPickerOpen(false), CALL_SLIDE_MS);
   // A failed hangup shows a note (the popup stays for a retry —
-  // the call is still live on the phone). One attempt's note: a
-  // new call phase or a changed HFP session clears it, so the
-  // retry starts fresh instead of showing a stale failure.
-  const [hangupFailed, setHangupFailed] = useState(false);
+  // the call is still live on the phone) and reveals the close
+  // button. The reason matters: a permission refusal names the
+  // fix, anything else gets the generic retry note. One attempt's
+  // note: a new call phase or a changed HFP session clears it, so
+  // the retry starts fresh instead of showing a stale failure.
+  const [hangupFailed, setHangupFailed] = useState<
+    false | "generic" | "permission"
+  >(false);
   useEffect(() => {
     setHangupFailed(false);
   }, [snapshot.state, hfpConnected]);
 
   const onHangup = async () => {
-    const ended = await hangupActiveCall();
-    setHangupFailed(!ended);
+    const outcome = await hangupActiveCall();
+    if (outcome === "ended") setHangupFailed(false);
+    else if (outcome === "permission_denied")
+      setHangupFailed("permission");
+    else setHangupFailed("generic");
   };
 
   const party = snapshot.party;
@@ -302,17 +309,16 @@ export function CallPopup({
           <SettingsGearIcon size={24} />
         </button>
         {/* The close button, next to the gear (Kristin's mockup):
-            without Bluetooth — with Bluetooth the hangup button
-            ends the call, so the gear sits alone in its current
-            spot — and after a failed hangup, as the way out of a
-            popup whose hangup has nothing to end. Hides the popup
-            only; the call continues on the phone (the tooltip says
-            so honestly), and the thread header's phone icon brings
-            it back. The dismiss slides out through the same closing
-            path as every other exit (`useClosingCallPopup` +
-            `dismissedPopupKind`), never a snap. The incoming popup
-            has no close button at all. */}
-        {callCloseButtonVisible(snapshot, hfpConnected, hangupFailed) && (
+            after a failed hangup only, as the way out of a popup
+            whose hangup has nothing to end — hangup works without
+            Bluetooth now, so the no-Bluetooth case no longer shows
+            it. Hides the popup only; the call continues on the
+            phone (the tooltip says so honestly), and the thread
+            header's phone icon brings it back. The dismiss slides
+            out through the same closing path as every other exit
+            (`useClosingCallPopup` + `dismissedPopupKind`), never a
+            snap. The incoming popup has no close button at all. */}
+        {callCloseButtonVisible(snapshot, hangupFailed !== false) && (
           <button
             type="button"
             className="call-popup-close"
@@ -348,10 +354,11 @@ export function CallPopup({
           best.
         </div>
       )}
-      {hangupFailed && hfpConnected && (
+      {hangupFailed !== false && (
         <div className="call-popup-note">
-          Couldn&apos;t end the call — try again or end it on your
-          phone.
+          {hangupFailed === "permission"
+            ? "Allow Relay to answer phone calls on your phone"
+            : "Couldn't end the call — try again or end it on your phone."}
         </div>
       )}
       <div className="call-popup-actions">
@@ -382,11 +389,8 @@ export function CallPopup({
           type="button"
           className="call-btn call-btn-hangup"
           onClick={() => void onHangup()}
-          disabled={!hfpConnected}
           aria-label="End call"
-          title={
-            hfpConnected ? "End call" : "Bluetooth isn't connected"
-          }
+          title="End call"
         >
           <PhoneHangupIcon size={31} />
         </button>
@@ -424,11 +428,6 @@ export function CallPopup({
           )}
         </button>
       </div>
-      {!hfpConnected && (
-        <div className="call-popup-note call-popup-note-below">
-          Bluetooth isn&apos;t connected — end the call on your phone.
-        </div>
-      )}
       {pickerOpen && (
         <CallDevicePicker
           // The picker's own close, or the popup sliding out

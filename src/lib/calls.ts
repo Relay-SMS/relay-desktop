@@ -3,9 +3,9 @@
  * triggers in the live-audio round).
  *
  * The triggers are real now: `incoming_call` / `call_state` /
- * `dial_result` frames arrive over the Wi-Fi sync link (handled in
- * `sync.ts`), and the Bluetooth HFP session reports its own call
- * state (`hfp.ts`). Both drive this store, and both can say the same
+ * `dial_result` / `end_call_result` frames arrive over the Wi-Fi
+ * sync link (handled in `sync.ts`), and the Bluetooth HFP session
+ * reports its own call state (`hfp.ts`). Both drive this store, and both can say the same
  * thing twice — the reducer no-ops every action that doesn't apply
  * to the current state, so duplicate accepts / connects / ends are
  * harmless and no call site needs to guard first.
@@ -40,24 +40,27 @@
  * no exit path can leave the ring playing. Fire-and-forget: a
  * failed invoke must never break the call UI.
  *
- * Dismiss: with no Bluetooth the hangup button is disabled (only
- * the default dialer or Bluetooth HFP can end a call on Android),
- * so a live call would leave the large popup on screen with no way
- * to get it off. The popup's close button hides the popup only —
- * the call continues on the phone — by setting `dismissed` on the
- * snapshot; the popups render only while `!dismissed`. Dismissing
- * also stops the ringtone. `dismissed` survives accept / connect
- * (the whole call stays hidden) and clears on a new call, on reset,
- * and on `undismiss` — the thread header's phone icon brings a
- * dismissed call's popup back (so Bluetooth connected mid-call
- * still reaches the hangup button). Undismiss restores the popup
- * only, never the ringtone: a dismissed call stays silent. Only
- * the large popup has a close button — the incoming popup goes
- * away on its own once the caller stops or the call is answered,
- * and a close button there would look wrong.
+ * Dismiss: hangup works without Bluetooth now (the sync link ends
+ * the call on the phone — see `requestEndCallViaSync` below), so
+ * the large popup's close button shows only after a failed hangup
+ * — the way out of a popup whose hangup has nothing to end (a call
+ * that never connected, or a phone that refused the end). The
+ * button hides the popup only — the call continues on the phone —
+ * by setting `dismissed` on the snapshot; the popups render only
+ * while `!dismissed`. Dismissing also stops the ringtone.
+ * `dismissed` survives accept / connect (the whole call stays
+ * hidden) and clears on a new call, on reset, and on `undismiss`
+ * — the thread header's phone icon brings a dismissed call's popup
+ * back (so a dismissed call can still be hung up from the popup on
+ * retry). Undismiss restores the popup only, never the ringtone: a
+ * dismissed call stays silent. Only the large popup has a close
+ * button — the incoming popup goes away on its own once the caller
+ * stops or the call is answered, and a close button there would
+ * look wrong.
  */
 import { invoke } from "@tauri-apps/api/core";
 import { useSyncExternalStore } from "react";
+import { endCallRequest } from "./link";
 import { formatPhoneNumberForDisplay } from "./phoneFormat";
 import type { AvatarSource } from "./types";
 
@@ -326,25 +329,25 @@ export function dismissedPopupKind(
 
 /**
  * Whether the large popup shows its close button: while the large
- * popup is live (outgoing / active) and not dismissed, and either
- * WITHOUT Bluetooth — with Bluetooth the red hangup button ends
- * the call and closes the dialog, so the close button isn't
- * needed — or after a failed hangup, as the way out of a popup
- * whose hangup has nothing to end (a call that never connected).
- * The button hides the popup only; the phone icon brings it back
- * (see `undismiss`), so a dismissed call can still be hung up
- * from the popup on retry. The incoming popup never has one (it
- * goes away on its own once the caller stops or the call is
- * answered). The gear stays right-aligned in its current spot
- * when the close button is absent (see `CallPopup.css`).
+ * popup is live (outgoing / active) and not dismissed, and only
+ * after a failed hangup — the way out of a popup whose hangup has
+ * nothing to end (a call that never connected, or a phone that
+ * refused the end). Hangup works without Bluetooth now (the sync
+ * link ends the call on the phone), so the no-Bluetooth case no
+ * longer shows it. The button hides the popup only; the phone
+ * icon brings it back (see `undismiss`), so a dismissed call can
+ * still be hung up from the popup on retry. The incoming popup
+ * never has one (it goes away on its own once the caller stops or
+ * the call is answered). The gear stays right-aligned in its
+ * current spot when the close button is absent (see
+ * `CallPopup.css`).
  */
 export function callCloseButtonVisible(
   snapshot: CallSnapshot,
-  hfpConnected: boolean,
   hangupFailed = false,
 ): boolean {
   return (
-    (!hfpConnected || hangupFailed) &&
+    hangupFailed &&
     !snapshot.dismissed &&
     (snapshot.state === "outgoing" || snapshot.state === "active")
   );
@@ -476,8 +479,9 @@ export function declineCall(): void {
   dispatch({ type: "decline" });
 }
 
-/** End an outgoing or active call → ended → idle. The HFP hangup
- * itself happens in `hfp.ts` (`hangupActiveCall`). */
+/** End an outgoing or active call → ended → idle. The end itself
+ * happens in `hfp.ts` (`hangupActiveCall` — HFP when connected,
+ * the sync link otherwise). */
 export function hangupCall(): void {
   dispatch({ type: "hangup" });
 }
@@ -501,10 +505,10 @@ export function toggleCallSpeaker(): void {
 
 /**
  * Hide the popup for the live call — the call itself is untouched
- * and continues on the phone. The large popup's close button (no
- * Bluetooth only; with Bluetooth the hangup button ends the call
- * instead). Stops the ringtone; the popup stays hidden if the call
- * connects afterwards, and a new call shows its popup again.
+ * and continues on the phone. The large popup's close button
+ * (after a failed hangup only — see `callCloseButtonVisible`).
+ * Stops the ringtone; the popup stays hidden if the call connects
+ * afterwards, and a new call shows its popup again.
  */
 export function dismissCall(): void {
   dispatch({ type: "dismiss" });
@@ -527,4 +531,106 @@ export function showCall(): void {
  */
 export function resetCall(): void {
   dispatch({ type: "reset" });
+}
+
+// ---------------------------------------------------------------------------
+// Sync hangup: ending the call over the Wi-Fi link when Bluetooth
+// HFP isn't connected. The phone ends it itself
+// (`TelecomManager.endCall`) and answers with `end_call_result`
+// (see `onEndCallResult` in `sync.ts`). This module owns the
+// pending-request seam — it is the shared seam between the HFP
+// bridge (which must not import `sync.ts`: `sync.ts` imports it)
+// and the sync engine (which already imports this module).
+// ---------------------------------------------------------------------------
+
+/** How long to wait for the phone's `end_call_result` before the
+ * hangup counts as failed. The phone answers every frame it
+ * receives — a missing answer means the reply was lost, not that
+ * the phone is slow (same reasoning as the dial comment in
+ * `sync.ts`). */
+export const END_CALL_TIMEOUT_MS = 10_000;
+
+/**
+ * The outcome of a sync hangup: `ended` (the phone ended the
+ * call), `no_call` (nothing was live to end — the desired
+ * end-state already), `permission_denied` (the phone refused:
+ * Relay may not answer phone calls there), `failed` (anything
+ * else — the send failed, the answer was lost, or the phone
+ * refused for another reason).
+ */
+export type EndCallOutcome =
+  | "ended"
+  | "failed"
+  | "permission_denied"
+  | "no_call";
+
+/**
+ * The in-flight sync hangup, if any — single-flight: one call at
+ * a time means one pending end, and a second request while one is
+ * pending returns the same promise instead of sending a second
+ * frame.
+ */
+let pendingEndCall: {
+  promise: Promise<EndCallOutcome>;
+  resolve: (outcome: EndCallOutcome) => void;
+  timer: ReturnType<typeof setTimeout>;
+} | null = null;
+
+/**
+ * End the current call over the sync link and await the phone's
+ * answer — UNLIKE dial (fire-and-forget + toast), hangup must
+ * await, because the popup stays up for a retry on refusal. A
+ * second call while one is pending returns the same promise
+ * (single-flight). A send failure (not connected) resolves
+ * `failed` at once — no answer is coming — and a missing answer
+ * resolves `failed` after `END_CALL_TIMEOUT_MS`. `timeoutMs`
+ * exists for the tests (a short override keeps the suite fast);
+ * the app always waits the full timeout.
+ */
+export function requestEndCallViaSync(
+  timeoutMs = END_CALL_TIMEOUT_MS,
+): Promise<EndCallOutcome> {
+  if (pendingEndCall !== null) return pendingEndCall.promise;
+  let resolve!: (outcome: EndCallOutcome) => void;
+  const promise = new Promise<EndCallOutcome>((r) => {
+    resolve = r;
+  });
+  const timer = setTimeout(() => {
+    pendingEndCall = null;
+    resolve("failed");
+  }, timeoutMs);
+  // Node only: never hold the test process open on the 10s timer
+  // (a no-op in the browser, where a timer id has no `unref`).
+  (timer as unknown as { unref?: () => void }).unref?.();
+  pendingEndCall = { promise, resolve, timer };
+  void endCallRequest().catch(() => {
+    // The send itself failed (not connected) — no answer is
+    // coming, so fail at once instead of waiting for the timeout.
+    if (pendingEndCall?.promise !== promise) return;
+    clearTimeout(timer);
+    pendingEndCall = null;
+    resolve("failed");
+  });
+  return promise;
+}
+
+/**
+ * Resolve the pending sync hangup with the phone's
+ * `end_call_result` (called from `onEndCallResult` in `sync.ts`).
+ * `ok` ends the call; a refusal maps by its error code
+ * (`permission_denied` / `no_call`, anything else `failed`).
+ * Returns false — and resolves nothing — when no hangup is
+ * pending (a late answer for a hangup that already timed out or
+ * failed to send).
+ */
+export function resolveEndCallResult(ok: boolean, error?: string): boolean {
+  if (pendingEndCall === null) return false;
+  const { resolve, timer } = pendingEndCall;
+  pendingEndCall = null;
+  clearTimeout(timer);
+  if (ok) resolve("ended");
+  else if (error === "permission_denied") resolve("permission_denied");
+  else if (error === "no_call") resolve("no_call");
+  else resolve("failed");
+  return true;
 }

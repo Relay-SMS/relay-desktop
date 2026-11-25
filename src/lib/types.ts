@@ -116,6 +116,36 @@ export interface E2ePeer {
 }
 
 /**
+ * How the phone re-probes a peer for Relay E2E (the desktop box's
+ * popup offers both, mirroring mobile's Details-panel retry
+ * methods): `standard` is the data-SMS probe (mobile "Retry
+ * encryption"), `alternate` the regular-SMS RLYH: probe (mobile
+ * "Retry another way"). The wire value is the same lowercase
+ * string. An older phone build ignores the field
+ * (`ignoreUnknownKeys`) and runs a standard probe.
+ */
+export type E2eProbeMethod = "standard" | "alternate";
+
+/**
+ * The phone's answer to a `retry_e2e_probe` (`action_result` with
+ * `action: "retry_e2e_probe"`). `ok` says whether the probe went
+ * out; a refusal still carries its wire `code` (blocked,
+ * already_encrypted, invalid_address, not_one_to_one, send_failed,
+ * unknown_conversation, rate_limited) and the phone's `message`,
+ * which the failure dialog shows verbatim. `budgetExhausted` is
+ * set on an ok:true answer when the send consumed the peer's last
+ * probe-budget slot — the retry SUCCEEDED, so the app surfaces it
+ * as its own notice, never through the error path.
+ */
+export interface E2eProbeResultInfo {
+  address: string;
+  ok: boolean;
+  code?: string;
+  message?: string;
+  budgetExhausted: boolean;
+}
+
+/**
  * An in-thread E2E notice kind, as the hub reports it (lowercase
  * wire names). Unknown kinds parse as "activated" (mobile's
  * fallback rule). Round 49 adds the group kinds: the group

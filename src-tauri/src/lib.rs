@@ -500,6 +500,25 @@ async fn dial_request(
     manager.send_sync_message(json).await
 }
 
+/// Ask the hub to end the current call (live audio calling, the
+/// Wi-Fi hangup path — the phone ends it itself via
+/// `TelecomManager.endCall`). The phone answers with
+/// `end_call_result` (ok / refused) and reports the end via
+/// `call_state`. Errors with "not connected" when no session is
+/// live. A refused end is never a protocol violation — the
+/// desktop keeps the popup up for a retry (see
+/// `requestEndCallViaSync` in `src/lib/calls.ts`).
+#[tauri::command]
+async fn end_call_request(
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({ "type": "end_call_request" });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode end-call request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
 /// Ask the hub to mark one conversation read (Slice 3). Errors with
 /// "not connected" when no session is live. The JS side sends camelCase
 /// `conversationId`.
@@ -612,16 +631,20 @@ async fn set_e2e_verified(
 /// answers with `action_result` (the address echoed); a successful
 /// probe re-sends the full `e2e_safety_numbers` set and may add an
 /// `e2e_notices` entry. Errors with "not connected" when no session
-/// is live.
+/// is live. `method` is the box's popup choice ("standard" =
+/// data-SMS probe, "alternate" = regular-SMS RLYH: probe); an older
+/// phone build ignores the field and runs a standard probe.
 #[tauri::command]
 async fn retry_e2e_probe(
     address: String,
+    method: String,
     manager: tauri::State<'_, Arc<ChannelManager>>,
 ) -> Result<(), String> {
     let manager = manager.inner().clone();
     let value = serde_json::json!({
         "type": "retry_e2e_probe",
         "address": address,
+        "method": method,
     });
     let json = serde_json::to_string(&value)
         .map_err(|e| format!("cannot encode e2e probe request: {e}"))?;
@@ -1203,8 +1226,11 @@ pub fn run() {
             upload_attachment_start,
             upload_attachment_chunk,
             // Live audio calling: the Wi-Fi dial path (the phone
-            // places the call; `dial_result` / `call_state` answer).
+            // places the call; `dial_result` / `call_state` answer)
+            // and the Wi-Fi hangup path (the phone ends the call;
+            // `end_call_result` / `call_state` answer).
             dial_request,
+            end_call_request,
             mark_read,
             mark_all_read,
             conversation_action,

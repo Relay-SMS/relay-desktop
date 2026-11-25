@@ -33,6 +33,7 @@ const {
   declineCall,
   hangupCall,
   resetCall,
+  resolveEndCallResult,
   startIncomingCall,
   startOutgoingCall,
 } = await import("../src/lib/calls.ts");
@@ -146,6 +147,10 @@ describe("hfp bridge", () => {
 
   afterEach(() => {
     resetCallStore();
+    // A leftover pending sync hangup (a failed test) must not
+    // hold its single-flight slot into the next test. A no-op
+    // when nothing is pending.
+    resolveEndCallResult(false, "failed");
   });
 
   test("init queries hfp_status and adopts the answer", () => {
@@ -368,7 +373,7 @@ describe("hfp bridge", () => {
     startOutgoingCall(MAYA);
     connectCall();
     coreStub.resetInvokeCalls();
-    assert.equal(await hangupActiveCall(), true);
+    assert.equal(await hangupActiveCall(), "ended");
     assert.deepEqual(hfpInvokeCalls(), [
       { cmd: "hfp_hangup", args: undefined },
     ]);
@@ -379,7 +384,7 @@ describe("hfp bridge", () => {
     connectHfp();
     startOutgoingCall(MAYA);
     coreStub.resetInvokeCalls();
-    assert.equal(await hangupActiveCall(), true);
+    assert.equal(await hangupActiveCall(), "ended");
     // Hanging up while dialing ends the call (outgoing dials ring
     // nothing, so no stop_ringtone here).
     assert.deepEqual(hfpInvokeCalls(), [
@@ -388,12 +393,65 @@ describe("hfp bridge", () => {
     assert.equal(callStore.getSnapshot().state, "ended");
   });
 
-  test("hangup: not connected returns false and invokes nothing", async () => {
+  test("hangup: not connected falls back to the sync frame and ends the call", async () => {
     startOutgoingCall(MAYA);
+    connectCall();
     coreStub.resetInvokeCalls();
-    assert.equal(await hangupActiveCall(), false);
-    assert.deepEqual(hfpInvokeCalls(), []);
-    assert.equal(callStore.getSnapshot().state, "outgoing");
+    const hangingUp = hangupActiveCall();
+    // The frame left before the answer arrived — no HFP command.
+    assert.deepEqual(hfpInvokeCalls(), [
+      { cmd: "end_call_request", args: undefined },
+    ]);
+    assert.equal(resolveEndCallResult(true), true);
+    assert.equal(await hangingUp, "ended");
+    assert.equal(callStore.getSnapshot().state, "ended");
+  });
+
+  test("hangup: a refused sync hangup leaves the call up", async () => {
+    startOutgoingCall(MAYA);
+    connectCall();
+    const hangingUp = hangupActiveCall();
+    assert.equal(resolveEndCallResult(false, "failed"), true);
+    assert.equal(await hangingUp, "failed");
+    assert.equal(callStore.getSnapshot().state, "active");
+  });
+
+  test("hangup: a permission refusal reports permission_denied", async () => {
+    startOutgoingCall(MAYA);
+    connectCall();
+    const hangingUp = hangupActiveCall();
+    assert.equal(resolveEndCallResult(false, "permission_denied"), true);
+    assert.equal(await hangingUp, "permission_denied");
+    assert.equal(callStore.getSnapshot().state, "active");
+  });
+
+  test("hangup: no_call ends the popup (nothing left to end)", async () => {
+    startOutgoingCall(MAYA);
+    connectCall();
+    const hangingUp = hangupActiveCall();
+    assert.equal(resolveEndCallResult(false, "no_call"), true);
+    assert.equal(await hangingUp, "ended");
+    assert.equal(callStore.getSnapshot().state, "ended");
+  });
+
+  test("hangup: a failed sync send reports failed and leaves the call up", async () => {
+    startOutgoingCall(MAYA);
+    connectCall();
+    coreStub.setInvokeImpl((cmd) => {
+      if (cmd === "end_call_request") throw new Error("not connected");
+      if (cmd === "hfp_status") return { ...cannedStatus };
+      return undefined;
+    });
+    try {
+      coreStub.resetInvokeCalls();
+      assert.equal(await hangupActiveCall(), "failed");
+      assert.equal(callStore.getSnapshot().state, "active");
+    } finally {
+      coreStub.setInvokeImpl((cmd) => {
+        if (cmd === "hfp_status") return { ...cannedStatus };
+        return undefined;
+      });
+    }
   });
 
   test("hangup: a failed hfp_hangup leaves the call up", async () => {
@@ -407,9 +465,9 @@ describe("hfp bridge", () => {
     });
     try {
       coreStub.resetInvokeCalls();
-      // The failure is reported (false), not swallowed — the popup
-      // shows a note so the user knows the tap registered.
-      assert.equal(await hangupActiveCall(), false);
+      // The failure is reported ("failed"), not swallowed — the
+      // popup shows a note so the user knows the tap registered.
+      assert.equal(await hangupActiveCall(), "failed");
       assert.equal(callStore.getSnapshot().state, "active");
     } finally {
       coreStub.setInvokeImpl((cmd) => {

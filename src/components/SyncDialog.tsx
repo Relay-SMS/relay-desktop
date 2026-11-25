@@ -32,6 +32,19 @@ export function SyncDialog({
         aria-label="Sync failed"
       >
         <div className="sync-card">
+          {/* The shared top-right X, wired to Dismiss — only when a
+             dismiss path exists. The progress variant has none by
+             design (it dismisses itself when the sync finishes). */}
+          {onDismiss && (
+            <button
+              type="button"
+              className="dialog-close"
+              onClick={onDismiss}
+              aria-label="Close"
+            >
+              ×
+            </button>
+          )}
           <p className="sync-title">Couldn't sync messages</p>
           <p className="sync-count">{error.message}</p>
           <div className="sync-actions">

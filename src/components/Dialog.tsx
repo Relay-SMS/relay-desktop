@@ -50,6 +50,21 @@ export function Dialog({
       }}
     >
       <div className="dialog-card" role="dialog" aria-modal="true" aria-label={title}>
+        {/* The shared top-right X (`.dialog-close`, like New group /
+            New message) — only where a Cancel button exists (i.e. a
+            confirm action): the X is the second way to cancel.
+            Info-only dialogs (OK button, no Cancel) get no X. No
+            closing animation here, so it calls `onClose` directly. */}
+        {confirmLabel && (
+          <button
+            type="button"
+            className="dialog-close"
+            onClick={onClose}
+            aria-label="Close"
+          >
+            ×
+          </button>
+        )}
         <h2 className="dialog-title">{title}</h2>
         {children ?? (body !== undefined && <p className="dialog-body">{body}</p>)}
         <div className="dialog-actions">

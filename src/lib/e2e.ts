@@ -3,6 +3,7 @@ import type {
   E2eNotice,
   E2eNoticeKind,
   E2ePeer,
+  E2ePeerState,
 } from "./types";
 import { samePhoneNumber } from "./contacts";
 import { formatPhoneNumberForDisplay } from "./phoneFormat";
@@ -166,4 +167,99 @@ export function resolveE2ePeerAddress(
     matches[0] ??
     null
   );
+}
+
+// ---- The detail-pane encryption box (Kristin's 2026-11-24 mockup) ----
+
+/**
+ * How long the box stays RETRYING after a method tap when the
+ * phone never answers — a phone that never answers must not leave
+ * the box stuck in RETRYING forever. 30s: the probe is an SMS
+ * round-trip, and the `action_result` / peer-state update clears
+ * it sooner in the normal case.
+ */
+export const E2E_PROBE_RETRY_TIMEOUT_MS = 30_000;
+
+export interface E2eBoxContent {
+  title: string;
+  subtitle: string;
+  /** Closed lock for ENCRYPTED, open lock for every other state. */
+  icon: "locked" | "open";
+}
+
+/**
+ * The box's effective peer state: the synced peer row when the
+ * phone has sent one, else the conversation's `encrypted` boolean
+ * (an older phone build, or pre-sync).
+ */
+export function resolveE2eBoxState(
+  e2ePeer: E2ePeer | null | undefined,
+  conversation: Conversation,
+): E2ePeerState {
+  if (e2ePeer) return e2ePeer.state;
+  return conversation.encrypted === true ? "encrypted" : "unknown";
+}
+
+/**
+ * The box's title / subtitle / icon for one state. Wordings match
+ * mobile's English strings: the PROBING title is
+ * `e2e_details_setting_up` ("Checking if %1$s uses Relay…"), the
+ * RETRYING title is `e2e_details_retrying` ("Retrying…"), and the
+ * auto-start subtitle is the desktop's "they" form of
+ * `e2e_details_auto_start` (the mockup's wording). `name` is the
+ * contact's display name; a group names nobody (its subtitle is
+ * the every-member form, its checking title mobile's
+ * `e2e_details_group_checking`).
+ */
+export function e2eBoxContent(
+  state: E2ePeerState,
+  options: {
+    name: string;
+    isGroup: boolean;
+    verified: boolean;
+    retrying: boolean;
+  },
+): E2eBoxContent {
+  const { name, isGroup, verified, retrying } = options;
+  if (retrying) {
+    return {
+      title: "Retrying…",
+      subtitle: isGroup
+        ? "Checking if everyone uses Relay…"
+        : `Checking if ${name} uses Relay…`,
+      icon: "open",
+    };
+  }
+  switch (state) {
+    case "encrypted":
+      return {
+        title: "End-to-end encrypted",
+        subtitle: isGroup
+          ? "Verify on your phone."
+          : verified
+            ? "Verified — tap to view the safety number."
+            : "Tap to view the safety number.",
+        icon: "locked",
+      };
+    case "probing":
+      return {
+        title: isGroup
+          ? "Checking if everyone uses Relay…"
+          : `Checking if ${name} uses Relay…`,
+        subtitle: isGroup
+          ? "Encryption starts automatically when every member uses Relay."
+          : "Encryption starts automatically when they use Relay.",
+        icon: "open",
+      };
+    case "unknown":
+    case "not_relay":
+    default:
+      return {
+        title: "Not encrypted",
+        subtitle: isGroup
+          ? "Encryption starts automatically when every member uses Relay."
+          : "Encryption starts automatically when they use Relay.",
+        icon: "open",
+      };
+  }
 }

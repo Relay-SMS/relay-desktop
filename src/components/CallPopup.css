@@ -361,6 +361,7 @@
 }
 
 .call-device-card {
+  position: relative;
   width: 360px;
   max-width: calc(100vw - 32px);
   padding: 24px;

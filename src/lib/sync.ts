@@ -61,6 +61,7 @@ import {
   connectCall,
   hangupCall,
   remoteEndCall,
+  resolveEndCallResult,
   startIncomingCall,
   startOutgoingCall,
   type CallParty,
@@ -176,6 +177,8 @@ import type {
   E2eNoticeKind,
   E2ePeer,
   E2ePeerState,
+  E2eProbeMethod,
+  E2eProbeResultInfo,
   Message,
   MessageAttachment,
   MessageStatus,
@@ -526,6 +529,16 @@ export interface SyncEngineCallbacks {
    * outright.
    */
   onE2eNotices: (notices: E2eNotice[]) => void;
+  /**
+   * The phone answered a `retry_e2e_probe` (`action_result`, ok or
+   * refused). Fires IN ADDITION to `onActionReverted` for a
+   * refusal — the two serve different readers: the revert drives
+   * the failure dialog, this one clears the box's RETRYING state
+   * and surfaces `budgetExhausted` (an ok:true answer that spent
+   * the peer's last probe-budget slot) as its own notice. Optional:
+   * only the app shell reads it.
+   */
+  onE2eProbeResult?: (info: E2eProbeResultInfo) => void;
   // ---- Phase 2: scheduled messages ----
   /**
    * The phone stored a schedule (`message_scheduled`): the local
@@ -3462,11 +3475,17 @@ export class SyncEngine {
    * change to revert, but a frame that never leaves still reports
    * through `onActionReverted`, so the app can say so instead of
    * leaving the tap silent. A refusal from the phone reports the
-   * same way, through `onActionResult`.
+   * same way, through `onActionResult`. `method` is the box's
+   * popup choice (standard = data-SMS probe, alternate = regular-
+   * SMS RLYH: probe); an older phone build ignores it and runs a
+   * standard probe.
    */
-  async retryE2eProbe(address: string): Promise<void> {
+  async retryE2eProbe(
+    address: string,
+    method: E2eProbeMethod = "standard",
+  ): Promise<void> {
     try {
-      await invokeRetryE2eProbe(address);
+      await invokeRetryE2eProbe(address, method);
     } catch (err) {
       this.callbacks.onActionReverted({
         action: "retry_e2e_probe",
@@ -3757,6 +3776,9 @@ export class SyncEngine {
           break;
         case "dial_result":
           this.onDialResult(payload);
+          break;
+        case "end_call_result":
+          this.onEndCallResult(payload);
           break;
         case "error":
           // The phone's generic error frame (Rust forwards it) — an
@@ -4895,6 +4917,24 @@ export class SyncEngine {
   }
 
   /**
+   * The phone's answer to our `end_call_request`
+   * (`end_call_result` {ok, error?}). Resolves the pending
+   * hangup promise (see `requestEndCallViaSync` in `calls.ts`) —
+   * the error code is diagnostic-only, logged, never shown. A
+   * result with no pending request is a late answer and is
+   * ignored.
+   */
+  private onEndCallResult(payload: Record<string, unknown>): void {
+    const ok = asBool(payload.ok, false);
+    const error = asString(payload.error, "");
+    if (!resolveEndCallResult(ok, error)) return;
+    if (!ok) {
+      // TEMP-DIAG: the code only — the phone's message is not logged.
+      diag("warn", `end_call refused (${error || "unknown"})`);
+    }
+  }
+
+  /**
    * The phone's default-SMS status changed (the user switched the
    * default app in Settings). Re-emit the UI state so the banner
    * clears — or appears — at once. A missing field (an older phone
@@ -5564,7 +5604,27 @@ export class SyncEngine {
     // A refusal reverts the optimistic toggle (verify) or reports
     // the failed retry; the reply echoes the address, so the revert
     // attributes to exactly one peer.
+    //
+    // A probe answer ALSO reports through `onE2eProbeResult` (ok or
+    // refused): the app clears the box's RETRYING state on it, and
+    // an ok:true answer with `budget_exhausted` surfaces as its
+    // own notice — the retry SUCCEEDED, so it must never reach the
+    // error path.
     if (action === "set_e2e_verified" || action === "retry_e2e_probe") {
+      if (action === "retry_e2e_probe") {
+        this.callbacks.onE2eProbeResult?.({
+          address: asString(payload.address, ""),
+          ok: asBool(payload.ok),
+          ...(payload.code !== undefined
+            ? { code: asString(payload.code, "internal") }
+            : {}),
+          ...(payload.message !== undefined
+            ? { message: asString(payload.message, "") }
+            : {}),
+          budgetExhausted:
+            asBool(payload.ok) && asBool(payload.budget_exhausted),
+        });
+      }
       if (asBool(payload.ok)) return;
       const address = asString(payload.address, "");
       this.callbacks.onActionReverted({

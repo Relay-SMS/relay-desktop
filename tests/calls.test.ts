@@ -6,7 +6,7 @@
  *
  *   node --test --import ./tests/register-hooks.mjs tests/calls.test.ts
  */
-import { afterEach, describe, test } from "node:test";
+import { afterEach, beforeEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import {
   INITIAL_CALL_SNAPSHOT,
@@ -21,7 +21,9 @@ import {
   dismissedPopupKind,
   hangupCall,
   remoteEndCall,
+  requestEndCallViaSync,
   resetCall,
+  resolveEndCallResult,
   startIncomingCall,
   startOutgoingCall,
   toggleCallMic,
@@ -29,6 +31,7 @@ import {
   type CallParty,
   type CallSnapshot,
 } from "../src/lib/calls.ts";
+const coreStub = await import("./stubs/tauri-api-core.mjs");
 
 const MAYA: CallParty = {
   conversationId: "conv-maya",
@@ -719,5 +722,93 @@ describe("callStore", () => {
     } finally {
       unsubscribe();
     }
+  });
+});
+
+describe("sync hangup (requestEndCallViaSync / resolveEndCallResult)", () => {
+  beforeEach(() => {
+    // The link wrapper needs the bridge marker (`isTauri`), and
+    // the send needs an invoke that answers instead of rejecting.
+    globalThis.window = { __TAURI_INTERNALS__: {} };
+    coreStub.setInvokeImpl(() => undefined);
+    coreStub.resetInvokeCalls();
+  });
+
+  afterEach(() => {
+    // A leftover pending request (a failed test) must not hold
+    // its 10s timer — or its single-flight slot — into the next
+    // test. A no-op when nothing is pending.
+    resolveEndCallResult(false, "failed");
+    coreStub.resetInvokeImpl();
+    coreStub.resetInvokeCalls();
+    delete globalThis.window;
+  });
+
+  test("sends end_call_request and resolves ended on ok", async () => {
+    const pending = requestEndCallViaSync();
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      { cmd: "end_call_request", args: undefined },
+    ]);
+    assert.equal(resolveEndCallResult(true), true);
+    assert.equal(await pending, "ended");
+  });
+
+  test("permission_denied maps to the permission outcome", async () => {
+    const pending = requestEndCallViaSync();
+    assert.equal(resolveEndCallResult(false, "permission_denied"), true);
+    assert.equal(await pending, "permission_denied");
+  });
+
+  test("no_call maps to the no-call outcome", async () => {
+    const pending = requestEndCallViaSync();
+    assert.equal(resolveEndCallResult(false, "no_call"), true);
+    assert.equal(await pending, "no_call");
+  });
+
+  test("any other refusal maps to failed", async () => {
+    const pending = requestEndCallViaSync();
+    assert.equal(resolveEndCallResult(false, "failed"), true);
+    assert.equal(await pending, "failed");
+    // And a refusal with no error code at all.
+    const pending2 = requestEndCallViaSync();
+    assert.equal(resolveEndCallResult(false), true);
+    assert.equal(await pending2, "failed");
+  });
+
+  test("single-flight: a second request returns the same promise", async () => {
+    const first = requestEndCallViaSync();
+    const second = requestEndCallViaSync();
+    assert.equal(second, first);
+    assert.equal(coreStub.getInvokeCalls().length, 1);
+    assert.equal(resolveEndCallResult(true), true);
+    assert.equal(await first, "ended");
+    assert.equal(await second, "ended");
+    // Once resolved, a new request sends a fresh frame.
+    const third = requestEndCallViaSync();
+    assert.notEqual(third, first);
+    assert.equal(coreStub.getInvokeCalls().length, 2);
+    assert.equal(resolveEndCallResult(true), true);
+    assert.equal(await third, "ended");
+  });
+
+  test("a failed send resolves failed at once (no answer is coming)", async () => {
+    coreStub.setInvokeImpl((cmd) => {
+      if (cmd === "end_call_request") throw new Error("not connected");
+      return undefined;
+    });
+    const outcome = await requestEndCallViaSync();
+    assert.equal(outcome, "failed");
+    // And no request is left pending — a later result is ignored.
+    assert.equal(resolveEndCallResult(true), false);
+  });
+
+  test("a missing answer times out as failed (short override)", async () => {
+    const outcome = await requestEndCallViaSync(10);
+    assert.equal(outcome, "failed");
+  });
+
+  test("a late result with no pending request is ignored", () => {
+    assert.equal(resolveEndCallResult(true), false);
+    assert.equal(resolveEndCallResult(false, "permission_denied"), false);
   });
 });

@@ -22,13 +22,15 @@
  *   a call UI opens; route audio devices when a call becomes
  *   active) and the device-selection store (route on every pick).
  *
- * Answer / decline / hangup only act when HFP is connected, and a
- * failed HFP command leaves the call UI where it was — the popup
- * stays so the user can retry, instead of pretending the call
- * ended. (The Wi-Fi `call_state: ended` frame still clears it when
- * the call really ends.) Mutes invoke first and flip the store only
- * on success, serialized per control so a rapid double-tap can't
- * desync the store from the session.
+ * Answer / decline only act when HFP is connected; hangup falls
+ * back to the sync link when HFP isn't (the phone ends the call
+ * itself — see `hangupActiveCall`). A failed command leaves the
+ * call UI where it was — the popup stays so the user can retry,
+ * instead of pretending the call ended. (The Wi-Fi `call_state:
+ * ended` frame still clears it when the call really ends.) Mutes
+ * invoke first and flip the store only on success, serialized per
+ * control so a rapid double-tap can't desync the store from the
+ * session.
  */
 import { useSyncExternalStore } from "react";
 import { callDeviceStore } from "./callDevices";
@@ -39,6 +41,7 @@ import {
   declineCall,
   hangupCall,
   remoteEndCall,
+  requestEndCallViaSync,
   toggleCallMic,
   toggleCallSpeaker,
   type CallState,
@@ -316,22 +319,48 @@ export async function declineIncomingCall(): Promise<void> {
 }
 
 /**
- * End the outgoing / active call over HFP. Returns false — and
- * leaves the popup up — when HFP isn't connected or the hangup
- * fails, so the popup can say so instead of failing silently (the
- * call is still live on the phone); on success the UI ends at
- * once. The Wi-Fi `ended` frame clears the popup when the call
+ * The hangup outcome, as the popup needs it: `ended` (the call
+ * ended — or there was no call left to end), `failed` (try again
+ * or end it on the phone), `permission_denied` (Relay may not
+ * answer phone calls on the phone — the popup says so, with the
+ * fix).
+ */
+export type HangupOutcome = "ended" | "failed" | "permission_denied";
+
+/**
+ * End the outgoing / active call: over HFP when connected
+ * (unchanged — AT+CHUP), over the sync link otherwise (the phone
+ * ends it itself and answers with `end_call_result`). Either way
+ * the UI ends at once on success, and a failure — or a refusal —
+ * leaves the popup up for a retry, so the popup can say so
+ * instead of failing silently (the call is still live on the
+ * phone). The Wi-Fi `ended` frame clears the popup when the call
  * really ends.
  */
-export async function hangupActiveCall(): Promise<boolean> {
-  if (!isTauri() || !getHfpStatus().connected) return false;
-  try {
-    await invokeHfpHangup();
-  } catch {
-    return false;
+export async function hangupActiveCall(): Promise<HangupOutcome> {
+  if (isTauri() && getHfpStatus().connected) {
+    try {
+      await invokeHfpHangup();
+    } catch {
+      return "failed";
+    }
+    hangupCall();
+    return "ended";
   }
-  hangupCall();
-  return true;
+  // No Bluetooth: end the call over the sync link instead, and
+  // await the phone's answer — the popup stays up for a retry
+  // when the phone refuses. Outside the desktop app there is no
+  // link at all (and no popup to hang up from).
+  if (!isTauri()) return "failed";
+  const outcome = await requestEndCallViaSync();
+  if (outcome === "ended" || outcome === "no_call") {
+    // `no_call` is the desired end-state already — nothing left
+    // to end — so the popup ends as if the hangup went through;
+    // the `call_state: ended` frame clears it anyway.
+    hangupCall();
+    return "ended";
+  }
+  return outcome;
 }
 
 // One chain per mute control: taps serialize, so a rapid double-tap

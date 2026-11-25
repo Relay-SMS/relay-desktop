@@ -11,6 +11,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { MessageCategory } from "./categories";
+import type { E2eProbeMethod } from "./types";
 
 export interface DeviceIdentity {
   device_id: string;
@@ -534,11 +535,18 @@ export async function setE2eVerified(
  * successful probe re-sends the full `e2e_safety_numbers` set and
  * may add an `e2e_notices` entry. Rejects with "not connected" when
  * no session is live.
+ *
+ * The `method` (the box's popup choice) rides the frame as-is: an
+ * older phone build ignores the field and runs a standard probe.
  */
-export async function retryE2eProbe(address: string): Promise<void> {
+export async function retryE2eProbe(
+  address: string,
+  method: E2eProbeMethod = "standard",
+): Promise<void> {
   requireTauri();
   return invoke<void>("retry_e2e_probe", {
     address,
+    method,
   });
 }
 
@@ -781,6 +789,20 @@ export async function setPinnedMessage(
 export async function dialRequest(number: string): Promise<void> {
   requireTauri();
   return invoke<void>("dial_request", { number });
+}
+
+/**
+ * Ask the hub to end the current call (the live-calling hangup
+ * path): the phone ends it itself (`TelecomManager.endCall`) and
+ * answers with `end_call_result` (ok / refused — see
+ * `onEndCallResult` in `src/lib/sync.ts`). The caller awaits the
+ * answer (see `requestEndCallViaSync` in `src/lib/calls.ts`), so
+ * a refusal keeps the popup up for a retry. Rejects with "not
+ * connected" when no session is live.
+ */
+export async function endCallRequest(): Promise<void> {
+  requireTauri();
+  return invoke<void>("end_call_request");
 }
 
 /** The HFP session state, as `hfp_status` reports it. `available` is

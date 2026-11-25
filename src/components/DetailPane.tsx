@@ -14,6 +14,11 @@ import {
 import { decryptNoteBytes } from "../lib/notesCrypto";
 import { GROUP_ORDER, groupFor, type DateGroup } from "../lib/dateGroups";
 import { diag } from "../lib/diag";
+import {
+  E2E_PROBE_RETRY_TIMEOUT_MS,
+  e2eBoxContent,
+  resolveE2eBoxState,
+} from "../lib/e2e";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import {
   isStickerAttachment,
@@ -24,6 +29,7 @@ import type {
   AvatarSource,
   Conversation,
   E2ePeer,
+  E2eProbeMethod,
   Message,
   SyncAttachment,
 } from "../lib/types";
@@ -32,11 +38,12 @@ import { getVideoThumbnail } from "../lib/videoThumbnails";
 import { useNearViewport } from "../lib/useNearViewport";
 import { Avatar } from "./Avatar";
 import { ChatColorsPopup } from "./ChatColorsPopup";
+import { ContextMenu } from "./ContextMenu";
 import { GroupAvatar } from "./GroupAvatar";
 import {
   BlockIcon,
   CameraIcon,
-  ChevronRightIcon,
+  ChevronForwardIcon,
   CloudDownloadIcon,
   ColorPaletteIcon,
   CreateIcon,
@@ -46,6 +53,7 @@ import {
   ExportToPdfIcon,
   FileTrayFullIcon,
   ImagesIcon,
+  LockOpenIcon,
   MicIcon,
   PersonCircleIcon,
   PlayOverlayIcon,
@@ -197,10 +205,21 @@ interface DetailPaneProps {
   onOpenSafetyNumber?: () => void;
   /**
    * Round 42: ask the phone to re-probe the open 1:1 peer for Relay
-   * E2E (App-owned — the desktop can't send SMS). Absent outside
-   * the desktop app; the Retry control hides then.
+   * E2E (App-owned — the desktop can't send SMS). The box's popup
+   * picks the method: `standard` is the data-SMS probe (mobile
+   * "Retry encryption"), `alternate` the regular-SMS RLYH: probe
+   * (mobile "Retry another way"). Absent outside the desktop app;
+   * the box stays read-only then.
    */
-  onRetryEncryption?: () => void;
+  onRetryEncryption?: (method: E2eProbeMethod) => void;
+  /**
+   * The encryption box's RETRYING state clears when the phone's
+   * answer to a retry arrives — App bumps this counter on every
+   * `retry_e2e_probe` action_result (ok or refused) and on a frame
+   * that never left, so the pane doesn't need the engine's result
+   * itself. The peer-state update and the 30s timeout clear it too.
+   */
+  e2eProbeResultKey?: number;
 }
 
 /**
@@ -255,6 +274,7 @@ export function DetailPane({
   e2ePeer = null,
   onOpenSafetyNumber,
   onRetryEncryption,
+  e2eProbeResultKey = 0,
 }: DetailPaneProps) {
   // Round 36: note mode — the open row is a note, not a conversation.
   const isNote = conversation?.isNote === true;
@@ -273,6 +293,51 @@ export function DetailPane({
     x: number;
     y: number;
   } | null>(null);
+  // The encryption box's retry-methods popup anchor (the box's
+  // bottom-right corner — the menu right-aligns to it, like the
+  // list's sort menu). Null while the popup is closed.
+  const [retryMenu, setRetryMenu] = useState<{
+    x: number;
+    y: number;
+  } | null>(null);
+  // The box's RETRYING state: set when a popup method is tapped, so
+  // the box shows the tap took effect ("Retrying…" / "Checking if
+  // … uses Relay…"). It clears on the peer-state update, on the
+  // phone's `action_result` (via `e2eProbeResultKey`), or on the
+  // timeout below — whichever comes first.
+  const [retrying, setRetrying] = useState(false);
+  const retryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearRetrying = useCallback(() => {
+    setRetrying(false);
+    if (retryTimeoutRef.current !== null) {
+      clearTimeout(retryTimeoutRef.current);
+      retryTimeoutRef.current = null;
+    }
+  }, []);
+  // The peer state moved (the phone re-sent `e2e_safety_numbers`
+  // after the probe) or the conversation switched: the retry is
+  // answered, or belongs to another thread — clear RETRYING. The
+  // state string is the dep, not the peer object: the phone
+  // replaces the whole set on every sync, so the object identity
+  // churns while the state stays put.
+  useEffect(() => {
+    clearRetrying();
+  }, [e2ePeer?.state, conversation?.id, clearRetrying]);
+  // The phone answered the retry (`action_result`, ok or refused):
+  // the tap's outcome is known — clear RETRYING. (The failure
+  // dialog comes from App; the box just stops claiming to wait.)
+  useEffect(() => {
+    clearRetrying();
+  }, [e2eProbeResultKey, clearRetrying]);
+  // Unmount: never fire the timeout into a dead pane.
+  useEffect(
+    () => () => {
+      if (retryTimeoutRef.current !== null) {
+        clearTimeout(retryTimeoutRef.current);
+      }
+    },
+    [],
+  );
 
   // The addresses whose photos this pane shows: the 1:1 contact, or
   // every group member. Null-safe: this runs before the early return
@@ -305,12 +370,14 @@ export function DetailPane({
   }, [detailAddressesKey, detailAvatarPathsKey, onRequestAvatar]);
 
   // Switching conversations closes the rename editor (its draft
-  // belongs to the previous note).
+  // belongs to the previous note) and the retry-methods popup
+  // (its methods belong to the previous peer).
   useEffect(() => {
     setRenaming(false);
     setRenameDraft("");
     setRenameError(null);
     setRenameSaving(false);
+    setRetryMenu(null);
   }, [conversation?.id]);
 
   if (!conversation) {
@@ -337,6 +404,31 @@ export function DetailPane({
     }
     setRenaming(false);
     setRenameDraft("");
+  };
+
+  // A popup method was tapped: close the popup, ask the phone to
+  // probe, and put the box in RETRYING so the tap shows. The
+  // timeout is the backstop — a phone that never answers must not
+  // leave the box stuck in RETRYING forever; the peer-state update
+  // and the `action_result` clear it sooner in the normal case.
+  const startRetry = (method: E2eProbeMethod) => {
+    setRetryMenu(null);
+    onRetryEncryption?.(method);
+    setRetrying(true);
+    if (retryTimeoutRef.current !== null) {
+      clearTimeout(retryTimeoutRef.current);
+    }
+    retryTimeoutRef.current = setTimeout(() => {
+      retryTimeoutRef.current = null;
+      setRetrying(false);
+    }, E2E_PROBE_RETRY_TIMEOUT_MS);
+  };
+
+  // The retry-methods popup anchors to the box's bottom-right
+  // corner (the menu right-aligns to it), like the list's sort menu.
+  const openRetryMenu = (e: React.MouseEvent<HTMLButtonElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    setRetryMenu({ x: rect.right, y: rect.bottom });
   };
 
   // The header avatar for a 1:1 conversation. Groups show the two
@@ -370,6 +462,62 @@ export function DetailPane({
   const hasContactName =
     (conversation.displayName ?? "") !== "" ||
     (conversation.customName ?? "") !== "";
+
+  // The encryption box (Kristin's 2026-11-24 mockup): the peer
+  // state from the synced row when the phone sent one, else the
+  // conversation's `encrypted` boolean (an older phone build, or
+  // pre-sync). The title / subtitle / icon come from
+  // `e2eBoxContent`, so the box states are unit-tested, not
+  // re-derived inline.
+  const boxState = resolveE2eBoxState(e2ePeer, conversation);
+  const boxContent = e2eBoxContent(boxState, {
+    name: conversation.title,
+    isGroup: conversation.isGroup,
+    verified: e2ePeer?.verified ?? false,
+    retrying,
+  });
+  const boxEncrypted = boxState === "encrypted";
+  // Tappable: ENCRYPTED 1:1 opens the safety-number view (local, so
+  // it works offline); a non-encrypted 1:1 opens the retry-methods
+  // popup (needs the link — the probe is the phone's job). Groups
+  // are read-only (no group safety sheet in v1; the callbacks are
+  // undefined for groups), and RETRYING is not tappable (the tap
+  // already took effect — the box IS the feedback).
+  const boxOpensSafetyNumber =
+    boxEncrypted && onOpenSafetyNumber !== undefined;
+  const boxOpensRetryMenu =
+    !boxEncrypted &&
+    !retrying &&
+    !conversation.isGroup &&
+    onRetryEncryption !== undefined &&
+    isConnected;
+  const boxTappable = boxOpensSafetyNumber || boxOpensRetryMenu;
+  // The box's inner content, shared by the tappable button and the
+  // read-only div. The locked icon renders at 13px so its body
+  // matches the open lock's body at 21px (the closed glyph's body
+  // spans its full 9-unit viewBox; the open lock's spans 13 of 21).
+  // The chevron is the affordance — it only shows where a tap does
+  // something.
+  const boxInner = (
+    <>
+      <span className="detail-encrypt-icon">
+        {boxContent.icon === "locked" ? (
+          <EncryptedLockIcon size={13} />
+        ) : (
+          <LockOpenIcon size={21} />
+        )}
+      </span>
+      <span className="detail-encrypt-text">
+        <span className="detail-encrypt-title">{boxContent.title}</span>
+        <span className="detail-encrypt-sub">{boxContent.subtitle}</span>
+      </span>
+      {boxTappable && (
+        <span className="detail-encrypt-chevron">
+          <ChevronForwardIcon size={18} />
+        </span>
+      )}
+    </>
+  );
 
   return (
     <aside className="detail-pane" aria-label="Details">
@@ -488,6 +636,36 @@ export function DetailPane({
         )}
       </div>
 
+      {/* E2E (§9.3, round 42; box redesign 2026-11-24, Kristin's
+          mockup): the encryption box sits directly under the contact
+          header, above the menu rows (notes are not SMS, so they get
+          none). ENCRYPTED opens the safety-number view, as on
+          mobile; every other 1:1 state opens the retry-methods popup
+          (PROBING included — the user can try the alternate method
+          while a probe is in flight). Groups are read-only: no group
+          safety sheet in v1, so the callbacks are undefined for them
+          and the box never opens anything. */}
+      {!isNote && (
+        <section className="detail-encryption">
+          {boxTappable ? (
+            <button
+              type="button"
+              className="detail-encrypt-box tappable"
+              onClick={
+                boxOpensSafetyNumber ? onOpenSafetyNumber : openRetryMenu
+              }
+              aria-label={
+                boxOpensSafetyNumber ? "View safety number" : "Retry encryption"
+              }
+            >
+              {boxInner}
+            </button>
+          ) : (
+            <div className="detail-encrypt-box">{boxInner}</div>
+          )}
+        </section>
+      )}
+
       <div className="detail-actions">
         {isNote ? (
           <>
@@ -559,83 +737,6 @@ export function DetailPane({
           </>
         )}
       </div>
-
-      {/* E2E (§9.3, round 42): the encryption status row (notes are
-          not SMS, so they get none). Round 49: groups get the row
-          too — read-only (no group safety sheet in v1, so the
-          tappable branch and the Retry control stay 1:1-only: the
-          callbacks are undefined for groups). Tappable while the
-          peer is ENCRYPTED — it opens the safety-number view, as
-          on mobile — and the Retry control sits next to it while
-          NOT encrypted (every non-ENCRYPTED state, including
-          NOT_RELAY, like mobile's Details-panel button): it asks
-          the phone to re-probe the peer. The plain subtitle is
-          generic for a group: the desktop only gets the boolean
-          flag, not the reason (which member blocks it). */}
-      {!isNote && (
-        <section className="detail-section detail-encryption">
-          {conversation.encrypted && onOpenSafetyNumber ? (
-            <button
-              type="button"
-              className="detail-status-row tappable"
-              onClick={onOpenSafetyNumber}
-              aria-label="View safety number"
-            >
-              <span className="detail-action-icon">
-                <EncryptedLockIcon size={11} />
-              </span>
-              <span className="detail-status-text">
-                <span className="detail-status-title">
-                  End-to-end encrypted
-                </span>
-                <span className="detail-status-sub">
-                  {e2ePeer?.verified
-                    ? "Verified — tap to view the safety number."
-                    : "Tap to view the safety number."}
-                </span>
-              </span>
-              <span className="detail-status-chevron">
-                <ChevronRightIcon size={16} />
-              </span>
-            </button>
-          ) : (
-            <div className="detail-status-row">
-              <span className="detail-action-icon">
-                <EncryptedLockIcon size={11} />
-              </span>
-              <span className="detail-status-text">
-                <span className="detail-status-title">
-                  {conversation.encrypted
-                    ? "End-to-end encrypted"
-                    : "Not encrypted"}
-                </span>
-                <span className="detail-status-sub">
-                  {conversation.encrypted
-                    ? "Verify on your phone."
-                    : conversation.isGroup
-                      ? "Encryption starts automatically when every member uses Relay."
-                      : "Encryption starts automatically when they use Relay."}
-                </span>
-              </span>
-            </div>
-          )}
-          {!conversation.encrypted && onRetryEncryption && (
-            <button
-              type="button"
-              className="detail-retry-button"
-              onClick={onRetryEncryption}
-              disabled={!isConnected}
-              title={
-                isConnected
-                  ? "Ask your phone to check again whether this contact uses Relay"
-                  : "Connect your phone to retry"
-              }
-            >
-              Retry encryption
-            </button>
-          )}
-        </section>
-      )}
 
       {conversation.isGroup && (
         <section className="detail-section">
@@ -725,6 +826,31 @@ export function DetailPane({
           y={colorsAnchor.y}
           onSelect={() => onChatColorChange?.()}
           onClose={() => setColorsAnchor(null)}
+        />
+      )}
+
+      {/* The retry-methods popup (ContextMenu, `position: fixed`,
+          so the overflow-hidden .detail-wrap doesn't clip it — the
+          chat-colors popup needs its portal only because it
+          positions absolutely). The two methods mirror mobile's
+          Details-panel retry: the standard data-SMS probe and the
+          alternate regular-SMS RLYH: probe. */}
+      {retryMenu !== null && (
+        <ContextMenu
+          x={retryMenu.x}
+          y={retryMenu.y}
+          alignRight
+          items={[
+            {
+              label: "Retry encryption",
+              onSelect: () => startRetry("standard"),
+            },
+            {
+              label: "Retry another way",
+              onSelect: () => startRetry("alternate"),
+            },
+          ]}
+          onClose={() => setRetryMenu(null)}
         />
       )}
     </aside>

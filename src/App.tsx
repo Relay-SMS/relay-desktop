@@ -55,6 +55,10 @@ import { MOCK_CONVERSATIONS, MOCK_MESSAGES } from "./lib/mockData";
 import type { SettingsSectionId } from "./lib/settingsSections";
 import { CATEGORY_ORDER, classifyConversation, type MessageCategory } from "./lib/categories";
 import {
+  parseMapsProvider,
+  type MapsProvider,
+} from "./lib/smartActions";
+import {
   deleteConversation as deleteConversationFromDb,
   getConversation,
   listAllMessages,
@@ -124,6 +128,7 @@ import type {
   Conversation,
   E2eNotice,
   E2ePeer,
+  E2eProbeMethod,
   ListDensityOption,
   ListView,
   Message,
@@ -152,7 +157,13 @@ type DialogState =
   | { kind: "action-error"; title: string; body: string }
   // Round 42: the safety-number view for a 1:1 peer — the dialog
   // reads the peer from App state by address.
-  | { kind: "safety-number"; address: string };
+  | { kind: "safety-number"; address: string }
+  // The encryption box's probe-budget notice: the retry SUCCEEDED
+  // but spent the peer's last probe-budget slot — its own dialog,
+  // never the error path (the user needs the reset pointer, not a
+  // failure). The dialog reads the contact name from App state by
+  // address, like the safety-number view.
+  | { kind: "e2e-budget-exhausted"; address: string };
 
 const THEME_STORAGE_KEY = "relay.theme";
 const ACCENT_STORAGE_KEY = "relay.accent";
@@ -172,6 +183,7 @@ const PREVIEW_LINES_STORAGE_KEY = "relay.previewLines";
 const SIGNATURE_STORAGE_KEY = "relay.signature";
 const NOTIFICATIONS_STORAGE_KEY = "relay.notifications";
 const PREVIEW_MODE_STORAGE_KEY = "relay.previewMode";
+const MAPS_PROVIDER_STORAGE_KEY = "relay.mapsProvider";
 const MUTED_CATEGORIES_STORAGE_KEY = "relay.mutedCategories";
 const SELECTED_CATEGORY_STORAGE_KEY = "relay.selectedCategory";
 const SCHEDULED_STORAGE_KEY = "relay.scheduled";
@@ -360,6 +372,11 @@ function loadPreviewMode(): PreviewModeOption {
     : "always";
 }
 
+/** Round 53: where an address opens (Settings → Maps app). */
+function loadMapsProvider(): MapsProvider {
+  return parseMapsProvider(loadJson<unknown>(MAPS_PROVIDER_STORAGE_KEY, "system"));
+}
+
 function loadPreviewLines(): 1 | 2 {
   const stored = loadJson<unknown>(PREVIEW_LINES_STORAGE_KEY, 2);
   return stored === 1 ? 1 : 2;
@@ -500,6 +517,7 @@ function App() {
     loadJson<boolean>(NOTIFICATIONS_STORAGE_KEY, true),
   );
   const [previewMode, setPreviewMode] = useState<PreviewModeOption>(loadPreviewMode);
+  const [mapsProvider, setMapsProvider] = useState<MapsProvider>(loadMapsProvider);
   const [mutedCategories, setMutedCategories] = useState<MessageCategory[]>(
     loadMutedCategories,
   );
@@ -512,6 +530,13 @@ function App() {
   const [e2eNotices, setE2eNotices] = useState<Record<string, E2eNotice[]>>(
     {},
   );
+  // The encryption box's RETRYING state clears when the phone's
+  // answer to a retry arrives — App bumps this counter on every
+  // `retry_e2e_probe` action_result (ok or refused) and on a frame
+  // that never left, and passes it to the pane as
+  // `e2eProbeResultKey`. A counter, not a boolean: two retries in
+  // a row must both register.
+  const [e2eProbeResultKey, setE2eProbeResultKey] = useState(0);
   const [sort, setSort] = useState<SortOrder>(() =>
     loadJson<SortOrder>(SORT_STORAGE_KEY, "recent") === "unread" ? "unread" : "recent",
   );
@@ -886,6 +911,22 @@ function App() {
           (next[notice.conversationId] ??= []).push(notice);
         }
         setE2eNotices(next);
+      },
+      onE2eProbeResult: (info) => {
+        // Every probe answer clears the box's RETRYING state (the
+        // pane watches the counter). An ok:true answer that spent
+        // the peer's last probe-budget slot ALSO surfaces its own
+        // notice — the retry SUCCEEDED, so it never goes through
+        // the error path: the user needs the reset pointer (phone
+        // Settings → Advanced → "Reset encryption timing"), not a
+        // failure. A refusal reports via `onActionReverted` too.
+        setE2eProbeResultKey((v) => v + 1);
+        if (info.ok && info.budgetExhausted) {
+          setDialog({
+            kind: "e2e-budget-exhausted",
+            address: info.address,
+          });
+        }
       },
       onMessages: (byId) => setMessagesById(byId),
       onThreadMessages: (id, messages) => {
@@ -1953,10 +1994,26 @@ function App() {
         if (action === "retry_e2e_probe") {
           // No optimistic change to revert — the retry just didn't
           // go through. Tell the user; they can retry from the
-          // detail pane.
+          // detail pane. The phone's message shows verbatim, so the
+          // new failure codes (blocked, already_encrypted,
+          // invalid_address, not_one_to_one, send_failed,
+          // unknown_conversation) read as the phone wrote them.
+          // `rate_limited` can't occur via a manual retry (the phone
+          // gates those on its probe budget instead), but if it ever
+          // arrives the title says what it is, not a generic failure.
+          // The counter clears the box's RETRYING state — but only
+          // for the frame that never left (`not_connected`, which
+          // has no `action_result`): a refusal already bumped it
+          // via `onE2eProbeResult`.
+          if (info.code === "not_connected") {
+            setE2eProbeResultKey((v) => v + 1);
+          }
           setDialog({
             kind: "action-error",
-            title: ACTION_ERROR_TITLES[action] ?? "Change not applied",
+            title:
+              info.code === "rate_limited"
+                ? "Too many encryption checks"
+                : (ACTION_ERROR_TITLES[action] ?? "Change not applied"),
             body: info.message,
           });
           return;
@@ -2491,6 +2548,9 @@ function App() {
     saveJson(PREVIEW_MODE_STORAGE_KEY, previewMode);
   }, [previewMode]);
   useEffect(() => {
+    saveJson(MAPS_PROVIDER_STORAGE_KEY, mapsProvider);
+  }, [mapsProvider]);
+  useEffect(() => {
     saveJson(MUTED_CATEGORIES_STORAGE_KEY, mutedCategories);
   }, [mutedCategories]);
   useEffect(() => {
@@ -3017,11 +3077,13 @@ function App() {
    * Round 42 — ask the phone to re-probe a 1:1 peer for Relay E2E.
    * No optimistic change (there is nothing to flip — the phone's
    * `e2e_safety_numbers` frame carries the result); a refusal
-   * reports via `onActionReverted`.
+   * reports via `onActionReverted`. `method` is the box's popup
+   * choice (standard = data-SMS probe, alternate = regular-SMS
+   * RLYH: probe).
    */
-  const retryE2eProbe = (address: string) => {
+  const retryE2eProbe = (address: string, method: E2eProbeMethod) => {
     if (isTauri()) {
-      void engineRef.current?.retryE2eProbe(address);
+      void engineRef.current?.retryE2eProbe(address, method);
     }
   };
 
@@ -4189,6 +4251,8 @@ function App() {
           onNotificationsEnabledChange={setNotificationsEnabled}
           previewMode={previewMode}
           onPreviewModeChange={setPreviewMode}
+          mapsProvider={mapsProvider}
+          onMapsProviderChange={setMapsProvider}
           mutedCategories={mutedCategories}
           onToggleMutedCategory={toggleMutedCategory}
           connection={connection}
@@ -4284,6 +4348,7 @@ function App() {
                 call.state === "outgoing" ||
                 call.state === "active")
             }
+            mapsProvider={mapsProvider}
           />
           </div>
           <div className={`detail-wrap${detailOpen && selected ? "" : " closed"}`}>
@@ -4342,9 +4407,10 @@ function App() {
               }
               onRetryEncryption={
                 selectedContactAddress !== undefined
-                  ? () => retryE2eProbe(selectedContactAddress)
+                  ? (method) => retryE2eProbe(selectedContactAddress, method)
                   : undefined
               }
+              e2eProbeResultKey={e2eProbeResultKey}
             />
           </div>
         </>
@@ -4475,6 +4541,13 @@ function App() {
               !(e2ePeers[dialog.address]?.verified ?? false),
             )
           }
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog?.kind === "e2e-budget-exhausted" && (
+        <Dialog
+          title="Encryption check limit reached"
+          body={`The retry went through, but the encryption check limit for ${resolveContactName(dialog.address) ?? formatPhoneNumberForDisplay(dialog.address)} is now reached. You can reset it on your phone in Settings → Advanced → “Reset encryption timing”.`}
           onClose={() => setDialog(null)}
         />
       )}

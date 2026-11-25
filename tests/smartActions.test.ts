@@ -1,0 +1,509 @@
+/**
+ * node:test for the smart-action detectors + segmenter in
+ * `src/lib/smartActions.ts` (round 53). Pure module — no Tauri
+ * stubs needed. The tracking check-digit vectors are the
+ * carriers' own documented examples (UPS `1Z999AA10123456784`,
+ * FedEx Express `012345678983` + `986578788855`) plus hand-verified
+ * USPS / FedEx Ground / S10 numbers (see the comments — each check
+ * digit was computed by hand from the documented algorithm, not
+ * from the code under test). Run with plain node:
+ *
+ *   node --test --import ./tests/register-hooks.mjs tests/smartActions.test.ts
+ */
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  detectAddresses,
+  detectDateTimes,
+  detectEmails,
+  detectPhoneNumbers,
+  detectSmartSpans,
+  detectTrackingNumbers,
+  findFirstAddress,
+  isValidUpsNumber,
+  mapsUrl,
+  mapsUrlForCoords,
+  parseMapsProvider,
+  segmentBubbleText,
+  trackingUrl,
+} from "../src/lib/smartActions.ts";
+
+/** Tuesday, November 24, 2026, 10:00 — the datetime reference. */
+const NOW = new Date(2026, 10, 24, 10, 0, 0);
+
+function texts(
+  spans: { text: string }[],
+): string[] {
+  return spans.map((s) => s.text);
+}
+
+describe("detectPhoneNumbers", () => {
+  test("finds the common NANP shapes", () => {
+    assert.deepEqual(texts(detectPhoneNumbers("call 610-842-3232")), [
+      "610-842-3232",
+    ]);
+    assert.deepEqual(texts(detectPhoneNumbers("call (610) 842-3232")), [
+      "(610) 842-3232",
+    ]);
+    assert.deepEqual(texts(detectPhoneNumbers("call +1 610-842-3232")), [
+      "+1 610-842-3232",
+    ]);
+    assert.deepEqual(texts(detectPhoneNumbers("call 6108423232")), [
+      "6108423232",
+    ]);
+    assert.deepEqual(texts(detectPhoneNumbers("call 1-610-842-3232")), [
+      "1-610-842-3232",
+    ]);
+    assert.deepEqual(texts(detectPhoneNumbers("call 610.842.3232")), [
+      "610.842.3232",
+    ]);
+  });
+
+  test("dialNumber strips formatting and keeps a leading +", () => {
+    const [span] = detectPhoneNumbers("+1 (610) 842-3232");
+    assert.equal(span.dialNumber, "+16108423232");
+    const [plain] = detectPhoneNumbers("610-842-3232");
+    assert.equal(plain.dialNumber, "6108423232");
+  });
+
+  test("finds a 7-digit number only with a separator", () => {
+    assert.deepEqual(texts(detectPhoneNumbers("call 842-3232")), [
+      "842-3232",
+    ]);
+    assert.deepEqual(texts(detectPhoneNumbers("code 8423232")), []);
+  });
+
+  test("rejects area codes and exchanges starting with 0 or 1", () => {
+    assert.deepEqual(texts(detectPhoneNumbers("010-842-3232")), []);
+    assert.deepEqual(texts(detectPhoneNumbers("610-142-3232")), []);
+    assert.deepEqual(texts(detectPhoneNumbers("142-3232")), []);
+  });
+
+  test("rejects an 11-digit run not starting with 1", () => {
+    assert.deepEqual(texts(detectPhoneNumbers("26108423232")), []);
+  });
+
+  test("rejects digits inside a longer run or a word", () => {
+    assert.deepEqual(texts(detectPhoneNumbers("order 610842323299")), []);
+    assert.deepEqual(texts(detectPhoneNumbers("id A6108423232")), []);
+  });
+
+  test("rejects dates", () => {
+    assert.deepEqual(texts(detectPhoneNumbers("on 2026-11-24")), []);
+    assert.deepEqual(texts(detectPhoneNumbers("on 11/24/2026")), []);
+  });
+
+  test("caps the input like the OTP detector", () => {
+    assert.deepEqual(
+      texts(detectPhoneNumbers(`x`.repeat(2001) + " 610-842-3232")),
+      [],
+    );
+  });
+});
+
+describe("detectEmails", () => {
+  test("finds plain addresses", () => {
+    assert.deepEqual(texts(detectEmails("mail bob@example.com")), [
+      "bob@example.com",
+    ]);
+    assert.deepEqual(
+      texts(detectEmails("mail first.last+tag@mail.example.co.uk")),
+      ["first.last+tag@mail.example.co.uk"],
+    );
+  });
+
+  test("keeps a sentence-final period out of the match", () => {
+    assert.deepEqual(texts(detectEmails("mail bob@example.com. Thanks")), [
+      "bob@example.com",
+    ]);
+  });
+
+  test("rejects a leading or trailing dot in the local part", () => {
+    assert.deepEqual(texts(detectEmails(".bob@example.com")), []);
+    assert.deepEqual(texts(detectEmails("bob.@example.com")), []);
+  });
+
+  test("rejects an empty or hyphen-edged domain label", () => {
+    assert.deepEqual(texts(detectEmails("bob@example..com")), []);
+    assert.deepEqual(texts(detectEmails("bob@-example.com")), []);
+  });
+
+  test("rejects a one-letter TLD", () => {
+    assert.deepEqual(texts(detectEmails("bob@example.c")), []);
+  });
+});
+
+describe("detectAddresses", () => {
+  test("finds a street address", () => {
+    assert.deepEqual(texts(detectAddresses("meet at 123 Main St")), [
+      "123 Main St",
+    ]);
+    assert.deepEqual(
+      texts(detectAddresses("meet at 123 Martin Luther King Jr Blvd")),
+      ["123 Martin Luther King Jr Blvd"],
+    );
+  });
+
+  test("extends over a city/state/ZIP tail", () => {
+    assert.deepEqual(
+      texts(
+        detectAddresses("meet at 123 Main St, Springfield, IL 62701"),
+      ),
+      ["123 Main St, Springfield, IL 62701"],
+    );
+    assert.deepEqual(
+      texts(detectAddresses("meet at 123 Main St, IL 62701-1234")),
+      ["123 Main St, IL 62701-1234"],
+    );
+    assert.deepEqual(
+      texts(detectAddresses("meet at 123 Main St, Springfield IL 62701")),
+      ["123 Main St, Springfield IL 62701"],
+    );
+  });
+
+  test("does not extend over a fake state code", () => {
+    assert.deepEqual(
+      texts(detectAddresses("meet at 123 Main St, AB 12345")),
+      ["123 Main St"],
+    );
+  });
+
+  test("rejects a count before a street name", () => {
+    // "5 guys at Main St" — the number is a count, not a house
+    // number (the first name word must start with a capital).
+    assert.deepEqual(texts(detectAddresses("5 guys at Main St")), []);
+  });
+
+  test("rejects a version-like prefix", () => {
+    assert.deepEqual(texts(detectAddresses("v2.0 Main St")), []);
+  });
+
+  test("misses a lowercase-first street name (accepted v1 miss)", () => {
+    assert.deepEqual(texts(detectAddresses("123 main st")), []);
+  });
+});
+
+describe("findFirstAddress", () => {
+  test("returns the first address or null", () => {
+    assert.equal(
+      findFirstAddress("123 Main St then 456 Oak Ave"),
+      "123 Main St",
+    );
+    assert.equal(findFirstAddress("no address here"), null);
+  });
+});
+
+describe("detectTrackingNumbers", () => {
+  test("UPS: the documented example passes, one digit off fails", () => {
+    assert.equal(isValidUpsNumber("1Z999AA10123456784"), true);
+    assert.equal(isValidUpsNumber("1Z999AA10123456785"), false);
+    assert.deepEqual(
+      texts(detectTrackingNumbers("ups 1Z999AA10123456784")),
+      ["1Z999AA10123456784"],
+    );
+    assert.deepEqual(
+      texts(detectTrackingNumbers("ups 1Z999AA10123456785")),
+      [],
+    );
+  });
+
+  test("UPS: lowercase input validates too", () => {
+    assert.deepEqual(
+      texts(detectTrackingNumbers("ups 1z999aa10123456784")),
+      ["1z999aa10123456784"],
+    );
+  });
+
+  test("FedEx Express 12-digit: documented examples pass", () => {
+    assert.deepEqual(
+      texts(detectTrackingNumbers("fedex 012345678983")),
+      ["012345678983"],
+    );
+    assert.deepEqual(
+      texts(detectTrackingNumbers("fedex 986578788855")),
+      ["986578788855"],
+    );
+    assert.deepEqual(
+      texts(detectTrackingNumbers("fedex 986578788856")),
+      [],
+    );
+  });
+
+  test("FedEx Ground 15-digit: the mod-10 check decides", () => {
+    // Body 12345678901234 → mod-10 3/1 check digit 3 (hand-computed).
+    assert.deepEqual(
+      texts(detectTrackingNumbers("fedex 123456789012343")),
+      ["123456789012343"],
+    );
+    assert.deepEqual(
+      texts(detectTrackingNumbers("fedex 123456789012344")),
+      [],
+    );
+  });
+
+  test("USPS 20-digit: prefix + mod-10 check decide", () => {
+    // Body 9400110200880000000 → check digit 1 (hand-computed).
+    const found = detectTrackingNumbers("usps 94001102008800000001");
+    assert.deepEqual(texts(found), ["94001102008800000001"]);
+    assert.equal(found[0].carrier, "usps");
+    assert.deepEqual(
+      texts(detectTrackingNumbers("usps 94001102008800000002")),
+      [],
+    );
+    // A 20-digit run outside the USPS prefix set is not USPS.
+    assert.deepEqual(
+      texts(detectTrackingNumbers("xx 12001102008800000001")),
+      [],
+    );
+  });
+
+  test("S10 international: the mod-11 check decides", () => {
+    // Serial 12345678 → weights 8,6,4,2,3,5,9,7 total 204,
+    // 11 − (204 mod 11) = 5 (hand-computed).
+    assert.deepEqual(texts(detectTrackingNumbers("EE123456785US")), [
+      "EE123456785US",
+    ]);
+    assert.deepEqual(texts(detectTrackingNumbers("EE123456786US")), []);
+  });
+
+  test("SmartPost 96: shape + a tracking word, no bare match", () => {
+    const found = detectTrackingNumbers(
+      "your package 96120190000000000000 is on its way",
+    );
+    assert.deepEqual(texts(found), ["96120190000000000000"]);
+    assert.equal(found[0].carrier, "fedex");
+    assert.deepEqual(
+      texts(detectTrackingNumbers("ref 96120190000000000000")),
+      [],
+    );
+  });
+
+  test("a tracking URL carries the carrier page", () => {
+    const [span] = detectTrackingNumbers("1Z999AA10123456784");
+    assert.equal(
+      span.url,
+      "https://www.ups.com/track?tracknum=1Z999AA10123456784",
+    );
+  });
+});
+
+describe("detectDateTimes", () => {
+  test("month + day, with and without a year", () => {
+    const [dec5] = detectDateTimes("meet Dec 5", NOW);
+    assert.equal(dec5.date?.getFullYear(), 2026);
+    assert.equal(dec5.date?.getMonth(), 11);
+    assert.equal(dec5.date?.getDate(), 5);
+    assert.equal(dec5.hasTime, false);
+    const [dec5y] = detectDateTimes("meet Dec 5, 2027", NOW);
+    assert.equal(dec5y.date?.getFullYear(), 2027);
+  });
+
+  test("a past month/day without a year rolls to next year", () => {
+    const [nov20] = detectDateTimes("meet Nov 20", NOW);
+    assert.equal(nov20.date?.getFullYear(), 2027);
+    assert.equal(nov20.date?.getMonth(), 10);
+    assert.equal(nov20.date?.getDate(), 20);
+  });
+
+  test("day-first form + ordinal suffixes", () => {
+    const [fifth] = detectDateTimes("meet 5th December", NOW);
+    assert.equal(fifth.date?.getMonth(), 11);
+    assert.equal(fifth.date?.getDate(), 5);
+  });
+
+  test("numeric and ISO forms", () => {
+    const [us] = detectDateTimes("meet 12/5/2026", NOW);
+    assert.equal(us.date?.getMonth(), 11);
+    assert.equal(us.date?.getDate(), 5);
+    const [iso] = detectDateTimes("meet 2026-12-05", NOW);
+    assert.equal(iso.date?.getMonth(), 11);
+    assert.equal(iso.date?.getDate(), 5);
+    const [short] = detectDateTimes("meet 12/5", NOW);
+    assert.equal(short.date?.getFullYear(), 2026);
+  });
+
+  test("today / tomorrow, with a time attached", () => {
+    const [tomorrow] = detectDateTimes("meet tomorrow at 3pm", NOW);
+    assert.equal(tomorrow.text, "tomorrow at 3pm");
+    assert.equal(tomorrow.date?.getDate(), 25);
+    assert.equal(tomorrow.date?.getHours(), 15);
+    assert.equal(tomorrow.hasTime, true);
+    const [today] = detectDateTimes("meet today", NOW);
+    assert.equal(today.date?.getDate(), 24);
+    assert.equal(today.hasTime, false);
+  });
+
+  test("weekdays resolve to the next occurrence", () => {
+    // NOW is Tuesday Nov 24 — Friday is Nov 27.
+    const [friday] = detectDateTimes("see you Friday", NOW);
+    assert.equal(friday.date?.getDate(), 27);
+    const [nextFriday] = detectDateTimes("see you next Friday", NOW);
+    assert.equal(nextFriday.date?.getDate(), 4);
+    assert.equal(nextFriday.date?.getMonth(), 11);
+    // Today, no time: today.
+    const [tuesday] = detectDateTimes("see you Tuesday", NOW);
+    assert.equal(tuesday.date?.getDate(), 24);
+    // Today, past time: next week.
+    const [past] = detectDateTimes("see you Tuesday at 9am", NOW);
+    assert.equal(past.date?.getDate(), 1);
+    assert.equal(past.date?.getMonth(), 11);
+    // Today, future time: today.
+    const [future] = detectDateTimes("see you Tuesday at 3pm", NOW);
+    assert.equal(future.date?.getDate(), 24);
+    assert.equal(future.date?.getHours(), 15);
+  });
+
+  test("a bare time resolves to today, or tomorrow when past", () => {
+    const [later] = detectDateTimes("see you at 3pm", NOW);
+    assert.equal(later.date?.getDate(), 24);
+    assert.equal(later.date?.getHours(), 15);
+    const [earlier] = detectDateTimes("see you at 9am", NOW);
+    assert.equal(earlier.date?.getDate(), 25);
+    assert.equal(earlier.date?.getHours(), 9);
+  });
+
+  test("noon, midnight, 24h times", () => {
+    const [noon] = detectDateTimes("meet tomorrow at noon", NOW);
+    assert.equal(noon.date?.getHours(), 12);
+    const [midnight] = detectDateTimes("meet tomorrow at midnight", NOW);
+    assert.equal(midnight.date?.getHours(), 0);
+    const [late] = detectDateTimes("meet Dec 5 at 15:30", NOW);
+    assert.equal(late.date?.getHours(), 15);
+    assert.equal(late.date?.getMinutes(), 30);
+  });
+
+  test("a bare month name never matches", () => {
+    assert.deepEqual(texts(detectDateTimes("May I come?", NOW)), []);
+    assert.deepEqual(texts(detectDateTimes("March on", NOW)), []);
+  });
+
+  test("an impossible date yields no span", () => {
+    assert.deepEqual(texts(detectDateTimes("meet Feb 30", NOW)), []);
+    assert.deepEqual(texts(detectDateTimes("meet 13/5/2026", NOW)), []);
+  });
+
+  test("a bare 'at 3' is too ambiguous", () => {
+    assert.deepEqual(texts(detectDateTimes("see you at 3", NOW)), []);
+  });
+
+  test("a bad time still leaves the date", () => {
+    const [span] = detectDateTimes("meet Dec 5 at 13pm", NOW);
+    assert.equal(span.text, "Dec 5");
+    assert.equal(span.hasTime, false);
+  });
+});
+
+describe("detectSmartSpans / segmentBubbleText", () => {
+  test("a URL wins over a tracking number inside it", () => {
+    const spans = detectSmartSpans(
+      "see https://example.com/a?b=1Z999AA10123456784",
+      NOW,
+    );
+    assert.equal(spans.length, 1);
+    assert.equal(spans[0].kind, "url");
+  });
+
+  test("a URL wins over an email inside it", () => {
+    const spans = detectSmartSpans(
+      "see https://example.com/?to=bob@example.com",
+      NOW,
+    );
+    assert.equal(spans.length, 1);
+    assert.equal(spans[0].kind, "url");
+  });
+
+  test("an email wins over the bare domain inside it", () => {
+    const spans = detectSmartSpans("mail bob@example.com", NOW);
+    assert.equal(spans.length, 1);
+    assert.equal(spans[0].kind, "email");
+  });
+
+  test("segments split text and actions in order", () => {
+    const segments = segmentBubbleText(
+      "Call 610-842-3232 on Dec 5",
+      NOW,
+    );
+    assert.deepEqual(
+      segments.map((s) => [s.kind, s.text]),
+      [
+        ["text", "Call "],
+        ["phone", "610-842-3232"],
+        ["text", " on "],
+        ["datetime", "Dec 5"],
+      ],
+    );
+  });
+
+  test("no detections returns one text segment", () => {
+    assert.deepEqual(segmentBubbleText("hello there", NOW), [
+      { kind: "text", text: "hello there" },
+    ]);
+  });
+
+  test("the input cap returns the whole body as text", () => {
+    const body = `${"x".repeat(2001)} 610-842-3232`;
+    assert.deepEqual(segmentBubbleText(body, NOW), [
+      { kind: "text", text: body },
+    ]);
+  });
+});
+
+describe("maps providers", () => {
+  test("parseMapsProvider defaults on unknown values", () => {
+    assert.equal(parseMapsProvider("google"), "google");
+    assert.equal(parseMapsProvider("apple"), "apple");
+    assert.equal(parseMapsProvider("osm"), "osm");
+    assert.equal(parseMapsProvider("system"), "system");
+    assert.equal(parseMapsProvider("bing"), "system");
+    assert.equal(parseMapsProvider(null), "system");
+    assert.equal(parseMapsProvider(undefined), "system");
+  });
+
+  test("mapsUrl builds the provider URL", () => {
+    assert.equal(
+      mapsUrl("google", "123 Main St"),
+      "https://www.google.com/maps/search/?api=1&query=123%20Main%20St",
+    );
+    assert.equal(
+      mapsUrl("apple", "123 Main St"),
+      "https://maps.apple.com/?q=123%20Main%20St",
+    );
+    assert.equal(
+      mapsUrl("osm", "123 Main St"),
+      "https://www.openstreetmap.org/search?query=123%20Main%20St",
+    );
+    assert.equal(
+      mapsUrl("system", "123 Main St"),
+      "geo:0,0?q=123%20Main%20St",
+    );
+  });
+
+  test("mapsUrlForCoords builds the provider URL", () => {
+    assert.equal(
+      mapsUrlForCoords("google", 40.1, -75.2),
+      "https://www.google.com/maps/search/?api=1&query=40.1,-75.2",
+    );
+    assert.equal(
+      mapsUrlForCoords("osm", 40.1, -75.2),
+      "https://www.openstreetmap.org/?mlat=40.1&mlon=-75.2#map=15/40.1/-75.2",
+    );
+    assert.equal(mapsUrlForCoords("system", 40.1, -75.2), "geo:40.1,-75.2");
+  });
+});
+
+describe("trackingUrl", () => {
+  test("builds the carrier page URL", () => {
+    assert.equal(
+      trackingUrl("ups", "1Z999AA10123456784"),
+      "https://www.ups.com/track?tracknum=1Z999AA10123456784",
+    );
+    assert.equal(
+      trackingUrl("usps", "94001102008800000001"),
+      "https://tools.usps.com/go/TrackConfirmAction_input?qtc_tLabels1=94001102008800000001",
+    );
+    assert.equal(
+      trackingUrl("fedex", "986578788855"),
+      "https://www.fedex.com/apps/fedextrack/?tracknumbers=986578788855",
+    );
+  });
+});

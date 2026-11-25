@@ -94,15 +94,24 @@ const imagePending = new Set<string>();
 const diskPending = new Map<string, Promise<boolean>>();
 
 /**
- * The first fetchable URL in `text`, for the link preview card — a port
- * of mobile's `firstPreviewUrl` (same trailing-punctuation trim, same
- * scheme rules; the URL regex is a pragmatic equivalent of Android's
- * `Patterns.WEB_URL`: scheme URLs, `www.` hosts, and bare domains).
- * `null` when there is no URL, the body exceeds the input cap, or the
- * first URL has an exotic scheme.
+ * Every URL span in `text` — the same URL recognition as
+ * `firstPreviewUrl` (same pattern, same email guard, same trailing
+ * punctuation trim, same scheme rules), but all of them, with their
+ * positions. The smart-actions segmenter (`smartActions.ts`) uses
+ * this so a tracking number or email inside a URL never fragments
+ * the URL: URL spans win every overlap. `null` when the body
+ * exceeds the input cap (no URL detection past 2,000 chars).
  */
-export function firstPreviewUrl(text: string): string | null {
+export interface UrlSpan {
+  start: number;
+  end: number;
+  /** The normalized https target (see `toSafeHttpsTargetOrNull`). */
+  url: string;
+}
+
+export function findUrlSpans(text: string): UrlSpan[] | null {
   if (text.length === 0 || text.length > LINKIFY_INPUT_CAP) return null;
+  const spans: UrlSpan[] = [];
   URL_PATTERN.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = URL_PATTERN.exec(text)) !== null) {
@@ -112,9 +121,24 @@ export function firstPreviewUrl(text: string): string | null {
     if (start > 0 && text[start - 1] === "@") continue;
     const raw = match[0].replace(/[.,;:!?)\]}»"']+$/, "");
     if (raw.length === 0) continue;
-    return toSafeHttpsTargetOrNull(raw);
+    const url = toSafeHttpsTargetOrNull(raw);
+    if (url === null) continue;
+    spans.push({ start, end: start + raw.length, url });
   }
-  return null;
+  return spans;
+}
+
+/**
+ * The first fetchable URL in `text`, for the link preview card — a port
+ * of mobile's `firstPreviewUrl` (same trailing-punctuation trim, same
+ * scheme rules; the URL regex is a pragmatic equivalent of Android's
+ * `Patterns.WEB_URL`: scheme URLs, `www.` hosts, and bare domains).
+ * `null` when there is no URL, the body exceeds the input cap, or the
+ * first URL has an exotic scheme.
+ */
+export function firstPreviewUrl(text: string): string | null {
+  const spans = findUrlSpans(text);
+  return spans !== null && spans.length > 0 ? spans[0].url : null;
 }
 
 const URL_PATTERN =

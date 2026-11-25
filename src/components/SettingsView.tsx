@@ -34,6 +34,10 @@ import {
 } from "../lib/backup";
 import { CATEGORY_LABELS, CATEGORY_ORDER, type MessageCategory } from "../lib/categories";
 import {
+  MAPS_PROVIDER_OPTIONS,
+  type MapsProvider,
+} from "../lib/smartActions";
+import {
   audioDeviceOptions,
   setSelectedMic,
   setSelectedSpeaker,
@@ -118,6 +122,9 @@ interface SettingsViewProps {
   onNotificationsEnabledChange: (value: boolean) => void;
   previewMode: PreviewModeOption;
   onPreviewModeChange: (value: PreviewModeOption) => void;
+  /** Round 53: where an address opens (see `smartActions.ts`). */
+  mapsProvider: MapsProvider;
+  onMapsProviderChange: (value: MapsProvider) => void;
   mutedCategories: MessageCategory[];
   onToggleMutedCategory: (category: MessageCategory) => void;
   connection: ConnectionStatus;
@@ -227,6 +234,8 @@ export function SettingsView({
   onNotificationsEnabledChange,
   previewMode,
   onPreviewModeChange,
+  mapsProvider,
+  onMapsProviderChange,
   mutedCategories,
   onToggleMutedCategory,
   connection,
@@ -487,6 +496,20 @@ export function SettingsView({
               subtitle="Two-line previews"
               selected={previewLines === 2}
               onSelect={() => onPreviewLinesChange(2)}
+            />
+            {/* Round 53 — where an address in a message opens. The
+                choice affects "Open in" only: the tap-to-load map
+                preview is always OpenStreetMap. */}
+            <CardLabel>Maps</CardLabel>
+            <SelectRow
+              title="Maps app"
+              subtitle={
+                MAPS_PROVIDER_OPTIONS.find((o) => o.value === mapsProvider)
+                  ?.subtitle
+              }
+              value={mapsProvider}
+              options={MAPS_PROVIDER_OPTIONS}
+              onChange={onMapsProviderChange}
             />
           </div>
         ) : section === "sending" ? (

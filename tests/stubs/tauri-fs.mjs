@@ -1,12 +1,12 @@
 /**
  * Stub for `@tauri-apps/plugin-fs`: the real node fs, rooted at the
  * test's temp dir (see root.mjs). Only the surface `attachments.ts`,
- * `notificationAvatar.ts` and `linkPreviewImageCache.ts` use is
- * implemented; `baseDir` is accepted and ignored — there is one
- * root. Missing files throw, like the real plugin. `stat` returns
- * the real `FileInfo` shape (`size` + `mtime` as a Date + the kind
- * flags); `readDir` returns the real `DirEntry` shape (`name` +
- * kind flags, no `path`).
+ * `notificationAvatar.ts`, `linkPreviewImageCache.ts` and
+ * `calendarEvent.ts` use is implemented; `baseDir` is accepted and
+ * ignored — there is one root. Missing files throw, like the real
+ * plugin. `stat` returns the real `FileInfo` shape (`size` + `mtime`
+ * as a Date + the kind flags); `readDir` returns the real `DirEntry`
+ * shape (`name` + kind flags, no `path`).
  */
 import { mkdir as nodeMkdir, readFile as nodeReadFile, readdir as nodeReaddir, rename as nodeRename, rm, stat as nodeStat, writeFile as nodeWriteFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -74,4 +74,8 @@ export async function stat(relativePath) {
 
 export async function writeFile(relativePath, bytes) {
   await nodeWriteFile(resolvePath(relativePath), bytes);
+}
+
+export async function writeTextFile(relativePath, contents) {
+  await nodeWriteFile(resolvePath(relativePath), contents, "utf8");
 }

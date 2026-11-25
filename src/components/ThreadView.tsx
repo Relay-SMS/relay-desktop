@@ -23,6 +23,8 @@ import {
   type ThreadPrefixRow,
 } from "../lib/threadRows";
 import { detectOtpCode } from "../lib/categories";
+import { splitPastedFiles } from "../lib/composerPaste";
+import { findFirstAddress, type MapsProvider } from "../lib/smartActions";
 import { noteAttachmentId } from "../lib/attachments";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import { isEmojiOnlyMessage, stickerSvgUrl } from "../lib/twemoji";
@@ -40,6 +42,8 @@ import {
 } from "../lib/emojiData";
 import { Avatar } from "./Avatar";
 import { BubbleHoverActions } from "./BubbleHoverActions";
+import { BubbleText } from "./BubbleText";
+import { MapPreviewCard } from "./MapPreviewCard";
 import { Dialog } from "./Dialog";
 import { ThreadPill } from "./ThreadPill";
 import { LinkPreviewCard } from "./LinkPreviewCard";
@@ -203,6 +207,13 @@ interface ThreadViewProps {
    * `liveCallDismissed`.
    */
   onCall?: (party: CallParty) => void;
+  /**
+   * Round 53: where an address opens (Settings → Maps app) — the
+   * smart-action spans and the map preview card's "Open in Maps"
+   * both use it. The map preview image itself is always
+   * OpenStreetMap.
+   */
+  mapsProvider: MapsProvider;
   /**
    * A live call is hidden (dismissed with the popup's close
    * button): the header phone icon re-shows its popup instead of
@@ -411,6 +422,7 @@ export function ThreadView({
   onRequestAvatar,
   resolveContactName,
   onCall,
+  mapsProvider,
   liveCallDismissed = false,
   onSaveNoteMessage,
   onEditNoteMessage,
@@ -1139,6 +1151,19 @@ export function ThreadView({
     return map;
   }, [messages]);
 
+  // Round 53: the first detected address per message, for the
+  // tap-to-load map card — one card per message, like the link
+  // preview's first-URL rule. Same memo shape as the OTP map, and
+  // above the empty-state return for the same reason.
+  const addressById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of messages) {
+      const address = findFirstAddress(m.body);
+      if (address !== null) map.set(m.id, address);
+    }
+    return map;
+  }, [messages]);
+
   // Null-safe: this runs before the empty-state return below, when no
   // conversation is selected yet — with no conversation there is no
   // pinned message and the banner stays hidden.
@@ -1328,7 +1353,7 @@ export function ThreadView({
    * the phone's words instead of staging.
    */
   const stageFiles = (
-    files: FileList | null,
+    files: FileList | File[] | null,
     kind: "photo" | "file",
   ) => {
     if (!files) return;
@@ -1362,6 +1387,34 @@ export function ThreadView({
   const stageSticker = (emoji: string) => {
     setStaged((prev) => [...prev, { kind: "sticker", emoji }]);
     setPickerOpen(false);
+  };
+
+  /**
+   * Round 53 — paste into the composer: images (and files) stage
+   * through the existing attachment pipeline, exactly like picking
+   * them from the attach menu — the staged chip, the MMS cap
+   * refusal, and the send path are all shared. Text and links
+   * paste natively into the input (a plain text field — no handler
+   * needed), so this only intercepts when the clipboard holds
+   * files. When it holds BOTH an image and text (a copied web
+   * image usually carries its URL as text too), the image wins:
+   * the text is not pasted, or the draft would gain a bare URL
+   * next to the staged image. A pasted screenshot has no file
+   * name — the staged chip would render blank — so unnamed files
+   * get one in `splitPastedFiles`. Note mode stays text-only (the note composer can't
+   * send media), and a disabled composer stages nothing.
+   */
+  const handleComposerPaste = (
+    e: React.ClipboardEvent<HTMLInputElement>,
+  ) => {
+    if (isNote || composerDisabled) return;
+    const files = e.clipboardData?.files;
+    if (!files || files.length === 0) return;
+    const { images, others } = splitPastedFiles(Array.from(files));
+    if (images.length === 0 && others.length === 0) return;
+    e.preventDefault();
+    if (images.length > 0) stageFiles(images, "photo");
+    if (others.length > 0) stageFiles(others, "file");
   };
 
   /**
@@ -2071,7 +2124,30 @@ export function ThreadView({
                     onContentChange={bumpContentTick}
                   />
                 )}
-                {showCaption && <div className="bubble-body">{message.body}</div>}
+                {showCaption && (
+                  <BubbleText
+                    body={message.body}
+                    mapsProvider={mapsProvider}
+                    onCall={onCall}
+                    avatarFor={avatarFor}
+                    resolveContactName={resolveContactName}
+                  />
+                )}
+                {/* Round 53 — the tap-to-load map preview for the
+                    first detected address: a "Show map" pill under
+                    the text (nothing fetches until tapped — see
+                    MapPreviewCard). Text bubbles only, like the
+                    link preview card above, and skipped on FAILED
+                    messages for the same reason. */}
+                {!hasMedia &&
+                  message.status !== "failed" &&
+                  addressById.get(message.id) && (
+                    <MapPreviewCard
+                      address={addressById.get(message.id) as string}
+                      mapsProvider={mapsProvider}
+                      onContentChange={bumpContentTick}
+                    />
+                  )}
                 {/* Mobile's OTP copy pill: the code + copy icon under the
                     text, incoming only. stopPropagation keeps the tap from
                     opening the bubble menu (mobile's inner clickable wins
@@ -2673,6 +2749,7 @@ export function ThreadView({
                 placeholder={composerPlaceholder}
                 value={draft}
                 onChange={(e) => setDraft(e.currentTarget.value)}
+                onPaste={handleComposerPaste}
                 disabled={composerDisabled}
                 aria-label="Relay message"
               />

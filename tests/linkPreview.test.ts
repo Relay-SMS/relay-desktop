@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   fetchLinkPreview,
+  findUrlSpans,
   firstPreviewUrl,
   getCachedLinkPreview,
   getCachedPreviewImageUrl,
@@ -55,6 +56,37 @@ describe("firstPreviewUrl", () => {
     assert.equal(firstPreviewUrl("no link here"), null);
     assert.equal(firstPreviewUrl(""), null);
     assert.equal(firstPreviewUrl("javascript:alert(1)"), null);
+  });
+});
+
+describe("findUrlSpans", () => {
+  test("returns every URL span with its normalized target", () => {
+    const spans = findUrlSpans(
+      "see example.com and https://relay.example/x.",
+    );
+    assert.deepEqual(spans, [
+      { start: 4, end: 15, url: "https://example.com" },
+      { start: 20, end: 43, url: "https://relay.example/x" },
+    ]);
+  });
+
+  test("skips a domain inside an email address", () => {
+    assert.deepEqual(findUrlSpans("mail bob@example.com"), []);
+  });
+
+  test("an exotic scheme yields only its bare domain, then keeps looking", () => {
+    // The "ftp://" prefix itself never becomes a span — the
+    // bare-domain branch matches from the domain on (pre-existing
+    // firstPreviewUrl behavior, unchanged by the refactor).
+    const spans = findUrlSpans("ftp://files.example/x then example.com");
+    assert.deepEqual(spans, [
+      { start: 6, end: 21, url: "https://files.example/x" },
+      { start: 27, end: 38, url: "https://example.com" },
+    ]);
+  });
+
+  test("returns null past the input cap", () => {
+    assert.equal(findUrlSpans(`x`.repeat(2001)), null);
   });
 });
 

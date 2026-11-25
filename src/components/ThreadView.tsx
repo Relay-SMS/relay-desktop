@@ -809,13 +809,14 @@ export function ThreadView({
     };
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement;
-      // The hover strip's buttons are exempt: they open (or switch)
-      // the popup themselves, so closing here would flicker it shut
-      // and open again on the click that follows.
+      // The hover strip's buttons and the reaction chip are exempt:
+      // they open (or switch) the popup themselves, so closing here
+      // would flicker it shut and open again on the click that follows.
       if (
         !target.closest(".bubble-menu") &&
         !target.closest(".bubble") &&
-        !target.closest(".bubble-hover-actions")
+        !target.closest(".bubble-hover-actions") &&
+        !target.closest(".reaction-chip")
       ) {
         setPopup(null);
       }
@@ -1491,15 +1492,6 @@ export function ThreadView({
       saveJson(RECENT_REACTIONS_KEY, next);
       return next;
     });
-    setPopup(null);
-  };
-
-  // Chip tap = removal only. It must NOT touch recents: removing someone
-  // else's reaction (or your own, via the chip) is not "using" the emoji,
-  // and feeding it into recents would change the popup's quick-reaction
-  // row for an unrelated action.
-  const removeReaction = (messageId: string, emoji: string) => {
-    onReact(conversation.id, messageId, emoji);
     setPopup(null);
   };
 
@@ -2248,10 +2240,10 @@ export function ThreadView({
                   className="reaction-chip"
                   onClick={(e) => {
                     e.stopPropagation();
-                    removeReaction(message.id, message.reaction as string);
+                    openReactionsPopup(message, e.currentTarget);
                   }}
-                  aria-label={`Remove ${message.reaction} reaction`}
-                  title="Remove reaction"
+                  aria-label="React to message"
+                  title="React"
                 >
                   {message.reaction}
                 </button>

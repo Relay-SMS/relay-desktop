@@ -13,6 +13,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  carrierDisplayName,
   detectAddresses,
   detectDateTimes,
   detectEmails,
@@ -20,11 +21,10 @@ import {
   detectSmartSpans,
   detectTrackingNumbers,
   directionsUrl,
-  findFirstAddress,
   isValidUpsNumber,
-  mapsUrl,
   parseMapsProvider,
   segmentBubbleText,
+  stripLocalityForOsm,
   trackingUrl,
 } from "../src/lib/smartActions.ts";
 
@@ -183,16 +183,6 @@ describe("detectAddresses", () => {
   });
 });
 
-describe("findFirstAddress", () => {
-  test("returns the first address or null", () => {
-    assert.equal(
-      findFirstAddress("123 Main St then 456 Oak Ave"),
-      "123 Main St",
-    );
-    assert.equal(findFirstAddress("no address here"), null);
-  });
-});
-
 describe("detectTrackingNumbers", () => {
   test("UPS: the documented example passes, one digit off fails", () => {
     assert.equal(isValidUpsNumber("1Z999AA10123456784"), true);
@@ -282,7 +272,7 @@ describe("detectTrackingNumbers", () => {
     const [span] = detectTrackingNumbers("1Z999AA10123456784");
     assert.equal(
       span.url,
-      "https://www.ups.com/track?tracknum=1Z999AA10123456784",
+      "https://www.ups.com/track?tracknum=1Z999AA10123456784&accept_UPS_license_agreement=yes&loc=en_US&requester=ST/trackdetails",
     );
   });
 });
@@ -459,25 +449,6 @@ describe("maps providers", () => {
     assert.equal(parseMapsProvider(undefined), "system");
   });
 
-  test("mapsUrl builds the provider URL", () => {
-    assert.equal(
-      mapsUrl("google", "123 Main St"),
-      "https://www.google.com/maps/search/?api=1&query=123%20Main%20St",
-    );
-    assert.equal(
-      mapsUrl("apple", "123 Main St"),
-      "https://maps.apple.com/?q=123%20Main%20St",
-    );
-    assert.equal(
-      mapsUrl("osm", "123 Main St"),
-      "https://www.openstreetmap.org/search?query=123%20Main%20St",
-    );
-    assert.equal(
-      mapsUrl("system", "123 Main St"),
-      "geo:0,0?q=123%20Main%20St",
-    );
-  });
-
   test("directionsUrl builds the provider directions URL", () => {
     assert.equal(
       directionsUrl("google", "123 Main St"),
@@ -493,13 +464,50 @@ describe("maps providers", () => {
     );
     assert.equal(directionsUrl("system", "123 Main St"), "geo:0,0?q=123%20Main%20St");
   });
+
+  // Round 56 — the structural OSM strip, same rule as the phone
+  // (`stripLocalityForOsm` in `SmartActionIntents`): the locality
+  // breaks the OSM load, so it is dropped before "ST ZIP".
+  test("stripLocalityForOsm drops the locality before a state + ZIP", () => {
+    assert.equal(
+      stripLocalityForOsm("5466 Elam Rd, Kinzers, PA 17535"),
+      "5466 Elam Rd, PA 17535",
+    );
+    // Earlier components survive.
+    assert.equal(
+      stripLocalityForOsm("Apt 4, 5466 Elam Rd, Kinzers, PA 17535"),
+      "Apt 4, 5466 Elam Rd, PA 17535",
+    );
+    // Short addresses, non-US tails, and city-only addresses unchanged.
+    assert.equal(stripLocalityForOsm("5466 Elam Rd, PA 17535"), "5466 Elam Rd, PA 17535");
+    assert.equal(stripLocalityForOsm("Kinzers, PA 17535"), "Kinzers, PA 17535");
+    assert.equal(
+      stripLocalityForOsm("10 Downing St, London SW1A 2AA"),
+      "10 Downing St, London SW1A 2AA",
+    );
+  });
+
+  test("directionsUrl strips the locality for OSM only", () => {
+    assert.equal(
+      directionsUrl("osm", "5466 Elam Rd, Kinzers, PA 17535"),
+      "https://www.openstreetmap.org/directions?to=5466%20Elam%20Rd%2C%20PA%2017535",
+    );
+    assert.equal(
+      directionsUrl("google", "5466 Elam Rd, Kinzers, PA 17535"),
+      "https://www.google.com/maps/dir/?api=1&destination=5466%20Elam%20Rd%2C%20Kinzers%2C%20PA%2017535",
+    );
+    assert.equal(
+      directionsUrl("system", "5466 Elam Rd, Kinzers, PA 17535"),
+      "geo:0,0?q=5466%20Elam%20Rd%2C%20Kinzers%2C%20PA%2017535",
+    );
+  });
 });
 
 describe("trackingUrl", () => {
   test("builds the carrier page URL", () => {
     assert.equal(
       trackingUrl("ups", "1Z999AA10123456784"),
-      "https://www.ups.com/track?tracknum=1Z999AA10123456784",
+      "https://www.ups.com/track?tracknum=1Z999AA10123456784&accept_UPS_license_agreement=yes&loc=en_US&requester=ST/trackdetails",
     );
     assert.equal(
       trackingUrl("usps", "94001102008800000001"),
@@ -509,5 +517,22 @@ describe("trackingUrl", () => {
       trackingUrl("fedex", "986578788855"),
       "https://www.fedex.com/apps/fedextrack/?tracknumbers=986578788855",
     );
+  });
+
+  // Round 56 — the UPS deep link Kristin's device test verified
+  // (1Z7A377E0392030514): the bare track?tracknum= URL redirects to
+  // a broken page; the license-agreement + loc + /trackdetails form
+  // lands on the details page.
+  test("the UPS URL carries the license agreement and trackdetails", () => {
+    assert.equal(
+      trackingUrl("ups", "1Z7A377E0392030514"),
+      "https://www.ups.com/track?tracknum=1Z7A377E0392030514&accept_UPS_license_agreement=yes&loc=en_US&requester=ST/trackdetails",
+    );
+  });
+
+  test("carrierDisplayName names the carrier for pill labels", () => {
+    assert.equal(carrierDisplayName("ups"), "UPS");
+    assert.equal(carrierDisplayName("usps"), "USPS");
+    assert.equal(carrierDisplayName("fedex"), "FedEx");
   });
 });

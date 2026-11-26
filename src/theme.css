@@ -1448,6 +1448,11 @@ button.list-banner {
 .link-preview-card {
   display: block;
   width: 100%;
+  /* Round 56 — the OG image stretched to the full message-column
+     width, so the card caps at 350px: the image (16:9, width 100%
+     of the card) and the title/domain text stay together inside
+     the cap, the height following from the capped width. */
+  max-width: 350px;
   margin-bottom: 8px;
   border-radius: 12px;
   border: 1px solid var(--outline);
@@ -1464,6 +1469,9 @@ button.list-banner {
 .link-preview-placeholder {
   display: block;
   width: 100%;
+  /* Same 350px cap as the card, so the width doesn't jump when the
+     preview lands (see `.link-preview-card`). */
+  max-width: 350px;
   height: 96px;
   margin-bottom: 8px;
   border-radius: 12px;
@@ -1642,12 +1650,35 @@ button.list-banner {
 }
 
 /* Round 54 — who reacted, at the top of the emoji picker
-   ("❤️ by Curt"): secondary text, one line, above the search. */
+   ("❤️ by Curt"): secondary text, one line, above the search.
+   Round 56 — the reacted emoji is a header mark, clearly bigger
+   than the 24px grid emojis, and its left edge sits on the grid's
+   left line: 12px, the grid's own left padding (`.emoji-grid` comes
+   later in this file than `.bubble-picker-grid`, so its 12px wins
+   over the picker's 2px; the search field sits at 2px). The name
+   sits beside the emoji, vertically centred on it. */
 .bubble-picker-reacted-by {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   font-size: 13px;
   color: var(--on-surface-variant);
-  padding: 0 4px 8px;
+  padding: 0 4px 8px 12px;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The reacted emoji as a header mark: 32px against the grid's 24px. */
+.bubble-picker-reacted-emoji {
+  font-size: 32px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+/* A long name truncates instead of pushing the row wider. */
+.bubble-picker-reacted-name {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -5080,6 +5111,9 @@ button.sync-attachment.failed:hover {
    rounded pill under the text, incoming messages only. */
 .otp-pill {
   margin-top: 12px;
+  /* Round 56 — breathing room under the pill: 5px above the
+     timestamp below it (same as the smart-action pills row). */
+  margin-bottom: 5px;
   align-self: flex-start;
   display: inline-flex;
   align-items: center;
@@ -5148,6 +5182,10 @@ button.sync-attachment.failed:hover {
   align-items: flex-start;
   gap: 8px;
   margin-top: 12px;
+  /* Round 56 — breathing room under the row: 5px above the timestamp
+     below it (same as the OTP pill). On the container, not the pills,
+     so the whole row gets one gap. */
+  margin-bottom: 5px;
 }
 
 .smart-action-pill {
@@ -5175,68 +5213,6 @@ button.sync-attachment.failed:hover {
 .bubble-smart-error {
   display: block;
   margin-top: 8px;
-  font-size: 12px;
-  opacity: 0.8;
-}
-
-/* Round 53, reworked round 54 — the map card is just a "Get
-   directions" button (no preview image: no provider offers a free
-   keyless static map — see MapPreviewCard), except Apple Maps,
-   which gets a tap-to-load Open Graph preview: the "Show map" pill
-   and loading line below, and the preview itself reuses the link
-   preview card classes with a directions footer. Pill shape, same
-   as the OTP pill above. */
-.map-preview-load {
-  display: inline-flex;
-  align-items: center;
-  padding: 9px 15px;
-  border-radius: 999px;
-  border: 1px solid var(--on-surface-60);
-  background: transparent;
-  color: var(--on-surface);
-  font: inherit;
-  font-size: 14px;
-  line-height: 1.2;
-  cursor: pointer;
-}
-
-.map-preview-load:hover {
-  background: rgba(128, 128, 128, 0.12);
-}
-
-.map-preview-loading {
-  font-size: 14px;
-  opacity: 0.8;
-}
-
-.map-preview-apple-footer {
-  padding: 0 12px 12px;
-}
-.map-preview-directions-wrap {
-  margin-top: 12px;
-  align-self: flex-start;
-}
-
-.map-preview-directions {
-  display: inline-flex;
-  align-items: center;
-  padding: 9px 15px;
-  border-radius: 999px;
-  border: 1px solid var(--on-surface-60);
-  background: transparent;
-  color: var(--on-surface);
-  font: inherit;
-  font-size: 14px;
-  line-height: 1.2;
-  cursor: pointer;
-}
-
-.map-preview-directions:hover {
-  background: rgba(128, 128, 128, 0.12);
-}
-
-.map-preview-error {
-  margin-top: 6px;
   font-size: 12px;
   opacity: 0.8;
 }
@@ -5883,25 +5859,25 @@ button.sync-attachment.failed:hover {
 .detail-encrypt-text {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  /* 10px below the title (Kristin 2026-11-26 exacts). */
+  gap: 10px;
   min-width: 0;
   flex: 1;
 }
 
 .detail-encrypt-title {
-  /* 13px, measured from the mockup: "Not encrypted" spans 87px,
-     and the width calibration (name 18px → 97px, Schedule 14px →
-     61px) puts 13px at 87px; 14px would be 93px. */
-  font-size: 13px;
-  font-weight: 700;
+  /* 12px semi-bold (Kristin 2026-11-26 exacts; was 13px bold). */
+  font-size: 12px;
+  font-weight: 600;
   line-height: 1.25;
 }
 
 .detail-encrypt-sub {
-  /* 11px, measured from the mockup: "Encryption starts
+  /* 11px regular, measured from the mockup: "Encryption starts
      automatically" spans 169px (11px → 172px by the same
      calibration; 12px → 187px). Two-line pitch 13px. */
   font-size: 11px;
+  font-weight: 400;
   line-height: 1.2;
   color: var(--on-surface-variant);
 }

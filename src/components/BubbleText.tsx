@@ -2,11 +2,12 @@ import { useMemo, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type { AvatarSource } from "../lib/types";
 import {
+  carrierDisplayName,
   segmentBubbleText,
   type MapsProvider,
   type SmartSpan,
 } from "../lib/smartActions";
-import { openMapsAddress } from "../lib/mapPreview";
+import { openMapsDirections } from "../lib/mapPreview";
 import { saveCalendarEvent } from "../lib/calendarEvent";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import { startOutgoingCall, type CallParty } from "../lib/calls";
@@ -34,8 +35,9 @@ import {
  *   button. Without `onCall` (never in the real app) the store
  *   half runs, like the header's fallback.
  * - email: `mailto:` via the opener (the default mail app).
- * - address: the user's maps provider (`openMapsAddress` — System
- *   default tries the OS `geo:` handler, else OpenStreetMap web).
+ * - address: the user's maps provider (`openMapsDirections` —
+ *   directions, System default tries the OS `geo:` handler, else
+ *   OpenStreetMap directions on the web).
  * - datetime: an `.ics` file saved + opened in the default
  *   calendar app (`saveCalendarEvent` — no Google service, no
  *   dialog; the calendar app is the confirmation). A failure shows
@@ -101,7 +103,7 @@ export function BubbleText({
         dial(span);
         return;
       case "address":
-        void openMapsAddress(mapsProvider, span.text).catch(() =>
+        void openMapsDirections(mapsProvider, span.text).catch(() =>
           setActionError("Couldn't open Maps."),
         );
         return;
@@ -137,7 +139,11 @@ export function BubbleText({
       case "address":
         return `Open ${span.text} in Maps`;
       case "tracking":
-        return `Track package ${span.text}`;
+        // Round 56 — the pill names the carrier ("Track UPS package").
+        // A span without one (older data) keeps the plain label.
+        return span.carrier === undefined
+          ? `Track package ${span.text}`
+          : `Track ${carrierDisplayName(span.carrier)} package ${span.text}`;
       case "datetime":
         return `Add ${span.text} to calendar`;
     }
@@ -155,11 +161,14 @@ export function BubbleText({
       case "email":
         return "Send email";
       case "address":
-        return "Open Maps";
+        return "Get directions";
       case "datetime":
         return "Add to calendar";
       case "tracking":
-        return "Track package";
+        // Round 56 — the pill names the carrier ("Track UPS package").
+        return span.carrier === undefined
+          ? "Track package"
+          : `Track ${carrierDisplayName(span.carrier)} package`;
       case "url":
         return null;
     }

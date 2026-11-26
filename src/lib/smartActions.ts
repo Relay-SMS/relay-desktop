@@ -253,12 +253,6 @@ export function detectAddresses(text: string): SmartSpan[] {
   return spans;
 }
 
-/** The first address in `text`, for the tap-to-load map card — one
- * card per message, like the link preview's first-URL rule. */
-export function findFirstAddress(text: string): string | null {
-  const found = detectAddresses(text);
-  return found.length > 0 ? found[0].text : null;
-}
 
 // ---------------------------------------------------------------------------
 // Tracking numbers (check-digit validated)
@@ -855,8 +849,8 @@ export function segmentBubbleText(text: string, now = new Date()): BubbleSegment
  * so every provider is a web target — except System default, which
  * tries the OS handler for a `geo:` URI first (macOS opens Apple
  * Maps, GNOME Maps takes it on Linux) and falls back to
- * OpenStreetMap on the web when nothing handles it (see
- * `openMapsAddress` in `mapPreview.ts`).
+ * OpenStreetMap directions on the web when nothing handles it (see
+ * `openMapsDirections` in `mapPreview.ts`).
  */
 export type MapsProvider = "system" | "google" | "apple" | "osm";
 
@@ -899,33 +893,45 @@ export function parseMapsProvider(value: unknown): MapsProvider {
     : DEFAULT_MAPS_PROVIDER;
 }
 
-/** The URL an address opens in, for `provider`. */
-export function mapsUrl(provider: MapsProvider, address: string): string {
-  const query = encodeURIComponent(address);
-  switch (provider) {
-    case "google":
-      return `https://www.google.com/maps/search/?api=1&query=${query}`;
-    case "apple":
-      return `https://maps.apple.com/?q=${query}`;
-    case "osm":
-      return `https://www.openstreetmap.org/search?query=${query}`;
-    case "system":
-      return `geo:0,0?q=${query}`;
-  }
+/** A US state + ZIP tail ("PA 17535", "CA 90210-1234"). */
+const STATE_ZIP_REGEX = /^[A-Za-z]{2}\s+\d{5}(-\d{4})?$/;
+
+/**
+ * Round 56 — the structural OSM locality strip, the same rule as
+ * the phone's `stripLocalityForOsm` in `SmartActionIntents`: US
+ * addresses are "street, locality, ST ZIP", and the locality
+ * component breaks the OSM directions load (Kinzers is a hamlet,
+ * so it never geocodes as a city — and there is no geocode on this
+ * path at all), so when the address has >=3 comma components and
+ * the last looks like a state + ZIP, the second-to-last component
+ * is dropped. Shorter addresses, non-US tails, and city-only
+ * addresses come back unchanged.
+ */
+export function stripLocalityForOsm(address: string): string {
+  const parts = address
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part !== "");
+  if (parts.length < 3) return address;
+  if (!STATE_ZIP_REGEX.test(parts[parts.length - 1])) return address;
+  return [...parts.slice(0, -2), parts[parts.length - 1]].join(", ");
 }
 
 /** The directions URL for `address`, for `provider` — the "Get
- * directions" button's target (round 54: no provider has a free
- * keyless static preview image, so the card is a button, not an
- * image — see `mapPreview.ts`). Google uses the keyless Maps URLs
- * directions form (`dir/?api=1&destination=`), Apple the `daddr`
- * destination parameter (no `saddr`, so the route starts from the
- * user's location), OpenStreetMap the `?to=` destination form; the
+ * directions" pill's target (round 56: the inline map preview is
+ * gone, the pill is the only map action). Google uses the keyless
+ * Maps URLs directions form (`dir/?api=1&destination=`), Apple the
+ * `daddr` destination parameter (no `saddr`, so the route starts from
+ * the user's location), OpenStreetMap the `?to=` destination form; the
  * `geo:` URI has no directions mode, so System default is the
  * address search (the opener falls back to OSM directions on the
- * web when nothing handles `geo:`). */
+ * web when nothing handles `geo:`). OpenStreetMap drops the locality
+ * component ([stripLocalityForOsm]) because the city name breaks the
+ * map load on the OSM page; the other providers take the full
+ * address. */
 export function directionsUrl(provider: MapsProvider, address: string): string {
-  const query = encodeURIComponent(address);
+  const queryAddress = provider === "osm" ? stripLocalityForOsm(address) : address;
+  const query = encodeURIComponent(queryAddress);
   switch (provider) {
     case "google":
       return `https://www.google.com/maps/dir/?api=1&destination=${query}`;
@@ -943,15 +949,31 @@ export function directionsUrl(provider: MapsProvider, address: string): string {
 // ---------------------------------------------------------------------------
 
 /** The carrier's tracking page for `number`. Relay never queries
- * carriers itself — the page opens in the browser, user-initiated. */
+ * carriers itself — the page opens in the browser, user-initiated.
+ * UPS needs the full deep-link form (round 56, Kristin's device
+ * test on 1Z7A377E0392030514): the bare `track?tracknum=` URL
+ * redirects to a broken page; the license-agreement + `loc` +
+ * `requester=ST/trackdetails` form lands on the details page. */
 export function trackingUrl(carrier: TrackingCarrier, number: string): string {
   const encoded = encodeURIComponent(number);
   switch (carrier) {
     case "ups":
-      return `https://www.ups.com/track?tracknum=${encoded}`;
+      return `https://www.ups.com/track?tracknum=${encoded}&accept_UPS_license_agreement=yes&loc=en_US&requester=ST/trackdetails`;
     case "usps":
       return `https://tools.usps.com/go/TrackConfirmAction_input?qtc_tLabels1=${encoded}`;
     case "fedex":
       return `https://www.fedex.com/apps/fedextrack/?tracknumbers=${encoded}`;
+  }
+}
+
+/** The carrier's display name for pill labels ("Track UPS package"). */
+export function carrierDisplayName(carrier: TrackingCarrier): string {
+  switch (carrier) {
+    case "ups":
+      return "UPS";
+    case "usps":
+      return "USPS";
+    case "fedex":
+      return "FedEx";
   }
 }

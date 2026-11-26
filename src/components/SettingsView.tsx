@@ -498,8 +498,8 @@ export function SettingsView({
               onSelect={() => onPreviewLinesChange(2)}
             />
             {/* Round 53 — where an address in a message opens. The
-                choice affects "Open in" only: the tap-to-load map
-                preview is always OpenStreetMap. */}
+                choice drives every directions open from a message —
+                the pill and the address tap. */}
             <CardLabel>Maps</CardLabel>
             <SelectRow
               title="Maps app"

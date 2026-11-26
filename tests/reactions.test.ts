@@ -13,7 +13,7 @@
  */
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { reactionByLabel, toggleReaction } from "../src/lib/reactions.ts";
+import { reactionByLabel, reactionByName, toggleReaction } from "../src/lib/reactions.ts";
 
 describe("toggleReaction", () => {
   test("tapping your own emoji again removes it", () => {
@@ -99,5 +99,25 @@ describe("reactionByLabel", () => {
       reactionByLabel(undefined, "+16100000002", false, nameFor),
       null,
     );
+  });
+});
+
+// Round 56 — the picker header renders the emoji as its own mark,
+// so it needs the "by …" suffix without the emoji.
+describe("reactionByName", () => {
+  const nameFor = (address: string) =>
+    address === "+16100000002" ? "Curt" : null;
+
+  test("names a known contact", () => {
+    assert.equal(reactionByName("+16100000002", false, nameFor), "by Curt");
+  });
+
+  test("says 'you' for the user's own reaction", () => {
+    assert.equal(reactionByName(null, true, nameFor), "by you");
+  });
+
+  test("returns null when the owner is unknown", () => {
+    assert.equal(reactionByName(null, false, nameFor), null);
+    assert.equal(reactionByName(undefined, undefined, nameFor), null);
   });
 });

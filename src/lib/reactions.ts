@@ -54,6 +54,24 @@ export function toggleReaction(
  * name (the engine's directory); the number itself, formatted for
  * display, is the fallback.
  */
+/**
+ * Round 56 — the "by …" suffix of a reaction header ("by Curt",
+ * "by you"), without the emoji: the picker header renders the
+ * emoji as its own big mark, so it needs the name part separately.
+ * Null when the owner is unknown (and the reaction is not the
+ * user's own).
+ */
+export function reactionByName(
+  reactionBy: string | null | undefined,
+  isOwnReaction: boolean | undefined,
+  nameForAddress: (address: string) => string | null,
+): string | null {
+  if (isOwnReaction === true) return "by you";
+  if (reactionBy === undefined || reactionBy === null) return null;
+  const name = nameForAddress(reactionBy);
+  return `by ${name ?? formatPhoneNumberForDisplay(reactionBy)}`;
+}
+
 export function reactionByLabel(
   reaction: string | undefined,
   reactionBy: string | null | undefined,
@@ -61,8 +79,6 @@ export function reactionByLabel(
   nameForAddress: (address: string) => string | null,
 ): string | null {
   if (reaction === undefined) return null;
-  if (isOwnReaction === true) return `${reaction} by you`;
-  if (reactionBy === undefined || reactionBy === null) return null;
-  const name = nameForAddress(reactionBy);
-  return `${reaction} by ${name ?? formatPhoneNumberForDisplay(reactionBy)}`;
+  const by = reactionByName(reactionBy, isOwnReaction, nameForAddress);
+  return by === null ? null : `${reaction} ${by}`;
 }

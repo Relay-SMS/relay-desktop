@@ -24,10 +24,10 @@ import {
 } from "../lib/threadRows";
 import { detectOtpCode } from "../lib/categories";
 import { splitPastedFiles } from "../lib/composerPaste";
-import { findFirstAddress, type MapsProvider } from "../lib/smartActions";
+import { type MapsProvider } from "../lib/smartActions";
 import { noteAttachmentId } from "../lib/attachments";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
-import { reactionByLabel } from "../lib/reactions";
+import { reactionByName } from "../lib/reactions";
 import { isEmojiOnlyMessage, stickerSvgUrl } from "../lib/twemoji";
 import { loadJson, saveJson } from "../lib/prefs";
 import { startOutgoingCall, type CallParty } from "../lib/calls";
@@ -44,7 +44,6 @@ import {
 import { Avatar } from "./Avatar";
 import { BubbleHoverActions } from "./BubbleHoverActions";
 import { BubbleText } from "./BubbleText";
-import { MapPreviewCard } from "./MapPreviewCard";
 import { Dialog } from "./Dialog";
 import { ThreadPill } from "./ThreadPill";
 import { LinkPreviewCard } from "./LinkPreviewCard";
@@ -1160,19 +1159,6 @@ export function ThreadView({
     return map;
   }, [messages]);
 
-  // Round 53: the first detected address per message, for the
-  // tap-to-load map card — one card per message, like the link
-  // preview's first-URL rule. Same memo shape as the OTP map, and
-  // above the empty-state return for the same reason.
-  const addressById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const m of messages) {
-      const address = findFirstAddress(m.body);
-      if (address !== null) map.set(m.id, address);
-    }
-    return map;
-  }, [messages]);
-
   // Null-safe: this runs before the empty-state return below, when no
   // conversation is selected yet — with no conversation there is no
   // pinned message and the banner stays hidden.
@@ -1689,10 +1675,12 @@ export function ThreadView({
   // Round 54 — who reacted, for the picker header ("❤️ by Curt",
   // "❤️ by you", null when the owner is unknown). Reuses the
   // existing `resolveContactName` prop (the engine's directory).
+  // Round 56 — only the "by …" suffix here: the header renders the
+  // emoji as its own big mark, so the emoji (`popupMessage.reaction`)
+  // and the name are separate spans in the JSX below.
   const popupReactedBy =
     popupMessage !== undefined
-      ? reactionByLabel(
-          popupMessage.reaction,
+      ? reactionByName(
           popupMessage.reactionBy,
           popupMessage.reactionIsOwn,
           resolveContactName ?? (() => null),
@@ -2150,23 +2138,6 @@ export function ThreadView({
                     resolveContactName={resolveContactName}
                   />
                 )}
-                {/* Round 53, reworked round 54 — the map card for the
-                    first detected address, following the Settings
-                    maps-provider choice: an Apple Maps OG preview
-                    (tap-to-load) for Apple, just a "Get directions"
-                    button for every other provider (see
-                    MapPreviewCard). Text bubbles only, like the
-                    link preview card above, and skipped on FAILED
-                    messages for the same reason. */}
-                {!hasMedia &&
-                  message.status !== "failed" &&
-                  addressById.get(message.id) && (
-                    <MapPreviewCard
-                      address={addressById.get(message.id) as string}
-                      mapsProvider={mapsProvider}
-                      onContentChange={bumpContentTick}
-                    />
-                  )}
                 {/* Mobile's OTP copy pill: the code + copy icon under the
                     text, incoming only. stopPropagation keeps the tap from
                     opening the bubble menu (mobile's inner clickable wins
@@ -2381,10 +2352,15 @@ export function ThreadView({
               </div>
               {/* Round 54 — who reacted, at the top of the emojis:
                   "❤️ by Curt", "❤️ by you", or nothing when the owner
-                  is unknown. */}
-              {popupReactedBy !== null && (
+                  is unknown. Round 56 — the emoji is its own big
+                  header mark (see `.bubble-picker-reacted-emoji`),
+                  the name beside it, vertically centred. */}
+              {popupMessage.reaction !== undefined && popupReactedBy !== null && (
                 <div className="bubble-picker-reacted-by">
-                  {popupReactedBy}
+                  <span className="bubble-picker-reacted-emoji">
+                    {popupMessage.reaction}
+                  </span>
+                  <span className="bubble-picker-reacted-name">{popupReactedBy}</span>
                 </div>
               )}
               <div className="bubble-picker-search-wrap">
@@ -2754,12 +2730,19 @@ export function ThreadView({
               aria-expanded={pickerOpen}
               title={isNote ? "Emoji" : "Emoji, GIFs and stickers"}
             >
+              {/* Round 56 — the three tab glyphs share size={26} but
+                  their VISIBLE extents differ: the smile's stroked
+                  circle renders ~22.75px, the sticker's filled blob
+                  spans the full viewBox (~26px) and the GIF frame
+                  ~25x26px. The sticker and GIF render at 23 so all
+                  three glyphs read the same size; the tab icons in
+                  the drawer keep their own size. */}
               {isNote ? (
                 <EmojiIcon size={26} />
               ) : pickerTab === "gif" ? (
-                <GifIcon size={26} />
+                <GifIcon size={23} />
               ) : pickerTab === "sticker" ? (
-                <StickerIcon size={26} />
+                <StickerIcon size={23} />
               ) : (
                 <EmojiIcon size={26} />
               )}

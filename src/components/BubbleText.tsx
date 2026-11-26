@@ -10,6 +10,13 @@ import { openMapsAddress } from "../lib/mapPreview";
 import { saveCalendarEvent } from "../lib/calendarEvent";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import { startOutgoingCall, type CallParty } from "../lib/calls";
+import {
+  CalendarIcon,
+  MailIcon,
+  MapIcon,
+  PackageIcon,
+  PhoneIcon,
+} from "./icons";
 
 /**
  * A message body with its smart actions (round 53): phone numbers,
@@ -136,6 +143,56 @@ export function BubbleText({
     }
   };
 
+  // Round 55 — the smart-action pills under the text: the OTP pill's
+  // style exactly (bordered capsule, icon on the left, label text).
+  // One pill per detected action, URLs excluded (a URL keeps its
+  // underlined link, it gets no pill); the same entity twice in one
+  // body gets one pill.
+  const pillLabel = (span: SmartSpan): string | null => {
+    switch (span.kind) {
+      case "phone":
+        return "Call";
+      case "email":
+        return "Send email";
+      case "address":
+        return "Open Maps";
+      case "datetime":
+        return "Add to calendar";
+      case "tracking":
+        return "Track package";
+      case "url":
+        return null;
+    }
+  };
+
+  const pillIcon = (span: SmartSpan): React.ReactNode => {
+    switch (span.kind) {
+      case "phone":
+        return <PhoneIcon size={14} />;
+      case "email":
+        return <MailIcon size={14} />;
+      case "address":
+        return <MapIcon size={14} />;
+      case "datetime":
+        return <CalendarIcon size={14} />;
+      case "tracking":
+        return <PackageIcon size={14} />;
+      case "url":
+        return null;
+    }
+  };
+
+  const pills = useMemo(() => {
+    const seen = new Set<string>();
+    return segments.flatMap((segment) => {
+      if (segment.kind === "text" || segment.span.kind === "url") return [];
+      const key = `${segment.span.kind}:${segment.text}`;
+      if (seen.has(key)) return [];
+      seen.add(key);
+      return [segment.span];
+    });
+  }, [segments]);
+
   return (
     <div className="bubble-body">
       {segments.map((segment, i) =>
@@ -145,7 +202,14 @@ export function BubbleText({
           <button
             key={i}
             type="button"
-            className="bubble-smart-link"
+            // Round 55 — plain URLs keep their underline; smart-action
+            // spans read as plain text (the pill below carries the
+            // action). The span tap stays as a quiet secondary path.
+            className={
+              segment.span.kind === "url"
+                ? "bubble-smart-link"
+                : "bubble-smart-action"
+            }
             onClick={(e) => {
               e.stopPropagation();
               handleSpan(segment.span);
@@ -156,6 +220,26 @@ export function BubbleText({
             {segment.text}
           </button>
         ),
+      )}
+      {pills.length > 0 && (
+        <div className="smart-action-pills">
+          {pills.map((span, i) => (
+            <button
+              key={i}
+              type="button"
+              className="smart-action-pill"
+              onClick={(e) => {
+                e.stopPropagation();
+                handleSpan(span);
+              }}
+              aria-label={actionLabel(span)}
+              title={actionLabel(span)}
+            >
+              {pillIcon(span)}
+              <span>{pillLabel(span)}</span>
+            </button>
+          ))}
+        </div>
       )}
       {actionError !== null && (
         <span className="bubble-smart-error" role="status">

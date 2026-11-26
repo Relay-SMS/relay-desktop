@@ -1329,3 +1329,89 @@ export function ChevronForwardIcon(props: IconProps) {
     </Base>
   );
 }
+
+/**
+ * Round 55 — smart-action pill icons (mail, map, calendar, package):
+ * simple 24x24 outline marks in the Feather style (stroke only),
+ * drawn for the pill row — the desktop icon set had no mail, map,
+ * calendar or package mark (only PhoneIcon existed).
+ */
+export function MailIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 24 24" fill="none" stroke="currentColor">
+      <rect
+        x="2"
+        y="4"
+        width="20"
+        height="16"
+        rx="2"
+        strokeWidth="2"
+        strokeLinejoin="round"
+      />
+      <path
+        d="m22 7-10 6L2 7"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </Base>
+  );
+}
+
+export function MapIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 24 24" fill="none" stroke="currentColor">
+      <polygon
+        points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6"
+        strokeWidth="2"
+        strokeLinejoin="round"
+      />
+      <line x1="8" y1="2" x2="8" y2="18" strokeWidth="2" strokeLinecap="round" />
+      <line x1="16" y1="6" x2="16" y2="22" strokeWidth="2" strokeLinecap="round" />
+    </Base>
+  );
+}
+
+export function CalendarIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 24 24" fill="none" stroke="currentColor">
+      <rect
+        x="3"
+        y="4"
+        width="18"
+        height="18"
+        rx="2"
+        strokeWidth="2"
+        strokeLinejoin="round"
+      />
+      <line x1="16" y1="2" x2="16" y2="6" strokeWidth="2" strokeLinecap="round" />
+      <line x1="8" y1="2" x2="8" y2="6" strokeWidth="2" strokeLinecap="round" />
+      <line x1="3" y1="10" x2="21" y2="10" strokeWidth="2" strokeLinecap="round" />
+    </Base>
+  );
+}
+
+export function PackageIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 24 24" fill="none" stroke="currentColor">
+      <path
+        d="M16.5 9.4 7.55 4.24"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"
+        strokeWidth="2"
+        strokeLinejoin="round"
+      />
+      <polyline
+        points="3.29 7 12 12 20.71 7"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <line x1="12" y1="22" x2="12" y2="12" strokeWidth="2" strokeLinecap="round" />
+    </Base>
+  );
+}

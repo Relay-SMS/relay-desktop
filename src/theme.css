@@ -5123,6 +5123,52 @@ button.sync-attachment.failed:hover {
   text-decoration-thickness: 2px;
 }
 
+/* Round 55 — a smart-action span reads as plain text (no underline);
+   the pill under the text carries the action. Plain URLs keep their
+   underline (`.bubble-smart-link` above). The span tap stays as a
+   quiet secondary path. */
+.bubble-smart-action {
+  display: inline;
+  background: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+/* Round 55 — smart-action pills under the bubble text: the OTP pill's
+   style exactly (bordered capsule, transparent, 9px 15px padding),
+   icon on the left, label on the right. One pill per detected action;
+   the row stacks vertically with an 8px gap. */
+.smart-action-pills {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.smart-action-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 15px;
+  border-radius: 999px;
+  border: 1px solid var(--on-surface-60);
+  background: transparent;
+  color: var(--on-surface);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.smart-action-pill:hover {
+  background: rgba(128, 128, 128, 0.12);
+}
+
 /* Round 53 — a failed smart action (the calendar save, the maps
    open): one small line under the text. The span stays tappable
    for a retry. */

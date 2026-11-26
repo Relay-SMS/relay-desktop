@@ -85,6 +85,7 @@ import {
 import {
   DELTA_SYNC_DIALOG_DELAY_MS,
   SyncEngine,
+  resolveMapsProviderSync,
   shouldShowSyncDialog,
   type SyncUiState,
 } from "./lib/sync";
@@ -185,6 +186,7 @@ const SIGNATURE_STORAGE_KEY = "relay.signature";
 const NOTIFICATIONS_STORAGE_KEY = "relay.notifications";
 const PREVIEW_MODE_STORAGE_KEY = "relay.previewMode";
 const MAPS_PROVIDER_STORAGE_KEY = "relay.mapsProvider";
+const MAPS_PROVIDER_UPDATED_AT_STORAGE_KEY = "relay.mapsProviderUpdatedAt";
 const MUTED_CATEGORIES_STORAGE_KEY = "relay.mutedCategories";
 const SELECTED_CATEGORY_STORAGE_KEY = "relay.selectedCategory";
 const SCHEDULED_STORAGE_KEY = "relay.scheduled";
@@ -215,6 +217,7 @@ const ACTION_ERROR_TITLES: Record<string, string> = {
   set_reaction: "Couldn't send the reaction",
   set_pinned_message: "Couldn't pin this message",
   set_category_muted: "Couldn't change the category mute",
+  set_maps_provider: "Couldn't change the maps app",
   // Round 42, E2E.
   set_e2e_verified: "Couldn't change the verification",
   retry_e2e_probe: "Couldn't retry encryption",
@@ -378,6 +381,14 @@ function loadMapsProvider(): MapsProvider {
   return parseMapsProvider(loadJson<unknown>(MAPS_PROVIDER_STORAGE_KEY, "system"));
 }
 
+/** Round 57: when the maps provider was last written (the sync write marker). */
+function loadMapsProviderUpdatedAt(): number {
+  const stored = loadJson<unknown>(MAPS_PROVIDER_UPDATED_AT_STORAGE_KEY, 0);
+  return typeof stored === "number" && Number.isFinite(stored) && stored >= 0
+    ? stored
+    : 0;
+}
+
 function loadPreviewLines(): 1 | 2 {
   const stored = loadJson<unknown>(PREVIEW_LINES_STORAGE_KEY, 2);
   return stored === 1 ? 1 : 2;
@@ -519,6 +530,9 @@ function App() {
   );
   const [previewMode, setPreviewMode] = useState<PreviewModeOption>(loadPreviewMode);
   const [mapsProvider, setMapsProvider] = useState<MapsProvider>(loadMapsProvider);
+  const [mapsProviderUpdatedAt, setMapsProviderUpdatedAt] = useState<number>(
+    loadMapsProviderUpdatedAt,
+  );
   const [mutedCategories, setMutedCategories] = useState<MessageCategory[]>(
     loadMutedCategories,
   );
@@ -706,6 +720,19 @@ function App() {
   previewModeRef.current = previewMode;
   const mutedCategoriesRef = useRef(mutedCategories);
   mutedCategoriesRef.current = mutedCategories;
+  const mapsProviderRef = useRef(mapsProvider);
+  mapsProviderRef.current = mapsProvider;
+  const mapsProviderUpdatedAtRef = useRef(mapsProviderUpdatedAt);
+  mapsProviderUpdatedAtRef.current = mapsProviderUpdatedAt;
+  // Last phone-confirmed maps provider — updated ONLY by
+  // `maps_provider` frames, never by the optimistic pick: a
+  // refused pick reverts to this, not to a blind flip-back, so a
+  // second pick in flight can't be undone by the first one's
+  // failure. Starts as the localStorage cache (the pre-sync truth).
+  const lastSyncedMapsProviderRef = useRef({
+    provider: mapsProvider,
+    updatedAt: mapsProviderUpdatedAt,
+  });
   // Last phone-confirmed category mutes — updated ONLY by
   // `category_mutes` frames, never by the optimistic toggle: a
   // refused toggle reverts to this, not to a blind flip-back, so a
@@ -906,6 +933,32 @@ function App() {
         // outright (the localStorage copy is only the pre-sync cache).
         lastSyncedMutedCategoriesRef.current = muted;
         setMutedCategories(muted);
+      },
+      onMapsProvider: (remote) => {
+        // Last-write-wins: resolve the phone's state against the
+        // desktop's local choice + marker. First sync the phone
+        // wins (the desktop has no marker yet); after that the
+        // newer write wins, and a tie stays with the phone.
+        const local = {
+          provider: mapsProviderRef.current,
+          updatedAt: mapsProviderUpdatedAtRef.current,
+        };
+        const decision = resolveMapsProviderSync(local, remote);
+        if (decision === "adopt") {
+          lastSyncedMapsProviderRef.current = remote;
+          setMapsProvider(remote.provider);
+          setMapsProviderUpdatedAt(remote.updatedAt);
+        } else if (decision === "push") {
+          // The desktop holds a newer write the phone has not seen
+          // yet (picked while offline, or sent but unacknowledged)
+          // — push it instead of adopting the older value, so no
+          // value is ever clobbered by a stale one.
+          void engineRef.current?.setMapsProvider(
+            local.provider,
+            local.updatedAt,
+          );
+        }
+        // "keep": already converged.
       },
       onE2eSafetyNumbers: (peers) => {
         // Phone wins: the synced set replaces the desktop's map
@@ -1980,6 +2033,26 @@ function App() {
           });
           return;
         }
+        if (action === "set_maps_provider") {
+          // Revert to the last phone-confirmed value — not a blind
+          // flip-back, for the same reason as the category mutes.
+          // A `stale` refusal reverts SILENTLY: the phone already
+          // holds a newer choice (its broadcast carries it), so
+          // there is nothing the user can act on; any other
+          // refusal shows the dialog.
+          setMapsProvider(lastSyncedMapsProviderRef.current.provider);
+          setMapsProviderUpdatedAt(
+            lastSyncedMapsProviderRef.current.updatedAt,
+          );
+          if (info.code !== "stale") {
+            setDialog({
+              kind: "action-error",
+              title: ACTION_ERROR_TITLES[action] ?? "Change not applied",
+              body: info.message,
+            });
+          }
+          return;
+        }
         if (action === "set_e2e_verified") {
           // Revert the peer's verified flag to the last
           // phone-confirmed value — not a blind flip-back, for the
@@ -2576,6 +2649,9 @@ function App() {
     saveJson(MAPS_PROVIDER_STORAGE_KEY, mapsProvider);
   }, [mapsProvider]);
   useEffect(() => {
+    saveJson(MAPS_PROVIDER_UPDATED_AT_STORAGE_KEY, mapsProviderUpdatedAt);
+  }, [mapsProviderUpdatedAt]);
+  useEffect(() => {
     saveJson(MUTED_CATEGORIES_STORAGE_KEY, mutedCategories);
   }, [mutedCategories]);
   useEffect(() => {
@@ -3057,6 +3133,26 @@ function App() {
   // the list shows every conversation unfiltered. The stored category is
   // kept, so filtering resumes with it when the toggle comes back on.
   const effectiveCategory = showCategories ? category : null;
+
+  /**
+   * Round 57 — pick a maps provider (Settings → Maps app).
+   * Optimistic, like the category mutes: the choice applies at once
+   * and the pick writes through to the phone with its marker — but
+   * unlike the mutes it is last-write-wins, so a refusal reverts
+   * via `onActionReverted` and the phone's `maps_provider` frame
+   * confirms a success. A pick made offline stays pending locally
+   * and the next `maps_provider` frame pushes it (the engine does
+   * not revert a frame that never left). Outside Tauri (web
+   * preview) there is no phone, so the pick stays local-only.
+   */
+  const changeMapsProvider = (provider: MapsProvider) => {
+    const updatedAt = Date.now();
+    setMapsProvider(provider);
+    setMapsProviderUpdatedAt(updatedAt);
+    if (isTauri()) {
+      void engineRef.current?.setMapsProvider(provider, updatedAt);
+    }
+  };
 
   /**
    * Toggle a category mute (Settings → Notifications). Optimistic,
@@ -4305,7 +4401,7 @@ function App() {
           previewMode={previewMode}
           onPreviewModeChange={setPreviewMode}
           mapsProvider={mapsProvider}
-          onMapsProviderChange={setMapsProvider}
+          onMapsProviderChange={changeMapsProvider}
           mutedCategories={mutedCategories}
           onToggleMutedCategory={toggleMutedCategory}
           connection={connection}

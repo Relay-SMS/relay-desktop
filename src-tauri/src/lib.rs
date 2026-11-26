@@ -12,6 +12,7 @@ mod desktop_integration;
 mod devices;
 mod diag;
 mod discovery;
+mod external_open;
 mod hfp;
 mod keys;
 mod known_hubs;
@@ -600,6 +601,30 @@ async fn set_category_muted(
     });
     let json = serde_json::to_string(&value)
         .map_err(|e| format!("cannot encode category mute request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Ask the hub to set the maps provider (round 57 — the first
+/// last-write-wins setting: the phone wins on first sync, after that
+/// the newer write wins). `updated_at` is the write marker (epoch
+/// millis) — the phone applies the write only when it is strictly
+/// newer than its stored marker. The phone answers with
+/// `action_result` and re-sends the full `maps_provider` state on
+/// change. Errors with "not connected" when no session is live.
+#[tauri::command]
+async fn set_maps_provider(
+    provider: String,
+    updated_at: i64,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "set_maps_provider",
+        "provider": provider,
+        "updated_at": updated_at,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode maps provider request: {e}"))?;
     manager.send_sync_message(json).await
 }
 
@@ -1235,6 +1260,7 @@ pub fn run() {
             mark_all_read,
             conversation_action,
             set_category_muted,
+            set_maps_provider,
             // Round 42: E2E safety-number verification + re-probe.
             set_e2e_verified,
             retry_e2e_probe,
@@ -1304,6 +1330,13 @@ pub fn run() {
             diag::set_diagnostics_enabled,
             diag::read_diagnostics,
             diag::clear_diagnostics,
+            // Round 57 — opening mailto: links and .ics files in the
+            // user's default apps from inside the AppImage (see
+            // `external_open.rs`): the opener plugin's xdg-open call
+            // inherits the AppImage environment, which breaks the
+            // handler apps.
+            external_open::open_external_url,
+            external_open::open_external_path,
             // App-icon unread badge (see `badge.rs`).
             badge::set_badge_count,
             // Notification avatars — the notify-rust fallback (see

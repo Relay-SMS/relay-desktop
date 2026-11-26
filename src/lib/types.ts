@@ -642,6 +642,10 @@ export type WriteBackAction =
   | "set_reaction"
   | "set_pinned_message"
   | "set_category_muted"
+  // Round 57: the maps-provider write — it branches before the
+  // `conversation_id` guard in `onActionResult` (it carries a
+  // provider, not a conversation), like `set_category_muted`.
+  | "set_maps_provider"
   // Round 42: the E2E actions — both carry an `address` (not a
   // conversation), echoed by `action_result`, so they branch before
   // the `conversation_id` guard in `onActionResult` like

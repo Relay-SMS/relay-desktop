@@ -56,3 +56,25 @@ export function splitPastedFiles(files: readonly File[]): SplitPastedFiles {
   }
   return { images, others };
 }
+
+/**
+ * Round 57 — drag-and-drop into the composer: whether a drag
+ * carries files (`DataTransfer.types` includes `"Files"`). The
+ * ThreadView drag-over handler claims only file drags — a text
+ * drag keeps its native behavior (dropping text into the input
+ * still pastes it) — and the drop handler stages the files through
+ * the same `splitPastedFiles` split the paste handler uses, so a
+ * dropped file and a pasted file take the identical staged-
+ * attachment path.
+ *
+ * The drop itself is a plain DOM drag-and-drop, not a Tauri
+ * drag-drop event, on purpose: the Tauri event hands over file
+ * *paths*, and reading an arbitrary dropped path would need a new
+ * Rust read command (or a widened fs scope) — while a DOM drop
+ * hands over the same real `File` objects the file picker
+ * produces, so nothing new is read and no scope changes. Files,
+ * not just images: whatever the picker accepts, the drop accepts.
+ */
+export function dragCarriesFiles(types: readonly string[]): boolean {
+  return types.includes("Files");
+}

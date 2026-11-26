@@ -11,6 +11,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { MessageCategory } from "./categories";
+import type { MapsProvider } from "./smartActions";
 import type { E2eProbeMethod } from "./types";
 
 export interface DeviceIdentity {
@@ -506,6 +507,26 @@ export async function setCategoryMuted(
   return invoke<void>("set_category_muted", {
     category,
     muted,
+  });
+}
+
+/**
+ * Ask the hub to set the maps provider (the phone is the source
+ * of truth on first sync; after that the newer write wins). The
+ * phone answers with `action_result` and re-sends the full
+ * `maps_provider` state on change. `updatedAt` is the write
+ * marker (epoch millis) — the phone applies the write only when
+ * it is strictly newer than its stored marker. Rejects with "not
+ * connected" when no session is live.
+ */
+export async function setMapsProvider(
+  provider: MapsProvider,
+  updatedAt: number,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("set_maps_provider", {
+    provider,
+    updated_at: updatedAt,
   });
 }
 

@@ -8,12 +8,14 @@
  * The save needs no dialog and no new Rust command: the file is
  * written to the app-data attachments dir (already inside the
  * fs-plugin scope) under one stable name — overwritten on every
- * save, so nothing accumulates — and opened with the opener's
- * `openPath` (already scoped to that dir), the same write-then-
- * open shape the detail pane uses for note files. The OS picks
- * the calendar app; when none is registered the open rejects and
- * the caller shows the failure inline (the date span stays
- * tappable for a retry).
+ * save, so nothing accumulates — and opened with the external-open
+ * command (round 57: the opener plugin's `openPath` inherits the
+ * AppImage environment and the calendar app never appears — the
+ * same failure as the `mailto:` links), the same write-then-open
+ * shape the detail pane uses for note files. The OS picks the
+ * calendar app; when none is registered the open rejects and the
+ * caller shows the failure inline (the date span stays tappable
+ * for a retry).
  *
  * The `.ics` itself is pure (`buildIcsEvent`, covered by
  * `tests/calendarEvent.test.ts`): RFC 5545 text with escaped +
@@ -25,9 +27,9 @@
 
 import { BaseDirectory } from "@tauri-apps/api/path";
 import { writeTextFile, mkdir } from "@tauri-apps/plugin-fs";
-import { openPath } from "@tauri-apps/plugin-opener";
+import { openExternalPath } from "./externalOpen";
 import { absolutePathFor } from "./attachments";
-import { diag } from "./diag";
+import { diag, formatErrorForLog } from "./diag";
 
 /** The app-data-relative path of the one scratch event file. */
 const CALENDAR_EVENT_PATH = "attachments/relay-calendar-event.ics";
@@ -147,7 +149,12 @@ export function buildIcsEvent(
  * Save the event's `.ics` to the scratch file and open it in the
  * user's default calendar app. Resolves once the app is launched;
  * rejects when the write or the open fails (the caller shows the
- * failure — no calendar app registered is the common cause).
+ * failure — no calendar app registered is the common cause). The
+ * two steps log separately — a Tauri invoke rejection is a string,
+ * not an `Error`, so the old `err instanceof Error ? err.message :
+ * "unknown"` discarded the real message and every failure looked
+ * the same; the step + the string form now say which half failed
+ * and why. No paths are logged (the path names the user).
  */
 export async function saveCalendarEvent(
   input: CalendarEventInput,
@@ -161,12 +168,19 @@ export async function saveCalendarEvent(
     await writeTextFile(CALENDAR_EVENT_PATH, ics, {
       baseDir: BaseDirectory.AppData,
     });
-    await openPath(await absolutePathFor(CALENDAR_EVENT_PATH));
   } catch (err: unknown) {
-    // TEMP-DIAG: the write/open failed (message only, no paths).
     diag(
       "error",
-      `calendar event save failed: ${err instanceof Error ? err.message : "unknown"}`,
+      `calendar event save failed (write): ${formatErrorForLog(err)}`,
+    );
+    throw err;
+  }
+  try {
+    await openExternalPath(await absolutePathFor(CALENDAR_EVENT_PATH));
+  } catch (err: unknown) {
+    diag(
+      "error",
+      `calendar event save failed (open): ${formatErrorForLog(err)}`,
     );
     throw err;
   }

@@ -23,7 +23,7 @@ import {
   type ThreadPrefixRow,
 } from "../lib/threadRows";
 import { detectOtpCode } from "../lib/categories";
-import { splitPastedFiles } from "../lib/composerPaste";
+import { dragCarriesFiles, splitPastedFiles } from "../lib/composerPaste";
 import { type MapsProvider } from "../lib/smartActions";
 import { noteAttachmentId } from "../lib/attachments";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
@@ -1413,6 +1413,40 @@ export function ThreadView({
   };
 
   /**
+   * Round 57 — drag-and-drop onto the thread: a file dragged over
+   * the conversation (from the file manager, say) drops into the
+   * composer's staged attachments, exactly like picking it from
+   * the attach menu or pasting it — the same split, the same
+   * staging, the same send path. Files, not just images: whatever
+   * the picker accepts. A plain DOM drop (not a Tauri drag-drop
+   * event): the drop hands over real `File` objects, so no file
+   * has to be read back from a path and no scope changes.
+   *
+   * Only file drags are claimed: the drag-over lets a text drag
+   * through untouched (dropping text into the input still pastes
+   * it), and a drop with no files does nothing. The same guards
+   * as paste — note mode stays text-only and a disabled composer
+   * stages nothing. Dropping onto the thread while no conversation
+   * is open is impossible (the empty pane has no drop target).
+   */
+  const handleThreadDragOver = (e: React.DragEvent) => {
+    if (isNote || composerDisabled) return;
+    if (!dragCarriesFiles(Array.from(e.dataTransfer.types))) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  };
+
+  const handleThreadDrop = (e: React.DragEvent) => {
+    if (isNote || composerDisabled) return;
+    const files = e.dataTransfer.files;
+    if (!files || files.length === 0) return;
+    e.preventDefault();
+    const { images, others } = splitPastedFiles(Array.from(files));
+    if (images.length > 0) stageFiles(images, "photo");
+    if (others.length > 0) stageFiles(others, "file");
+  };
+
+  /**
    * Anchor the bubble popup to a bubble's viewport rect. `reactionsOnly`
    * shows just the quick-reaction row (the hover strip's emoji button);
    * otherwise the full menu. Always opens — the hover buttons are exempt
@@ -1739,7 +1773,11 @@ export function ThreadView({
     forwardMessage.body.trim() !== "";
 
   return (
-    <div className="thread-pane">
+    <div
+      className="thread-pane"
+      onDragOver={handleThreadDragOver}
+      onDrop={handleThreadDrop}
+    >
       <header className="thread-header">
         {showAvatars && (
           <Avatar
@@ -2206,10 +2244,16 @@ export function ThreadView({
                       line of an encrypted message — sent and
                       received alike ("8:10 PM · Delivered 🔒").
                       Plain messages (MMS, attachments, the first
-                      plain message) carry no lock. On the overlay
-                      variant the glyph inherits the white scrim
-                      text color. */}
-                  {message.encrypted && (
+                      plain message) carry no lock. Notes are
+                      encrypted by definition, but their entries
+                      never carry the flag — `isNote` excludes them
+                      (round 48) — so the gate renders the lock for
+                      notes too (`message.encrypted || isNote`).
+                      Text, media, and voice note entries all share
+                      this meta line, so all three get the lock. On
+                      the overlay variant the glyph inherits the
+                      white scrim text color. */}
+                  {(message.encrypted || isNote) && (
                     <span
                       className="bubble-meta-lock"
                       title="End-to-end encrypted"

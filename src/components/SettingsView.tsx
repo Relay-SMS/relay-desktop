@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { toDataURL } from "qrcode";
+import { openExternalUrl } from "../lib/externalOpen";
 import {
   ACCENT_PRESETS,
   DEFAULT_ACCENT,
@@ -56,6 +56,8 @@ import {
 } from "../lib/audioTest";
 import {
   clearDiagnostics,
+  diag,
+  formatErrorForLog,
   isDiagnosticsEnabled,
   readDiagnostics,
   setDiagnosticsEnabled,
@@ -288,12 +290,16 @@ export function SettingsView({
   };
 
   // Support: hands the mailto: link to the system's default mail app
-  // via the opener plugin (xdg-open on Linux), like LinkPreviewCard
-  // opens http(s) links. Outside the desktop app the browser handles
-  // the mailto: itself.
+  // via the external-open command (round 57) — the opener plugin's
+  // xdg-open inherits the AppImage environment and the mail app
+  // never appears. Outside the desktop app the browser handles the
+  // mailto: itself. A failure is logged (message only — never the
+  // address) instead of swallowed, so the diagnostics log shows why.
   const openSupportEmail = () => {
     if (isTauri()) {
-      void openUrl(SUPPORT_MAILTO).catch(() => undefined);
+      void openExternalUrl(SUPPORT_MAILTO).catch((err: unknown) => {
+        diag("error", `support email failed: ${formatErrorForLog(err)}`);
+      });
     } else {
       window.location.href = SUPPORT_MAILTO;
     }

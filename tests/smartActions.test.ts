@@ -170,7 +170,7 @@ describe("detectAddresses", () => {
 
   test("rejects a count before a street name", () => {
     // "5 guys at Main St" — the number is a count, not a house
-    // number (the first name word must start with a capital).
+    // number (a lowercase-first match needs a tail to count).
     assert.deepEqual(texts(detectAddresses("5 guys at Main St")), []);
   });
 
@@ -178,7 +178,26 @@ describe("detectAddresses", () => {
     assert.deepEqual(texts(detectAddresses("v2.0 Main St")), []);
   });
 
-  test("misses a lowercase-first street name (accepted v1 miss)", () => {
+  test("finds an address in any case with a city/state/ZIP tail", () => {
+    // The detected text keeps the case the user wrote, so the
+    // directions query is verbatim.
+    for (const address of [
+      "5466 Elam Rd, Kinzers, PA 17535",
+      "5466 elam rd, kinzers, pa 17535",
+      "5466 Elam Rd, kinzers, PA 17535",
+      "5466 ELAM RD, KINZERS, PA 17535",
+    ]) {
+      assert.deepEqual(texts(detectAddresses(`meet at ${address}`)), [address]);
+    }
+  });
+
+  test("rejects a lowercase sentence shaped like an address", () => {
+    assert.deepEqual(texts(detectAddresses("5 minutes walk down main street")), []);
+  });
+
+  test("misses a lowercase-first street name without a tail", () => {
+    // The tail gate: a lowercase address with no tail is the
+    // accepted cost of keeping sentences out.
     assert.deepEqual(texts(detectAddresses("123 main st")), []);
   });
 });
@@ -487,6 +506,13 @@ describe("maps providers", () => {
     );
   });
 
+  test("stripLocalityForOsm drops a lowercase locality before a lowercase state + ZIP", () => {
+    assert.equal(
+      stripLocalityForOsm("5466 elam rd, kinzers, pa 17535"),
+      "5466 elam rd, pa 17535",
+    );
+  });
+
   test("directionsUrl strips the locality for OSM only", () => {
     assert.equal(
       directionsUrl("osm", "5466 Elam Rd, Kinzers, PA 17535"),
@@ -499,6 +525,17 @@ describe("maps providers", () => {
     assert.equal(
       directionsUrl("system", "5466 Elam Rd, Kinzers, PA 17535"),
       "geo:0,0?q=5466%20Elam%20Rd%2C%20Kinzers%2C%20PA%2017535",
+    );
+  });
+
+  test("directionsUrl keeps a lowercase address as written, stripping the locality for OSM only", () => {
+    assert.equal(
+      directionsUrl("osm", "5466 elam rd, kinzers, pa 17535"),
+      "https://www.openstreetmap.org/directions?to=5466%20elam%20rd%2C%20pa%2017535",
+    );
+    assert.equal(
+      directionsUrl("google", "5466 elam rd, kinzers, pa 17535"),
+      "https://www.google.com/maps/dir/?api=1&destination=5466%20elam%20rd%2C%20kinzers%2C%20pa%2017535",
     );
   });
 });

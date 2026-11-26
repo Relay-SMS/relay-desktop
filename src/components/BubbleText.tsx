@@ -1,5 +1,7 @@
 import { useMemo, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { openExternalUrl } from "../lib/externalOpen";
+import { diag, formatErrorForLog } from "../lib/diag";
 import type { AvatarSource } from "../lib/types";
 import {
   carrierDisplayName,
@@ -34,7 +36,9 @@ import {
  *   the call popup itself is the cancel path, like the header
  *   button. Without `onCall` (never in the real app) the store
  *   half runs, like the header's fallback.
- * - email: `mailto:` via the opener (the default mail app).
+ * - email: `mailto:` via the external-open command (the default
+ *   mail app — the opener plugin's xdg-open inherits the AppImage
+ *   environment and the mail app never appears, round 57).
  * - address: the user's maps provider (`openMapsDirections` —
  *   directions, System default tries the OS `geo:` handler, else
  *   OpenStreetMap directions on the web).
@@ -97,7 +101,16 @@ export function BubbleText({
         }
         return;
       case "email":
-        void openUrl(`mailto:${span.text}`).catch(() => undefined);
+        // Round 57 — via the external-open command, not the opener
+        // plugin: the plugin's xdg-open inherits the AppImage
+        // environment and the mail app never appears. A failure is
+        // logged (message only — never the address) and shown inline,
+        // like the calendar failure below — the old
+        // `.catch(() => undefined)` swallowed it entirely.
+        void openExternalUrl(`mailto:${span.text}`).catch((err: unknown) => {
+          diag("error", `send email failed: ${formatErrorForLog(err)}`);
+          setActionError("Couldn't open email.");
+        });
         return;
       case "phone":
         dial(span);

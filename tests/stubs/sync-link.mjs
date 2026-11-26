@@ -18,6 +18,8 @@ const requestAvatarCalls = [];
 const noteHubTunnelIpCalls = [];
 /** `setCategoryMuted` calls, in order — the category-mute tests assert on them. */
 const setCategoryMutedCalls = [];
+/** `setMapsProvider` calls, in order — the maps-provider tests assert on them. */
+const setMapsProviderCalls = [];
 /** Round 42: E2E command calls, in order — the E2E tests assert on them. */
 const setE2eVerifiedCalls = [];
 const retryE2eProbeCalls = [];
@@ -52,6 +54,7 @@ export function resetSyncLink() {
   requestAvatarCalls.length = 0;
   noteHubTunnelIpCalls.length = 0;
   setCategoryMutedCalls.length = 0;
+  setMapsProviderCalls.length = 0;
   setE2eVerifiedCalls.length = 0;
   retryE2eProbeCalls.length = 0;
   failNextE2eCommandCount = 0;
@@ -188,6 +191,15 @@ export async function setCategoryMuted(category, muted) {
 /** `{ category, muted }` pairs `setCategoryMuted` was called with, in order. */
 export function getSetCategoryMutedCalls() {
   return setCategoryMutedCalls.map((call) => ({ ...call }));
+}
+
+export async function setMapsProvider(provider, updatedAt) {
+  setMapsProviderCalls.push({ provider, updatedAt });
+}
+
+/** `{ provider, updatedAt }` pairs `setMapsProvider` was called with, in order. */
+export function getSetMapsProviderCalls() {
+  return setMapsProviderCalls.map((call) => ({ ...call }));
 }
 
 export async function setPinnedMessage() {}

@@ -198,24 +198,30 @@ const STREET_SUFFIXES =
   "Street|St|Avenue|Ave|Boulevard|Blvd|Road|Rd|Lane|Ln|Drive|Dr|Court|Ct|Place|Pl|Way|Highway|Hwy|Square|Sq|Terrace|Ter|Trail|Trl|Circle|Cir";
 /**
  * A US street address: a house number, then 1–4 street-name words,
- * then a suffix. The FIRST name word must start with a capital —
- * without that, "5 guys at Main St" matches ("5" + "guys at Main"
- * + "St"), and a count is not a house number. Lowercase-first
- * addresses ("123 main st") are the accepted miss. The lookbehind
- * keeps "v2.0 Main St" from matching its "0 Main St" tail.
+ * then a suffix. The suffix matches in any case (`i` flag), and the
+ * first name word may start lowercase — but a lowercase-first match
+ * only counts when a city/state/ZIP tail extends it (the gate in
+ * `detectAddresses`): without that, "5 guys at Main St" matches ("5"
+ * + "guys at Main" + "St"), and a count is not a house number. A
+ * capitalised first word needs no tail. Lowercase addresses with a
+ * tail ("123 main st, springfield, il 62701") detect; bare ones
+ * ("123 main st") are the accepted miss. The lookbehind keeps
+ * "v2.0 Main St" from matching its "0 Main St" tail.
  */
 const STREET_REGEX = new RegExp(
-  `(?<![\\d\\p{L}.])\\d{1,5}\\s+[A-Z][A-Za-z0-9.'-]*(?:\\s+[A-Za-z][A-Za-z0-9.'-]*){0,3}\\s+(?:${STREET_SUFFIXES})\\b\\.?`,
-  "gu",
+  `(?<![\\d\\p{L}.])\\d{1,5}\\s+[A-Za-z][A-Za-z0-9.'-]*(?:\\s+[A-Za-z][A-Za-z0-9.'-]*){0,3}\\s+(?:${STREET_SUFFIXES})\\b\\.?`,
+  "giu",
 );
 /**
- * The city/state/ZIP tail after a street match: an optional
- * capitalized city (with or without the comma), then a two-letter
- * state and a 5-digit (+4) ZIP. Anchored at the street match's
- * end, so it only ever extends a real street address.
+ * The city/state/ZIP tail after a street match: an optional city
+ * (with or without the comma), then a two-letter state and a 5-digit
+ * (+4) ZIP. City and state match in any case (`i` flag) — the state
+ * is upper-cased before the `US_STATES` check in `detectAddresses`.
+ * Anchored at the street match's end, so it only ever extends a real
+ * street address.
  */
 const ADDRESS_TAIL_REGEX =
-  /^\s*,?\s*(?:([A-Z][A-Za-z.'-]*(?:\s+[A-Z][A-Za-z.'-]*)*)\s*,?\s+)?([A-Z]{2})\s+(\d{5}(?:-\d{4})?)\b/;
+  /^\s*,?\s*(?:([A-Z][A-Za-z.'-]*(?:\s+[A-Z][A-Za-z.'-]*)*)\s*,?\s+)?([A-Z]{2})\s+(\d{5}(?:-\d{4})?)\b/i;
 
 /** US state codes (the 50 + DC) — the tail's state must be a real one. */
 const US_STATES = new Set([
@@ -230,7 +236,11 @@ const US_STATES = new Set([
  * The US street addresses in `text` (v1 — see the module doc). A
  * street match extends over a `, City, ST ZIP` tail when one
  * follows (the state must be a real US state code, so "Main St,
- * The IL 62701" extends but "Main St, AB 12345" does not).
+ * The IL 62701" extends but "Main St, AB 12345" does not). The
+ * lowercase gate: a first street-name word starting lowercase only
+ * counts when the tail extended the match — otherwise "5 minutes
+ * walk down main street" would be an address, and a bare lowercase
+ * street ("123 main st") still does not detect.
  */
 export function detectAddresses(text: string): SmartSpan[] {
   if (text.length === 0 || text.length > SMART_ACTIONS_INPUT_CAP) return [];
@@ -238,10 +248,21 @@ export function detectAddresses(text: string): SmartSpan[] {
   STREET_REGEX.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = STREET_REGEX.exec(text)) !== null) {
-    let end = match.index + match[0].length;
+    const coreEnd = match.index + match[0].length;
+    let end = coreEnd;
     const tail = ADDRESS_TAIL_REGEX.exec(text.slice(end));
-    if (tail !== null && US_STATES.has(tail[2])) {
+    if (tail !== null && US_STATES.has(tail[2].toUpperCase())) {
       end += tail[0].length;
+    }
+    const firstWord = match[0].replace(/^\d{1,5}\s+/, "");
+    const firstChar = firstWord[0];
+    if (
+      firstChar !== undefined &&
+      firstChar >= "a" &&
+      firstChar <= "z" &&
+      end === coreEnd
+    ) {
+      continue;
     }
     spans.push({
       kind: "address",

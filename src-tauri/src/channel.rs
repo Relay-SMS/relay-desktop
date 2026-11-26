@@ -144,6 +144,16 @@ const SYNC_MESSAGE_TYPES: &[&str] = &[
     // server→client frames, so it is inert here.
     "category_mutes",
     "set_category_muted",
+    // Round 57 — maps provider sync (last-write-wins, first sync
+    // phone-wins): `maps_provider` is the phone's choice + write
+    // marker, sent on connect and on every change — without it the
+    // desktop never learns a phone-side pick. `set_maps_provider`
+    // travels desktop→phone (the Settings pick's write-through,
+    // sent by the `set_maps_provider` command in lib.rs, not
+    // through this list) and stays out of it, like the other
+    // client→server frames: the forwarder only ever sees
+    // server→client frames.
+    "maps_provider",
     // Round 36, notes phase 2: every server→client note type. A
     // missing type is SILENTLY DROPPED (no log, no error) — the
     // single most likely phase-2 integration bug, so the list is
@@ -1388,6 +1398,10 @@ mod tests {
             // (`set_category_muted` is client→server, so it stays
             // out of this server→client list).
             "category_mutes",
+            // Round 57 — maps provider sync: the phone's choice +
+            // write marker (`set_maps_provider` is client→server,
+            // so it stays out of this server→client list).
+            "maps_provider",
             // Round 42: the E2E full sets (`set_e2e_verified` /
             // `retry_e2e_probe` are client→server, so they stay out
             // of this server→client list).

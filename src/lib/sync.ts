@@ -144,6 +144,7 @@ import {
   sendMessage,
   setCategoryMuted as invokeSetCategoryMuted,
   setE2eVerified as invokeSetE2eVerified,
+  setMapsProvider as invokeSetMapsProvider,
   setContactPhoto as invokeSetContactPhoto,
   setPinnedMessage as invokeSetPinnedMessage,
   setReaction as invokeSetReaction,
@@ -195,6 +196,7 @@ import type {
   SyncState,
   WriteBackAction,
 } from "./types";
+import type { MapsProvider } from "./smartActions";
 
 export type SyncPhase = "idle" | "prompting" | "syncing" | "live" | "error";
 
@@ -285,6 +287,86 @@ export function parseCategoryMutes(
     if (typeof value === "string") found.add(value);
   }
   return CATEGORY_ORDER.filter((category) => found.has(category));
+}
+
+// ---------------------------------------------------------------------------
+// Maps provider sync (round 57)
+// ---------------------------------------------------------------------------
+
+/** One side's maps-provider choice plus its write marker. */
+export interface MapsProviderSyncState {
+  provider: MapsProvider;
+  updatedAt: number;
+}
+
+/** What a `maps_provider` frame resolves to. */
+export type MapsProviderSyncDecision = "adopt" | "push" | "keep";
+
+/**
+ * Parse a `maps_provider` frame payload: the phone's choice plus
+ * its write marker. The wire fields are `provider` (one of
+ * "system" | "google" | "apple" | "osm") and `updated_at` (epoch
+ * millis of the last write, 0 = never written). Unlike
+ * `parseMapsProvider` — which defaults an unknown value to
+ * "system" for stored settings — an unknown provider here is a
+ * malformed frame: it parses to null and the frame is dropped, so
+ * a future provider name can never silently become "system" on
+ * this desktop. A missing or non-numeric marker is malformed the
+ * same way. Never throws — a bad frame must not kill the engine.
+ */
+export function parseMapsProviderFrame(
+  payload: Record<string, unknown>,
+): MapsProviderSyncState | null {
+  const provider = payload["provider"];
+  if (
+    provider !== "system" &&
+    provider !== "google" &&
+    provider !== "apple" &&
+    provider !== "osm"
+  ) {
+    return null;
+  }
+  const updatedAt = payload["updated_at"];
+  if (
+    typeof updatedAt !== "number" ||
+    !Number.isFinite(updatedAt) ||
+    updatedAt < 0
+  ) {
+    return null;
+  }
+  return { provider, updatedAt };
+}
+
+/**
+ * Resolve one `maps_provider` frame against the desktop's local
+ * state — the last-write-wins rule (SYNC_PROTOCOL.md, "Maps
+ * provider sync"):
+ *
+ * - the phone's marker is newer → "adopt": take the phone's
+ *   value (this is also the first-sync case: the desktop has no
+ *   marker yet, so any phone marker wins);
+ * - the markers tie and the values differ → "adopt": the phone
+ *   wins ties, so the two sides can never diverge permanently;
+ * - the markers tie and the values agree → "keep": already
+ *   converged, nothing to do;
+ * - the desktop's marker is newer → "push": the desktop holds a
+ *   write the phone has not seen yet (picked while offline, or
+ *   sent but unacknowledged) — send it to the phone instead of
+ *   adopting the older value, so no value is ever clobbered by a
+ *   stale one.
+ *
+ * Clock skew note: the markers are wall-clock millis from two
+ * devices, so a write stamped inside the skew window can lose to
+ * an older write from the faster clock; the next write on either
+ * side converges the value.
+ */
+export function resolveMapsProviderSync(
+  local: MapsProviderSyncState,
+  remote: MapsProviderSyncState,
+): MapsProviderSyncDecision {
+  if (remote.updatedAt > local.updatedAt) return "adopt";
+  if (remote.updatedAt < local.updatedAt) return "push";
+  return remote.provider === local.provider ? "keep" : "adopt";
 }
 
 /** The wire peer states (`e2e_safety_numbers`), lowercase. */
@@ -523,6 +605,15 @@ export interface SyncEngineCallbacks {
    * localStorage copy is only the pre-sync cache.
    */
   onCategoryMutes: (muted: MessageCategory[]) => void;
+  /**
+   * The phone's maps-provider choice plus its write marker
+   * (`maps_provider` frame, sent on connect and on every change).
+   * Last-write-wins, not phone-wins-always: the app resolves the
+   * frame against its local state with `resolveMapsProviderSync`
+   * (adopt / push its own newer value back / keep) — the frame
+   * never replaces the desktop's choice outright.
+   */
+  onMapsProvider: (state: MapsProviderSyncState) => void;
   // ---- Round 42: E2E safety numbers + in-thread notices ----
   /**
    * The phone's full set of per-peer safety numbers
@@ -729,6 +820,7 @@ const WRITE_BACK_ACTIONS: ReadonlySet<string> = new Set([
   "set_reaction",
   "set_pinned_message",
   "set_category_muted",
+  "set_maps_provider",
   // Round 42: the E2E actions — they branch before the
   // `conversation_id` guard in `onActionResult` (they carry an
   // address, not a conversation), but they are write-backs all the
@@ -1390,6 +1482,9 @@ export class SyncEngine {
       // predate them.
       "onE2eSafetyNumbers",
       "onE2eNotices",
+      // Round 57: the same for the maps-provider callback — older
+      // tests predate it.
+      "onMapsProvider",
     ] as const) {
       if (typeof cb[key] !== "function") cb[key] = () => {};
     }
@@ -3463,6 +3558,34 @@ export class SyncEngine {
   }
 
   /**
+   * Ask the phone to set the maps provider, carrying the write
+   * marker. Unlike `setCategoryMuted`, a frame that never leaves
+   * (invoke failure / not connected) does NOT revert at once: the
+   * pick stays pending locally, and the next `maps_provider`
+   * frame — which arrives after every sync — resolves it by the
+   * markers (`resolveMapsProviderSync` returns "push" while the
+   * local marker is newer), so a pick made offline propagates on
+   * reconnect instead of being lost. A refusal from the phone
+   * reverts through `onActionResult`, like any other write-back.
+   */
+  async setMapsProvider(
+    provider: MapsProvider,
+    updatedAt: number,
+  ): Promise<void> {
+    try {
+      await invokeSetMapsProvider(provider, updatedAt);
+    } catch (err) {
+      // No revert: the local value + marker stay pending (see
+      // above). The failure is still logged, so a broken invoke
+      // does not go silently unnoticed.
+      diag(
+        "warn",
+        `set_maps_provider failed to send: ${err instanceof Error ? err.message : "not connected"}`,
+      );
+    }
+  }
+
+  /**
    * Mark a 1:1 peer's safety number verified (or clear the
    * verification) on the phone. Same immediate-revert rule as
    * `setFlag`: when the frame never leaves (invoke failure / not
@@ -3730,6 +3853,9 @@ export class SyncEngine {
           break;
         case "category_mutes":
           this.onCategoryMutes(payload);
+          break;
+        case "maps_provider":
+          this.onMapsProviderFrame(payload);
           break;
         case "e2e_safety_numbers":
           await this.onE2eSafetyNumbers(payload);
@@ -4558,6 +4684,19 @@ export class SyncEngine {
    */
   private onCategoryMutes(payload: Record<string, unknown>): void {
     this.callbacks.onCategoryMutes(parseCategoryMutes(payload));
+  }
+
+  /**
+   * The phone's maps-provider choice + marker — last-write-wins,
+   * so this only forwards a well-formed frame; the app resolves it
+   * against its local state (adopt / push / keep). A malformed
+   * frame is dropped, never a throw (a bad frame must not kill the
+   * engine) and never an adopt: an unknown provider must not
+   * silently become "system" on this desktop.
+   */
+  private onMapsProviderFrame(payload: Record<string, unknown>): void {
+    const state = parseMapsProviderFrame(payload);
+    if (state !== null) this.callbacks.onMapsProvider(state);
   }
 
   /**
@@ -5619,6 +5758,27 @@ export class SyncEngine {
       this.callbacks.onActionReverted({
         action,
         ...(category !== null ? { category } : {}),
+        code: asString(payload.code, "internal"),
+        message: asString(
+          payload.message,
+          "Your phone couldn't apply this change.",
+        ),
+      });
+      return;
+    }
+    // `set_maps_provider` carries a provider + marker, not a
+    // conversation — it branches here, before the
+    // `conversation_id` guard below would drop it. `ok: true`
+    // needs nothing: the phone re-sends the full `maps_provider`
+    // state on change, which is the confirmation. A refusal
+    // reverts the optimistic pick; the reply carries no echo (one
+    // setting, one in-flight write at most, so there is nothing
+    // to attribute) — the app reverts to the last
+    // phone-confirmed value either way.
+    if (action === "set_maps_provider") {
+      if (asBool(payload.ok)) return;
+      this.callbacks.onActionReverted({
+        action,
         code: asString(payload.code, "internal"),
         message: asString(
           payload.message,

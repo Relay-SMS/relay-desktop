@@ -2505,7 +2505,8 @@ button.list-banner {
   width: 315px;
   height: 100%;
   overflow-y: auto;
-  padding: 25px 20px 24px;
+  /* Round 57 — 40px above the large avatar (was 25px). */
+  padding: 40px 20px 24px;
 }
 
 .detail-empty {
@@ -2625,6 +2626,12 @@ button.list-banner {
 .detail-sub {
   font-size: 13px;
   color: var(--on-surface-variant);
+  /* Round 57 — the name→number gap is 6px (the contact's flex
+     gap) + 8px here = 14px (was 6px). On the name/sub boundary
+     only: raising the container gap would also widen avatar→name.
+     Applies to the group "N members" line too — it is the same
+     element. */
+  margin-top: 8px;
 }
 
 .detail-actions {
@@ -5828,12 +5835,12 @@ button.sync-attachment.failed:hover {
    icons stay fully readable. */
 .detail-encryption {
   /* Measured from Kristin's mockup (1453×974, ~1:1 with the 315px
-     pane): phone-number bottom y195 → box top y247 ≈ 50px above the
-     box (contact padding-bottom 16px + 34px here); box bottom y319
-     → Schedule row top ≈348 ≈ 30px below it — set to 32px to match
-     the menu→media-tabs gap in code (actions padding-bottom 16px +
-     section padding-top 16px). */
-  padding: 34px 0 24px;
+     pane): phone-number bottom y195 → box top y247 ≈ 40px above the
+     box (contact padding-bottom 16px + 24px here, round 57 — was
+     50px / 34px); box bottom y319 → Schedule row top ≈348 ≈ 30px
+     below it — set to 32px to match the menu→media-tabs gap in code
+     (actions padding-bottom 16px + section padding-top 16px). */
+  padding: 24px 0 24px;
 }
 
 .detail-encrypt-box {

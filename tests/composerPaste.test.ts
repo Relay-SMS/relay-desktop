@@ -6,7 +6,7 @@
  */
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { splitPastedFiles } from "../src/lib/composerPaste.ts";
+import { dragCarriesFiles, splitPastedFiles } from "../src/lib/composerPaste.ts";
 
 function file(name: string, type: string): File {
   return new File(["x"], name, { type });
@@ -47,5 +47,17 @@ describe("splitPastedFiles", () => {
 
   test("an empty clipboard splits empty", () => {
     assert.deepEqual(splitPastedFiles([]), { images: [], others: [] });
+  });
+});
+
+describe("dragCarriesFiles", () => {
+  test("a file drag carries files", () => {
+    assert.equal(dragCarriesFiles(["Files"]), true);
+    assert.equal(dragCarriesFiles(["text/uri-list", "Files"]), true);
+  });
+
+  test("a text drag carries no files", () => {
+    assert.equal(dragCarriesFiles(["text/plain"]), false);
+    assert.equal(dragCarriesFiles([]), false);
   });
 });

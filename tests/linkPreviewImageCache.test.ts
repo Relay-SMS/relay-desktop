@@ -12,6 +12,7 @@
  */
 import { afterEach, beforeEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, utimes, writeFile as nodeWriteFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -192,5 +193,75 @@ describe("fail-soft", () => {
     assert.equal(await readPreviewImage("https://any.invalid/og.png"), null);
     await storePreviewImage("https://any.invalid/og.png", pngBytes());
     await prunePreviewImageCache();
+  });
+});
+
+/**
+ * The disk cache's fs-scope coverage (round-57 device follow-up):
+ * `storePreviewImage` mkdirs the bare `link_previews` dir, then
+ * writes/renames files under it, and `prunePreviewImageCache`
+ * reads the dir + stats/removes files. Before this fix the cache
+ * had NO scope entries at all, so the mkdir was denied the same
+ * way the calendar one was (`forbidden path`) and the store
+ * swallowed it — preview images silently never cached on device.
+ * A trailing `/**` entry never matches the bare dir itself, so the
+ * mkdir needs the EXACT `$APPDATA/link_previews` entry, while the
+ * file operations are covered by `$APPDATA/link_previews/**` (a
+ * mkdir-only fix would leave the write denied next). This pins
+ * both halves so a capability cleanup or a path move fails loudly
+ * here instead of on the device.
+ */
+describe("preview image cache fs-scope coverage", () => {
+  /** The `allow` paths of one fs permission in default.json. */
+  function allowPathsFor(identifier: string): string[] {
+    const capability = JSON.parse(
+      readFileSync(
+        new URL("../src-tauri/capabilities/default.json", import.meta.url),
+        "utf-8",
+      ),
+    ) as {
+      permissions: Array<
+        string | { identifier: string; allow?: Array<{ path?: string }> }
+      >;
+    };
+    const permission = capability.permissions.find(
+      (entry) => typeof entry === "object" && entry.identifier === identifier,
+    ) as
+      | { identifier: string; allow?: Array<{ path?: string }> }
+      | undefined;
+    assert.ok(permission, `missing capability permission ${identifier}`);
+    return (permission.allow ?? []).map((entry) => entry.path ?? "");
+  }
+
+  test("the bare link_previews dir has an exact mkdir scope entry", () => {
+    assert.equal(LINK_PREVIEW_IMAGE_CACHE_DIR, "link_previews");
+    assert.ok(
+      allowPathsFor("fs:allow-mkdir").includes("$APPDATA/link_previews"),
+      "fs:allow-mkdir must carry the exact $APPDATA/link_previews entry — $APPDATA/link_previews/** never matches the bare dir",
+    );
+  });
+
+  test("the cache file operations are covered by ** entries", () => {
+    for (const identifier of [
+      "fs:allow-write-file",
+      "fs:allow-read-file",
+      "fs:allow-rename",
+      "fs:allow-stat",
+      "fs:allow-remove",
+    ]) {
+      assert.ok(
+        allowPathsFor(identifier).includes("$APPDATA/link_previews/**"),
+        `${identifier} must keep $APPDATA/link_previews/** for the cache files`,
+      );
+    }
+  });
+
+  test("prune's readDir is covered", () => {
+    assert.ok(
+      allowPathsFor("fs:allow-read-dir").includes(
+        "$APPDATA/link_previews/**",
+      ),
+      "fs:allow-read-dir must keep $APPDATA/link_previews/** for prune",
+    );
   });
 });

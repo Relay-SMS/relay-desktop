@@ -337,21 +337,10 @@ describe("detectDateTimes", () => {
     assert.equal(tomorrow.date?.getDate(), 25);
     assert.equal(tomorrow.date?.getHours(), 15);
     assert.equal(tomorrow.hasTime, true);
-    const [today] = detectDateTimes("meet today", NOW);
-    assert.equal(today.date?.getDate(), 24);
-    assert.equal(today.hasTime, false);
   });
 
   test("weekdays resolve to the next occurrence", () => {
-    // NOW is Tuesday Nov 24 — Friday is Nov 27.
-    const [friday] = detectDateTimes("see you Friday", NOW);
-    assert.equal(friday.date?.getDate(), 27);
-    const [nextFriday] = detectDateTimes("see you next Friday", NOW);
-    assert.equal(nextFriday.date?.getDate(), 4);
-    assert.equal(nextFriday.date?.getMonth(), 11);
-    // Today, no time: today.
-    const [tuesday] = detectDateTimes("see you Tuesday", NOW);
-    assert.equal(tuesday.date?.getDate(), 24);
+    // NOW is Tuesday Nov 24, 10:00.
     // Today, past time: next week.
     const [past] = detectDateTimes("see you Tuesday at 9am", NOW);
     assert.equal(past.date?.getDate(), 1);
@@ -360,6 +349,55 @@ describe("detectDateTimes", () => {
     const [future] = detectDateTimes("see you Tuesday at 3pm", NOW);
     assert.equal(future.date?.getDate(), 24);
     assert.equal(future.date?.getHours(), 15);
+  });
+
+  test("a bare relative day is conversational, not an event", () => {
+    // Round 57 device test — "I did that today" showed an
+    // "Add to calendar" pill for a midnight event. A relative
+    // reference needs a time after it; without one there is no span
+    // at all, so no pill on any surface.
+    assert.deepEqual(texts(detectDateTimes("I did that today", NOW)), []);
+    assert.deepEqual(texts(detectDateTimes("today was fun", NOW)), []);
+    assert.deepEqual(texts(detectDateTimes("see you tomorrow", NOW)), []);
+    assert.deepEqual(texts(detectDateTimes("see you Friday", NOW)), []);
+    assert.deepEqual(texts(detectDateTimes("see you next Friday", NOW)), []);
+    assert.deepEqual(texts(detectDateTimes("see you Tuesday", NOW)), []);
+    // Two bare relatives in one message: zero calendar actions, not
+    // one — both spans are suppressed (Kristin's message, 2026-11-26:
+    // "today" + "next Sunday", neither with a time).
+    const twoBare =
+      "Hey, missed you guys today! You probably heard we were out see you guys this next Sunday!";
+    assert.deepEqual(texts(detectDateTimes(twoBare, NOW)), []);
+    // End to end for the pill: no datetime span, so BubbleText
+    // renders no "Add to calendar" pill for this message.
+    assert.equal(
+      detectSmartSpans(twoBare, NOW).some((s) => s.kind === "datetime"),
+      false,
+    );
+    // With a time, the same references still fire — one pill.
+    const [todayAt3] = detectDateTimes("meet today at 3pm", NOW);
+    assert.equal(todayAt3.date?.getDate(), 24);
+    assert.equal(todayAt3.date?.getHours(), 15);
+    assert.equal(todayAt3.hasTime, true);
+    const [tomorrow10] = detectDateTimes("meet tomorrow 10am", NOW);
+    assert.equal(tomorrow10.date?.getDate(), 25);
+    assert.equal(tomorrow10.date?.getHours(), 10);
+    const [friday6] = detectDateTimes("see you Friday 6pm", NOW);
+    assert.equal(friday6.date?.getDate(), 27);
+    assert.equal(friday6.date?.getHours(), 18);
+    assert.equal(
+      detectSmartSpans("see you Sunday at 2pm", NOW).filter(
+        (s) => s.kind === "datetime",
+      ).length,
+      1,
+    );
+    // Explicit dates stay all-day, and a bare time still fires —
+    // unchanged by this fix.
+    const [dec5] = detectDateTimes("meet Dec 5", NOW);
+    assert.equal(dec5.hasTime, false);
+    const [at3] = detectDateTimes("see you at 3pm", NOW);
+    assert.equal(at3.date?.getHours(), 15);
+    assert.equal(at3.hasTime, true);
   });
 
   test("a bare time resolves to today, or tomorrow when past", () => {

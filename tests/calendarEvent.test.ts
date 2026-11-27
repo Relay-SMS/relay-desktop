@@ -7,8 +7,11 @@
  */
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   buildIcsEvent,
+  CALENDAR_EVENT_DIR,
+  CALENDAR_EVENT_PATH,
   escapeIcsText,
   foldIcsLine,
 } from "../src/lib/calendarEvent.ts";
@@ -128,5 +131,62 @@ describe("buildIcsEvent", () => {
       hasTime: false,
     });
     assert.match(ics, /UID:[A-Za-z0-9@.-]+\r\n/);
+  });
+});
+
+/**
+ * The write shape's fs-scope coverage (round 57 device bug): the
+ * save mkdirs the bare `attachments` dir, then writes the `.ics`
+ * under it. A trailing `/**` scope entry never matches the bare dir
+ * itself (glob 0.3.4: the `/` before `**` is a literal token, so the
+ * dir fails the match before `**` is reached) — on device that was
+ * `calendar event save failed (write): forbidden path:
+ * .../attachments`, before any open was attempted. So the capability
+ * must carry an EXACT `$APPDATA/attachments` entry on
+ * `fs:allow-mkdir`, while the file write is covered by
+ * `$APPDATA/attachments/**`. This pins both halves so a capability
+ * cleanup or a path move fails loudly here instead of on the phone.
+ */
+describe("calendar write fs-scope coverage", () => {
+  /** The `allow` paths of one fs permission in default.json. */
+  function allowPathsFor(identifier: string): string[] {
+    const capability = JSON.parse(
+      readFileSync(
+        new URL("../src-tauri/capabilities/default.json", import.meta.url),
+        "utf-8",
+      ),
+    ) as {
+      permissions: Array<
+        string | { identifier: string; allow?: Array<{ path?: string }> }
+      >;
+    };
+    const permission = capability.permissions.find(
+      (entry) => typeof entry === "object" && entry.identifier === identifier,
+    ) as
+      | { identifier: string; allow?: Array<{ path?: string }> }
+      | undefined;
+    assert.ok(permission, `missing capability permission ${identifier}`);
+    return (permission.allow ?? []).map((entry) => entry.path ?? "");
+  }
+
+  test("the bare attachments dir has an exact mkdir scope entry", () => {
+    assert.equal(CALENDAR_EVENT_DIR, "attachments");
+    assert.ok(
+      allowPathsFor("fs:allow-mkdir").includes("$APPDATA/attachments"),
+      "fs:allow-mkdir must carry the exact $APPDATA/attachments entry — $APPDATA/attachments/** never matches the bare dir",
+    );
+  });
+
+  test("the .ics file sits under the mkdir dir and its write matches **", () => {
+    assert.equal(
+      CALENDAR_EVENT_PATH,
+      `${CALENDAR_EVENT_DIR}/relay-calendar-event.ics`,
+    );
+    assert.ok(
+      allowPathsFor("fs:allow-write-file").includes(
+        "$APPDATA/attachments/**",
+      ),
+      "fs:allow-write-file must keep $APPDATA/attachments/** for the .ics write",
+    );
   });
 });

@@ -4460,6 +4460,7 @@ function App() {
             onOpenConversation={selectConversation}
             onOpenLightbox={openLightbox}
             onReportSticker={onReportSticker}
+            stickerIds={stickerIdSet}
             detailOpen={detailOpen}
             onToggleDetail={() => setDetailOpen((v) => !v)}
             onOpenSettings={() => openSettings(null)}

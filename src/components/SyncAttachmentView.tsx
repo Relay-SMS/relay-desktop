@@ -89,6 +89,15 @@ interface SyncAttachmentViewProps {
    * app (the preview has no sticker set) — no reporting there.
    */
   onReportSticker?: (attachmentId: string) => void;
+  /**
+   * This attachment is a sticker (ThreadView-owned: App's
+   * `stickerIds` set or the metadata check). A sticker renders
+   * 240×240 and square (`.bubble-image.sticker`) like a local
+   * sticker — never the 350px media width, never rounded — and its
+   * placeholder reserves the same 240px box so the swap grows
+   * nothing.
+   */
+  isSticker?: boolean;
 }
 
 /**
@@ -128,6 +137,7 @@ export function SyncAttachmentView({
   onOpenLightbox,
   noText = false,
   onReportSticker,
+  isSticker = false,
 }: SyncAttachmentViewProps) {
   const localPath = attachment.localPath;
   // The display URL, from the cache when a previous mount resolved
@@ -382,7 +392,7 @@ export function SyncAttachmentView({
       ? `${attachment.width} / ${attachment.height}`
       : "4 / 3";
   const mediaPlaceholderClass = isVisualMedia
-    ? "sync-media-placeholder"
+    ? `sync-media-placeholder${isSticker ? " sticker" : ""}`
     : "";
 
   if (localPath === null) {
@@ -513,7 +523,7 @@ export function SyncAttachmentView({
       // landing changes nothing.
       return (
         <div
-          className="sync-attachment sync-media-placeholder"
+          className={`sync-attachment ${mediaPlaceholderClass}`.trimEnd()}
           style={{ aspectRatio: mediaAspect }}
         >
           <span className="sync-attachment-label">{label}</span>
@@ -542,7 +552,7 @@ export function SyncAttachmentView({
   if (kind === "image") {
     return (
       <img
-        className="bubble-image sync-media"
+        className={isSticker ? "bubble-image sync-media sticker" : "bubble-image sync-media"}
         src={src}
         draggable={false}
         alt={attachment.fileName ?? "Photo"}

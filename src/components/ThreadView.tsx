@@ -9,6 +9,7 @@ import type {
   PinnedEntry,
   SendDisabledReason,
   StagedItem,
+  SyncAttachment,
 } from "../lib/types";
 import { formatTime, startOfDay, threadDateLabel } from "../lib/dateGroups";
 import {
@@ -29,6 +30,7 @@ import { noteAttachmentId } from "../lib/attachments";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import { reactionByName } from "../lib/reactions";
 import { isEmojiOnlyMessage, stickerSvgUrl } from "../lib/twemoji";
+import { isStickerAttachment } from "../lib/stickers";
 import { loadJson, saveJson } from "../lib/prefs";
 import { startOutgoingCall, type CallParty } from "../lib/calls";
 import type { KlipyGif } from "../lib/klipy";
@@ -158,6 +160,14 @@ interface ThreadViewProps {
   onOpenLightbox?: (attachmentId: string) => void;
   /** Report a synced attachment as a sticker (App-owned). */
   onReportSticker?: (attachmentId: string) => void;
+  /**
+   * Attachments classified as stickers after download (App-owned —
+   * the same set DetailPane and the lightbox use, so a sticker
+   * leaves every place at once). ThreadView needs it so a synced
+   * sticker renders like a local one: 240×240, square, no bubble
+   * radius — instead of the 350px rounded media treatment.
+   */
+  stickerIds?: ReadonlySet<string>;
   onDeleteMessage: (conversationId: string, messageId: string) => void;
   /** Forward is a send to another conversation (text only when linked). */
   onForward: (
@@ -412,6 +422,7 @@ export function ThreadView({
   onReact,
   onOpenLightbox,
   onReportSticker,
+  stickerIds = new Set<string>(),
   onDeleteMessage,
   onForward,
   onScheduleMessage,
@@ -2041,6 +2052,16 @@ export function ThreadView({
             (message.attachment !== undefined &&
               message.attachment.kind !== "file") ||
             hasSyncedVisualMedia;
+          // A synced attachment is a sticker when App classified it
+          // after download (`stickerIds`) or the metadata already
+          // says so (phone-rendered 512px sticker, `sticker-` file
+          // name) — either way it renders like a local sticker:
+          // 240×240, square, no bubble radius.
+          const isSyncedSticker = (a: SyncAttachment) =>
+            stickerIds.has(a.id) || isStickerAttachment(a, message.body);
+          const isStickerMessage =
+            message.attachment?.kind === "sticker" ||
+            (message.syncAttachments ?? []).some(isSyncedSticker);
           const hasMedia =
             message.attachment !== undefined || hasSyncedVisualMedia;
           const hasCaption = message.body.trim().length > 0;
@@ -2069,7 +2090,7 @@ export function ThreadView({
           >
             <div className="message-row-bubble-wrap">
               <div
-                className={`bubble${bigEmoji ? " big-emoji" : ""}${hasVisualMedia ? " bubble-media" : ""}${message.attachment?.kind === "sticker" ? " bubble-sticker" : ""}${bubblePlain ? " bubble-plain" : ""}`}
+                className={`bubble${bigEmoji ? " big-emoji" : ""}${hasVisualMedia ? " bubble-media" : ""}${isStickerMessage ? " bubble-sticker" : ""}${bubblePlain ? " bubble-plain" : ""}`}
                 onClick={(e) => handleBubbleClick(message, e.currentTarget)}
               >
                 {message.senderName && (
@@ -2135,6 +2156,7 @@ export function ThreadView({
                   const progressKey = syncAttachment.isNote
                     ? noteAttachmentId(syncAttachment.id)
                     : syncAttachment.id;
+                  const isSticker = isSyncedSticker(syncAttachment);
                   return (
                   <SyncAttachmentView
                     key={syncAttachment.id}
@@ -2153,6 +2175,7 @@ export function ThreadView({
                       isEmojiOnlyMessage(message.body)
                     }
                     onReportSticker={onReportSticker}
+                    isSticker={isSticker}
                   />
                   );
                 })}

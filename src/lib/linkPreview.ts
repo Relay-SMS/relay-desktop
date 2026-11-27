@@ -518,6 +518,267 @@ const TITLE_REGEX = /<title[^>]*>(.*?)<\/title>/is;
 const NUMERIC_ENTITY_REGEX = /&#(x[0-9a-fA-F]+|[0-9]+);/g;
 
 /**
+ * The named HTML entities that show up in page titles, descriptions
+ * and site names — the HTML 4 Latin-1 set plus the common
+ * punctuation, symbols and Greek letters (`&middot;` `&mdash;`
+ * `&ldquo;` `&eacute;` …). A plain map, no dependency.
+ * `&amp;` `&lt;` `&gt;` `&quot;` `&apos;` are NOT here: they are
+ * decoded by the literal replaces in `decodeHtmlEntities` (`&amp;`
+ * last, so `&amp;middot;` decodes once to `&middot;`, not twice
+ * to `·`). Values are `\u` escapes so the table survives any
+ * encoding round-trip.
+ */
+const NAMED_ENTITIES: Record<string, string> = {
+  // Latin-1 punctuation and symbols.
+  nbsp: " ",
+  iexcl: "¡",
+  cent: "¢",
+  pound: "£",
+  curren: "¤",
+  yen: "¥",
+  brvbar: "¦",
+  sect: "§",
+  uml: "¨",
+  copy: "©",
+  ordf: "ª",
+  laquo: "«",
+  not: "¬",
+  shy: "­",
+  reg: "®",
+  macr: "¯",
+  deg: "°",
+  plusmn: "±",
+  sup2: "²",
+  sup3: "³",
+  acute: "´",
+  micro: "µ",
+  para: "¶",
+  middot: "·",
+  cedil: "¸",
+  sup1: "¹",
+  ordm: "º",
+  raquo: "»",
+  frac14: "¼",
+  frac12: "½",
+  frac34: "¾",
+  iquest: "¿",
+  // Latin-1 letters, upper then lower.
+  Agrave: "À",
+  Aacute: "Á",
+  Acirc: "Â",
+  Atilde: "Ã",
+  Auml: "Ä",
+  Aring: "Å",
+  AElig: "Æ",
+  Ccedil: "Ç",
+  Egrave: "È",
+  Eacute: "É",
+  Ecirc: "Ê",
+  Euml: "Ë",
+  Igrave: "Ì",
+  Iacute: "Í",
+  Icirc: "Î",
+  Iuml: "Ï",
+  ETH: "Ð",
+  Ntilde: "Ñ",
+  Ograve: "Ò",
+  Oacute: "Ó",
+  Ocirc: "Ô",
+  Otilde: "Õ",
+  Ouml: "Ö",
+  times: "×",
+  Oslash: "Ø",
+  Ugrave: "Ù",
+  Uacute: "Ú",
+  Ucirc: "Û",
+  Uuml: "Ü",
+  Yacute: "Ý",
+  THORN: "Þ",
+  szlig: "ß",
+  agrave: "à",
+  aacute: "á",
+  acirc: "â",
+  atilde: "ã",
+  auml: "ä",
+  aring: "å",
+  aelig: "æ",
+  ccedil: "ç",
+  egrave: "è",
+  eacute: "é",
+  ecirc: "ê",
+  euml: "ë",
+  igrave: "ì",
+  iacute: "í",
+  icirc: "î",
+  iuml: "ï",
+  eth: "ð",
+  ntilde: "ñ",
+  ograve: "ò",
+  oacute: "ó",
+  ocirc: "ô",
+  otilde: "õ",
+  ouml: "ö",
+  divide: "÷",
+  oslash: "ø",
+  ugrave: "ù",
+  uacute: "ú",
+  ucirc: "û",
+  uuml: "ü",
+  yacute: "ý",
+  thorn: "þ",
+  yuml: "ÿ",
+  // General punctuation, quotes, dashes, spaces.
+  fnof: "ƒ",
+  circ: "ˆ",
+  tilde: "˜",
+  ensp: " ",
+  emsp: " ",
+  thinsp: " ",
+  zwnj: "‌",
+  zwj: "‍",
+  lrm: "‎",
+  rlm: "‏",
+  ndash: "–",
+  mdash: "—",
+  lsquo: "‘",
+  rsquo: "’",
+  sbquo: "‚",
+  ldquo: "“",
+  rdquo: "”",
+  bdquo: "„",
+  dagger: "†",
+  Dagger: "‡",
+  bull: "•",
+  hellip: "…",
+  permil: "‰",
+  prime: "′",
+  Prime: "″",
+  lsaquo: "‹",
+  rsaquo: "›",
+  oline: "‾",
+  frasl: "⁄",
+  euro: "€",
+  trade: "™",
+  alefsym: "ℵ",
+  // Arrows.
+  larr: "←",
+  uarr: "↑",
+  rarr: "→",
+  darr: "↓",
+  harr: "↔",
+  crarr: "↵",
+  // Mathematical symbols.
+  forall: "∀",
+  part: "∂",
+  exist: "∃",
+  empty: "∅",
+  nabla: "∇",
+  isin: "∈",
+  notin: "∉",
+  ni: "∋",
+  prod: "∏",
+  sum: "∑",
+  minus: "−",
+  lowast: "∗",
+  radic: "√",
+  prop: "∝",
+  infin: "∞",
+  ang: "∠",
+  and: "∧",
+  or: "∨",
+  cap: "∩",
+  cup: "∪",
+  int: "∫",
+  there4: "∴",
+  sim: "∼",
+  cong: "≅",
+  asymp: "≈",
+  ne: "≠",
+  equiv: "≡",
+  le: "≤",
+  ge: "≥",
+  sub: "⊂",
+  sup: "⊃",
+  nsub: "⊄",
+  sube: "⊆",
+  supe: "⊇",
+  oplus: "⊕",
+  otimes: "⊗",
+  perp: "⊥",
+  sdot: "⋅",
+  lceil: "⌈",
+  rceil: "⌉",
+  lfloor: "⌊",
+  rfloor: "⌋",
+  lang: "⟨",
+  rang: "⟩",
+  // Shapes, cards, miscellaneous.
+  loz: "◊",
+  spades: "♠",
+  clubs: "♣",
+  hearts: "♥",
+  diams: "♦",
+  OElig: "Œ",
+  oelig: "œ",
+  Scaron: "Š",
+  scaron: "š",
+  Yuml: "Ÿ",
+  // Greek letters, upper then lower.
+  Alpha: "Α",
+  Beta: "Β",
+  Gamma: "Γ",
+  Delta: "Δ",
+  Epsilon: "Ε",
+  Zeta: "Ζ",
+  Eta: "Η",
+  Theta: "Θ",
+  Iota: "Ι",
+  Kappa: "Κ",
+  Lambda: "Λ",
+  Mu: "Μ",
+  Nu: "Ν",
+  Xi: "Ξ",
+  Omicron: "Ο",
+  Pi: "Π",
+  Rho: "Ρ",
+  Sigma: "Σ",
+  Tau: "Τ",
+  Upsilon: "Υ",
+  Phi: "Φ",
+  Chi: "Χ",
+  Psi: "Ψ",
+  Omega: "Ω",
+  alpha: "α",
+  beta: "β",
+  gamma: "γ",
+  delta: "δ",
+  epsilon: "ε",
+  zeta: "ζ",
+  eta: "η",
+  theta: "θ",
+  iota: "ι",
+  kappa: "κ",
+  lambda: "λ",
+  mu: "μ",
+  nu: "ν",
+  xi: "ξ",
+  omicron: "ο",
+  pi: "π",
+  rho: "ρ",
+  sigmaf: "ς",
+  sigma: "σ",
+  tau: "τ",
+  upsilon: "υ",
+  phi: "φ",
+  chi: "χ",
+  psi: "ψ",
+  omega: "ω",
+  thetasym: "ϑ",
+  upsih: "ϒ",
+  piv: "ϖ",
+};
+
+/**
  * The `property`/`name` → `content` pairs of every `<meta>` element, first
  * occurrence wins (a page that repeats `og:title` keeps its first one).
  * Attribute order does not matter: `content` before `property` parses the
@@ -549,10 +810,15 @@ function extractMetaProperties(html: string): Map<string, string> {
 
 /**
  * Decodes the entities that appear in titles, descriptions and URLs:
- * `&lt;` `&gt;` `&quot;` `&apos;` `&#39;` `&#x27;`, numeric references
- * (`&#233;`, `&#xE9;` — full code points, emoji included), and `&amp;`
- * LAST, so `&amp;lt;` decodes once to `&lt;` instead of twice to `<`.
- * A string without `&` is returned untouched.
+ * `&lt;` `&gt;` `&quot;` `&apos;` `&#39;` `&#x27;`, the named
+ * entities in `NAMED_ENTITIES` (`&middot;` `&mdash;` `&eacute;` …),
+ * numeric references (`&#233;`, `&#xE9;` — full code points, emoji
+ * included), and `&amp;` LAST, so `&amp;lt;` decodes once to `&lt;`
+ * instead of twice to `<`. The named pass runs BEFORE the numeric
+ * one for the same reason: `&#38;copy;` must decode once to the
+ * literal `&copy;`, not twice to `©` (the numeric pass would create
+ * the `&copy;` after the named pass already ran). A string without
+ * `&` is returned untouched; unknown named entities stay as-is.
  */
 function decodeHtmlEntities(text: string): string {
   if (!text.includes("&")) return text;
@@ -565,6 +831,10 @@ function decodeHtmlEntities(text: string): string {
     .replace(/&apos;/g, "'")
     .replace(/&#39;/g, "'")
     .replace(/&#x27;/g, "'");
+  out = out.replace(
+    /&([a-zA-Z][a-zA-Z0-9]+);/g,
+    (whole: string, name: string) => NAMED_ENTITIES[name] ?? whole,
+  );
   out = out.replace(NUMERIC_ENTITY_REGEX, (whole: string, raw: string) => {
     const code = raw.startsWith("x") ? parseInt(raw.slice(1), 16) : parseInt(raw, 10);
     if (
@@ -608,9 +878,10 @@ function cleanText(value: string | undefined): string | undefined {
  * nothing usable (no title, no description, no image). Title falls back
  * `og:title` → `twitter:title` → `<title>`; image `og:image` →
  * `og:image:url` → `twitter:image`; description `og:description` →
- * `twitter:description`.
+ * `twitter:description`. Exported for the unit tests (the fetch that
+ * calls it has no IPC in node, so the parser is tested directly).
  */
-function parseOpenGraph(html: string, pageUrl: string): LinkPreview | null {
+export function parseOpenGraph(html: string, pageUrl: string): LinkPreview | null {
   const meta = extractMetaProperties(html);
   const title = cleanText(
     meta.get("og:title") ?? meta.get("twitter:title") ?? extractTitle(html),

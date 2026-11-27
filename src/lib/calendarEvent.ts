@@ -6,16 +6,26 @@
  * user's machine, in whatever app they already use).
  *
  * The save needs no dialog and no new Rust command: the file is
- * written to the app-data attachments dir (already inside the
- * fs-plugin scope) under one stable name — overwritten on every
- * save, so nothing accumulates — and opened with the external-open
- * command (round 57: the opener plugin's `openPath` inherits the
- * AppImage environment and the calendar app never appears — the
- * same failure as the `mailto:` links), the same write-then-open
- * shape the detail pane uses for note files. The OS picks the
- * calendar app; when none is registered the open rejects and the
- * caller shows the failure inline (the date span stays tappable
- * for a retry).
+ * written to the app-data attachments dir under one stable name —
+ * overwritten on every save, so nothing accumulates — and opened
+ * with the external-open command (round 57: the opener plugin's
+ * `openPath` inherits the AppImage environment and the calendar app
+ * never appears — the same failure as the `mailto:` links), the same
+ * write-then-open shape the detail pane uses for note files. The OS
+ * picks the calendar app; when none is registered the open rejects
+ * and the caller shows the failure inline (the date span stays
+ * tappable for a retry).
+ *
+ * Scope note (round 57 device fix): the `.ics` write itself matches
+ * the `fs:allow-write-file` entry `$APPDATA/attachments/**`, but the
+ * `mkdir("attachments")` before it does NOT — a trailing `/**`
+ * never matches the bare directory itself (glob 0.3.4 tokenizes it
+ * as a literal `/` plus `**`, so the dir fails the match before
+ * `**` is reached; on device that was `forbidden path:
+ * .../attachments`). The capability therefore carries an exact
+ * `$APPDATA/attachments` entry on `fs:allow-mkdir` — do not remove
+ * it without moving the scratch file a level deeper.
+ * `tests/calendarEvent.test.ts` pins both halves of this shape.
  *
  * The `.ics` itself is pure (`buildIcsEvent`, covered by
  * `tests/calendarEvent.test.ts`): RFC 5545 text with escaped +
@@ -32,10 +42,10 @@ import { absolutePathFor } from "./attachments";
 import { diag, formatErrorForLog } from "./diag";
 
 /** The app-data-relative path of the one scratch event file. */
-const CALENDAR_EVENT_PATH = "attachments/relay-calendar-event.ics";
+export const CALENDAR_EVENT_PATH = "attachments/relay-calendar-event.ics";
 /** Its parent dir (created before the first write — the fs plugin
  * does not create parent directories). */
-const CALENDAR_EVENT_DIR = "attachments";
+export const CALENDAR_EVENT_DIR = "attachments";
 
 export interface CalendarEventInput {
   /** The event title (the message body, trimmed — see BubbleText). */

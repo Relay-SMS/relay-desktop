@@ -489,7 +489,9 @@ const WEEKDAY_NAME =
 /**
  * A date form. Month names ALWAYS need a day number next to them —
  * a bare "May" is a verb, not a month — while weekday names and
- * today/tomorrow stand alone.
+ * today/tomorrow ALWAYS need a time after them: a bare "today" is
+ * conversational ("I did that today"), not an event, and a bare
+ * "Friday" is a plan, not a calendar entry (round 57 device test).
  */
 const MONTH_DAY_REGEX = new RegExp(
   `\\b(${MONTH_NAME})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:\\s*,?\\s+(\\d{4}))?`,
@@ -590,14 +592,22 @@ function startOfDay(date: Date): Date {
  * - A month/day without a year takes the next occurrence (this
  *   year when still ahead, else next year).
  * - A weekday takes the next occurrence: today when it IS today
- *   and no time (or a future time) was given, else next week.
- *   "next Friday" is the Friday of next week; "this Friday" is
- *   this week's, or next week's when already past.
+ *   and a future time was given, else next week. "next Friday" is
+ *   the Friday of next week; "this Friday" is this week's, or next
+ *   week's when already past.
+ * - A relative reference (today/tomorrow, weekday) with NO time
+ *   yields no span at all: a bare "today" is conversational, not
+ *   an event (round 57 device test — "I did that today" showed an
+ *   "Add to calendar" pill for a midnight event). Only an explicit
+ *   date (month/day, numeric, ISO) detects dateless, as an all-day
+ *   event.
  * - A bare "at 3pm" is today when the time is still ahead, else
  *   tomorrow.
  * A date that doesn't parse (Feb 30) or a time that doesn't parse
- * (13pm) yields no span — the date part alone still detects when
- * only its time is bad.
+ * (13pm) yields no span — except an explicit date, whose date part
+ * alone still detects when only its time is bad ("Dec 5 at 13pm"
+ * is an all-day Dec 5); a relative reference with a bad time
+ * yields nothing, like a dateless one.
  */
 export function detectDateTimes(text: string, now = new Date()): SmartSpan[] {
   if (text.length === 0 || text.length > SMART_ACTIONS_INPUT_CAP) return [];
@@ -719,8 +729,11 @@ export function detectDateTimes(text: string, now = new Date()): SmartSpan[] {
     const base = new Date(today);
     base.setDate(base.getDate() + offset);
     const attached = timeAfter(match.index + match[0].length);
-    const end = attached !== null ? attached.end : match.index + match[0].length;
-    const time = attached?.time;
+    // A bare "today"/"tomorrow" is conversational, not an event —
+    // no time after it means no span (see the doc comment above).
+    if (attached === null) continue;
+    const end = attached.end;
+    const time = attached.time;
     push(
       match.index,
       end,
@@ -733,8 +746,11 @@ export function detectDateTimes(text: string, now = new Date()): SmartSpan[] {
     const qualifier = match[1]?.toLowerCase();
     const target = WEEKDAYS[match[2].toLowerCase()];
     const attached = timeAfter(match.index + match[0].length);
-    const end = attached !== null ? attached.end : match.index + match[0].length;
-    const time = attached?.time;
+    // Same rule as today/tomorrow: a weekday with no time after it
+    // ("see you Friday") is a plan, not a calendar entry — no span.
+    if (attached === null) continue;
+    const end = attached.end;
+    const time = attached.time;
     // Days until the target weekday (0 = today).
     let delta = (target - today.getDay() + 7) % 7;
     if (qualifier === "next") {

@@ -30,15 +30,19 @@
     "sql:allow-select",
     {
       "identifier": "fs:allow-read-file",
-      "allow": [{ "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }]
+      "allow": [{ "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }, { "path": "$APPDATA/link_previews/**" }]
+    },
+    {
+      "identifier": "fs:allow-read-dir",
+      "allow": [{ "path": "$APPDATA/link_previews/**" }]
     },
     {
       "identifier": "fs:allow-write-file",
-      "allow": [{ "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }]
+      "allow": [{ "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }, { "path": "$APPDATA/link_previews/**" }]
     },
     {
       "identifier": "fs:allow-mkdir",
-      "allow": [{ "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }]
+      "allow": [{ "path": "$APPDATA/attachments" }, { "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }, { "path": "$APPDATA/link_previews" }]
     },
     {
       "identifier": "fs:allow-exists",
@@ -46,15 +50,15 @@
     },
     {
       "identifier": "fs:allow-remove",
-      "allow": [{ "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }]
+      "allow": [{ "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }, { "path": "$APPDATA/link_previews/**" }]
     },
     {
       "identifier": "fs:allow-rename",
-      "allow": [{ "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }]
+      "allow": [{ "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }, { "path": "$APPDATA/link_previews/**" }]
     },
     {
       "identifier": "fs:allow-stat",
-      "allow": [{ "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }]
+      "allow": [{ "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }, { "path": "$APPDATA/link_previews/**" }]
     }
   ]
 }

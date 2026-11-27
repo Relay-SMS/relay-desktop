@@ -19,6 +19,7 @@ import {
   firstPreviewUrl,
   getCachedLinkPreview,
   getCachedPreviewImageUrl,
+  parseOpenGraph,
   resolvePreviewImageUrl,
   warmPreviewImage,
 } from "../src/lib/linkPreview.ts";
@@ -205,5 +206,74 @@ describe("preview image disk cache (wiring)", () => {
   test("resolve returns a non-http URL unchanged", async () => {
     const url = "data:image/png;base64,iVBORw0KGgo=";
     assert.equal(await resolvePreviewImageUrl(url), url);
+  });
+});
+
+describe("parseOpenGraph entity decoding", () => {
+  const PAGE = "https://concise.design/work";
+
+  test("a named entity in the title decodes (the Concise &middot; case)", () => {
+    const preview = parseOpenGraph(
+      `<html><head><meta property="og:title" content="Projects &middot; Concise Design"></head></html>`,
+      PAGE,
+    );
+    assert.equal(preview?.title, "Projects · Concise Design");
+  });
+
+  test("&amp; decodes to &", () => {
+    const preview = parseOpenGraph(
+      `<html><head><meta property="og:title" content="Fish &amp; Chips"></head></html>`,
+      PAGE,
+    );
+    assert.equal(preview?.title, "Fish & Chips");
+  });
+
+  test("a numeric reference decodes (&#8212; → —)", () => {
+    const preview = parseOpenGraph(
+      `<html><head><meta property="og:title" content="One &#8212; Two"></head></html>`,
+      PAGE,
+    );
+    assert.equal(preview?.title, "One — Two");
+  });
+
+  test("a hex numeric reference decodes (&#x2014; → —)", () => {
+    const preview = parseOpenGraph(
+      `<html><head><meta property="og:title" content="One &#x2014; Two"></head></html>`,
+      PAGE,
+    );
+    assert.equal(preview?.title, "One — Two");
+  });
+
+  test("description and site name decode too", () => {
+    const preview = parseOpenGraph(
+      `<html><head><meta property="og:description" content="Calm &mdash; accessible apps."><meta property="og:site_name" content="Tom &amp; Jerry"></head></html>`,
+      PAGE,
+    );
+    assert.equal(preview?.description, "Calm — accessible apps.");
+    assert.equal(preview?.siteName, "Tom & Jerry");
+  });
+
+  test("&amp;middot; decodes ONCE to the literal &middot;", () => {
+    const preview = parseOpenGraph(
+      `<html><head><meta property="og:title" content="A &amp;middot; B"></head></html>`,
+      PAGE,
+    );
+    assert.equal(preview?.title, "A &middot; B");
+  });
+
+  test("an unknown entity stays as-is", () => {
+    const preview = parseOpenGraph(
+      `<html><head><meta property="og:title" content="A &nosuchentity; B"></head></html>`,
+      PAGE,
+    );
+    assert.equal(preview?.title, "A &nosuchentity; B");
+  });
+
+  test("quotes and dashes decode in the title", () => {
+    const preview = parseOpenGraph(
+      `<html><head><meta property="og:title" content="&ldquo;Hi&rdquo; &ndash; there"></head></html>`,
+      PAGE,
+    );
+    assert.equal(preview?.title, "“Hi” – there");
   });
 });

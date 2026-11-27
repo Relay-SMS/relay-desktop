@@ -1134,6 +1134,11 @@ button.list-banner {
 .message-row-bubble-wrap {
   position: relative;
   max-width: 70%;
+  /* The wrap is the row's flex item: `min-width: auto` (the default)
+     refuses to shrink below its content's min-content width, so a
+     long unbroken URL could still force it past the 70% cap even
+     with `anywhere` on the text. `0` lets it narrow to the cap. */
+  min-width: 0;
 }
 
 .message-row-bubble-wrap .bubble {
@@ -1243,7 +1248,15 @@ button.list-banner {
   /* 15px base (inherited from the root), scaled by the text-size setting. */
   font-size: calc(15px * var(--message-text-scale, 1));
   white-space: pre-wrap;
-  overflow-wrap: break-word;
+  /* `anywhere`, not `break-word`: `break-word` lets a long token wrap
+     only after the line overflows, and — critically — it does NOT
+     count for min-content sizing, so a 44-char URL still forces the
+     bubble to the URL's full width (wider than the 70% cap and the
+     350px preview card, which then can't fill it — the GitHub gap).
+     `anywhere` breaks the token at any character AND shrinks its
+     min-content, so the bubble can narrow to the column/card width
+     and the URL wraps mid-token onto the next line. */
+  overflow-wrap: anywhere;
 }
 
 .bubble-meta {
@@ -1333,6 +1346,20 @@ button.list-banner {
   background: transparent;
 }
 
+/* Round 57 device test — GIFs, photos and videos get rounded corners
+   like mobile's MediaAttachmentBubble (24dp; the desktop text bubble
+   is 18px, media is rounder on mobile too). The radius lives on the
+   media bubble AND on the image/tile themselves (below): the base
+   `.bubble` 18px radius + this bubble's `overflow: hidden` should
+   already have rounded them, but Kristin's screenshots (cat GIF,
+   scooter photo) show square corners in the shipped build —
+   pixel-verified on both — so the fix does not trust the bubble clip
+   alone. Stickers are excluded: they float transparent and must stay
+   square (a glyph can touch the frame). */
+.bubble.bubble-media:not(.bubble-sticker) {
+  border-radius: 24px;
+}
+
 /* Round 49 — a media bubble carries NO bubble color at all, either
    side. Round 48 painted the outgoing media bubble blue (green when
    plain) behind the caption, but the color showed through
@@ -1369,16 +1396,26 @@ button.list-banner {
 
 .bubble-image {
   display: block;
-  width: 240px;
+  /* Round 57 device test — 350px, the same width as the link-preview
+     card/image, so photos and GIFs stop looking tiny next to previews.
+     NO max-height any more: the 320px cap was the real trap for tall
+     images — a 9:16 portrait at 240px wide wants ~427px tall, got
+     capped at 320, and `contain` then rendered it ~180px wide inside
+     the box (the scooter screenshot). At 350px a 9:16 image wants
+     ~622px tall and a 9:19.5 phone screenshot ~758px; any finite cap
+     re-letterboxes images taller than it, so the cap goes entirely
+     and the height follows the aspect-ratio. Trade-off: a very tall
+     image makes a very tall box (a long scrolling screenshot can be
+     1000px+); nothing is ever cropped — `contain` stays, per the
+     round-49 rule — and the thread scrolls. */
+  width: 350px;
   max-width: 100%;
-  max-height: 320px;
   /* Round 49 — `contain`, not `cover`: the box's aspect comes from
      the synced metadata (or the 4:3 fallback when there is none),
-     and the 320px cap binds tall images, so `cover` cropped
-     whenever the box and the image disagreed — a square sticker in
-     a taller box lost its sides, a tall photo lost its top and
-     bottom. `contain` shows the whole sticker/GIF inside the same
-     240×320 box; the letterbox bars are invisible against the
+     and `cover` cropped whenever the box and the image disagreed —
+     a square sticker in a taller box lost its sides, a tall photo
+     lost its top and bottom. `contain` shows the whole sticker/GIF
+     inside the box; the letterbox bars are invisible against the
      transparent media bubble, and the reserved box never moves (the
      placeholder reserves the same box, so the swap still grows
      nothing). A square sticker with no metadata renders 180×180 in
@@ -1388,6 +1425,16 @@ button.list-banner {
      a GIF/sticker never opened the bubble popup (see ThreadView). */
   -webkit-user-drag: none;
   user-select: none;
+}
+
+/* Round 57 device test — the image rounds its OWN corners (24px,
+   mobile's media radius), not just via the bubble's clip: the base
+   `.bubble` 18px radius + `.bubble-media`'s `overflow: hidden`
+   should have rounded them already, but both device screenshots show
+   square corners, so the radius lives here too. Stickers excluded —
+   `.bubble-image.sticker` below keeps them 240×240 and square. */
+.bubble-image:not(.sticker) {
+  border-radius: 24px;
 }
 
 .bubble-image.sticker {
@@ -1503,6 +1550,11 @@ button.list-banner {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  /* A long unbroken token wraps instead of clipping mid-word. The
+     card itself can't stretch (max-width: 350px + overflow: hidden,
+     and the domain below is nowrap + ellipsis) — this is only about
+     the title using both of its lines. */
+  overflow-wrap: anywhere;
 }
 
 .link-preview-domain {
@@ -2626,12 +2678,13 @@ button.list-banner {
 .detail-sub {
   font-size: 13px;
   color: var(--on-surface-variant);
-  /* Round 57 — the name→number gap is 6px (the contact's flex
-     gap) + 8px here = 14px (was 6px). On the name/sub boundary
+  /* Device test 2026-11-26: the 14px gap read way too big — Figma
+     measurements don't translate exactly. Gap is now just the 6px
+     container flex gap (margin-top 0). On the name/sub boundary
      only: raising the container gap would also widen avatar→name.
      Applies to the group "N members" line too — it is the same
      element. */
-  margin-top: 8px;
+  margin-top: 0;
 }
 
 .detail-actions {
@@ -4915,16 +4968,23 @@ button.sync-attachment.failed:hover {
 /* Media placeholder reserves the final image/video box (aspect-ratio
    from the synced metadata, 4:3 fallback), so the placeholder → media
    swap grows nothing and the thread never drifts up while media loads.
-   Same 240px width and 320px cap as .bubble-image / .sync-video-tile,
-   no bottom margin (the image has none), label centered in the box. */
+   Same 350px width as .bubble-image / .sync-video-tile, no height cap
+   (round 57 device test), label centered in the box. */
 .sync-attachment.sync-media-placeholder {
-  width: 240px;
+  width: 350px;
   max-width: 100%;
-  max-height: 320px;
+  border-radius: 24px;
   margin-bottom: 0;
   justify-content: center;
   align-items: center;
   text-align: center;
+}
+
+/* A sticker's placeholder stays 240px: the sticker itself renders
+   240×240 (`.bubble-image.sticker`), so a 350px placeholder would
+   shrink on load. */
+.sync-attachment.sync-media-placeholder.sticker {
+  width: 240px;
 }
 
 /* A downloaded photo opens the system viewer on click. */
@@ -4936,7 +4996,8 @@ button.sync-attachment.failed:hover {
    element mounts here (mounting one froze the thread at the same
    spot every time: WebKitGTK/GStreamer probing the MMS 3GP on the
    UI thread). Tap opens the lightbox, where the video plays. Same
-   240px width and 320px cap as .bubble-image; the play button is
+   350px width as .bubble-image (round 57 device test — videos too),
+   no height cap, and the same 24px corners; the play button is
    big (44px) and CENTRED by the tile's flex centring — the old
    small bottom-right button overlapped the timestamp (image-54).
    The Videos tab keeps its bottom-right play button per the mockup.
@@ -4948,10 +5009,9 @@ button.sync-attachment.failed:hover {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 240px;
+  width: 350px;
   max-width: 100%;
-  max-height: 320px;
-  border-radius: 12px;
+  border-radius: 24px;
   background: var(--surface-high);
   overflow: hidden;
   padding: 0;
@@ -5158,6 +5218,9 @@ button.sync-attachment.failed:hover {
   text-decoration: underline;
   text-underline-offset: 2px;
   cursor: pointer;
+  /* Explicit (it also inherits `anywhere` from .bubble-body): this
+     is the token that stretches the bubble when a URL won't wrap. */
+  overflow-wrap: anywhere;
 }
 
 .bubble-smart-link:hover {
@@ -5177,6 +5240,9 @@ button.sync-attachment.failed:hover {
   font: inherit;
   color: inherit;
   cursor: pointer;
+  /* Same as .bubble-smart-link: a long unbroken span (an email, a
+     tracking number) must wrap mid-token, never widen the bubble. */
+  overflow-wrap: anywhere;
 }
 
 /* Round 55 — smart-action pills under the bubble text: the OTP pill's
@@ -5866,8 +5932,9 @@ button.sync-attachment.failed:hover {
 .detail-encrypt-text {
   display: flex;
   flex-direction: column;
-  /* 10px below the title (Kristin 2026-11-26 exacts). */
-  gap: 10px;
+  /* Device test 2026-11-26: 10px read too big — Figma doesn't
+     translate exactly; tightened to 4px. */
+  gap: 4px;
   min-width: 0;
   flex: 1;
 }

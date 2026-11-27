@@ -998,3 +998,119 @@ describe("note attachment routing", () => {
     engine.dispose();
   });
 });
+
+describe("note voice attachments (round 60)", () => {
+  beforeEach(() => {
+    dbStub.resetSyncNotesDb();
+    linkStub.resetSyncLink();
+    cacheHubStub.resetCacheHub();
+  });
+
+  test("a voice-only note entry keeps its audio attachment through the batch mapping", async () => {
+    // Kristin's report: a voice message recorded on mobile for a
+    // note showed on desktop as only a bubble with a timestamp.
+    // The entry carries a blank body and one audio/3gpp attachment
+    // (the phone records AMR-NB in 3GP); the thread renders the
+    // voice player off that attachment, so the mapping must carry
+    // it through with its duration and the note flag — dropping it
+    // leaves exactly the reported timestamp-only bubble.
+    const events = freshEvents();
+    const engine = await makeEngine(events);
+    await driveToLive(engine);
+    dbStub.setStoredNotes([
+      {
+        id: "1",
+        title: "Note 1",
+        createdAt: 1,
+        updatedAt: 1,
+        lastMessageAt: null,
+        lastMessagePreview: null,
+        pinned: false,
+        archived: false,
+        messageCount: 0,
+        bubbleColorArgb: null,
+        historyComplete: false,
+        minSyncedId: null,
+      },
+    ]);
+
+    await linkStub.emitSyncMessage({
+      type: "note_messages_batch",
+      note_id: "1",
+      has_more: false,
+      messages: [
+        wireNoteMessage("10", "1", {
+          body: "",
+          attachments: [
+            {
+              id: "3",
+              mime_type: "audio/3gpp",
+              file_name: "Voice message",
+              size_bytes: 18300,
+              width: null,
+              height: null,
+              duration_ms: 4000,
+            },
+          ],
+        }),
+      ],
+    });
+
+    const stored = dbStub.getStoredNoteMessages();
+    assert.equal(stored.length, 1);
+    assert.equal(stored[0].body, "");
+    assert.deepEqual(
+      (stored[0].syncAttachments ?? []).map((a) => ({
+        id: a.id,
+        mimeType: a.mimeType,
+        durationMs: a.durationMs,
+        isNote: a.isNote,
+      })),
+      [
+        {
+          id: "3",
+          mimeType: "audio/3gpp",
+          durationMs: 4000,
+          isNote: true,
+        },
+      ],
+    );
+    engine.dispose();
+  });
+
+  test("requesting a note voice attachment sends the PREFIXED ids", async () => {
+    const events = freshEvents();
+    const engine = await makeEngine(events);
+    await driveToLive(engine);
+    dbStub.setStoredNoteMessages([
+      {
+        id: "7",
+        noteId: "1",
+        body: "",
+        timestamp: 3000,
+        syncAttachments: [
+          {
+            id: "3",
+            messageId: "7",
+            mimeType: "audio/3gpp",
+            sizeBytes: 18300,
+            fileName: "Voice message",
+            durationMs: 4000,
+            isNote: true,
+          },
+        ],
+      },
+    ]);
+
+    await engine.requestAttachment("3", "7");
+
+    assert.deepEqual(linkStub.getRequestAttachmentCalls(), [
+      { attachmentId: "note:3", messageId: "note:7" },
+    ]);
+    await linkStub.emitSyncMessage({
+      type: "attachment_error",
+      attachment_id: "note:3",
+    });
+    engine.dispose();
+  });
+});

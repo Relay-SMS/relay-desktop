@@ -84,22 +84,36 @@ export function ConversationAvatar({
     );
   }
   if (conversation.isGroup && memberAddresses.length > 0) {
+    // Round 60 (s) — the group avatar carries the same lock badge
+    // as a 1:1 row when the group is encrypted (every member
+    // ENCRYPTED, round 49): the badge sits bottom-right of the
+    // whole group avatar, like the phone. Before this the group
+    // branch returned a bare <GroupAvatar> with no badge, so an
+    // encrypted group showed no lock on the list even though the
+    // flag had landed (see `showEncryptedBadge`).
     return (
-      <GroupAvatar
-        size={size}
-        members={memberAddresses.map((memberAddress) => {
-          // A member with no contact name is an unknown number —
-          // the grey person glyph, like the phone's group minis.
-          // When no resolver is wired (previews), no member is
-          // unknown.
-          const name = resolveContactName?.(memberAddress);
-          return {
-            label: name ?? formatPhoneNumberForDisplay(memberAddress),
-            photo: avatarFor?.(memberAddress) ?? null,
-            unknown: resolveContactName !== undefined && name == null,
-          };
-        })}
-      />
+      <span className="row-avatar-wrap">
+        <GroupAvatar
+          size={size}
+          members={memberAddresses.map((memberAddress) => {
+            // A member with no contact name is an unknown number —
+            // the grey person glyph, like the phone's group minis.
+            // When no resolver is wired (previews), no member is
+            // unknown.
+            const name = resolveContactName?.(memberAddress);
+            return {
+              label: name ?? formatPhoneNumberForDisplay(memberAddress),
+              photo: avatarFor?.(memberAddress) ?? null,
+              unknown: resolveContactName !== undefined && name == null,
+            };
+          })}
+        />
+        {showEncryptedBadge(conversation) && (
+          <span className="row-encrypted-badge" aria-hidden="true">
+            <EncryptedLockIcon size={8} />
+          </span>
+        )}
+      </span>
     );
   }
   return (

@@ -165,3 +165,77 @@ describe("collectDetailMediaItems — photos/videos membership unchanged", () =>
     assert.deepEqual(items, []);
   });
 });
+
+describe("collectDetailMediaItems — undecryptable relay-media rows (round 60)", () => {
+  const CIPHER = "relay-media-0123456789abcdef.bin";
+  test("a relay-media ciphertext row hides from the files tab", () => {
+    const items = collectDetailMediaItems(
+      [
+        message("m1", [
+          attachment("a1", "application/octet-stream", {
+            fileName: CIPHER,
+            sizeBytes: 0,
+          }),
+          attachment("a2", "application/pdf", {
+            fileName: "report.pdf",
+          }),
+        ]),
+      ],
+      "files",
+      EMPTY_STICKERS,
+    );
+    assert.deepEqual(
+      items.map((i) => i.attachment.id),
+      ["a2"],
+    );
+  });
+
+  test("the hide is by exact name, and only for the ciphertext name", () => {
+    // Same 16-hex stem with a real extension, a short hex stem, an
+    // uppercase stem, and a longer stem all stay listed — only the
+    // exact `relay-media-<16 lower hex>.bin` name hides.
+    const items = collectDetailMediaItems(
+      [
+        message("m1", [
+          attachment("a1", "application/octet-stream", {
+            fileName: "relay-media-0123456789abcdef.jpg",
+          }),
+          attachment("a2", "application/octet-stream", {
+            fileName: "relay-media-0123456789ab.bin",
+          }),
+          attachment("a3", "application/octet-stream", {
+            fileName: "relay-media-0123456789ABCDEF.bin",
+          }),
+          attachment("a4", "application/octet-stream", {
+            fileName: "relay-media-0123456789abcdef00.bin",
+          }),
+          attachment("a5", "application/octet-stream", {
+            fileName: "relay-media-notes.bin",
+          }),
+        ]),
+      ],
+      "files",
+      EMPTY_STICKERS,
+    );
+    assert.deepEqual(
+      items.map((i) => i.attachment.id),
+      ["a1", "a2", "a3", "a4", "a5"],
+    );
+  });
+
+  test("a null file name never hides", () => {
+    const items = collectDetailMediaItems(
+      [
+        message("m1", [
+          attachment("a1", "application/octet-stream", { fileName: null }),
+        ]),
+      ],
+      "files",
+      EMPTY_STICKERS,
+    );
+    assert.deepEqual(
+      items.map((i) => i.attachment.id),
+      ["a1"],
+    );
+  });
+});

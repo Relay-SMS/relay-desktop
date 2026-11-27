@@ -1522,6 +1522,82 @@ button.list-banner {
   padding: 2px 14px 10px;
 }
 
+/* Round 60 — a media bubble WITH a caption paints the bubble color
+   on the CAPTION block only (Kristin's screenshot: "Muse built me a
+   CMS app" sat on the bare thread background, no bubble). Mobile's
+   MediaAttachmentBubble puts the caption + timestamp in one Column
+   with the bubble background (`bgColor`); the desktop mirrors it:
+   the caption (`.bubble-body`, rendered only when there is a
+   caption — `:has(.bubble-body)` is the gate) and the meta line
+   under it share the bubble color, so they read as one block. The
+   meta's `margin-top: -2px` closes the `.bubble` column gap between
+   the two, or the block would split with a thread-background
+   hairline (the gap is 2px — see `.bubble`). The image area itself
+   stays transparent (round 49: a whole-bubble color showed through
+   transparent stickers and around narrow GIFs). Outgoing is brand
+   blue, or `--brand-plain` green when plain (not encrypted);
+   incoming is the grey bubble color. Stickers keep the round-49
+   surface-coloured caption — their caption floats under a
+   transparent glyph, never in a bubble. */
+.message-row.outgoing
+  .bubble.bubble-media:not(.bubble-sticker):has(.bubble-body)
+  .bubble-body,
+.message-row.outgoing
+  .bubble.bubble-media:not(.bubble-sticker):has(.bubble-body)
+  .bubble-meta:not(.overlay) {
+  background: var(--brand);
+}
+.message-row.outgoing
+  .bubble.bubble-media.bubble-plain:not(.bubble-sticker):has(.bubble-body)
+  .bubble-body,
+.message-row.outgoing
+  .bubble.bubble-media.bubble-plain:not(.bubble-sticker):has(.bubble-body)
+  .bubble-meta:not(.overlay) {
+  background: var(--brand-plain);
+}
+.message-row.outgoing
+  .bubble.bubble-media:not(.bubble-sticker):has(.bubble-body)
+  .bubble-body {
+  color: var(--on-brand);
+}
+.message-row.outgoing
+  .bubble.bubble-media:not(.bubble-sticker):has(.bubble-body)
+  .bubble-meta:not(.overlay) {
+  color: var(--bubble-meta-outgoing);
+  margin-top: -2px;
+}
+.message-row.incoming
+  .bubble.bubble-media:not(.bubble-sticker):has(.bubble-body)
+  .bubble-body,
+.message-row.incoming
+  .bubble.bubble-media:not(.bubble-sticker):has(.bubble-body)
+  .bubble-meta:not(.overlay) {
+  background: var(--bubble-incoming);
+}
+.message-row.incoming
+  .bubble.bubble-media:not(.bubble-sticker):has(.bubble-body)
+  .bubble-body {
+  color: var(--on-surface);
+}
+.message-row.incoming
+  .bubble.bubble-media:not(.bubble-sticker):has(.bubble-body)
+  .bubble-meta:not(.overlay) {
+  margin-top: -2px;
+}
+
+/* Round 60 — the delivery status on a captioned outgoing media
+   bubble: the round-41 light-mode rule gives it the light meta
+   color on colored bubbles but excludes `.bubble-media` (which
+   carried no background) — a captioned one does now, so the grey
+   status would sit on blue. Same override, captioned media only. */
+.app[data-theme="light"]
+  .message-row.outgoing
+  .bubble.bubble-media:not(.bubble-sticker):has(.bubble-body)
+  .bubble-meta
+  .bubble-status {
+  color: var(--bubble-meta-outgoing);
+}
+
 /* Link preview card (mobile round 17): the Open Graph image on top
    (16:9 crop), then the title and the site. Its own surface
    background plus a hairline outline, so it reads on both the blue
@@ -1569,6 +1645,19 @@ button.list-banner {
      the card would not open the link (same as the bubble image). */
   -webkit-user-drag: none;
   user-select: none;
+}
+
+/* Reserved 16:9 box while the image source resolves (round 60,
+   item t): the card mounts text-only and the src lands async (even
+   a disk-cache hit goes through readFile → blob URL), so without
+   this the card grows by the image height after mount and the
+   thread jumps. Same aspect-ratio as the image, so swapping this
+   box for the <img> changes no height. */
+.link-preview-image-reserve {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: var(--surface-high);
 }
 
 .link-preview-text {
@@ -3002,15 +3091,17 @@ button.list-banner {
 }
 
 .detail-file-name {
-  font-size: 14px;
-  font-weight: 500;
+  /* Round 60 — Kristin's design: 12px semi-bold. */
+  font-size: 12px;
+  font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .detail-file-size {
-  font-size: 12px;
+  /* Round 60 — Kristin's design: 10px regular. */
+  font-size: 10px;
   color: var(--on-surface-variant);
 }
 
@@ -5278,6 +5369,10 @@ button.sync-attachment.failed:hover {
   margin: 0;
   font: inherit;
   color: inherit;
+  /* Round 60 — a <button> centres its text by default, so a URL
+     wrapping mid-token rendered its continuation line centred while
+     plain text stayed left. */
+  text-align: left;
   text-decoration: underline;
   text-underline-offset: 2px;
   cursor: pointer;
@@ -5305,6 +5400,9 @@ button.sync-attachment.failed:hover {
   margin: 0;
   font: inherit;
   color: inherit;
+  /* Round 60 — same as .bubble-smart-link: a <button> centres its
+     text by default, so a wrapped span rendered centred. */
+  text-align: left;
   cursor: pointer;
   /* Same as .bubble-smart-link: a long unbroken span (an email, a
      tracking number) must wrap mid-token, never widen the bubble. */

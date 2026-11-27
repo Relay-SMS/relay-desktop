@@ -14,6 +14,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  collectWarmPreviewImageUrls,
   fetchLinkPreview,
   findUrlSpans,
   firstPreviewUrl,
@@ -275,5 +276,60 @@ describe("parseOpenGraph entity decoding", () => {
       PAGE,
     );
     assert.equal(preview?.title, "“Hi” – there");
+  });
+});
+
+describe("collectWarmPreviewImageUrls (round 60, item t)", () => {
+  test("returns [] for bodies with no URL", () => {
+    assert.deepEqual(
+      collectWarmPreviewImageUrls(["hello", ""], () => "https://x.invalid/i.png"),
+      [],
+    );
+  });
+
+  test("returns [] when the resolver has no image for the URL", () => {
+    assert.deepEqual(
+      collectWarmPreviewImageUrls(
+        ["see https://example.com/page"],
+        () => undefined,
+      ),
+      [],
+    );
+  });
+
+  test("returns the resolver's image URL for each previewed body", () => {
+    assert.deepEqual(
+      collectWarmPreviewImageUrls(
+        [
+          "see https://a.example/page",
+          "no link here",
+          "and https://b.example/other",
+        ],
+        (pageUrl) =>
+          pageUrl === "https://a.example/page"
+            ? "https://a.example/og.png"
+            : pageUrl === "https://b.example/other"
+              ? "https://b.example/og.png"
+              : undefined,
+      ),
+      ["https://a.example/og.png", "https://b.example/og.png"],
+    );
+  });
+
+  test("a repeated image URL is returned once", () => {
+    assert.deepEqual(
+      collectWarmPreviewImageUrls(
+        [
+          "first https://a.example/one",
+          "again https://a.example/one",
+          "same image https://b.example/two",
+        ],
+        (pageUrl) =>
+          pageUrl === "https://a.example/one"
+            ? "https://shared.invalid/og.png"
+            : "https://shared.invalid/og.png",
+      ),
+      ["https://shared.invalid/og.png"],
+    );
   });
 });

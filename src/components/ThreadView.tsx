@@ -26,6 +26,11 @@ import {
 import { detectOtpCode } from "../lib/categories";
 import { dragCarriesFiles, splitPastedFiles } from "../lib/composerPaste";
 import { type MapsProvider } from "../lib/smartActions";
+import {
+  anchorContentTop,
+  computeAnchoredScrollTop,
+  findAnchorRow,
+} from "../lib/scrollAnchor";
 import { noteAttachmentId } from "../lib/attachments";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import { reactionByName } from "../lib/reactions";
@@ -34,6 +39,11 @@ import { isStickerAttachment } from "../lib/stickers";
 import { loadJson, saveJson } from "../lib/prefs";
 import { startOutgoingCall, type CallParty } from "../lib/calls";
 import type { KlipyGif } from "../lib/klipy";
+import {
+  collectWarmPreviewImageUrls,
+  getCachedLinkPreview,
+  warmPreviewImage,
+} from "../lib/linkPreview";
 import {
   MMS_CAP_MESSAGE,
   MMS_PAYLOAD_CAP_BYTES,
@@ -611,6 +621,30 @@ export function ThreadView({
   // The conversation the polyfill's baseline belongs to — a switch
   // resets it (the delta between two different threads is meaningless).
   const anchorConversationRef = useRef<string | null>(null);
+  // The scroll anchor for the unpinned case (round 60, item t): the
+  // topmost visible message row + its distance from the top of the
+  // scroll content (see `src/lib/scrollAnchor.ts`). Re-picked after
+  // every commit and every scroll gesture, so it always names the
+  // row at the viewport top; a row that unmounts (window trim)
+  // clears the adjustment for one commit via `isConnected`.
+  const anchorRowRef = useRef<Element | null>(null);
+  const anchorContentTopRef = useRef<number | null>(null);
+  // The conversation the pin effect last scrolled to the bottom
+  // for — a switch must pin even when the previous thread was left
+  // scrolled up (see the pin effect below).
+  const pinConversationRef = useRef<string | null>(null);
+  // Re-pick the anchor row: the first row at or below the viewport
+  // top, with its content distance. Called after every commit (the
+  // polyfill below) and on every scroll gesture (the listener), so
+  // the baseline is never older than the last paint or scroll.
+  const refreshScrollAnchor = () => {
+    const el = listRef.current;
+    if (!el) return;
+    const row = findAnchorRow(el);
+    anchorRowRef.current = row;
+    anchorContentTopRef.current =
+      row === null ? null : anchorContentTop(el, row);
+  };
   // Bumped by a child preview card when its content resolves, so the
   // thread commits and the anchoring polyfill runs (a card's own
   // setState re-renders only the card — the parent's effects would
@@ -665,19 +699,32 @@ export function ThreadView({
 
   // Scroll anchoring (the polyfill — replaces the ResizeObserver +
   // MutationObserver re-pin, which failed twice on device): after
-  // EVERY commit, while pinned to the bottom, shift scrollTop by
-  // exactly the scrollHeight delta since the previous commit — so
-  // content growing above (a preview card resolving, an image
-  // landing) pushes the view UP with it instead of shifting the
-  // latest message off-screen. A layout effect with NO dep array: it
-  // runs after every ThreadView commit, before paint, so the shift
-  // is never seen. Declared BEFORE the pin effect below so it sees
-  // a pending windowing adjustment while it is still set — the pin
-  // effect owns those commits and this one skips them. The pinned
-  // check reads the ref (the pre-growth state): a live geometry read
-  // here would see the post-growth height and wrongly read "not
-  // pinned". No `overflow-anchor`: WebKitGTK does not implement
-  // scroll anchoring.
+  // EVERY commit, hold the content under the viewport still while
+  // content above it grows or shrinks. While pinned to the bottom
+  // the shift is exactly the scrollHeight delta (the pre-round-60
+  // behavior — a preview card resolving, an image landing, pushes
+  // the view UP with the growth instead of shifting the latest
+  // message off-screen). While scrolled UP (round 60, item t) the
+  // polyfill used to do nothing at all, so the same growth shifted
+  // the visible content — a link preview card mounts text-only and
+  // its image lands async (even a disk-cache hit goes through
+  // readFile → blob URL), growing the card by the 16:9 image height
+  // above the viewport. The unpinned shift is exactly the anchor
+  // row's movement inside the scroll content instead (see
+  // `src/lib/scrollAnchor.ts`): growth above the viewport moves
+  // the row and the view follows it; growth below the viewport
+  // leaves the row — and the view — alone. A layout effect with NO
+  // dep array: it runs after every ThreadView commit, before paint,
+  // so the shift is never seen. Declared BEFORE the pin effect
+  // below so it sees a pending windowing adjustment while it is
+  // still set — the pin effect owns those commits and this one
+  // skips them. The pinned check reads the ref (the pre-growth
+  // state): a live geometry read here would see the post-growth
+  // height and wrongly read "not pinned". No `overflow-anchor`:
+  // WebKitGTK does not implement scroll anchoring. The anchor is
+  // re-captured at the end of every run — including windowing
+  // commits, whose prepend moves every row's content distance, so
+  // a stale baseline would double-compensate.
   useLayoutEffect(() => {
     const el = listRef.current;
     if (!el) return;
@@ -689,13 +736,33 @@ export function ThreadView({
       // A conversation switch: the pin effect below owns the switch
       // (scroll to the bottom); the baseline resets here.
       anchorConversationRef.current = conversationId;
+      anchorRowRef.current = null;
+      anchorContentTopRef.current = null;
+      refreshScrollAnchor();
       return;
     }
-    if (prevHeight === 0) return; // first paint — the pin owns it
-    if (scrollAdjustRef.current !== null) return; // windowing owns it
-    if (!pinnedToBottomRef.current) return;
-    const delta = currentHeight - prevHeight;
-    if (delta !== 0) el.scrollTop += delta;
+    if (prevHeight !== 0 && scrollAdjustRef.current === null) {
+      const anchorEl = anchorRowRef.current;
+      const nextAnchorTop =
+        anchorEl !== null && anchorEl.isConnected
+          ? anchorContentTop(el, anchorEl)
+          : null;
+      const adjusted = computeAnchoredScrollTop(
+        {
+          scrollHeight: prevHeight,
+          scrollTop: el.scrollTop,
+          anchorContentTop: anchorContentTopRef.current,
+        },
+        {
+          scrollHeight: currentHeight,
+          scrollTop: el.scrollTop,
+          anchorContentTop: nextAnchorTop,
+        },
+        pinnedToBottomRef.current,
+      );
+      if (adjusted !== null) el.scrollTop = adjusted;
+    }
+    refreshScrollAnchor();
   });
 
   // Keep the thread pinned to the latest message (not while searching).
@@ -707,19 +774,38 @@ export function ThreadView({
   // the content-height delta, so the content under the viewport does
   // not move; a "hold" leaves the position alone. Both run before
   // paint, so neither is ever seen.
+  // Round 60, item t: the plain scroll-to-bottom below used to run
+  // on EVERY `messages` change with no pinned check — `messages`
+  // gets a new identity on any store change (App memoizes it on
+  // `messagesById`), so a new message landing, or a status tick,
+  // while the user was reading history yanked the view to the
+  // bottom, and the anchoring polyfill above could not hold it
+  // (this effect runs after it on the same commit). A user reading
+  // older messages is never yanked — the pinned ref's own comment
+  // says so — so the scroll-to-bottom now runs only while pinned,
+  // or on a conversation switch (a fresh thread opens at the
+  // bottom even when the previous one was left scrolled up; the
+  // scroll listener has not re-run yet on the switch commit, so
+  // the ref still holds the old thread's value and the switch is
+  // tracked here instead).
   useLayoutEffect(() => {
     const el = listRef.current;
     if (!el) return;
     growPendingRef.current = false;
     const adjust = scrollAdjustRef.current;
     scrollAdjustRef.current = null;
+    const conversationId = conversation?.id ?? null;
+    const switched = pinConversationRef.current !== conversationId;
+    pinConversationRef.current = conversationId;
     if (adjust?.kind === "compensate") {
       el.scrollTop =
         adjust.scrollTop + (el.scrollHeight - adjust.scrollHeight);
       return;
     }
     if (adjust?.kind === "hold") return;
-    if (!searchQuery) el.scrollTop = el.scrollHeight;
+    if (!searchQuery && (pinnedToBottomRef.current || switched)) {
+      el.scrollTop = el.scrollHeight;
+    }
   }, [messages, conversation?.id, searchQuery, renderWindow]);
 
   // Scroll tracking: a listener updates the pinned-to-bottom ref
@@ -784,6 +870,12 @@ export function ThreadView({
     // unprompted (it appears on the first real scroll).
     const onScroll = () => {
       updatePinned();
+      // Round 60, item t: the anchor row follows the viewport as
+      // the user scrolls, so a later growth commit compensates
+      // against the row actually on top — not one scrolled past
+      // long ago (its content distance would miss growth between
+      // it and the viewport top).
+      refreshScrollAnchor();
       updateFloatingPill();
     };
     el.addEventListener("scroll", onScroll, { passive: true });
@@ -1036,6 +1128,39 @@ export function ThreadView({
       total: visibleMessages.length,
     };
   });
+
+  // Round 60, item t — warm preview images for the page either
+  // side of the mounted window, so a card scrolling into view
+  // mounts with its image already in the session blob cache instead
+  // of resolving it async after mount (the async resolve is what
+  // grows the card after paint). Only previews this process already
+  // fetched are warmed (their image URLs come from the in-process
+  // metadata cache — no page fetch is started for a message the
+  // user has not seen): a card that mounted earlier in the session
+  // — then slid out of the window and back in, or past the trim —
+  // re-enters with its image instant. Cards inside the window warm
+  // themselves on mount, so they are not warmed here. Fire-and-
+  // forget and idempotent (`warmPreviewImage` dedupes by URL); the
+  // deps are intentionally coarse (window bounds + list length —
+  // a content change with the same length remounts the cards,
+  // which warm their own images).
+  useEffect(() => {
+    if (!conversation) return;
+    const warmStart = Math.max(0, effectiveStart - WINDOW_PAGE);
+    const warmEnd = Math.min(
+      visibleMessages.length,
+      effectiveEnd + WINDOW_PAGE,
+    );
+    const bodies = [
+      ...visibleMessages.slice(warmStart, effectiveStart),
+      ...visibleMessages.slice(effectiveEnd, warmEnd),
+    ].map((message) => message.body);
+    const urls = collectWarmPreviewImageUrls(
+      bodies,
+      (pageUrl) => getCachedLinkPreview(pageUrl)?.imageUrl,
+    );
+    for (const url of urls) warmPreviewImage(url);
+  }, [effectiveStart, effectiveEnd, visibleMessages.length, conversation?.id]);
 
   // Fill the viewport on open: if the initial window is shorter than
   // the list (short messages, tall window), the user could not scroll

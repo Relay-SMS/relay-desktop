@@ -1586,27 +1586,29 @@ export function MediaLightbox({
             </div>
 
             <div className="lightbox-actions">
-              {/* Round 36: no Forward for a note attachment — a
-                  note photo/video lives in the note's encrypted
-                  world, and forwarding would send the ciphertext
-                  file as an MMS attachment. */}
-              {!attachment.isNote && (
-                <button
-                  type="button"
-                  className="dialog-button primary has-icon"
-                  disabled={
-                    forwardDisabledReason !== null || forwardStatus !== null
-                  }
-                  title={forwardDisabledReason ?? "Forward"}
-                  onClick={() => {
-                    setForwardOpen(true);
-                    setForwardError(null);
-                  }}
-                >
-                  <ArrowForwardIcon size={16} />
-                  Forward
-                </button>
-              )}
+              {/* Round 60 — Forward is offered for note attachments
+                  too now: round 36 hid it because a note file's
+                  cached bytes are the encrypted envelope, and
+                  forwarding the raw file would send ciphertext as
+                  an MMS attachment. `stagedFileForForward` (App)
+                  decrypts a note file to a temp plaintext file
+                  first and stages THOSE bytes, so the forwarded
+                  file is the real photo/video. */}
+              <button
+                type="button"
+                className="dialog-button primary has-icon"
+                disabled={
+                  forwardDisabledReason !== null || forwardStatus !== null
+                }
+                title={forwardDisabledReason ?? "Forward"}
+                onClick={() => {
+                  setForwardOpen(true);
+                  setForwardError(null);
+                }}
+              >
+                <ArrowForwardIcon size={16} />
+                Forward
+              </button>
               <button
                 type="button"
                 className={`dialog-button secondary has-icon${downloadFailed ? " save-failed" : ""}`}

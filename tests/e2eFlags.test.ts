@@ -98,6 +98,35 @@ describe("mapWireConversation E2E flags", () => {
     );
     assert.equal(mapped?.encrypted, false);
   });
+
+  test("carries encrypted: true for a group (round 60 (s))", () => {
+    // The render fix in ConversationAvatar only badges a group
+    // when the flag lands: a group wire row with encrypted: true
+    // (phone: every member ENCRYPTED, round 49) must keep the
+    // flag through the mapping — a dropped flag would leave the
+    // badge off even after the render fix.
+    const mapped = mapWireConversation(
+      wireConversation({
+        addresses: ["+33612345678", "+33687654321"],
+        encrypted: true,
+      }),
+      directory,
+    );
+    assert.equal(mapped?.isGroup, true);
+    assert.equal(mapped?.encrypted, true);
+  });
+
+  test("a plain group maps encrypted: false (round 60 (s))", () => {
+    const mapped = mapWireConversation(
+      wireConversation({
+        addresses: ["+33612345678", "+33687654321"],
+        encrypted: false,
+      }),
+      directory,
+    );
+    assert.equal(mapped?.isGroup, true);
+    assert.equal(mapped?.encrypted, false);
+  });
 });
 
 describe("mapWireMessage E2E flags", () => {

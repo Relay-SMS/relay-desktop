@@ -21,6 +21,31 @@ export type DetailMediaItem = {
 };
 
 /**
+ * Round 60 — the undecryptable-ciphertext filename: `relay-media-<16
+ * lowercase hex>.bin` is the encrypted-MMS ciphertext part, exposed
+ * under its raw name only when the media key never arrived or was
+ * pruned (the phone's `E2eMediaKeyMessage` — the id is the 16-hex
+ * file id). With a key the phone maps the original name/mime/size
+ * instead, so this name means "undecryptable here": the row hides
+ * from the media tabs (Kristin's call — "no point in showing if we
+ * can't access them, feels like a glitch"), the message stays in the
+ * thread with its failed placeholder, and the row reappears under
+ * its real name if the key later arrives (the phone re-sends the
+ * message with the original metadata). Exact match only — a real
+ * file that merely starts with the prefix is not hidden.
+ */
+export const UNDECRYPTABLE_MEDIA_NAME_REGEX =
+  /^relay-media-[0-9a-f]{16}\.bin$/;
+
+/** True when the attachment is undecryptable ciphertext (see above). */
+export function isUndecryptableMedia(attachment: SyncAttachment): boolean {
+  return (
+    attachment.fileName !== null &&
+    UNDECRYPTABLE_MEDIA_NAME_REGEX.test(attachment.fileName)
+  );
+}
+
+/**
  * Collect one tab's items from the conversation's messages, newest
  * first. Photos: image/* except GIFs and stickers. Videos:
  * video/*. Files: everything else — image and video excluded.
@@ -49,6 +74,11 @@ export function collectDetailMediaItems(
   const collected: DetailMediaItem[] = [];
   for (const message of messages) {
     for (const attachment of message.syncAttachments ?? []) {
+      // Round 60 — undecryptable ciphertext hides from every media
+      // tab (see isUndecryptableMedia): the row is a dead download
+      // that only reads as a glitch. The message itself stays in
+      // the thread.
+      if (isUndecryptableMedia(attachment)) continue;
       const isPhoto = attachment.mimeType.startsWith("image/");
       const isVideo = attachment.mimeType.startsWith("video/");
       if (tab === "photos") {

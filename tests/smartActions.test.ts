@@ -438,6 +438,33 @@ describe("detectDateTimes", () => {
     assert.equal(span.text, "Dec 5");
     assert.equal(span.hasTime, false);
   });
+
+  test("a numeric range followed by a duration unit is not a date", () => {
+    // Round 60 device test — "4-5 hrs isn't bad in one go at night"
+    // showed an "Add to calendar" pill for 2027-04-05.
+    assert.deepEqual(
+      texts(detectDateTimes("4-5 hrs isn't bad in one go at night", NOW)),
+      [],
+    );
+    assert.deepEqual(texts(detectDateTimes("it took 4-5 hours", NOW)), []);
+    assert.deepEqual(texts(detectDateTimes("wait 4/5 mins", NOW)), []);
+    assert.deepEqual(texts(detectDateTimes("back in 4-5 days", NOW)), []);
+    assert.deepEqual(texts(detectDateTimes("in 4-5 weeks", NOW)), []);
+    assert.deepEqual(texts(detectDateTimes("ran 4-5 hr", NOW)), []);
+    assert.deepEqual(texts(detectDateTimes("ran 4-5 min", NOW)), []);
+    // No duration after it: still a date.
+    assert.deepEqual(texts(detectDateTimes("meet on 4/5", NOW)), ["4/5"]);
+    assert.deepEqual(texts(detectDateTimes("4-5", NOW)), ["4-5"]);
+    assert.deepEqual(texts(detectDateTimes("meet Dec 5", NOW)), ["Dec 5"]);
+    // End to end for the pill: no datetime span, so BubbleText
+    // renders no "Add to calendar" pill for the duration message.
+    assert.equal(
+      detectSmartSpans("4-5 hrs isn't bad in one go at night", NOW).some(
+        (s) => s.kind === "datetime",
+      ),
+      false,
+    );
+  });
 });
 
 describe("detectSmartSpans / segmentBubbleText", () => {
@@ -548,6 +575,50 @@ describe("maps providers", () => {
     assert.equal(
       stripLocalityForOsm("5466 elam rd, kinzers, pa 17535"),
       "5466 elam rd, pa 17535",
+    );
+  });
+
+  test("stripLocalityForOsm strips the comma-less detector shapes (round 60)", () => {
+    // The detector's tail commas are optional, so a detected span
+    // can glue the city to the street or to the state + ZIP — and
+    // the round-56 strip returned both unchanged, city and all.
+    // City glued to the street (no comma before it):
+    assert.equal(
+      stripLocalityForOsm("5466 Elam Rd Kinzers, PA 17535"),
+      "5466 Elam Rd, PA 17535",
+    );
+    // Multi-word city glued to the street:
+    assert.equal(
+      stripLocalityForOsm("5466 Elam Rd New Holland, PA 17557"),
+      "5466 Elam Rd, PA 17557",
+    );
+    // City glued to the state + ZIP (no comma before the state):
+    assert.equal(
+      stripLocalityForOsm("5466 Elam Rd, Kinzers PA 17535"),
+      "5466 Elam Rd, PA 17535",
+    );
+    // Earlier components survive a glued street + city:
+    assert.equal(
+      stripLocalityForOsm("Apt 4, 5466 Elam Rd Kinzers, PA 17535"),
+      "Apt 4, 5466 Elam Rd, PA 17535",
+    );
+    // A bare "City ST ZIP" is only the locality — unchanged.
+    assert.equal(
+      stripLocalityForOsm("Kinzers PA 17535"),
+      "Kinzers PA 17535",
+    );
+    // End to end: the detector yields the comma-less span, and the
+    // OSM URL carries no city for it.
+    const [span] = detectAddresses("meet at 5466 Elam Rd Kinzers, PA 17535");
+    assert.equal(span.text, "5466 Elam Rd Kinzers, PA 17535");
+    assert.equal(
+      directionsUrl("osm", span.text),
+      "https://www.openstreetmap.org/directions?to=5466%20Elam%20Rd%2C%20PA%2017535",
+    );
+    const [span2] = detectAddresses("meet at 5466 Elam Rd, Kinzers PA 17535");
+    assert.equal(
+      directionsUrl("osm", span2.text),
+      "https://www.openstreetmap.org/directions?to=5466%20Elam%20Rd%2C%20PA%2017535",
     );
   });
 

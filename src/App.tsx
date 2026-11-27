@@ -26,6 +26,8 @@ import { deriveAccentVars, parseAccentColor } from "./lib/accent";
 import {
   absolutePathFor,
   base64urlDecode,
+  decryptNoteFileToTemp,
+  deleteAttachmentFile,
   noteAttachmentId,
   readCachedFile,
 } from "./lib/attachments";
@@ -3450,8 +3452,22 @@ function App() {
     attachment: SyncAttachment,
   ): Promise<StagedItem | null> => {
     if (attachment.localPath === null) return null;
+    // Round 60 — a note attachment's cached file holds the
+    // AES-256-GCM envelope, not the media: forwarding the raw file
+    // would send ciphertext as an MMS attachment (which is why the
+    // lightbox hid Forward for notes in round 36). Decrypt to the
+    // temp plaintext file first and stage THOSE bytes, then wipe
+    // the temp file — the plaintext window is transient by design,
+    // like the system-viewer open.
+    let plainPath: string | null = null;
     try {
-      const bytes = await readCachedFile(attachment.localPath);
+      let bytes: Uint8Array;
+      if (attachment.isNote) {
+        plainPath = await decryptNoteFileToTemp(attachment.localPath);
+        bytes = await readCachedFile(plainPath);
+      } else {
+        bytes = await readCachedFile(attachment.localPath);
+      }
       const file = new File(
         [bytes as BlobPart],
         attachment.fileName ?? `relay-${attachment.id}`,
@@ -3462,6 +3478,10 @@ function App() {
         : { kind: "file", file };
     } catch {
       return null;
+    } finally {
+      if (plainPath !== null) {
+        void deleteAttachmentFile(plainPath);
+      }
     }
   };
 

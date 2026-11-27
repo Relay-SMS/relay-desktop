@@ -503,6 +503,15 @@ const DAY_MONTH_REGEX = new RegExp(
 );
 const ISO_DATE_REGEX = /\b(\d{4})-(\d{1,2})-(\d{1,2})\b/g;
 const NUMERIC_DATE_REGEX = /\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b/g;
+/**
+ * Round 60 — a duration unit right after a numeric date ("4-5 hrs"):
+ * the "4-5" is a duration, not April 5 (Kristin's message, "4-5 hrs
+ * isn't bad in one go at night", showed an "Add to calendar" pill
+ * for 2027-04-05). Anchored at the match's end, so "meet on 4/5"
+ * still detects.
+ */
+const DURATION_AFTER_REGEX =
+  /^\s+(hrs?|hours?|mins?|minutes?|days?|weeks?)\b/i;
 const RELATIVE_DATE_REGEX = /\b(today|tomorrow)\b/gi;
 const WEEKDAY_REGEX = new RegExp(
   `\\b(?:(next|this)\\s+)?(${WEEKDAY_NAME})\\b`,
@@ -704,6 +713,14 @@ export function detectDateTimes(text: string, now = new Date()): SmartSpan[] {
   }
   NUMERIC_DATE_REGEX.lastIndex = 0;
   while ((match = NUMERIC_DATE_REGEX.exec(text)) !== null) {
+    // Round 60 — a duration unit right after the match ("4-5 hrs"):
+    // the digits are a duration, not a date — skip the span
+    // entirely (see DURATION_AFTER_REGEX).
+    if (
+      DURATION_AFTER_REGEX.test(text.slice(match.index + match[0].length))
+    ) {
+      continue;
+    }
     const month = Number(match[1]) - 1;
     const day = Number(match[2]);
     const yearRaw = match[3];
@@ -934,6 +951,22 @@ export function parseMapsProvider(value: unknown): MapsProvider {
 const STATE_ZIP_REGEX = /^[A-Za-z]{2}\s+\d{5}(-\d{4})?$/;
 
 /**
+ * A locality glued to a state + ZIP in one comma component
+ * ("Kinzers PA 17535" — no comma before the state).
+ */
+const CITY_STATE_ZIP_REGEX =
+  /^(.+?)\s+([A-Za-z]{2})\s+(\d{5}(?:-\d{4})?)$/;
+/**
+ * A street suffix followed by trailing words ("5466 Elam Rd
+ * Kinzers") — the city glued to the street with no comma between
+ * them. The suffix list is the detector's (`STREET_SUFFIXES`).
+ */
+const STREET_SUFFIX_TAIL_REGEX = new RegExp(
+  `^(.*\\b(?:${STREET_SUFFIXES})\\b\\.?)(?:\\s+)(.+)$`,
+  "i",
+);
+
+/**
  * Round 56 — the structural OSM locality strip, the same rule as
  * the phone's `stripLocalityForOsm` in `SmartActionIntents`: US
  * addresses are "street, locality, ST ZIP", and the locality
@@ -943,15 +976,55 @@ const STATE_ZIP_REGEX = /^[A-Za-z]{2}\s+\d{5}(-\d{4})?$/;
  * the last looks like a state + ZIP, the second-to-last component
  * is dropped. Shorter addresses, non-US tails, and city-only
  * addresses come back unchanged.
+ *
+ * Round 60 — the strip assumed the canonical comma shape, but the
+ * detector's tail commas are optional (`ADDRESS_TAIL_REGEX`), so a
+ * detected span can carry the city with no comma before it ("5466
+ * Elam Rd Kinzers, PA 17535") or no comma before the state ("5466
+ * Elam Rd, Kinzers PA 17535") — and the round-56 strip returned
+ * both unchanged, city and all, so the OSM page still didn't load.
+ * Both comma-less shapes strip now: a locality glued to the state
+ * + ZIP loses its city words, and a city glued to the street loses
+ * everything after the street suffix. Known edge: a directional
+ * after the suffix ("123 Main St North") reads as the locality and
+ * is dropped too — OSM-only, and street + ZIP still geocodes.
  */
 export function stripLocalityForOsm(address: string): string {
   const parts = address
     .split(",")
     .map((part) => part.trim())
     .filter((part) => part !== "");
-  if (parts.length < 3) return address;
-  if (!STATE_ZIP_REGEX.test(parts[parts.length - 1])) return address;
-  return [...parts.slice(0, -2), parts[parts.length - 1]].join(", ");
+  if (parts.length === 0) return address;
+  const last = parts[parts.length - 1];
+  // The last component IS the state + ZIP ("..., PA 17535").
+  if (STATE_ZIP_REGEX.test(last)) {
+    if (parts.length < 2) return address;
+    if (parts.length === 2) {
+      // "Kinzers, PA 17535" is only the locality — unchanged. A
+      // street with the city glued on ("5466 Elam Rd Kinzers, PA
+      // 17535") keeps just the street.
+      const street = STREET_SUFFIX_TAIL_REGEX.exec(parts[0]);
+      return street !== null ? `${street[1]}, ${last}` : address;
+    }
+    const before = parts[parts.length - 2];
+    const street = STREET_SUFFIX_TAIL_REGEX.exec(before);
+    if (street !== null) {
+      // The second-to-last component is street + city ("Apt 4,
+      // 5466 Elam Rd Kinzers, PA 17535"): keep the street, drop
+      // the city — dropping the whole component would lose the
+      // street too.
+      return [...parts.slice(0, -2), street[1], last].join(", ");
+    }
+    return [...parts.slice(0, -2), last].join(", ");
+  }
+  // The last component carries the locality with the state + ZIP
+  // ("..., Kinzers PA 17535" — no comma before the state).
+  const glued = CITY_STATE_ZIP_REGEX.exec(last);
+  if (glued !== null) {
+    if (parts.length < 2) return address;
+    return [...parts.slice(0, -1), `${glued[2]} ${glued[3]}`].join(", ");
+  }
+  return address;
 }
 
 /** The directions URL for `address`, for `provider` — the "Get

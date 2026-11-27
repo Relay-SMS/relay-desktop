@@ -28,7 +28,10 @@ import {
  * changes the card's height, so the thread's scroll-anchoring
  * polyfill can re-pin the view — the card's own `setPreview`
  * re-renders only the card, and the parent would otherwise never see
- * the growth.
+ * the growth. The image box itself is reserved (16:9) from the first
+ * paint of a preview with an image (`.link-preview-image-reserve`),
+ * so the image landing changes no height — the tick covers the
+ * preview landing and the image failing, not the image arriving.
  */
 export function LinkPreviewCard({
   body,
@@ -153,16 +156,27 @@ export function LinkPreviewCard({
         }
       }}
     >
-      {preview.imageUrl && !imageFailed && imageSrc && (
-        <img
-          className="link-preview-image"
-          src={imageSrc}
-          // Decorative: the title below carries the meaning.
-          alt=""
-          draggable={false}
-          onError={() => setImageFailed(true)}
-        />
-      )}
+      {preview.imageUrl && !imageFailed &&
+        (imageSrc ? (
+          <img
+            className="link-preview-image"
+            src={imageSrc}
+            // Decorative: the title below carries the meaning.
+            alt=""
+            draggable={false}
+            onError={() => setImageFailed(true)}
+          />
+        ) : (
+          // Round 60, item t — reserve the 16:9 image box while the
+          // source resolves: the src lands async (even a disk-cache
+          // hit goes through readFile → blob URL), and without this
+          // the card grows by the image height after mount, jumping
+          // the thread. Same aspect-ratio as the image, so swapping
+          // the box for the <img> changes no height. A failed image
+          // drops the box (and the card shrinks to text — the
+          // thread's anchor compensates the shrink).
+          <div className="link-preview-image-reserve" aria-hidden="true" />
+        ))}
       <div className="link-preview-text">
         {headline && <div className="link-preview-title">{headline}</div>}
         {domain && <div className="link-preview-domain">{domain}</div>}

@@ -62,7 +62,8 @@ export interface Conversation {
   stickyCategory?: MessageCategory | null;
   /**
    * E2E (§9.1) — true when the 1:1 peer's state is ENCRYPTED on the
-   * hub (groups are never encrypted in v1). The hub pushes a
+   * hub, or for a group when EVERY member is ENCRYPTED (round 49).
+   * The hub pushes a
    * `conversation_updated` when the state flips, so the row badge +
    * composer placeholder re-render without a re-sync. Omitted by
    * older hubs (treated as false) and stored in `relay.db`

@@ -6,7 +6,8 @@
  * 1. OTP — a login code in the latest message.
  * 2. Transactions — bank / payment / delivery / appointment content.
  * 3. Promotional — marketing, deals, or (from a stranger) political
- *    content and cold sales pitches; short-code or alphanumeric senders.
+ *    content and cold sales pitches; short-code, toll-free, or
+ *    alphanumeric senders.
  * 4. Personal — a contact, a group, or a regular phone number.
  * 5. Other — nothing else matched.
  *
@@ -58,6 +59,16 @@ const SHORT_CODE_MAX_DIGITS = 6;
 const REGULAR_NUMBER_MIN_DIGITS = 7;
 const MIN_LIST_PITCH_SERVICES = 2;
 
+/**
+ * Round 57 — the NANP toll-free area codes. A 10-digit number
+ * (with or without the leading 1) in one of these is a business /
+ * campaign line, not a person — see `isShortCodeOrTollFree`.
+ * Same set as the mobile classifier's TOLL_FREE_AREA_CODES.
+ */
+const TOLL_FREE_AREA_CODES = new Set([
+  "800", "833", "844", "855", "866", "877", "888",
+]);
+
 /** Bank / payment / delivery / appointment content (EN). */
 const TRANSACTION_KEYWORDS = [
   "your order", "order shipped", "order delivered", "order confirmed",
@@ -83,7 +94,10 @@ const TRANSACTION_KEYWORDS = [
 /** Marketing, deals and political content (EN). */
 const PROMOTIONAL_KEYWORDS = [
   "unsubscribe", "opt out", "reply stop", "to opt out", "stop2end",
-  "stop to end", "limited time",
+  // Round 57 — the one-word footer ("stoptoend", the reported
+  // "StopToEnd"): folding keeps it one word, so the spaced keyword
+  // never matches it. Same as the mobile classifier.
+  "stop to end", "stoptoend", "limited time",
   "special offer", "exclusive offer", "limited offer", "offer ends",
   "offer expires", "discount code", "promo code", "percent off",
   "sale ends", "flash sale", "clearance sale", "big sale",
@@ -435,8 +449,31 @@ function numericDigits(sender: string | null | undefined): string | null {
   return withoutPlus;
 }
 
-function isShortCode(digits: string | null): boolean {
-  return digits !== null && digits.length <= SHORT_CODE_MAX_DIGITS;
+/**
+ * Round 57 — a sender that is not a real person: a short code
+ * (≤ SHORT_CODE_MAX_DIGITS digits) or a 10-digit NANP toll-free
+ * number (area code 800/833/844/855/866/877/888, with or without
+ * the leading 1). A toll-free line is a business / campaign line —
+ * the reported Medicare-advantage sample ("Washington is
+ * threatening Medicare Advantage… StopToEnd", +1 (833) 330-2134)
+ * files Promotional on the sender alone, ungated like a short
+ * code: a saved toll-free business line is still not a person.
+ * The area code is only read on 10- and 11-digit NANP shapes — a
+ * shorter number has no area code, and a longer one is not NANP.
+ * Same as the mobile classifier's `isShortCodeOrTollFree`.
+ */
+function isShortCodeOrTollFree(digits: string | null): boolean {
+  if (digits === null) return false;
+  if (digits.length <= SHORT_CODE_MAX_DIGITS) return true;
+  let areaCode: string | null = null;
+  if (digits.length === 10) {
+    areaCode = digits.substring(0, 3);
+  } else if (digits.length === 11 && digits.startsWith("1")) {
+    areaCode = digits.substring(1, 4);
+  } else {
+    return false;
+  }
+  return TOLL_FREE_AREA_CODES.has(areaCode);
 }
 
 function isRegularNumber(digits: string | null): boolean {
@@ -466,7 +503,7 @@ export function classifyMessage(
   if (
     containsAny(paddedBody, PROMOTIONAL_KEYWORDS) ||
     isStrangerOnlyPromo(paddedBody, body, isContact, isGroup) ||
-    isShortCode(digits) ||
+    isShortCodeOrTollFree(digits) ||
     isAlphanumericSender(sender)
   ) {
     return "promotional";

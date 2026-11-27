@@ -42,6 +42,7 @@ const {
   requestNoteMessages,
   saveNoteMessage,
   setCategoryMuted,
+  setMapsProvider,
   startSync,
 } = await import("../src/lib/link.ts");
 const coreStub = await import("./stubs/tauri-api-core.mjs");
@@ -157,6 +158,24 @@ describe("link wrappers", () => {
       (err) => err instanceof LinkUnavailableError,
     );
     assert.deepEqual(coreStub.getInvokeCalls(), []);
+  });
+
+  // Round 60 — `set_maps_provider` sent `updated_at` (snake_case),
+  // so every desktop maps-provider pick died in the bridge with
+  // "missing required key updatedAt" and the phone never saw it
+  // (one-way sync, mobile→desktop only). The engine test stubs
+  // this whole module, so it could never catch the wrong key.
+  test("set_maps_provider sends camelCase updatedAt, never updated_at", async () => {
+    await assert.rejects(
+      setMapsProvider("osm", 1795000000001),
+      /not available in node tests/,
+    );
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      {
+        cmd: "set_maps_provider",
+        args: { provider: "osm", updatedAt: 1795000000001 },
+      },
+    ]);
   });
 
   test("hfp_status sends no arguments", async () => {

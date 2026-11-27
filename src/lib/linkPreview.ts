@@ -345,6 +345,34 @@ export function warmPreviewImage(imageUrl: string): void {
 }
 
 /**
+ * The preview image URLs to warm for `bodies` (round 60, item t):
+ * the first URL of each body whose preview this process already
+ * holds, resolved to its image URL via `resolveImageUrl` (ThreadView
+ * passes the in-process metadata cache). Bodies with no URL, with
+ * an uncached preview, or with a text-only preview yield nothing —
+ * warming never starts a page fetch for a message the user has not
+ * seen — and a repeated image URL is returned once. The resolver
+ * is a parameter (rather than the cache read inline) so the
+ * collection is unit-testable without seeding the process cache.
+ */
+export function collectWarmPreviewImageUrls(
+  bodies: string[],
+  resolveImageUrl: (pageUrl: string) => string | undefined,
+): string[] {
+  const urls: string[] = [];
+  const seen = new Set<string>();
+  for (const body of bodies) {
+    const pageUrl = firstPreviewUrl(body);
+    if (pageUrl === null) continue;
+    const imageUrl = resolveImageUrl(pageUrl);
+    if (imageUrl === undefined || seen.has(imageUrl)) continue;
+    seen.add(imageUrl);
+    urls.push(imageUrl);
+  }
+  return urls;
+}
+
+/**
  * The preview for `url`, per platform (see the module doc): YouTube goes
  * to oEmbed first, X post URLs get their Open Graph tags reshaped to the
  * post, TikTok suppresses its generic shell, and everything else takes

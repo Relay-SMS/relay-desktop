@@ -539,9 +539,18 @@ export async function setMapsProvider(
   updatedAt: number,
 ): Promise<void> {
   requireTauri();
+  // Round 60 — the key is `updatedAt`, NOT `updated_at`: the bridge
+  // wants camelCase keys (see `scanForPhones` — the Rust side
+  // declares `updated_at`, but a snake_case key fails instantly with
+  // "missing required key updatedAt" and the command never runs).
+  // This wrapper sent `updated_at`, so every desktop maps-provider
+  // pick died in the bridge — the phone never saw it, and the
+  // desktop showed the new provider while the phone kept the old
+  // one (one-way sync, mobile→desktop only). The engine test
+  // couldn't see it: it stubs this module, never the real invoke.
   return invoke<void>("set_maps_provider", {
     provider,
-    updated_at: updatedAt,
+    updatedAt,
   });
 }
 

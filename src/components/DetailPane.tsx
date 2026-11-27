@@ -13,6 +13,11 @@ import {
 } from "../lib/attachments";
 import { decryptNoteBytes } from "../lib/notesCrypto";
 import { GROUP_ORDER, groupFor, type DateGroup } from "../lib/dateGroups";
+import {
+  collectDetailMediaItems,
+  type DetailMediaItem,
+  type DetailMediaTab,
+} from "../lib/detailMedia";
 import { diag } from "../lib/diag";
 import {
   E2E_PROBE_RETRY_TIMEOUT_MS,
@@ -20,11 +25,7 @@ import {
   resolveE2eBoxState,
 } from "../lib/e2e";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
-import {
-  isStickerAttachment,
-  pngDimensions,
-  stickerVerdictBySize,
-} from "../lib/stickers";
+import { pngDimensions, stickerVerdictBySize } from "../lib/stickers";
 import type {
   AvatarSource,
   Conversation,
@@ -33,7 +34,6 @@ import type {
   Message,
   SyncAttachment,
 } from "../lib/types";
-import { isEmojiOnlyMessage } from "../lib/twemoji";
 import { getVideoThumbnail } from "../lib/videoThumbnails";
 import { useNearViewport } from "../lib/useNearViewport";
 import { Avatar } from "./Avatar";
@@ -892,14 +892,9 @@ function DetailAction({
   );
 }
 
-type MediaTab = "photos" | "videos" | "files";
+type MediaTab = DetailMediaTab;
 
-type MediaItem = {
-  attachment: SyncAttachment;
-  date: number;
-  /** The message body is empty (or emoji-only) — the sticker check's text arm. */
-  noText: boolean;
-};
+type MediaItem = DetailMediaItem;
 
 /**
  * The media tab body: the tab's attachments from the conversation's
@@ -955,48 +950,10 @@ function DetailMediaContent({
   // instance for these tiles/rows AND the lightbox's Download
   // button): `onSave` / `savePendingId` / `saveFailedId` arrive as
   // props, so the dialog + pending-save watcher live in one place.
-  const items = useMemo(() => {
-    const collected: MediaItem[] = [];
-    for (const message of messages) {
-      for (const attachment of message.syncAttachments ?? []) {
-        const isPhoto = attachment.mimeType.startsWith("image/");
-        const isVideo = attachment.mimeType.startsWith("video/");
-        if (tab === "photos") {
-          if (!isPhoto) continue;
-          // Photos only: GIFs and stickers live in the thread, not
-          // here. GIFs are exact (image/gif); stickers are the
-          // heuristic above, plus the downloaded-file dimensions
-          // (stickerIds — the metadata arms can't see incoming
-          // stickers at all). Note photos are never stickers — and
-          // the sticker set keys on RAW ids, which collide with
-          // note-attachment ids, so the check skips note photos
-          // entirely (an MMS sticker id "3" must not hide a note
-          // photo id "3").
-          if (attachment.mimeType === "image/gif") continue;
-          if (!attachment.isNote) {
-            if (isStickerAttachment(attachment, message.body)) continue;
-            if (stickerIds.has(attachment.id)) continue;
-          }
-        }
-        if (tab === "videos" && !isVideo) continue;
-        if (tab === "files") {
-          if (isPhoto || isVideo) continue;
-          // A 0-byte file has no bytes to open (a voice message whose
-          // transfer never carried over) — hide the row entirely.
-          if (attachment.sizeBytes <= 0) continue;
-        }
-        collected.push({
-          attachment,
-          date: message.timestamp,
-          noText:
-            message.body.trim().length === 0 ||
-            isEmojiOnlyMessage(message.body),
-        });
-      }
-    }
-    collected.sort((a, b) => b.date - a.date);
-    return collected;
-  }, [messages, tab, stickerIds]);
+  const items = useMemo(
+    () => collectDetailMediaItems(messages, tab, stickerIds),
+    [messages, tab, stickerIds],
+  );
 
   const groups = useMemo(() => {
     const byGroup = new Map<DateGroup, MediaItem[]>();
@@ -1758,7 +1715,14 @@ function FileRow({
   // size line below would repeat it — hidden then.
   const isAudio = attachment.mimeType.startsWith("audio/");
   const audioLabel = isAudio ? syncAttachmentLabel(attachment) : null;
-  const showSize = !isAudio || (attachment.durationMs ?? 0) > 0;
+  // Round 59 — no size line when the size is unknown: a size of 0
+  // in synced metadata means "unknown", not empty (see
+  // `collectDetailMediaItems` in `src/lib/detailMedia.ts`) — "0 B"
+  // under a voice message would be a lie. The audio label already
+  // carries the duration when one is known.
+  const showSize =
+    attachment.sizeBytes > 0 &&
+    (!isAudio || (attachment.durationMs ?? 0) > 0);
 
   return (
     <div className="detail-file-row-wrap">

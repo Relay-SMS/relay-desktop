@@ -138,6 +138,15 @@ from it get `unknown_device`.
   connected to (or the linked phone) — a hub merely seen on the LAN
   is in the store but is not a known phone. `last_seen` is epoch
   seconds.
+- `forget_known_hub(hub_id) -> bool` — remove a hub from the
+  last-known store and delete its pinned TLS fingerprint, so it
+  leaves the "Known phones" list and leaves nothing behind on this
+  computer. Local only — it never touches the phone, and it never
+  disconnects (the frontend disables the remove button for the
+  connected hub). Returns whether an entry was actually removed. A
+  phone reinstall mints a new hub id, so the stale entry can never
+  connect again — this is how those rows go away. The JS side sends
+  camelCase `hubId`.
 - `note_hub_tunnel_ip(hub_id, tunnel_ip?) -> ()` — record a tunnel
   address the phone reported over the wire (`sync_started` /
   `hub_status`); a null `tunnel_ip` is a no-op, never a clear. The JS
@@ -340,9 +349,11 @@ Remote case (phone out, desktop home):
 
 - Settings → Linked devices shows a "Known phones" list (from
   `list_known_hubs`) with a Connect button per hub, dialing the stored
-  tunnel address. When a scan finds nothing and a known hub exists,
-  the section says the phone was not found on the network and the
-  saved address is used instead.
+  tunnel address, and a trash button per hub that forgets it
+  (`forget_known_hub`, after a confirmation — a reinstall mints a
+  new hub id, so stale entries can never connect again). When a scan
+  finds nothing and a known hub exists, the section says the phone
+  was not found on the network and the saved address is used instead.
 - A manual address entry (host + port, port defaulting to 47831) is
   the escape hatch for a changed tunnel address or a first-time remote
   connect with no stored hub. On success the address is stored as the

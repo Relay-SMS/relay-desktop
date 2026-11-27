@@ -47,7 +47,17 @@
   --note-tint: #e3f2e6;
   --on-note-tint: #14532d;
   --bubble-incoming: #e9e9eb;
-  --bubble-meta-incoming: #6b6b6b;
+  /* Round 59 — #404040, not #6b6b6b: the incoming timestamp
+     (11px, on the #e9e9eb grey bubble) read as impossible-to-read
+     on device — #6b6b6b on #e9e9eb is only ~4.3:1. #404040 is the
+     `--bubble-status` grey already used for meta-adjacent text on
+     these same bubbles (~7:1), and it matches the time to the
+     status beside it. NOTE: the incoming bubble on desktop is GREY,
+     never green/blue — so the outgoing treatment (white 75%) does
+     NOT apply here; white on #e9e9eb would be ~1.2:1, invisible.
+     The readable-on-colored rule holds for outgoing only. Dark
+     mode keeps #9a9a9a (~5.1:1 on #292929, already readable). */
+  --bubble-meta-incoming: #404040;
   --bubble-meta-outgoing: rgba(255, 255, 255, 0.75);
   /* Round 41 — the delivery-status label's grey, like mobile's
      bubbleStatusColor (#404040 light, #c9c9c9 dark); the time
@@ -1141,6 +1151,23 @@ button.list-banner {
   min-width: 0;
 }
 
+/* Round 59 — a URL in the message body still set the bubble width
+   (babyoftheyear.org / GitHub ARCHITECTURE.md links, device test):
+   the wrap is shrink-to-fit, so it sizes to the URL's max-content
+   (~450–490px) whenever that fits inside the 70% cap, and
+   `overflow-wrap: anywhere` only shrinks min-content — it never
+   pulls max-content down, so on a wide pane no line ever needs
+   breaking. The cap below is what creates the constraint: a bubble
+   carrying a smart link binds at the 350px media/preview width and
+   the token wraps mid-token there (`break-all` on the body + the
+   link spans, below). A max, not a floor — short messages still hug
+   their content; only URL-driven bubbles bind at 350px. The
+   preview card already caps at 350px, so card + URL line up. */
+.message-row-bubble-wrap:has(.bubble-smart-link),
+.message-row-bubble-wrap:has(.bubble-smart-action) {
+  max-width: min(70%, 350px);
+}
+
 .message-row-bubble-wrap .bubble {
   max-width: 100%;
 }
@@ -1257,6 +1284,11 @@ button.list-banner {
      min-content, so the bubble can narrow to the column/card width
      and the URL wraps mid-token onto the next line. */
   overflow-wrap: anywhere;
+  /* Round 59 — `break-all` as well: once the wrap is capped (the
+     `:has(.bubble-smart-link)` rule above), the token breaks at any
+     character at the cap instead of holding its line. `anywhere`
+     alone never constrained the bubble on a wide pane (see above). */
+  word-break: break-all;
 }
 
 .bubble-meta {
@@ -1396,31 +1428,23 @@ button.list-banner {
 
 .bubble-image {
   display: block;
-  /* Round 57 device test — 350px, the same width as the link-preview
-     card/image, so photos and GIFs stop looking tiny next to previews.
-     NO max-height any more: the 320px cap was the real trap for tall
-     images — a 9:16 portrait at 240px wide wants ~427px tall, got
-     capped at 320, and `contain` then rendered it ~180px wide inside
-     the box (the scooter screenshot). At 350px a 9:16 image wants
-     ~622px tall and a 9:19.5 phone screenshot ~758px; any finite cap
-     re-letterboxes images taller than it, so the cap goes entirely
-     and the height follows the aspect-ratio. Trade-off: a very tall
-     image makes a very tall box (a long scrolling screenshot can be
-     1000px+); nothing is ever cropped — `contain` stays, per the
-     round-49 rule — and the thread scrolls. */
+  /* Round 59 (Kristin's rule, Signal desktop as the reference) —
+     max width 350px, max height 450px, cropped and centered. This
+     OVERRIDES the round-58 decision to drop the height cap entirely:
+     a tall image no longer shows full height — the box caps at
+     350×450 and `cover` crops top/bottom, centered (the default
+     `object-position: 50% 50%`). A 9:16 portrait at 350px wide wants
+     ~622px tall, so it crops ~172px; a long scrolling screenshot
+     crops more. Stickers are untouched (`.bubble-image.sticker`
+     below keeps 240×240 + `contain`). */
   width: 350px;
   max-width: 100%;
-  /* Round 49 — `contain`, not `cover`: the box's aspect comes from
-     the synced metadata (or the 4:3 fallback when there is none),
-     and `cover` cropped whenever the box and the image disagreed —
-     a square sticker in a taller box lost its sides, a tall photo
-     lost its top and bottom. `contain` shows the whole sticker/GIF
-     inside the box; the letterbox bars are invisible against the
-     transparent media bubble, and the reserved box never moves (the
-     placeholder reserves the same box, so the swap still grows
-     nothing). A square sticker with no metadata renders 180×180 in
-     the 4:3 fallback box — smaller, but whole. */
-  object-fit: contain;
+  max-height: 450px;
+  /* Round 59 — `cover`, not `contain`: with the 450px cap the box
+     and the image disagree by design now, and `contain` would
+     letterbox the capped box (a tall photo rendering narrow inside
+     it). `cover` fills the box and crops, per Kristin's rule. */
+  object-fit: cover;
   /* No native image drag: a drag start swallows the click, so tapping
      a GIF/sticker never opened the bubble popup (see ThreadView). */
   -webkit-user-drag: none;
@@ -1432,9 +1456,19 @@ button.list-banner {
    `.bubble` 18px radius + `.bubble-media`'s `overflow: hidden`
    should have rounded them already, but both device screenshots show
    square corners, so the radius lives here too. Stickers excluded —
-   `.bubble-image.sticker` below keeps them 240×240 and square. */
+   `.bubble-image.sticker` below keeps them 240×240 and square.
+   Round 59 — `clip-path` as well: the round-58 build shipped this
+   radius and the GIF still rendered square on device (horse-mask
+   GIF, pixel-verified), so the radius declaration alone is not
+   reaching the pixels in this webview — `clip-path` clips by an
+   independent mechanism (it clips the replaced element itself,
+   where the bubble's overflow clip and the img's own radius both
+   failed). If the corners STILL render square after this, the
+   cause is in build/packaging or the WebKitGTK runtime, not the
+   stylesheet — say so and investigate there, don't restyle again. */
 .bubble-image:not(.sticker) {
   border-radius: 24px;
+  clip-path: inset(0 round 24px);
 }
 
 .bubble-image.sticker {
@@ -1721,9 +1755,11 @@ button.list-banner {
   text-overflow: ellipsis;
 }
 
-/* The reacted emoji as a header mark: 32px against the grid's 24px. */
+/* The reacted emoji as a header mark: round 59 — 24px, the same
+   size as the grid's emojis below (`.emoji-button`). It was 32px
+   and read visibly larger than every other emoji in the picker. */
 .bubble-picker-reacted-emoji {
-  font-size: 32px;
+  font-size: 24px;
   line-height: 1;
   flex-shrink: 0;
 }
@@ -3428,6 +3464,19 @@ button.list-banner {
   background: var(--surface-raised);
 }
 
+/* Round 59 — in light mode the secondary pill is invisible: the
+   dialog card is `--surface-high` (#e9e9e9) and `--surface-raised`
+   is the SAME #e9e9e9, so Download / Cancel read as bare text on
+   the card (the lightbox's Download next to the blue Forward pill,
+   device test). One step lighter — `--surface` (#f5f5f5) — mirrors
+   the dark-mode relationship (#333333 pill on a #292929 card).
+   Dark mode unchanged: the pill already reads there. This covers
+   every secondary dialog button in light mode, not just Download —
+   they all share the same invisible-pill defect on the same card. */
+.app[data-theme="light"] .dialog-button.secondary {
+  background: var(--surface);
+}
+
 .dialog-button.primary {
   background: var(--brand);
   color: var(--on-brand);
@@ -4968,11 +5017,13 @@ button.sync-attachment.failed:hover {
 /* Media placeholder reserves the final image/video box (aspect-ratio
    from the synced metadata, 4:3 fallback), so the placeholder → media
    swap grows nothing and the thread never drifts up while media loads.
-   Same 350px width as .bubble-image / .sync-video-tile, no height cap
-   (round 57 device test), label centered in the box. */
+   Same 350px width as .bubble-image / .sync-video-tile, same 450px
+   height cap (round 59 — the cap binds the box, so the swap still
+   grows nothing), label centered in the box. */
 .sync-attachment.sync-media-placeholder {
   width: 350px;
   max-width: 100%;
+  max-height: 450px;
   border-radius: 24px;
   margin-bottom: 0;
   justify-content: center;
@@ -4992,12 +5043,23 @@ button.sync-attachment.failed:hover {
   cursor: pointer;
 }
 
+/* Round 59 — the synced path states its own 24px radius +
+   clip-path explicitly (the `:not(.sticker)` rule above already
+   covers it; this is the belt to the braces for the round-58
+   square-corners report — see that rule's note). Stickers
+   excluded, like there: they stay square at 240×240. */
+.bubble-image.sync-media:not(.sticker) {
+  border-radius: 24px;
+  clip-path: inset(0 round 24px);
+}
+
 /* Video in the thread: a click-to-play tile (Fix 8) — NO <video>
    element mounts here (mounting one froze the thread at the same
    spot every time: WebKitGTK/GStreamer probing the MMS 3GP on the
    UI thread). Tap opens the lightbox, where the video plays. Same
    350px width as .bubble-image (round 57 device test — videos too),
-   no height cap, and the same 24px corners; the play button is
+   same 450px height cap (round 59 — the thumb is `cover`, so it
+   crops with the box), and the same 24px corners; the play button is
    big (44px) and CENTRED by the tile's flex centring — the old
    small bottom-right button overlapped the timestamp (image-54).
    The Videos tab keeps its bottom-right play button per the mockup.
@@ -5011,6 +5073,7 @@ button.sync-attachment.failed:hover {
   justify-content: center;
   width: 350px;
   max-width: 100%;
+  max-height: 450px;
   border-radius: 24px;
   background: var(--surface-high);
   overflow: hidden;
@@ -5221,6 +5284,9 @@ button.sync-attachment.failed:hover {
   /* Explicit (it also inherits `anywhere` from .bubble-body): this
      is the token that stretches the bubble when a URL won't wrap. */
   overflow-wrap: anywhere;
+  /* Round 59 — break at any character once the wrap is capped (the
+     `:has(.bubble-smart-link)` rule on the wrap); see .bubble-body. */
+  word-break: break-all;
 }
 
 .bubble-smart-link:hover {
@@ -5243,6 +5309,9 @@ button.sync-attachment.failed:hover {
   /* Same as .bubble-smart-link: a long unbroken span (an email, a
      tracking number) must wrap mid-token, never widen the bubble. */
   overflow-wrap: anywhere;
+  /* Round 59 — break at any character once the wrap is capped (the
+     `:has(.bubble-smart-action)` rule on the wrap); see .bubble-body. */
+  word-break: break-all;
 }
 
 /* Round 55 — smart-action pills under the bubble text: the OTP pill's
@@ -5278,6 +5347,27 @@ button.sync-attachment.failed:hover {
 
 .smart-action-pill:hover {
   background: rgba(128, 128, 128, 0.12);
+}
+
+/* Round 59 — on an outgoing bubble in light mode the pill must be
+   ALL white (text, border, icon — the icon is `currentColor`, so
+   the color carries it): the base rule above reads
+   `--on-surface` (#1b1b1b) with a dark border, which renders dark
+   text/icon/outline on the blue encrypted and green plain bubbles
+   (Track UPS pill, device test). Dark mode already reads white
+   (`--on-surface` is white there), so dark mode is untouched. The
+   rgba(255,255,255,0.6) border mirrors dark mode's
+   `--on-surface-60` value; the hover wash is white, not the grey
+   `rgba(128,128,128,0.12)` above, which would read as mud on color.
+   Incoming bubbles keep the base rule — their bubble is grey, and
+   white text on grey would be unreadable. */
+.app[data-theme="light"] .message-row.outgoing .smart-action-pill {
+  border-color: rgba(255, 255, 255, 0.6);
+  color: var(--on-brand);
+}
+
+.app[data-theme="light"] .message-row.outgoing .smart-action-pill:hover {
+  background: rgba(255, 255, 255, 0.12);
 }
 
 /* Round 53 — a failed smart action (the calendar save, the maps
@@ -5568,6 +5658,29 @@ button.sync-attachment.failed:hover {
   color: var(--brand);
   font-size: 14px;
   font-weight: 600;
+}
+
+/* Round 59 — a Known-phones row is a connect button plus a trailing
+   remove button (the row itself connects, so the trash is a sibling,
+   not a child — a button cannot nest a button). The wrap keeps the
+   row's full-width look; the row flexes, the trash stays 36px
+   (`.icon-button`). Same wrapper-div shape as the detail pane's
+   file rows (`.detail-file-row-wrap`). */
+.link-phone-row-wrap {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+}
+
+.link-phone-row-wrap .link-phone-row {
+  flex: 1;
+  min-width: 0;
+}
+
+.link-phone-remove:disabled {
+  opacity: 0.35;
+  cursor: default;
 }
 
 /* Small note text under the scan button (empty state, errors). */

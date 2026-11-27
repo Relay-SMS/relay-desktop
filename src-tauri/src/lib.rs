@@ -154,6 +154,28 @@ fn list_known_hubs(app: tauri::AppHandle) -> Result<Vec<KnownHub>, String> {
     Ok(hubs)
 }
 
+/// Forget a known hub: remove its entry from the last-known store,
+/// so it leaves the frontend's "Known phones" list, and delete its
+/// pinned TLS fingerprint, so a forgotten phone leaves nothing
+/// behind on this computer. Local only — it never touches the phone.
+/// The fingerprint is deleted first: it is only consulted at
+/// connect time, so deleting it cannot drop a live session, and a
+/// failure there leaves the store untouched (an entry whose pin is
+/// gone still reconnects — TOFU re-pins — so the user can retry the
+/// remove). The frontend disables the remove button for the
+/// currently-connected hub; even so, this command never disconnects.
+/// Returns whether an entry was actually removed. The JS side sends
+/// camelCase `hubId`.
+#[tauri::command]
+fn forget_known_hub(app: tauri::AppHandle, hub_id: String) -> Result<bool, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("cannot find app data dir: {e}"))?;
+    keys::delete_pinned_fingerprint(&data_dir, &hub_id)?;
+    known_hubs::forget_known_hub(&data_dir, &hub_id)
+}
+
 /// Record a tunnel address the phone reported over the wire
 /// (`sync_started` / `hub_status` — the TS engine owns sync payloads
 /// and reports the one field Rust needs). A null `tunnel_ip` is a
@@ -1236,6 +1258,7 @@ pub fn run() {
             scan_for_phones,
             connect_to_phone,
             list_known_hubs,
+            forget_known_hub,
             note_hub_tunnel_ip,
             disconnect,
             forget_phone,

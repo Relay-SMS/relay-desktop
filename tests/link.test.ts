@@ -22,6 +22,7 @@ const {
   disconnectFromPhone,
   editNoteMessage,
   endCallRequest,
+  forgetKnownHub,
   forgetPhone,
   formatLastSeen,
   hfpAnswer,
@@ -86,6 +87,16 @@ describe("link wrappers", () => {
     );
     assert.deepEqual(coreStub.getInvokeCalls(), [
       { cmd: "forget_phone", args: { hubId: "hub-1" } },
+    ]);
+  });
+
+  test("forgetKnownHub invokes forget_known_hub with camelCase hubId", async () => {
+    await assert.rejects(
+      forgetKnownHub("hub-1"),
+      /not available in node tests/,
+    );
+    assert.deepEqual(coreStub.getInvokeCalls(), [
+      { cmd: "forget_known_hub", args: { hubId: "hub-1" } },
     ]);
   });
 

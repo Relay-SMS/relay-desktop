@@ -34,19 +34,26 @@ export function formatBytes(bytes: number): string {
  * shown while its bytes are still on the phone.
  */
 export function syncAttachmentLabel(attachment: SyncAttachment): string {
-  const size = formatBytes(attachment.sizeBytes);
+  // Round 59 — a size of 0 in synced metadata means "unknown", not
+  // empty (the phone's MMS import stores 0 for every imported part):
+  // never render "· 0 B" — the label reads without a size then
+  // ("Photo", "Audio", "report.pdf").
+  const size =
+    attachment.sizeBytes > 0
+      ? ` · ${formatBytes(attachment.sizeBytes)}`
+      : "";
   const kind = attachment.mimeType.split("/")[0];
-  if (kind === "image") return `Photo · ${size}`;
-  if (kind === "video") return `Video · ${size}`;
+  if (kind === "image") return `Photo${size}`;
+  if (kind === "video") return `Video${size}`;
   if (kind === "audio") {
     const seconds = attachment.durationMs
       ? Math.round(attachment.durationMs / 1000)
       : 0;
     return seconds > 0
       ? `Voice message · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`
-      : `Audio · ${size}`;
+      : `Audio${size}`;
   }
-  return `${attachment.fileName ?? "File"} · ${size}`;
+  return `${attachment.fileName ?? "File"}${size}`;
 }
 
 function mediaKind(mimeType: string): "image" | "video" | "audio" | "file" {

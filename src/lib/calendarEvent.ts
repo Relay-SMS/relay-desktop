@@ -16,16 +16,25 @@
  * and the caller shows the failure inline (the date span stays
  * tappable for a retry).
  *
- * Scope note (round 57 device fix): the `.ics` write itself matches
- * the `fs:allow-write-file` entry `$APPDATA/attachments/**`, but the
- * `mkdir("attachments")` before it does NOT — a trailing `/**`
- * never matches the bare directory itself (glob 0.3.4 tokenizes it
- * as a literal `/` plus `**`, so the dir fails the match before
- * `**` is reached; on device that was `forbidden path:
- * .../attachments`). The capability therefore carries an exact
- * `$APPDATA/attachments` entry on `fs:allow-mkdir` — do not remove
- * it without moving the scratch file a level deeper.
- * `tests/calendarEvent.test.ts` pins both halves of this shape.
+ * Scope note (round 57 device fix, corrected round 59): the `.ics`
+ * write is a TEXT write — `writeTextFile` from
+ * `@tauri-apps/plugin-fs` — and in tauri-plugin-fs 2.x that is a
+ * distinct command gated by `fs:allow-write-text-file`, NOT by
+ * `fs:allow-write-file` (the BINARY write command, which the round-57
+ * note wrongly claimed covered it). The round-58 build failed the
+ * write with `plugin:fs|write_text_file not allowed by ACL` because
+ * no `fs:allow-write-text-file` entry existed. The capability
+ * therefore carries one, scoped to `$APPDATA/attachments/**` — the
+ * only path `writeTextFile` touches (it is used nowhere else; grep
+ * it). The `mkdir("attachments")` before the write does NOT match a
+ * trailing `/**` either — a trailing `/**` never matches the bare
+ * directory itself (glob 0.3.4 tokenizes it as a literal `/` plus
+ * `**`, so the dir fails the match before `**` is reached; on device
+ * that was `forbidden path: .../attachments`). The capability
+ * therefore carries an exact `$APPDATA/attachments` entry on
+ * `fs:allow-mkdir` — do not remove it without moving the scratch
+ * file a level deeper.
+ * `tests/calendarEvent.test.ts` pins all three halves of this shape.
  *
  * The `.ics` itself is pure (`buildIcsEvent`, covered by
  * `tests/calendarEvent.test.ts`): RFC 5545 text with escaped +

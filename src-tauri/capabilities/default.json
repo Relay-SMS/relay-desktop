@@ -41,6 +41,10 @@
       "allow": [{ "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }, { "path": "$APPDATA/link_previews/**" }]
     },
     {
+      "identifier": "fs:allow-write-text-file",
+      "allow": [{ "path": "$APPDATA/attachments/**" }]
+    },
+    {
       "identifier": "fs:allow-mkdir",
       "allow": [{ "path": "$APPDATA/attachments" }, { "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }, { "path": "$APPDATA/link_previews" }]
     },

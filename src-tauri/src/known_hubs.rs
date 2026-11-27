@@ -210,6 +210,24 @@ pub fn note_connected(
     Ok(merged)
 }
 
+/// Forget a known hub: remove its entry from the store, so it
+/// leaves the frontend's "Known phones" list. A phone reinstall
+/// mints a new hub id (and certificate), so the old entry can never
+/// connect again — it just sits in the list until removed. Returns
+/// `true` when an entry was actually removed, `false` for an
+/// unknown id (not an error — the list is already without it).
+/// The store write is the whole effect here; the caller (the Tauri
+/// command) also deletes the hub's pinned TLS fingerprint, so a
+/// forgotten phone leaves nothing behind on this computer.
+pub fn forget_known_hub(data_dir: &Path, hub_id: &str) -> Result<bool, String> {
+    let mut hubs = load_known_hubs(data_dir);
+    if hubs.remove(hub_id).is_none() {
+        return Ok(false);
+    }
+    store_known_hubs(data_dir, &hubs)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,6 +360,29 @@ mod tests {
         assert_eq!(merged.last_working, Some(AddressKind::Lan));
         assert_eq!(merged.tunnel_ip.as_deref(), Some("10.6.0.2"));
         assert_eq!(merged.lan_host.as_deref(), Some("192.168.1.212"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forget_removes_only_that_hub() {
+        let dir = test_dir("forget");
+        note_hub(&dir, KnownHub::new("hub-a".to_string(), "Phone A".to_string())).unwrap();
+        note_hub(&dir, KnownHub::new("hub-b".to_string(), "Phone B".to_string())).unwrap();
+        assert!(forget_known_hub(&dir, "hub-a").unwrap());
+        let loaded = load_known_hubs(&dir);
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded.contains_key("hub-b"));
+        assert!(!loaded.contains_key("hub-a"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forget_of_an_unknown_hub_is_a_quiet_noop() {
+        let dir = test_dir("forget-unknown");
+        note_hub(&dir, KnownHub::new("hub-a".to_string(), "Phone A".to_string())).unwrap();
+        assert!(!forget_known_hub(&dir, "hub-nope").unwrap());
+        // The store is untouched — the one known hub survives.
+        assert_eq!(load_known_hubs(&dir).len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

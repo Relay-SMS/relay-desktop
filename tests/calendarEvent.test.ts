@@ -135,17 +135,22 @@ describe("buildIcsEvent", () => {
 });
 
 /**
- * The write shape's fs-scope coverage (round 57 device bug): the
- * save mkdirs the bare `attachments` dir, then writes the `.ics`
- * under it. A trailing `/**` scope entry never matches the bare dir
- * itself (glob 0.3.4: the `/` before `**` is a literal token, so the
- * dir fails the match before `**` is reached) — on device that was
- * `calendar event save failed (write): forbidden path:
+ * The write shape's fs-scope coverage (round 57 device bug, corrected
+ * round 59): the save mkdirs the bare `attachments` dir, then writes
+ * the `.ics` under it. A trailing `/**` scope entry never matches the
+ * bare dir itself (glob 0.3.4: the `/` before `**` is a literal token,
+ * so the dir fails the match before `**` is reached) — on device that
+ * was `calendar event save failed (write): forbidden path:
  * .../attachments`, before any open was attempted. So the capability
  * must carry an EXACT `$APPDATA/attachments` entry on
- * `fs:allow-mkdir`, while the file write is covered by
- * `$APPDATA/attachments/**`. This pins both halves so a capability
- * cleanup or a path move fails loudly here instead of on the phone.
+ * `fs:allow-mkdir`. And the file write is a TEXT write
+ * (`writeTextFile`), gated in tauri-plugin-fs 2.x by
+ * `fs:allow-write-text-file` — NOT by `fs:allow-write-file` (the
+ * BINARY write command, which the round-57 note wrongly claimed
+ * covered it). The round-58 build failed the write with
+ * `plugin:fs|write_text_file not allowed by ACL` for exactly that
+ * reason. This pins all three halves so a capability cleanup or a
+ * path move fails loudly here instead of on the phone.
  */
 describe("calendar write fs-scope coverage", () => {
   /** The `allow` paths of one fs permission in default.json. */
@@ -182,11 +187,15 @@ describe("calendar write fs-scope coverage", () => {
       CALENDAR_EVENT_PATH,
       `${CALENDAR_EVENT_DIR}/relay-calendar-event.ics`,
     );
+    // The write is `writeTextFile` — a TEXT command, so the entry
+    // that must cover it is `fs:allow-write-text-file`, not the
+    // binary `fs:allow-write-file` (round 59: the round-58 build
+    // failed the write on exactly this distinction).
     assert.ok(
-      allowPathsFor("fs:allow-write-file").includes(
+      allowPathsFor("fs:allow-write-text-file").includes(
         "$APPDATA/attachments/**",
       ),
-      "fs:allow-write-file must keep $APPDATA/attachments/** for the .ics write",
+      "fs:allow-write-text-file must keep $APPDATA/attachments/** for the .ics write — fs:allow-write-file (binary) does not gate writeTextFile",
     );
   });
 });

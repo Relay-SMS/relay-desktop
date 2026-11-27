@@ -71,6 +71,7 @@ import {
   DEFAULT_HUB_PORT,
   connectToPhone,
   disconnectFromPhone,
+  forgetKnownHub,
   forgetPhone,
   formatLastSeen,
   getDeviceIdentity,
@@ -92,7 +93,7 @@ import {
   type TextScaleOption,
   type ThemePreference,
 } from "../lib/types";
-import { ArrowBackIcon, ChevronRightIcon, LockIcon } from "./icons";
+import { ArrowBackIcon, ChevronRightIcon, LockIcon, TrashIcon } from "./icons";
 import { Dialog } from "./Dialog";
 import {
   SETTINGS_SECTIONS,
@@ -1484,6 +1485,14 @@ function LinkedDevicesSection({
   // The hub id a Known-phones Connect is dialling (for the row's
   // "Connecting…" state — the discovered-phone rows use the host).
   const [connectingHubId, setConnectingHubId] = useState<string | null>(null);
+  // Remove a known phone (round 59): the hub awaiting the remove
+  // confirmation, and a failure to forget it. A phone reinstall
+  // mints a new hub id, so the stale entry can never connect again —
+  // the trash icon per row (like mobile's linked-devices remove) is
+  // how those rows go away. Local only: the entry + its pinned
+  // fingerprint are deleted on this computer; the phone is untouched.
+  const [hubToRemove, setHubToRemove] = useState<KnownHub | null>(null);
+  const [removeHubError, setRemoveHubError] = useState<string | null>(null);
   // Manual address entry: host + port, for a phone whose saved
   // address changed (or a first-time remote connect with no stored
   // hub). The port stays a string in state — it is parsed on Connect.
@@ -1888,6 +1897,25 @@ function LinkedDevicesSection({
       onConnectionChange({ state: "failed", error: errorMessage(err) });
     } finally {
       setConnectingHubId(null);
+    }
+  };
+
+  // Remove a known phone (round 59): the confirm dialog's Remove.
+  // Forgets the hub on this computer only — entry + pinned
+  // fingerprint — then reloads the list. A failure leaves the row
+  // standing and shows the error under the list.
+  const confirmRemoveHub = async () => {
+    const hub = hubToRemove;
+    if (!hub) return;
+    setHubToRemove(null);
+    setRemoveHubError(null);
+    try {
+      await forgetKnownHub(hub.hub_id);
+      setKnownHubs(await loadKnownPhones());
+    } catch (err) {
+      setRemoveHubError(
+        `Couldn't remove ${hub.name}: ${errorMessage(err)}`,
+      );
     }
   };
 
@@ -2307,34 +2335,73 @@ function LinkedDevicesSection({
                       connectingHubId === hub.hub_id ||
                       connection.state === "connecting";
                     return (
-                      <button
+                      <div
                         key={hub.hub_id}
-                        type="button"
-                        className="link-phone-row"
-                        onClick={() => handleKnownConnect(hub)}
-                        disabled={connectBusy || !hub.tunnel_ip}
+                        className="link-phone-row-wrap"
                       >
-                        <span className="link-phone-text">
-                          <span className="link-phone-name">{hub.name}</span>
-                          <span className="link-phone-host">
-                            {address ?? "No saved address"}
-                            {hub.last_seen > 0 &&
-                              ` · Last seen ${formatLastSeen(hub.last_seen)}`}
+                        <button
+                          type="button"
+                          className="link-phone-row"
+                          onClick={() => handleKnownConnect(hub)}
+                          disabled={connectBusy || !hub.tunnel_ip}
+                        >
+                          <span className="link-phone-text">
+                            <span className="link-phone-name">{hub.name}</span>
+                            <span className="link-phone-host">
+                              {address ?? "No saved address"}
+                              {hub.last_seen > 0 &&
+                                ` · Last seen ${formatLastSeen(hub.last_seen)}`}
+                            </span>
                           </span>
-                        </span>
-                        <span className="link-phone-action">
-                          {isCurrent
-                            ? "Connected"
-                            : rowBusy
-                              ? "Connecting…"
-                              : hub.tunnel_ip
-                                ? "Connect"
-                                : ""}
-                        </span>
-                      </button>
+                          <span className="link-phone-action">
+                            {isCurrent
+                              ? "Connected"
+                              : rowBusy
+                                ? "Connecting…"
+                                : hub.tunnel_ip
+                                  ? "Connect"
+                                  : ""}
+                          </span>
+                        </button>
+                        {/* Round 59 — remove this known phone: a
+                            reinstall mints a new hub id, so a stale
+                            entry can never connect again. A button,
+                            not a row tap (the row itself connects).
+                            Disabled for the connected phone and
+                            while its connect is in flight — removing
+                            the live hub would strand the session. */}
+                        <button
+                          type="button"
+                          className="icon-button link-phone-remove"
+                          aria-label={`Remove ${hub.name}`}
+                          title={`Remove ${hub.name}`}
+                          disabled={isCurrent || rowBusy}
+                          onClick={() => {
+                            setRemoveHubError(null);
+                            setHubToRemove(hub);
+                          }}
+                        >
+                          <TrashIcon size={18} />
+                        </button>
+                      </div>
                     );
                   })}
                 </div>
+                {removeHubError && (
+                  <p className="link-note link-error-text" role="alert">
+                    {removeHubError}
+                  </p>
+                )}
+                {hubToRemove && (
+                  <Dialog
+                    title={`Remove ${hubToRemove.name}?`}
+                    body="This forgets the phone on this computer — its saved address and paired certificate are deleted, so it leaves the Known phones list. The phone itself is untouched, and you can pair it again any time."
+                    confirmLabel="Remove"
+                    destructive
+                    onConfirm={() => void confirmRemoveHub()}
+                    onClose={() => setHubToRemove(null)}
+                  />
+                )}
               </div>
             )}
             <div className="settings-row settings-row-stack">

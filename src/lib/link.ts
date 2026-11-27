@@ -187,6 +187,21 @@ export async function listKnownHubs(): Promise<KnownHub[]> {
 }
 
 /**
+ * Forget a known hub: the backend removes its entry from the
+ * last-known store and deletes its pinned TLS fingerprint, so it
+ * leaves the "Known phones" list and leaves nothing behind on this
+ * computer. Local only — it never touches the phone, and it never
+ * disconnects. A phone reinstall mints a new hub id, so the old
+ * entry can never connect again; this is how those stale rows go
+ * away. The caller reloads the list after this returns. CamelCase
+ * key: `hubId`.
+ */
+export async function forgetKnownHub(hubId: string): Promise<boolean> {
+  requireTauri();
+  return invoke<boolean>("forget_known_hub", { hubId });
+}
+
+/**
  * Record a tunnel address the phone reported over the wire
  * (`sync_started` / `hub_status` — the sync engine owns the frames
  * and reports the one field the backend needs). `tunnelIp: null` is

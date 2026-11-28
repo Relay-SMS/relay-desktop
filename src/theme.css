@@ -1414,7 +1414,11 @@ button.list-banner {
   color: var(--on-surface);
 }
 
-.message-row.outgoing .bubble.bubble-media .bubble-meta:not(.overlay) {
+/* Round 61 — the `>` keeps the grey on the meta line directly under a
+   transparent media bubble (sticker captions): the meta inside a
+   `.bubble-media-caption` is a grandchild and takes the normal outgoing
+   meta color on its colored bubble instead. */
+.message-row.outgoing .bubble.bubble-media > .bubble-meta:not(.overlay) {
   color: var(--bubble-meta-incoming);
 }
 
@@ -1514,88 +1518,43 @@ button.list-banner {
   margin: 10px 14px 0;
 }
 
-.bubble-media .bubble-body {
+/* Round 61 — the `>` scopes these to the caption/meta directly under a
+   transparent media bubble (sticker captions): the body and meta inside
+   a `.bubble-media-caption` are grandchildren and take no extra padding
+   — the caption bubble itself carries the normal bubble padding. */
+.bubble.bubble-media > .bubble-body {
   padding: 8px 14px 0;
 }
 
-.bubble-media .bubble-meta:not(.overlay) {
+.bubble.bubble-media > .bubble-meta:not(.overlay) {
   padding: 2px 14px 10px;
 }
 
-/* Round 60 — a media bubble WITH a caption paints the bubble color
-   on the CAPTION block only (Kristin's screenshot: "Muse built me a
-   CMS app" sat on the bare thread background, no bubble). Mobile's
-   MediaAttachmentBubble puts the caption + timestamp in one Column
-   with the bubble background (`bgColor`); the desktop mirrors it:
-   the caption (`.bubble-body`, rendered only when there is a
-   caption — `:has(.bubble-body)` is the gate) and the meta line
-   under it share the bubble color, so they read as one block. The
-   meta's `margin-top: -2px` closes the `.bubble` column gap between
-   the two, or the block would split with a thread-background
-   hairline (the gap is 2px — see `.bubble`). The image area itself
-   stays transparent (round 49: a whole-bubble color showed through
-   transparent stickers and around narrow GIFs). Outgoing is brand
-   blue, or `--brand-plain` green when plain (not encrypted);
-   incoming is the grey bubble color. Stickers keep the round-49
-   surface-coloured caption — their caption floats under a
-   transparent glyph, never in a bubble. */
-.message-row.outgoing
-  .bubble.bubble-media:not(.bubble-sticker):has(.bubble-body)
-  .bubble-body,
-.message-row.outgoing
-  .bubble.bubble-media:not(.bubble-sticker):has(.bubble-body)
-  .bubble-meta:not(.overlay) {
-  background: var(--brand);
-}
-.message-row.outgoing
-  .bubble.bubble-media.bubble-plain:not(.bubble-sticker):has(.bubble-body)
-  .bubble-body,
-.message-row.outgoing
-  .bubble.bubble-media.bubble-plain:not(.bubble-sticker):has(.bubble-body)
-  .bubble-meta:not(.overlay) {
-  background: var(--brand-plain);
-}
-.message-row.outgoing
-  .bubble.bubble-media:not(.bubble-sticker):has(.bubble-body)
-  .bubble-body {
-  color: var(--on-brand);
-}
-.message-row.outgoing
-  .bubble.bubble-media:not(.bubble-sticker):has(.bubble-body)
-  .bubble-meta:not(.overlay) {
-  color: var(--bubble-meta-outgoing);
-  margin-top: -2px;
-}
-.message-row.incoming
-  .bubble.bubble-media:not(.bubble-sticker):has(.bubble-body)
-  .bubble-body,
-.message-row.incoming
-  .bubble.bubble-media:not(.bubble-sticker):has(.bubble-body)
-  .bubble-meta:not(.overlay) {
-  background: var(--bubble-incoming);
-}
-.message-row.incoming
-  .bubble.bubble-media:not(.bubble-sticker):has(.bubble-body)
-  .bubble-body {
-  color: var(--on-surface);
-}
-.message-row.incoming
-  .bubble.bubble-media:not(.bubble-sticker):has(.bubble-body)
-  .bubble-meta:not(.overlay) {
-  margin-top: -2px;
+/* Round 61 — the caption under a non-sticker image is its own normal
+   bubble below the image (Kristin's screenshots: the round-60 paint put
+   the bubble color on the caption block, but as a full-width flat strip
+   with square top corners where it meets the image — color without
+   bubble shape). `.bubble-media-caption` IS a `.bubble`, so it gets the
+   normal bubble's background, 18px radius (6px tail corner), padding
+   and meta colors for free — outgoing blue (green when plain), incoming
+   grey — and the round-41 light-mode status rule covers it too, since
+   it is not `.bubble-media` itself. Content-sized (`fit-content`, up
+   to the image width) and aligned to the image edge on the row side,
+   with a 6px gap under the image (4px margin + the media bubble's 2px
+   column gap). The image area itself stays transparent (round 49: a
+   whole-bubble color showed through transparent stickers and around
+   narrow GIFs). Stickers keep the round-49 surface-coloured caption —
+   their caption floats under a transparent glyph, never in a bubble.
+   This replaces the round-60 paint rules (deleted). */
+.bubble.bubble-media > .bubble-media-caption {
+  align-self: flex-end;
+  width: fit-content;
+  max-width: 100%;
+  margin-top: 4px;
 }
 
-/* Round 60 — the delivery status on a captioned outgoing media
-   bubble: the round-41 light-mode rule gives it the light meta
-   color on colored bubbles but excludes `.bubble-media` (which
-   carried no background) — a captioned one does now, so the grey
-   status would sit on blue. Same override, captioned media only. */
-.app[data-theme="light"]
-  .message-row.outgoing
-  .bubble.bubble-media:not(.bubble-sticker):has(.bubble-body)
-  .bubble-meta
-  .bubble-status {
-  color: var(--bubble-meta-outgoing);
+.message-row.incoming .bubble.bubble-media > .bubble-media-caption {
+  align-self: flex-start;
 }
 
 /* Link preview card (mobile round 17): the Open Graph image on top

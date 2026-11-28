@@ -2201,10 +2201,74 @@ export function ThreadView({
           );
           const isVoiceLabel = /^🎤 \d+:\d{2}$/.test(message.body.trim());
           const showCaption = hasCaption && !(hasAudioMedia && isVoiceLabel);
+          // Round 61 — a captioned non-sticker image renders its caption
+          // as its own normal bubble below the image (see the caption
+          // bubble below); stickers keep the surface-coloured caption.
+          const captionedMediaBubble =
+            showCaption && hasVisualMedia && !isStickerMessage;
           // The hover strip (copy / react / 3-dots): hidden while the
           // message is still sending, like the click that does nothing
           // then; copy only with text, react only with a phone id.
           const hover = hoverActionsFor(message);
+          // Round 61 — the timestamp/status/lock line, rendered either
+          // inside the media caption bubble (its own normal bubble, so
+          // never the overlay) or in its usual spot below the text.
+          // No caption on a media message: the time overlays the
+          // image's bottom-right corner (white on a dark scrim),
+          // like mobile's media bubble. Otherwise it sits below the
+          // text as usual. The status shows on the last outgoing
+          // message — and on ANY failed one, so a failed send is
+          // visible even after newer messages arrive.
+          const renderMeta = (overlay: boolean) => (
+            <div className={`bubble-meta${overlay ? " overlay" : ""}`}>
+              {formatTime(new Date(message.timestamp))}
+              {message.edited && (
+                <span className="bubble-status">
+                  {" · "}
+                  Edited
+                </span>
+              )}
+              {message.isOutgoing &&
+                (message.id === lastOutgoing?.id ||
+                  message.status === "failed") && (
+                  <span
+                    className={
+                      message.status === "failed"
+                        ? "bubble-status bubble-status-failed"
+                        : "bubble-status"
+                    }
+                  >
+                    {" · "}
+                    {message.status === "failed" &&
+                    retryableIds.has(message.id)
+                      ? "Failed · Tap to retry"
+                      : statusLabel(message.status)}
+                  </span>
+                )}
+              {/* E2E (§6.3): the lock on the timestamp/status
+                  line of an encrypted message — sent and
+                  received alike ("8:10 PM · Delivered 🔒").
+                  Plain messages (MMS, attachments, the first
+                  plain message) carry no lock. Notes are
+                  encrypted by definition, but their entries
+                  never carry the flag — `isNote` excludes them
+                  (round 48) — so the gate renders the lock for
+                  notes too (`message.encrypted || isNote`).
+                  Text, media, and voice note entries all share
+                  this meta line, so all three get the lock. On
+                  the overlay variant the glyph inherits the
+                  white scrim text color. */}
+              {(message.encrypted || isNote) && (
+                <span
+                  className="bubble-meta-lock"
+                  title="End-to-end encrypted"
+                  aria-label="End-to-end encrypted"
+                >
+                  <EncryptedLockIcon size={7} />
+                </span>
+              )}
+            </div>
+          );
           return (
           <Fragment key={message.id}>
             {prefixRows}
@@ -2315,14 +2379,44 @@ export function ThreadView({
                     onContentChange={bumpContentTick}
                   />
                 )}
-                {showCaption && (
-                  <BubbleText
-                    body={message.body}
-                    mapsProvider={mapsProvider}
-                    onCall={onCall}
-                    avatarFor={avatarFor}
-                    resolveContactName={resolveContactName}
-                  />
+                {captionedMediaBubble ? (
+                  // Round 61 — the caption under a non-sticker image is
+                  // its own normal bubble below the image (Kristin's
+                  // screenshots: the round-60 paint made a full-width
+                  // flat strip with square top corners). Same bubble as
+                  // a text message — fully rounded, content-sized, a
+                  // small gap under the image — carrying the caption
+                  // text and the timestamp line. The tap opens the same
+                  // bubble popup; stopPropagation keeps the outer media
+                  // bubble from opening it a second time. Stickers keep
+                  // the round-49 surface-coloured caption, never in a
+                  // bubble; captionless media keeps the overlay time.
+                  <div
+                    className={`bubble bubble-media-caption${bubblePlain ? " bubble-plain" : ""}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleBubbleClick(message, e.currentTarget);
+                    }}
+                  >
+                    <BubbleText
+                      body={message.body}
+                      mapsProvider={mapsProvider}
+                      onCall={onCall}
+                      avatarFor={avatarFor}
+                      resolveContactName={resolveContactName}
+                    />
+                    {renderMeta(false)}
+                  </div>
+                ) : (
+                  showCaption && (
+                    <BubbleText
+                      body={message.body}
+                      mapsProvider={mapsProvider}
+                      onCall={onCall}
+                      avatarFor={avatarFor}
+                      resolveContactName={resolveContactName}
+                    />
+                  )
                 )}
                 {/* Mobile's OTP copy pill: the code + copy icon under the
                     text, incoming only. stopPropagation keeps the tap from
@@ -2355,62 +2449,11 @@ export function ThreadView({
                     <CopyIcon size={14} />
                   </button>
                 )}
-                {/* No caption on a media message: the time overlays the
-                    image's bottom-right corner (white on a dark scrim),
-                    like mobile's media bubble. Otherwise it sits below the
-                    text as usual. The status shows on the last outgoing
-                    message — and on ANY failed one, so a failed send is
-                    visible even after newer messages arrive. */}
-                <div
-                  className={`bubble-meta${hasVisualMedia && !hasCaption ? " overlay" : ""}`}
-                >
-                  {formatTime(new Date(message.timestamp))}
-                  {message.edited && (
-                    <span className="bubble-status">
-                      {" · "}
-                      Edited
-                    </span>
-                  )}
-                  {message.isOutgoing &&
-                    (message.id === lastOutgoing?.id ||
-                      message.status === "failed") && (
-                      <span
-                        className={
-                          message.status === "failed"
-                            ? "bubble-status bubble-status-failed"
-                            : "bubble-status"
-                        }
-                      >
-                        {" · "}
-                        {message.status === "failed" &&
-                        retryableIds.has(message.id)
-                          ? "Failed · Tap to retry"
-                          : statusLabel(message.status)}
-                      </span>
-                    )}
-                  {/* E2E (§6.3): the lock on the timestamp/status
-                      line of an encrypted message — sent and
-                      received alike ("8:10 PM · Delivered 🔒").
-                      Plain messages (MMS, attachments, the first
-                      plain message) carry no lock. Notes are
-                      encrypted by definition, but their entries
-                      never carry the flag — `isNote` excludes them
-                      (round 48) — so the gate renders the lock for
-                      notes too (`message.encrypted || isNote`).
-                      Text, media, and voice note entries all share
-                      this meta line, so all three get the lock. On
-                      the overlay variant the glyph inherits the
-                      white scrim text color. */}
-                  {(message.encrypted || isNote) && (
-                    <span
-                      className="bubble-meta-lock"
-                      title="End-to-end encrypted"
-                      aria-label="End-to-end encrypted"
-                    >
-                      <EncryptedLockIcon size={7} />
-                    </span>
-                  )}
-                </div>
+                {/* The meta line lives inside the caption bubble for
+                    captioned media (see renderMeta above); otherwise it
+                    renders here as usual. */}
+                {!captionedMediaBubble &&
+                  renderMeta(hasVisualMedia && !hasCaption)}
               </div>
               {/* The reaction emoji lives OUTSIDE the bubble but
                   INSIDE the bubble wrap: media bubbles (GIF /

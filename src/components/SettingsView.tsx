@@ -34,6 +34,12 @@ import {
 } from "../lib/backup";
 import { CATEGORY_LABELS, CATEGORY_ORDER, type MessageCategory } from "../lib/categories";
 import {
+  DELAYED_SEND_SECONDS_OPTIONS,
+  delayedSendSecondsLabel,
+  parseDelayedSendSeconds,
+  type DelayedSendSeconds,
+} from "../lib/delayedSend";
+import {
   MAPS_PROVIDER_OPTIONS,
   type MapsProvider,
 } from "../lib/smartActions";
@@ -121,6 +127,9 @@ interface SettingsViewProps {
   onPreviewLinesChange: (value: 1 | 2) => void;
   signature: string;
   onSignatureChange: (value: string) => void;
+  /** Round 62, item 10 — the delayed-sending hold, in seconds. */
+  delayedSendSeconds: DelayedSendSeconds;
+  onDelayedSendSecondsChange: (value: DelayedSendSeconds) => void;
   notificationsEnabled: boolean;
   onNotificationsEnabledChange: (value: boolean) => void;
   previewMode: PreviewModeOption;
@@ -233,6 +242,8 @@ export function SettingsView({
   onPreviewLinesChange,
   signature,
   onSignatureChange,
+  delayedSendSeconds,
+  onDelayedSendSecondsChange,
   notificationsEnabled,
   onNotificationsEnabledChange,
   previewMode,
@@ -538,6 +549,25 @@ export function SettingsView({
                 onBlur={(e) => onSignatureChange(e.currentTarget.value.trim())}
               />
             </div>
+            {/* Round 62, item 10 — delayed sending: hold a text
+                message before it goes, so it can be cancelled from
+                the thread. The hold is a local timer; the pending
+                rows live in the desktop SQLite store, so a restart
+                mid-delay never loses the message. */}
+            <SelectRow
+              title="Delayed sending"
+              subtitle="Hold text messages before sending, so you can cancel them from the thread. Media sends go at once."
+              value={String(delayedSendSeconds)}
+              options={DELAYED_SEND_SECONDS_OPTIONS.map((seconds) => ({
+                value: String(seconds),
+                label: delayedSendSecondsLabel(seconds),
+              }))}
+              onChange={(value) =>
+                onDelayedSendSecondsChange(
+                  parseDelayedSendSeconds(Number(value)),
+                )
+              }
+            />
           </div>
         ) : section === "notifications" ? (
           <>

@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { getCurrentWindow, type DragDropEvent } from "@tauri-apps/api/window";
 import type {
   AvatarSource,
   Conversation,
@@ -25,12 +26,24 @@ import {
 } from "../lib/threadRows";
 import { detectOtpCode } from "../lib/categories";
 import { dragCarriesFiles, splitPastedFiles } from "../lib/composerPaste";
+import { droppedPathsToFiles } from "../lib/fileDrop";
+import { isTauri } from "../lib/link";
 import { type MapsProvider } from "../lib/smartActions";
 import {
   anchorContentTop,
   computeAnchoredScrollTop,
   findAnchorRow,
 } from "../lib/scrollAnchor";
+import {
+  formatNewBelowCount,
+  nextNewBelowCount,
+  scrollDownArrowLabel,
+  shouldShowScrollDownArrow,
+} from "../lib/scrollDownArrow";
+import {
+  delayedSendCountdownLabel,
+  type PendingDelayedSend,
+} from "../lib/delayedSend";
 import { noteAttachmentId } from "../lib/attachments";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import { reactionByName } from "../lib/reactions";
@@ -54,6 +67,8 @@ import {
   emojiMatchesQuery,
 } from "../lib/emojiData";
 import { Avatar } from "./Avatar";
+import { TypingDots } from "./TypingDots";
+import { formatTypingText, resolveTypingNames, type TypingSendersByConversation } from "../lib/typing";
 import { BubbleHoverActions } from "./BubbleHoverActions";
 import { BubbleText } from "./BubbleText";
 import { Dialog } from "./Dialog";
@@ -70,6 +85,7 @@ import {
 import {
   AddCircleIcon,
   ArrowBackIcon,
+  ChevronDownIcon,
   CloseCircleIcon,
   CopyIcon,
   EmojiIcon,
@@ -195,6 +211,16 @@ interface ThreadViewProps {
     body: string,
     sendAt: number,
   ) => Promise<boolean>;
+  /**
+   * Round 62, item 10 — text messages held before sending
+   * (Settings → Sending → Delayed sending), for this thread's bar
+   * above the composer: the held rows, the clock their countdowns
+   * read, and the cancel tap. All optional — the browser preview
+   * has no holds.
+   */
+  delayedSends?: PendingDelayedSend[];
+  delayedNowMs?: number;
+  onCancelDelayedSend?: (id: string) => void;
   /** Open a conversation (used after forwarding). */
   onOpenConversation: (conversationId: string) => void;
   detailOpen: boolean;
@@ -223,6 +249,13 @@ interface ThreadViewProps {
    * resolves at render time, so a rename shows immediately.
    */
   resolveContactName?: (address: string) => string | null;
+  /**
+   * Round 66 — the engine's live typing snapshot (App-owned):
+   * conversation id → sender addresses currently typing there.
+   * Absent outside the desktop app (the preview has no sync).
+   * The thread reads only its own conversation's senders.
+   */
+  typingByConversation?: TypingSendersByConversation;
   /**
    * Start an outgoing call for the open 1:1 (App-owned — the
    * engine's dial path, Wi-Fi first with the HFP fallback). Absent
@@ -424,6 +457,9 @@ export function ThreadView({
   autoConnectSuppressed,
   onSend,
   onSendMedia,
+  delayedSends = [],
+  delayedNowMs = 0,
+  onCancelDelayedSend,
   attachmentProgress,
   failedAttachments,
   emptyAttachments,
@@ -449,6 +485,7 @@ export function ThreadView({
   avatarFor,
   onRequestAvatar,
   resolveContactName,
+  typingByConversation,
   onCall,
   mapsProvider,
   liveCallDismissed = false,
@@ -523,6 +560,13 @@ export function ThreadView({
   // effect read it — a scroll gesture away from the bottom clears it
   // immediately, so a user reading older messages is never yanked.
   const pinnedToBottomRef = useRef(true);
+  // Round 62, item 10 — the scroll-down arrow: `scrolledUp` mirrors
+  // the pin ref as state (the button renders from it), and
+  // `newBelowCount` is the badge — incoming messages that landed
+  // while scrolled up. Both reset the moment the user is back at
+  // the bottom (see the scroll listener + the counting effect).
+  const [scrolledUp, setScrolledUp] = useState(false);
+  const [newBelowCount, setNewBelowCount] = useState(0);
   // Round 42 — the floating date pill (mobile's StickyDatePill):
   // the label is the date of the topmost visible message's day
   // (shared `threadDateLabel` with the inline separators, so they
@@ -820,6 +864,13 @@ export function ThreadView({
     const updatePinned = () => {
       pinnedToBottomRef.current =
         el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
+      // Round 62, item 10 — the scroll-down arrow follows the pin:
+      // scrolled up shows it, back at the bottom hides it and clears
+      // the new-below badge (those messages are on screen now).
+      // Setting identical state is a React no-op, so this runs on
+      // every scroll without re-rendering each time.
+      setScrolledUp(!pinnedToBottomRef.current);
+      if (pinnedToBottomRef.current) setNewBelowCount(0);
       // Sliding-window loads: within a screenful of the top, with
       // older messages still unmounted, grow the window upward by a
       // page — the scroll position is captured here so the layout
@@ -883,6 +934,47 @@ export function ThreadView({
       el.removeEventListener("scroll", onScroll);
     };
   }, [conversation?.id]);
+
+  // Round 62, item 10 — the scroll-down arrow's new-message badge:
+  // incoming messages appended while scrolled up. The refs hold the
+  // previous render's messages for the same conversation; a
+  // conversation switch resets the count (and the refs) outright.
+  // The tail slice is the appended rows — a window growth at the top
+  // prepends, so the appended rows are always the tail.
+  const prevMessagesRef = useRef<Message[]>(messages);
+  const prevConversationIdRef = useRef<string | null>(
+    conversation?.id ?? null,
+  );
+  useEffect(() => {
+    if (prevConversationIdRef.current !== (conversation?.id ?? null)) {
+      prevConversationIdRef.current = conversation?.id ?? null;
+      prevMessagesRef.current = messages;
+      setNewBelowCount(0);
+      return;
+    }
+    const prev = prevMessagesRef.current;
+    prevMessagesRef.current = messages;
+    if (messages.length <= prev.length) return;
+    const incoming = messages
+      .slice(prev.length)
+      .filter((m) => !m.isOutgoing).length;
+    if (incoming === 0) return;
+    setNewBelowCount((current) =>
+      nextNewBelowCount(current, pinnedToBottomRef.current, incoming),
+    );
+  }, [messages, conversation?.id]);
+
+  // Round 62, item 10 — the scroll-down arrow's tap: jump to the
+  // latest message (the pin effect's own scroll-to-bottom, done
+  // directly) and clear the badge — the user is at the bottom now.
+  const scrollToLatest = () => {
+    const el = listRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    pinnedToBottomRef.current = true;
+    setScrolledUp(false);
+    setNewBelowCount(0);
+  };
 
   // Mirror the search state for the scroll listener (see
   // `searchActiveRef` — the listener's effect only re-runs on
@@ -1564,6 +1656,17 @@ export function ThreadView({
    * as paste — note mode stays text-only and a disabled composer
    * stages nothing. Dropping onto the thread while no conversation
    * is open is impossible (the empty pane has no drop target).
+   *
+   * Round 62, item 15 — the DOM path above is the FALLBACK (web
+   * preview, and any platform whose webview hands over real
+   * `File`s). In the Tauri app it never fires: Tauri's drag-drop
+   * handler is enabled by default, so Tauri claims every drop and
+   * emits a `DragDropEvent` with paths instead — see the effect
+   * below `handleThreadDrop`, which reads those paths back through
+   * `read_dropped_file` and stages them the same way. (And on
+   * Linux the DOM path could not work even with the handler off:
+   * WebKitGTK 2.50.3+ hands the page `files=0` and only
+   * `text/uri-list` for an OS file drag.)
    */
   const handleThreadDragOver = (e: React.DragEvent) => {
     if (isNote || composerDisabled) return;
@@ -1839,6 +1942,55 @@ export function ThreadView({
   // encrypted thread (1:1 or group — every member uses Relay).
   const composerLocked = showComposerLock(conversation);
   const composerDisabled = effectiveSendDisabledReason !== null;
+
+  /**
+   * Round 62, item 15 — the Tauri drag-drop event is the REAL drop
+   * path in the app (see the comment above `handleThreadDragOver`):
+   * Tauri claims the drop and hands over OS paths, so this listener
+   * reads each path back through `read_dropped_file` and stages the
+   * resulting `File`s exactly like the DOM drop above. The listener
+   * lives only while a thread is open (this component mounts per
+   * thread), so a drop anywhere on the window with a thread open
+   * stages into that thread's composer — the open thread is the
+   * drop target. Unreadable paths are counted, not thrown: one bad
+   * file must not drop the rest of the drag, and the count shows in
+   * the composer's error line. (Placed here, after
+   * `composerDisabled` is declared: the effect's dependency array
+   * reads it on render.)
+   */
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    const onDropEvent = (event: { payload: DragDropEvent }) => {
+      const drop = event.payload;
+      if (drop.type !== "drop") return;
+      if (isNote || composerDisabled) return;
+      void (async () => {
+        const { files, failed } = await droppedPathsToFiles(drop.paths);
+        if (failed > 0) {
+          setStageError(
+            `Couldn't read ${failed} dropped file${failed === 1 ? "" : "s"} — try the attach menu instead.`,
+          );
+        }
+        if (files.length === 0) return;
+        const { images, others } = splitPastedFiles(files);
+        if (images.length > 0) stageFiles(images, "photo");
+        if (others.length > 0) stageFiles(others, "file");
+      })();
+    };
+    void getCurrentWindow()
+      .onDragDropEvent(onDropEvent)
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [isNote, composerDisabled]);
   const popupMessage = popup
     ? messages.find((m) => m.id === popup.messageId)
     : undefined;
@@ -1907,6 +2059,23 @@ export function ThreadView({
     forwardMessage !== null &&
     forwardHasMedia &&
     forwardMessage.body.trim() !== "";
+
+  // Round 66 — this thread's live typists, worded exactly like the
+  // phone ("Alice is typing" / "Alice, Bob are typing"). A plain
+  // derivation, not a hook, so it sits here with the other derived
+  // values just above the render. Notes never type (no typing
+  // frames arrive for a note row), and a null conversation has no
+  // typists — both read as no indicator.
+  const typingText =
+    conversation !== null && !isNote
+      ? formatTypingText(
+          resolveTypingNames(
+            conversation,
+            typingByConversation?.[conversation.id] ?? [],
+            resolveContactName,
+          ),
+        )
+      : null;
 
   return (
     <div
@@ -2535,6 +2704,31 @@ export function ThreadView({
             <ThreadPill label={floatingLabel} />
           </div>
         )}
+        {/* Round 62, item 10 — the scroll-down arrow (Google
+            Messages behavior, re-implemented from scratch): a
+            floating circular button, bottom-right above the
+            composer, shown only while scrolled up in a thread
+            with messages. Tap jumps to the latest message; the
+            badge counts incoming messages that arrived below the
+            viewport while scrolled up. */}
+        {shouldShowScrollDownArrow({
+          pinnedToBottom: !scrolledUp,
+          messageCount: messages.length,
+        }) && (
+          <button
+            type="button"
+            className="scroll-down-arrow"
+            aria-label={scrollDownArrowLabel(newBelowCount)}
+            onClick={scrollToLatest}
+          >
+            <ChevronDownIcon size={24} />
+            {newBelowCount > 0 && (
+              <span className="scroll-down-count" aria-hidden="true">
+                {formatNewBelowCount(newBelowCount)}
+              </span>
+            )}
+          </button>
+        )}
       </div>
 
       {/* Portaled to #overlay-root (a direct child of .app): the popup
@@ -2791,6 +2985,32 @@ export function ThreadView({
         </div>
       )}
 
+      {/* Round 62, item 10 — held delayed sends for this thread:
+          one row each, with the live countdown and Cancel. The rows
+          sit above the composer like the reply chip, so the hold is
+          visible where the message was typed. */}
+      {conversation &&
+        delayedSends
+          .filter((send) => send.conversationId === conversation.id)
+          .map((send) => (
+            <div key={send.id} className="delayed-send-bar" role="status">
+              <div className="delayed-send-text">
+                <span className="delayed-send-label">
+                  {delayedSendCountdownLabel(send, delayedNowMs)}
+                </span>
+                <span className="delayed-send-snippet">{send.body}</span>
+              </div>
+              <button
+                type="button"
+                className="delayed-send-cancel"
+                onClick={() => onCancelDelayedSend?.(send.id)}
+                aria-label={`Cancel delayed message: ${send.body}`}
+              >
+                Cancel
+              </button>
+            </div>
+          ))}
+
       {voiceOpen ? (
         <div className="voice-stub">
           <span className="voice-stub-dot" aria-hidden="true" />
@@ -2872,6 +3092,16 @@ export function ThreadView({
               >
                 ×
               </button>
+            </div>
+          )}
+          {/* Round 66 — the typing indicator sits above the composer
+              like the reply chip: the animated dots + "Name is
+              typing", in a `role="status"` line so it is announced.
+              It mounts only while someone is typing. */}
+          {typingText && (
+            <div className="typing-indicator" role="status">
+              <TypingDots />
+              <span className="typing-indicator-text">{typingText}</span>
             </div>
           )}
           <form

@@ -555,6 +555,26 @@ export async function setMapsProvider(
 }
 
 /**
+ * Round 62 — ask the hub to set one conversation's per-chat accent
+ * (`color` null clears it back to the default accent). The phone
+ * answers with `action_result` and the applied color rides back to
+ * every session on the next `conversation_updated`. Rejects with
+ * "not connected" when no session is live. The arg key is
+ * `conversationId` (camelCase, like `updatedAt` in
+ * `setMapsProvider` — the bridge wants camelCase keys).
+ */
+export async function setChatColor(
+  conversationId: string,
+  color: string | null,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("set_chat_color", {
+    conversationId,
+    color,
+  });
+}
+
+/**
  * Round 42 — ask the hub to mark a 1:1 peer's safety number verified
  * or clear the verification (the phone owns the keys; the desktop
  * only records the user's manual check). The phone answers with

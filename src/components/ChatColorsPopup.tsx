@@ -23,6 +23,13 @@ interface ChatColorsPopupProps {
   /** Fired after every pick, so App re-reads the store and the
    * thread re-colors live. */
   onSelect: () => void;
+  /**
+   * Round 62 — fired after every pick with the picked color
+   * (null = Default, i.e. clear), so the caller can write it
+   * through to the phone. The local store is already updated by
+   * the time this fires.
+   */
+  onPick?: (conversationId: string, color: string | null) => void;
   onClose: () => void;
 }
 
@@ -50,6 +57,7 @@ export function ChatColorsPopup({
   x,
   y,
   onSelect,
+  onPick,
   onClose,
 }: ChatColorsPopupProps) {
   const ref = useRef<HTMLDivElement>(null);
@@ -116,6 +124,9 @@ export function ChatColorsPopup({
     setChatColor(conversationId, value);
     setColor(getChatColor(conversationId));
     onSelect();
+    // Round 62 — the local store is updated; now write the pick
+    // through to the phone (a no-op when the caller has no sync).
+    onPick?.(conversationId, value);
   };
 
   return createPortal(

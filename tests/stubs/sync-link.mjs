@@ -55,6 +55,10 @@ export function resetSyncLink() {
   noteHubTunnelIpCalls.length = 0;
   setCategoryMutedCalls.length = 0;
   setMapsProviderCalls.length = 0;
+  setChatColorCalls.length = 0;
+  failNextSetChatColorCount = 0;
+  markReadCalls.length = 0;
+  conversationActionCalls.length = 0;
   setE2eVerifiedCalls.length = 0;
   retryE2eProbeCalls.length = 0;
   failNextE2eCommandCount = 0;
@@ -140,11 +144,31 @@ export async function emitSyncMessage(payload) {
 
 export async function sendMessage() {}
 
-export async function markRead() {}
+/** `markRead` calls, in order — the round-62 archive tests assert on them. */
+const markReadCalls = [];
+
+export async function markRead(conversationId) {
+  markReadCalls.push({ conversationId });
+}
+
+/** `{ conversationId }` objects `markRead` was called with, in order. */
+export function getMarkReadCalls() {
+  return markReadCalls.map((call) => ({ ...call }));
+}
 
 export async function markAllRead() {}
 
-export async function conversationAction() {}
+/** `conversationAction` calls, in order — the round-62 archive tests assert on them. */
+const conversationActionCalls = [];
+
+export async function conversationAction(action, conversationId, value) {
+  conversationActionCalls.push({ action, conversationId, value });
+}
+
+/** `{ action, conversationId, value }` triples `conversationAction` was called with, in order. */
+export function getConversationActionCalls() {
+  return conversationActionCalls.map((call) => ({ ...call }));
+}
 
 export async function createConversation() {
   return {};
@@ -200,6 +224,33 @@ export async function setMapsProvider(provider, updatedAt) {
 /** `{ provider, updatedAt }` pairs `setMapsProvider` was called with, in order. */
 export function getSetMapsProviderCalls() {
   return setMapsProviderCalls.map((call) => ({ ...call }));
+}
+
+/**
+ * Round 62: `setChatColor` calls, in order — the chat-color tests
+ * assert on them. `failNextSetChatColor` makes the next one throw,
+ * for the offline path (the engine reverts the optimistic pick at
+ * once). The engine imports this from `./link`, so the stub must
+ * export it or ESM linking fails for every engine test.
+ */
+const setChatColorCalls = [];
+let failNextSetChatColorCount = 0;
+
+export function failNextSetChatColor() {
+  failNextSetChatColorCount += 1;
+}
+
+export async function setChatColor(conversationId, color) {
+  if (failNextSetChatColorCount > 0) {
+    failNextSetChatColorCount -= 1;
+    throw new Error("not connected");
+  }
+  setChatColorCalls.push({ conversationId, color });
+}
+
+/** `{ conversationId, color }` pairs `setChatColor` was called with, in order. */
+export function getSetChatColorCalls() {
+  return setChatColorCalls.map((call) => ({ ...call }));
 }
 
 export async function setPinnedMessage() {}

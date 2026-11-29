@@ -42,6 +42,15 @@ export interface Conversation {
   blocked?: boolean;
   /** Total message count on the phone (drives the detail pane). */
   messageCount?: number;
+  /**
+   * Round 62 — the phone's per-chat accent (`#RRGGBB`), or null
+   * when the conversation uses the default accent. `undefined`
+   * means the field was absent on the wire (an older hub, or mock
+   * data) — the desktop leaves its local override alone then.
+   * The phone is the source of truth after the first sync; desktop
+   * picks write through to the phone and revert if it refuses.
+   */
+  chatColor?: string | null;
   /** Id of the pinned message, when one is pinned on the phone. */
   pinnedMessageId?: string | null;
   /** Unix milliseconds when the message was pinned. */
@@ -647,6 +656,9 @@ export type WriteBackAction =
   // `conversation_id` guard in `onActionResult` (it carries a
   // provider, not a conversation), like `set_category_muted`.
   | "set_maps_provider"
+  // Round 62: the per-chat accent write — a `conversation_id`
+  // write-back like `set_pin`, reverted through `onActionResult`.
+  | "set_chat_color"
   // Round 42: the E2E actions — both carry an `address` (not a
   // conversation), echoed by `action_result`, so they branch before
   // the `conversation_id` guard in `onActionResult` like

@@ -650,6 +650,28 @@ async fn set_maps_provider(
     manager.send_sync_message(json).await
 }
 
+/// Round 62 — ask the hub to set one conversation's per-chat accent
+/// (`color` null clears it back to the default accent). The phone
+/// answers with `action_result` and the applied color rides back to
+/// every session on the next `conversation_updated`. Errors with "not
+/// connected" when no session is live.
+#[tauri::command]
+async fn set_chat_color(
+    conversation_id: String,
+    color: Option<String>,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "set_chat_color",
+        "conversation_id": conversation_id,
+        "color": color,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode chat color request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
 /// Round 42 — ask the hub to mark a 1:1 peer's safety number
 /// verified or clear the verification (the phone owns the keys; the
 /// desktop only records the user's manual check). The phone answers
@@ -1080,6 +1102,29 @@ fn read_picked_photo(path: String) -> Result<String, String> {
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
+/// Round 62, item 15 — read a file the user dropped onto the window:
+/// returns the file's bytes as base64url for the frontend, which
+/// builds a `File` from them and stages it like a picked file. The
+/// mirror of `read_picked_photo` (same dedicated-command shape, same
+/// 25 MB cap): Tauri's drag-drop handler claims every drop and hands
+/// the frontend paths, not `File` objects, so the bytes have to come
+/// back through a command — and the fs plugin is scoped to $APPDATA
+/// and cannot read a drop from anywhere else. The path comes from
+/// the user's own drag onto the window, so reading it is
+/// user-authorized by construction — exactly the `read_picked_photo`
+/// reasoning. No registry of "noted" paths: `read_picked_photo`
+/// already reads any frontend-named path, so a registry here would
+/// not change what the frontend can read.
+#[tauri::command]
+fn read_dropped_file(path: String) -> Result<String, String> {
+    use base64::Engine as _;
+    let bytes = std::fs::read(&path).map_err(|e| format!("could not read the file: {e}"))?;
+    if bytes.len() > 25 * 1024 * 1024 {
+        return Err("that file is too big to send".to_string());
+    }
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
 // ---------------------------------------------------------------------------
 // Round 50, part 5 — desktop backups (`.smsbk` / `.notebk`).
 // ---------------------------------------------------------------------------
@@ -1284,6 +1329,8 @@ pub fn run() {
             conversation_action,
             set_category_muted,
             set_maps_provider,
+            // Round 62: per-chat accent write-back.
+            set_chat_color,
             // Round 42: E2E safety-number verification + re-probe.
             set_e2e_verified,
             retry_e2e_probe,
@@ -1309,6 +1356,8 @@ pub fn run() {
             list_linked_devices,
             save_cached_file,
             read_picked_photo,
+            // Round 62, item 15 — dropped-file reads.
+            read_dropped_file,
             // Round 50, part 5 — desktop backups (`.smsbk` / `.notebk`).
             backup_write_file,
             backup_read_file,
@@ -1366,7 +1415,11 @@ pub fn run() {
             // `notifications.rs`): avatar popups go through the
             // `image-path` hint, which GNOME renders where the
             // plugin's `app_icon` never did.
-            notifications::show_notification_with_avatar
+            notifications::show_notification_with_avatar,
+            // Round 62, item 2 — dismiss a shown avatar popup when
+            // the phone marks its conversation read (see
+            // `notifications.rs`).
+            notifications::close_notification
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

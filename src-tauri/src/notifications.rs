@@ -22,6 +22,14 @@
 // instead, and the frontend falls back to the plugin popup (same
 // id, same route) so the message still notifies.
 //
+// Round 62, item 2 — programmatic close: the server id is
+// remembered under the routing id (`SHOWN_NOTIFICATIONS`) before
+// the handle moves into the wait thread, and `close_notification`
+// closes it by id over D-Bus when the phone marks the conversation
+// read. The handle itself can't be kept — `wait_for_action`
+// consumes it — so the close goes by the remembered server id,
+// not by the handle.
+//
 // Linux only: notify-rust is a Linux-only dependency, and the
 // command errors plainly on macOS/Windows — the plugin fallback
 // shows the popup there (without an avatar, as before; the plugin
@@ -35,9 +43,12 @@
 // and the frontend routes it through the in-app popup's handlers.
 // Only the popup-body click ("default") emits
 // `notification-clicked`. The server dismisses the popup when an
-// action is invoked (standard freedesktop behaviour); there is no
-// programmatic close here — `wait_for_action` consumes the handle,
-// and `close` would need it back.
+// action is invoked (standard freedesktop behaviour); a programmatic
+// close also exists (round 62, item 2 — `close_notification`,
+// below): the server id is remembered under the routing id before
+// the handle moves into the wait thread, and the close goes by that
+// id over D-Bus — `wait_for_action` consumes the handle, so `close`
+// on the handle itself is never available here.
 
 use serde::Serialize;
 
@@ -46,9 +57,46 @@ use arboard::Clipboard;
 #[cfg(target_os = "linux")]
 use notify_rust::Notification;
 #[cfg(target_os = "linux")]
+use std::collections::HashMap;
+#[cfg(target_os = "linux")]
 use std::sync::{Mutex, OnceLock};
 #[cfg(target_os = "linux")]
 use tauri::Emitter;
+
+/// Round 62, item 2 — shown avatar popups, by the frontend's routing
+/// id: the notification server's id for each popup, so
+/// `close_notification` can dismiss one when the phone marks its
+/// conversation read. A plugin-path popup (no avatar, or the Rust
+/// show failed) never enters the map — closing it is a no-op, not
+/// an error. The wait thread removes the entry when the popup goes
+/// away on its own (click, expiry, user dismiss), so a later close
+/// can never dismiss whatever the server reused the id for.
+#[cfg(target_os = "linux")]
+static SHOWN_NOTIFICATIONS: OnceLock<Mutex<HashMap<u32, u32>>> =
+    OnceLock::new();
+
+/// Remember a shown popup (Linux only — see `SHOWN_NOTIFICATIONS`).
+#[cfg(target_os = "linux")]
+fn remember_shown_notification(notification_id: u32, server_id: u32) {
+    let slot = SHOWN_NOTIFICATIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.insert(notification_id, server_id);
+}
+
+/// Take a shown popup's server id, forgetting it (Linux only).
+/// `None` means no Rust popup is (still) shown under the id.
+#[cfg(target_os = "linux")]
+fn take_shown_notification(notification_id: u32) -> Option<u32> {
+    let slot = SHOWN_NOTIFICATIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.remove(&notification_id)
+}
 
 /// The `notification-clicked` event payload: the routing id the
 /// frontend registered for this popup (see `notifications.ts`).
@@ -161,6 +209,11 @@ fn show_with_avatar(
         crate::diag::log_line(&app, "notify", &message);
         message
     })?;
+    // Round 62, item 2 — remember the server id under the routing
+    // id BEFORE the handle moves into the wait thread (the wait
+    // consumes it): `close_notification` dismisses this popup when
+    // the phone marks its conversation read.
+    remember_shown_notification(notification_id, handle.id());
     // `wait_for_action` calls the closure once: "default" for a
     // click on the popup itself, the button id for a button tap,
     // "__closed" when it goes away unclicked (expired or
@@ -199,7 +252,78 @@ fn show_with_avatar(
                 }
                 _ => {} // "__closed" and anything else: no route.
             });
+            // Round 62, item 2 — the popup is gone (clicked,
+            // actioned, expired, or dismissed): drop its registry
+            // entry, so a later close can never dismiss whatever
+            // the server reused the id for. A no-op when
+            // `close_notification` already took it.
+            take_shown_notification(notification_id);
         });
+    Ok(())
+}
+
+/// Close one shown popup by the frontend's routing id (round 62,
+/// item 2 — the phone marked the conversation read, so the desktop
+/// dismisses its popups for it). Linux only: the id is looked up in
+/// `SHOWN_NOTIFICATIONS` and the notification server is asked to
+/// close it (`org.freedesktop.Notifications.CloseNotification`,
+/// same zbus 5 async pattern as `hfp.rs` — session connection,
+/// proxy, `call_method`). An unknown id (a plugin-path popup, or
+/// one already gone) is a silent success — the caller already
+/// dropped the route, and there is nothing to close. A D-Bus
+/// failure is best-effort too: the message is logged (no content)
+/// and the error returned, so the frontend's catch can swallow it
+/// without breaking the read path.
+#[tauri::command]
+pub async fn close_notification(
+    app: tauri::AppHandle,
+    notification_id: u32,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        close_notification_linux(&app, notification_id).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (app, notification_id);
+        Err("closing notifications is only supported on Linux".to_string())
+    }
+}
+
+/// The Linux close (see `close_notification`).
+#[cfg(target_os = "linux")]
+async fn close_notification_linux(
+    app: &tauri::AppHandle,
+    notification_id: u32,
+) -> Result<(), String> {
+    let Some(server_id) = take_shown_notification(notification_id) else {
+        return Ok(());
+    };
+    let conn = zbus::Connection::session().await.map_err(|e| {
+        let message = format!("notification close failed: no session bus: {e}");
+        crate::diag::log_line(app, "notify", &message);
+        message
+    })?;
+    let proxy = zbus::Proxy::new(
+        &conn,
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+    )
+    .await
+    .map_err(|e| {
+        let message = format!("notification close failed: no notification service: {e}");
+        crate::diag::log_line(app, "notify", &message);
+        message
+    })?;
+    proxy
+        .call_method("CloseNotification", &(server_id,))
+        .await
+        .map_err(|e| {
+            let message = format!("notification close failed: {e}");
+            crate::diag::log_line(app, "notify", &message);
+            message
+        })?;
     Ok(())
 }
 
@@ -265,5 +389,17 @@ mod tests {
         })
         .unwrap();
         assert_eq!(value, serde_json::json!({ "notificationId": 7 }));
+    }
+
+    /// Round 62, item 2 — the shown-popup registry remembers a
+    /// server id under its routing id, hands it out once, and then
+    /// forgets it (a second close is a no-op, never a close of
+    /// whatever the server reused the id for).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shown_notification_registry_round_trips_by_routing_id() {
+        remember_shown_notification(9001, 42);
+        assert_eq!(take_shown_notification(9001), Some(42));
+        assert_eq!(take_shown_notification(9001), None);
     }
 }

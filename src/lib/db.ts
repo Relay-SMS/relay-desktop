@@ -38,6 +38,7 @@ import {
   decryptNoteTexts,
   encryptNoteText,
 } from "./notesCrypto";
+import type { PendingDelayedSend } from "./delayedSend";
 import type {
   ContactEntry,
   Conversation,
@@ -49,6 +50,7 @@ import type {
   MessageStatus,
   Note,
   NoteMessage,
+  ScheduledMessage,
   SyncAttachment,
   SyncState,
 } from "./types";
@@ -2215,4 +2217,132 @@ export async function clearLocalAvatar(number: string): Promise<void> {
     "UPDATE contact_phones SET local_avatar = 0, local_avatar_baseline = NULL WHERE number = $1",
     [number],
   );
+}
+
+/**
+ * Round 62, item 10 — delayed messages in the desktop SQLite store
+ * (schema v13, see `src-tauri/src/db.rs`): the Scheduled view's
+ * records (`scheduled_messages` — the durable copy of what was
+ * localStorage-only) and the hold-before-send queue
+ * (`delayed_sends` — one row per text message waiting out its
+ * Settings → Sending delay, so a restart mid-delay never loses
+ * it). The phone still holds the scheduled rows themselves and
+ * sends at the chosen time (SYNC_PROTOCOL.md Phase 2); these tables
+ * are the desktop's own records, not a second scheduler.
+ */
+
+interface ScheduledMessageRow {
+  id: string;
+  conversation_id: string;
+  title: string;
+  body: string;
+  send_at: number;
+  client_message_id: string | null;
+  message_id: string | null;
+}
+
+function rowToScheduledMessage(row: ScheduledMessageRow): ScheduledMessage {
+  return {
+    id: row.id,
+    conversationId: row.conversation_id,
+    title: row.title,
+    body: row.body,
+    sendAt: row.send_at,
+    ...(row.client_message_id !== null
+      ? { clientMessageId: row.client_message_id }
+      : {}),
+    ...(row.message_id !== null ? { messageId: row.message_id } : {}),
+  };
+}
+
+/** Every scheduled-message record, earliest send first. */
+export async function listScheduledMessages(): Promise<ScheduledMessage[]> {
+  const db = await getDb();
+  const rows = await db.select<ScheduledMessageRow[]>(
+    "SELECT * FROM scheduled_messages ORDER BY send_at ASC",
+  );
+  return rows.map(rowToScheduledMessage);
+}
+
+/**
+ * Replace the whole scheduled-message table with `messages` — the
+ * save path for the Scheduled view (one write per state change, a
+ * handful of rows at most). A full replace, not an upsert: a
+ * cancelled / fired schedule must leave no row behind.
+ */
+export async function replaceScheduledMessages(
+  messages: ScheduledMessage[],
+): Promise<void> {
+  const db = await getDb();
+  await db.execute("DELETE FROM scheduled_messages");
+  for (const message of messages) {
+    await db.execute(
+      "INSERT INTO scheduled_messages " +
+        "(id, conversation_id, title, body, send_at, client_message_id, message_id) " +
+        "VALUES ($1, $2, $3, $4, $5, $6, $7)",
+      [
+        message.id,
+        message.conversationId,
+        message.title,
+        message.body,
+        message.sendAt,
+        message.clientMessageId ?? null,
+        message.messageId ?? null,
+      ],
+    );
+  }
+}
+
+interface DelayedSendRow {
+  id: string;
+  conversation_id: string;
+  body: string;
+  reply_to_message_id: string | null;
+  send_at: number;
+}
+
+function rowToDelayedSend(row: DelayedSendRow): PendingDelayedSend {
+  return {
+    id: row.id,
+    conversationId: row.conversation_id,
+    body: row.body,
+    ...(row.reply_to_message_id !== null
+      ? { replyToMessageId: row.reply_to_message_id }
+      : {}),
+    sendAt: row.send_at,
+  };
+}
+
+/** Every held delayed send, earliest fire first. */
+export async function listDelayedSends(): Promise<PendingDelayedSend[]> {
+  const db = await getDb();
+  const rows = await db.select<DelayedSendRow[]>(
+    "SELECT * FROM delayed_sends ORDER BY send_at ASC",
+  );
+  return rows.map(rowToDelayedSend);
+}
+
+/** Insert (or replace) one held delayed send. */
+export async function saveDelayedSend(
+  send: PendingDelayedSend,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    "INSERT OR REPLACE INTO delayed_sends " +
+      "(id, conversation_id, body, reply_to_message_id, send_at) " +
+      "VALUES ($1, $2, $3, $4, $5)",
+    [
+      send.id,
+      send.conversationId,
+      send.body,
+      send.replyToMessageId ?? null,
+      send.sendAt,
+    ],
+  );
+}
+
+/** Drop one held delayed send (fired, or cancelled). */
+export async function deleteDelayedSend(id: string): Promise<void> {
+  const db = await getDb();
+  await db.execute("DELETE FROM delayed_sends WHERE id = $1", [id]);
 }

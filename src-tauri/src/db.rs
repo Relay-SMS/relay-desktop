@@ -334,5 +334,40 @@ pub fn migrations() -> Vec<Migration> {
         ",
             kind: MigrationKind::Up,
         },
+        // Round 62, item 10 — delayed messages: the desktop's own
+        // tables, owned by the renderer (the phone holds the
+        // scheduled rows themselves — see SYNC_PROTOCOL.md Phase 2).
+        // `scheduled_messages` is the durable copy of the Scheduled
+        // view (previously localStorage-only): one row per schedule
+        // the desktop asked the phone to hold, keyed by the
+        // desktop's id, so the view survives a profile wipe of
+        // web storage. `delayed_sends` is the hold-before-send
+        // queue (Settings → Sending → Delayed sending): one row
+        // per text message waiting out its delay, so a restart
+        // mid-delay never loses the message — on launch, past-due
+        // rows fire and future rows resume their countdown.
+        Migration {
+            version: 13,
+            description: "round 62 delayed messages: scheduled + delayed-send tables",
+            sql: "
+            CREATE TABLE IF NOT EXISTS scheduled_messages (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                send_at INTEGER NOT NULL,
+                client_message_id TEXT,
+                message_id TEXT
+            );
+            CREATE TABLE IF NOT EXISTS delayed_sends (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                body TEXT NOT NULL,
+                reply_to_message_id TEXT,
+                send_at INTEGER NOT NULL
+            );
+        ",
+            kind: MigrationKind::Up,
+        },
     ]
 }

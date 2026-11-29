@@ -28,6 +28,7 @@
  * prepared upload bytes, kept until reconcile so an `upload_expired`
  * retry can re-upload without re-preparing.
  */
+import { parseAccentColor } from "./accent";
 import {
   AVATAR_ID_PREFIX,
   AttachmentDownloader,
@@ -143,6 +144,7 @@ import {
   scheduleMessage as invokeScheduleMessage,
   sendMessage,
   setCategoryMuted as invokeSetCategoryMuted,
+  setChatColor as invokeSetChatColor,
   setE2eVerified as invokeSetE2eVerified,
   setMapsProvider as invokeSetMapsProvider,
   setContactPhoto as invokeSetContactPhoto,
@@ -197,6 +199,19 @@ import type {
   WriteBackAction,
 } from "./types";
 import type { MapsProvider } from "./smartActions";
+import type { TypingSendersByConversation } from "./typing";
+
+/**
+ * Round 66 — how long a typing sender stays live after its last
+ * START (or heartbeat) frame: the hub re-sends START every few
+ * seconds while the peer keeps typing, and a lost STOP clears
+ * within this window (same safety net as the phone). Receivers
+ * expire on their OWN clock, from receipt time — the frame's `t`
+ * (the hub's receipt time) is informational only, never used for
+ * expiry (clock skew). Exported for the node tests
+ * (`tests/syncTyping.test.ts`).
+ */
+export const TYPING_EXPIRY_MS = 10_000;
 
 export type SyncPhase = "idle" | "prompting" | "syncing" | "live" | "error";
 
@@ -585,6 +600,15 @@ export interface SyncEngineCallbacks {
   ) => void;
   /** The phone marked a whole conversation read (`unread: 0`). */
   onConversationRead: (conversationId: string) => void;
+  /**
+   * Round 66 — the live typing snapshot changed (a `typing` frame
+   * started/stopped a sender, or the expiry sweep dropped one).
+   * Conversation id → sender addresses currently typing there, in
+   * first-seen order; only conversations with a live typist appear.
+   * Hub → desktop only — the desktop never sends typing. Optional:
+   * only the app shell reads it.
+   */
+  onTypingChanged?: (typing: TypingSendersByConversation) => void;
   // ---- Slice 3: send + write-back ----
   /** A send just started: the optimistic row, to append to the thread. */
   onOptimisticMessage: (message: Message) => void;
@@ -821,6 +845,9 @@ const WRITE_BACK_ACTIONS: ReadonlySet<string> = new Set([
   "set_pinned_message",
   "set_category_muted",
   "set_maps_provider",
+  // Round 62: the per-chat accent write — a `conversation_id`
+  // write-back like `set_pin`, reverted through `onActionResult`.
+  "set_chat_color",
   // Round 42: the E2E actions — they branch before the
   // `conversation_id` guard in `onActionResult` (they carry an
   // address, not a conversation), but they are write-backs all the
@@ -923,6 +950,18 @@ export function mapWireConversation(
     pinnedMessageAt: asNumberOrNull(value.pinned_message_at),
     // E2E (§9.1): omitted by older hubs — `asBool` defaults to false.
     encrypted: asBool(value.encrypted),
+    // Round 62 — the phone's per-chat accent, normalized to
+    // uppercase `#RRGGBB` (or null for no override). Absent on the
+    // wire stays `undefined` — App leaves the local override alone
+    // then, so a desktop-only color survives syncs with an older
+    // hub that never sends the field. A present-but-invalid value
+    // normalizes to null, so a corrupt wire value clears the
+    // override instead of breaking the theme (same fail-soft rule
+    // as `chatColors.ts`).
+    chatColor:
+      "chat_color" in value
+        ? parseAccentColor(asStringOrNull(value.chat_color))
+        : undefined,
   };
 }
 
@@ -1323,6 +1362,14 @@ export class SyncEngine {
     string,
     ReturnType<typeof setTimeout>
   >();
+  // Round 66 — live typing state: conversation id → sender address
+  // → expiry timestamp (receipt time + TYPING_EXPIRY_MS). The hub
+  // forwards each peer's typing state; a START adds/refreshes the
+  // sender, a STOP removes it, and the sweep below drops senders
+  // whose STOP was lost. Hub → desktop only.
+  private typingByConversation = new Map<string, Map<string, number>>();
+  /** The 1s expiry sweep, running only while any sender is live. */
+  private typingSweepTimer: ReturnType<typeof setInterval> | null = null;
   // Round 36: the note gap-fill queue — same shape, walked with
   // `note_messages_request` after the conversation queue drains.
   private noteGapFillQueue: string[] = [];
@@ -1625,6 +1672,8 @@ export class SyncEngine {
       clearTimeout(timer);
     }
     this.repairRecheckTimers.clear();
+    this.stopTypingSweep();
+    this.typingByConversation.clear();
     this.unlisten?.();
     this.unlisten = null;
   }
@@ -3529,6 +3578,48 @@ export class SyncEngine {
             : "Couldn't reach your phone.",
       });
     }
+    // Round 62, item 14 — archiving marks the conversation read:
+    // an archived conversation shows no unread badge anywhere. The
+    // phone marks read when it applies the archive (its repository
+    // funnel), so this frame is belt-and-braces: it makes the read
+    // land even if the archive itself is refused (the conversation
+    // then stays read but unarchived, which is the consistent
+    // state), and the phone's markRead is idempotent. Unarchiving
+    // never touches read state. `markRead` coalesces per
+    // conversation, so archiving an open (already-read) thread
+    // sends nothing extra.
+    if (action === "set_archived" && value) {
+      void this.markRead(conversationId);
+    }
+  }
+
+  /**
+   * Round 62 — ask the phone to set one conversation's per-chat
+   * accent (`color` null clears it back to the default accent).
+   * Same immediate-revert rule as `setFlag`: when the frame never
+   * leaves (invoke failure / not connected) the optimistic pick
+   * reverts at once instead of waiting for an `action_result`
+   * that never comes. A refusal from the phone reverts through
+   * `onActionResult`. The applied color rides back to every
+   * session on the `conversation_updated` the row change emits.
+   */
+  async setChatColor(
+    conversationId: string,
+    color: string | null,
+  ): Promise<void> {
+    try {
+      await invokeSetChatColor(conversationId, color);
+    } catch (err) {
+      this.callbacks.onActionReverted({
+        action: "set_chat_color",
+        conversationId,
+        code: "not_connected",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      });
+    }
   }
 
   /**
@@ -3916,6 +4007,9 @@ export class SyncEngine {
           break;
         case "call_state":
           this.onCallState(payload);
+          break;
+        case "typing":
+          this.onTyping(payload);
           break;
         case "dial_result":
           this.onDialResult(payload);
@@ -4697,6 +4791,108 @@ export class SyncEngine {
   private onMapsProviderFrame(payload: Record<string, unknown>): void {
     const state = parseMapsProviderFrame(payload);
     if (state !== null) this.callbacks.onMapsProvider(state);
+  }
+
+  /**
+   * Round 66 — a peer's typing frame from the hub:
+   * `{"type":"typing","conversation_id":"123","sender":"+14845551234",
+   * "typing":true,"t":1732800000000}`. Hub → desktop only; the
+   * desktop never sends typing.
+   *
+   * START (`typing: true`) adds the sender — or refreshes its
+   * expiry when it is already live (the hub re-sends START every
+   * few seconds as a heartbeat while the peer keeps typing). STOP
+   * removes the sender. A malformed frame (missing conversation
+   * id or sender, or a non-boolean `typing`) is dropped silently,
+   * never a throw — a bad frame must not kill the engine.
+   *
+   * Expiry runs on this desktop's OWN clock, from receipt time
+   * (`Date.now() + TYPING_EXPIRY_MS`); the frame's `t` (the hub's
+   * receipt time) is informational only and never read here
+   * (clock skew). The snapshot only emits when its keys change —
+   * a heartbeat refresh moves no name, so it emits nothing.
+   */
+  private onTyping(payload: Record<string, unknown>): void {
+    const conversationId = asString(payload.conversation_id, "");
+    const sender = asString(payload.sender, "");
+    if (conversationId === "" || sender === "") return;
+    if (typeof payload.typing !== "boolean") return;
+    // `t` is informational only — expiry is receipt time + window.
+    if (payload.typing) {
+      let senders = this.typingByConversation.get(conversationId);
+      const isNew = senders === undefined || !senders.has(sender);
+      if (senders === undefined) {
+        senders = new Map<string, number>();
+        this.typingByConversation.set(conversationId, senders);
+      }
+      // Re-setting an existing key refreshes its expiry without
+      // moving it: Map keeps insertion order, so the snapshot stays
+      // in first-seen order across heartbeats.
+      senders.set(sender, Date.now() + TYPING_EXPIRY_MS);
+      this.startTypingSweep();
+      if (isNew) this.emitTypingChanged();
+      return;
+    }
+    const senders = this.typingByConversation.get(conversationId);
+    if (senders === undefined || !senders.delete(sender)) return;
+    if (senders.size === 0) {
+      this.typingByConversation.delete(conversationId);
+    }
+    if (this.typingByConversation.size === 0) this.stopTypingSweep();
+    this.emitTypingChanged();
+  }
+
+  /**
+   * The live typing snapshot for the app shell: conversation id →
+   * sender addresses currently typing there, in first-seen order.
+   * Only conversations with at least one live typist appear — a
+   * plain object, so React state can hold it as-is.
+   */
+  private typingSnapshot(): TypingSendersByConversation {
+    const snapshot: TypingSendersByConversation = {};
+    for (const [conversationId, senders] of this.typingByConversation) {
+      if (senders.size > 0) snapshot[conversationId] = [...senders.keys()];
+    }
+    return snapshot;
+  }
+
+  private emitTypingChanged(): void {
+    this.callbacks.onTypingChanged?.(this.typingSnapshot());
+  }
+
+  /** Start the 1s expiry sweep (no-op while one is already running). */
+  private startTypingSweep(): void {
+    if (this.typingSweepTimer !== null) return;
+    this.typingSweepTimer = setInterval(() => this.sweepTyping(), 1000);
+  }
+
+  /** Stop the expiry sweep (no-op when none is running). */
+  private stopTypingSweep(): void {
+    if (this.typingSweepTimer === null) return;
+    clearInterval(this.typingSweepTimer);
+    this.typingSweepTimer = null;
+  }
+
+  /**
+   * Drop senders whose STOP was lost (expiry passed on this
+   * desktop's clock) and emit only when one actually dropped — a
+   * quiet tick re-renders nothing. The sweep stops itself once
+   * nobody is live, so no timer runs idle.
+   */
+  private sweepTyping(): void {
+    const now = Date.now();
+    let dropped = false;
+    for (const [conversationId, senders] of this.typingByConversation) {
+      for (const [sender, expiry] of senders) {
+        if (expiry <= now) {
+          senders.delete(sender);
+          dropped = true;
+        }
+      }
+      if (senders.size === 0) this.typingByConversation.delete(conversationId);
+    }
+    if (this.typingByConversation.size === 0) this.stopTypingSweep();
+    if (dropped) this.emitTypingChanged();
   }
 
   /**

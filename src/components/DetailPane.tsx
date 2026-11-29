@@ -103,6 +103,14 @@ interface DetailPaneProps {
    */
   onChatColorChange?: () => void;
   /**
+   * Round 62 — fired after a chat-color pick with the picked
+   * color (null = Default, i.e. clear), so App can write it
+   * through to the phone. The local store is already updated by
+   * the popup itself; this is only the sync send. Absent outside
+   * the desktop app.
+   */
+  onChatColorPick?: (conversationId: string, color: string | null) => void;
+  /**
    * Whether the pane is actually open (not just mounted). The wrapper
    * hides a closed pane with CSS only (`width: 0`), so without this
    * the media section would keep mounting tiles and downloading photos
@@ -252,6 +260,7 @@ export function DetailPane({
   onToggleMute,
   appAccent = null,
   onChatColorChange,
+  onChatColorPick,
   isOpen,
   messages,
   isConnected,
@@ -828,6 +837,7 @@ export function DetailPane({
           x={colorsAnchor.x}
           y={colorsAnchor.y}
           onSelect={() => onChatColorChange?.()}
+          onPick={(id, color) => onChatColorPick?.(id, color)}
           onClose={() => setColorsAnchor(null)}
         />
       )}

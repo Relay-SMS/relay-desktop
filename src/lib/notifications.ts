@@ -74,6 +74,16 @@
  * ringing caller (the call-action route holds the number), and
  * the call store must still say `incoming` — a tap on a stale
  * popup, after the call ended, does nothing.
+ *
+ * Dismissal (round 62, item 2): when the phone marks a conversation
+ * read, the desktop clears that conversation's shown popups
+ * (`dismissNotificationsForConversation`, below) — the Linux
+ * notify-rust popups close via the Rust `close_notification`
+ * command; a plugin popup (no avatar, or macOS/Windows) has no
+ * close API, so it stays until the user dismisses it, and only its
+ * route is dropped. The app-icon badge needs no dismiss call of
+ * its own: App syncs it from the unread total, and the read push
+ * zeroes that total.
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -941,5 +951,46 @@ export async function syncBadgeCount(totalUnread: number): Promise<void> {
     });
   } catch {
     // Best-effort only (see above).
+  }
+}
+
+/**
+ * Round 62, item 2 — the notification ids whose popups belong to
+ * one conversation (insertion order). Pure over the route map, so
+ * tests can assert the selection without a bridge.
+ */
+export function notificationIdsForConversation(
+  conversationId: string,
+): number[] {
+  const ids: number[] = [];
+  for (const [id, conv] of notificationRoutes) {
+    if (conv === conversationId) ids.push(id);
+  }
+  return ids;
+}
+
+/**
+ * Round 62, item 2 — dismiss a conversation's shown popups because
+ * the phone marked it read (the `conversation_updated` unread:0
+ * push — see `onConversationRead` in App.tsx). The routes go first,
+ * so a late click can never route to a read thread; then each id is
+ * closed via the Rust `close_notification` command (Linux
+ * notify-rust popups — the command looks the routing id up in the
+ * Rust-side registry and closes the server notification). Best
+ * effort throughout: a missing command (macOS/Windows, or a
+ * plugin-path popup with no close API) just leaves the popup for
+ * the user to dismiss, and never throws into the read path.
+ */
+export async function dismissNotificationsForConversation(
+  conversationId: string,
+): Promise<void> {
+  const ids = notificationIdsForConversation(conversationId);
+  for (const id of ids) notificationRoutes.delete(id);
+  for (const id of ids) {
+    try {
+      await invoke("close_notification", { notificationId: id });
+    } catch {
+      // Best-effort only (see above).
+    }
   }
 }

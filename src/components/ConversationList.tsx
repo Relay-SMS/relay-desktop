@@ -17,6 +17,8 @@ import {
 } from "../lib/bulkSelect";
 import { Avatar } from "./Avatar";
 import { ConversationAvatar } from "./ConversationAvatar";
+import { TypingDots } from "./TypingDots";
+import type { TypingSendersByConversation } from "../lib/typing";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { Dialog } from "./Dialog";
 import { AlertCircleOutlineIcon, ArchiveIcon, CloseDrawerIcon, ConnectionLostIcon, FilterIcon, ScheduleIcon, SearchIcon, VolumeMuteIcon } from "./icons";
@@ -92,6 +94,14 @@ interface ConversationListProps {
    * falls back to the raw address, like the thread subtitle.
    */
   resolveContactName?: (address: string) => string | null;
+  /**
+   * Round 66 — the engine's live typing snapshot (App-owned):
+   * conversation id → sender addresses currently typing there.
+   * Absent outside the desktop app (the preview has no sync). A
+   * conversation with a live typist shows the dots in place of its
+   * preview text.
+   */
+  typingByConversation?: TypingSendersByConversation;
 }
 
 /**
@@ -144,6 +154,7 @@ export function ConversationList({
   avatarFor,
   onRequestAvatar,
   resolveContactName,
+  typingByConversation,
 }: ConversationListProps) {
   const [menu, setMenu] = useState<{ x: number; y: number; id: string } | null>(null);
   // The multi-select session (idle / selecting / confirming-delete);
@@ -368,6 +379,10 @@ export function ConversationList({
       selected: conversation.id === selectedId,
       blocked: isBlocked,
       muted: mutedSet.has(conversation.id),
+      // Round 66 — a live typist replaces the preview text with the
+      // dots (see ConversationRow): the row never grows or shrinks
+      // when typing starts or stops.
+      typing: (typingByConversation?.[conversation.id]?.length ?? 0) > 0,
       showAvatars,
       multiSelect: inMultiSelect,
       multiChecked: multiSelected?.has(conversation.id) ?? false,
@@ -695,6 +710,7 @@ function ConversationRow({
   selected,
   blocked,
   muted,
+  typing,
   showAvatars,
   multiSelect,
   multiChecked,
@@ -708,6 +724,8 @@ function ConversationRow({
   selected: boolean;
   blocked: boolean;
   muted: boolean;
+  /** Round 66 — a sender is typing here: the dots replace the preview. */
+  typing: boolean;
   showAvatars: boolean;
   multiSelect: boolean;
   multiChecked: boolean;
@@ -752,13 +770,27 @@ function ConversationRow({
         </span>
         <span className="row-bottom">
           <span className="row-preview">
-            {blocked && (
+            {typing ? (
+              // Round 66 — the dots stand in for the preview text
+              // while someone types. `.row-typing` is sized to the
+              // preview's own line-height, and `.row-bottom` already
+              // carries a 20px floor for the unread badge, so the row
+              // keeps its exact height when typing starts or stops —
+              // no layout shift, mirroring the phone's round-65 fix.
+              <span className="row-typing">
+                <TypingDots label="Typing" />
+              </span>
+            ) : (
               <>
-                <span className="row-blocked-label">Blocked</span>
-                <span> · </span>
+                {blocked && (
+                  <>
+                    <span className="row-blocked-label">Blocked</span>
+                    <span> · </span>
+                  </>
+                )}
+                {conversation.lastMessage}
               </>
             )}
-            {conversation.lastMessage}
           </span>
           {conversation.unread > 0 && (
             <span className="unread-badge">{conversation.unread}</span>

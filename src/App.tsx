@@ -42,7 +42,7 @@ import {
   shouldWatch,
 } from "./lib/autoConnect";
 import { loadCacheHubId } from "./lib/cacheHub";
-import { getChatColor } from "./lib/chatColors";
+import { getChatColor, setChatColor } from "./lib/chatColors";
 import { prepareContactPhoto } from "./lib/contactPhoto";
 import { DIALOG_EXIT_MS, prefersReducedMotion } from "./lib/dialogExit";
 import { isDownloadedSticker, isStickerAttachment } from "./lib/stickers";
@@ -62,17 +62,29 @@ import {
 } from "./lib/smartActions";
 import {
   deleteConversation as deleteConversationFromDb,
+  deleteDelayedSend as deleteDelayedSendFromDb,
   getConversation,
   listAllMessages,
   listAllNoteMessages,
   listConversations,
+  listDelayedSends,
   listNotes,
+  listScheduledMessages,
   markConversationRead,
+  replaceScheduledMessages,
+  saveDelayedSend as saveDelayedSendToDb,
   updateConversationFlags,
   updateNoteFields,
   type ConversationFlags,
   type NoteFieldPatch,
 } from "./lib/db";
+import {
+  dueDelayedSends,
+  makePendingDelayedSend,
+  parseDelayedSendSeconds,
+  type DelayedSendSeconds,
+  type PendingDelayedSend,
+} from "./lib/delayedSend";
 import {
   DEFAULT_HUB_PORT,
   connectToPhone,
@@ -92,6 +104,7 @@ import {
   type SyncUiState,
 } from "./lib/sync";
 import {
+  dismissNotificationsForConversation,
   listenForNotificationCallActions,
   listenForNotificationClicks,
   notificationAvatarAddress,
@@ -127,6 +140,7 @@ import {
 } from "./lib/hfp";
 import { formatPhoneNumberForDisplay } from "./lib/phoneFormat";
 import { toggleReaction } from "./lib/reactions";
+import type { TypingSendersByConversation } from "./lib/typing";
 import { loadJson, loadStringArray, saveJson } from "./lib/prefs";
 import type {
   Conversation,
@@ -192,6 +206,7 @@ const MAPS_PROVIDER_UPDATED_AT_STORAGE_KEY = "relay.mapsProviderUpdatedAt";
 const MUTED_CATEGORIES_STORAGE_KEY = "relay.mutedCategories";
 const SELECTED_CATEGORY_STORAGE_KEY = "relay.selectedCategory";
 const SCHEDULED_STORAGE_KEY = "relay.scheduled";
+const DELAYED_SEND_SECONDS_STORAGE_KEY = "relay.delayed-send-seconds";
 const PINNED_MESSAGES_KEY = "relay.pinnedMessages";
 
 /**
@@ -220,6 +235,7 @@ const ACTION_ERROR_TITLES: Record<string, string> = {
   set_pinned_message: "Couldn't pin this message",
   set_category_muted: "Couldn't change the category mute",
   set_maps_provider: "Couldn't change the maps app",
+  set_chat_color: "Couldn't change the chat color",
   // Round 42, E2E.
   set_e2e_verified: "Couldn't change the verification",
   retry_e2e_probe: "Couldn't retry encryption",
@@ -678,6 +694,22 @@ function App() {
     );
   });
 
+  // Round 62, item 10 — delayed sending (Settings → Sending):
+  // the hold, in seconds, before a text-only send goes (0 = off).
+  // The pending holds themselves live below (`delayedSends`).
+  const [delayedSendSeconds, setDelayedSendSeconds] =
+    useState<DelayedSendSeconds>(() =>
+      parseDelayedSendSeconds(
+        loadJson<unknown>(DELAYED_SEND_SECONDS_STORAGE_KEY, 0),
+      ),
+    );
+  /** Text messages held before sending (see `sendMessage`). */
+  const [delayedSends, setDelayedSends] = useState<PendingDelayedSend[]>(
+    [],
+  );
+  /** The clock the held-send countdowns + the fire ticker read. */
+  const [delayedNowMs, setDelayedNowMs] = useState(() => Date.now());
+
   // Link state: the live phone connection, owned here so every view sees
   // the same status. Initial status on mount, then the backend's
   // "connection-state" event on every change. Outside the desktop app
@@ -809,6 +841,15 @@ function App() {
    * (unread 0 arrives) or the revert consumes them.
    */
   const readBackupRef = useRef<Map<string, number>>(new Map());
+  // Round 62 — the last PHONE-confirmed per-chat accent per
+  // conversation (`null` = the phone says default). A desktop pick
+  // is optimistic until the phone's `conversation_updated` echo
+  // confirms it; a refusal reverts to this value, never a blind
+  // flip-back (same rule as `lastSyncedMapsProviderRef`). Rows the
+  // phone never sent a color for have no entry.
+  const chatColorConfirmedRef = useRef<Map<string, string | null>>(
+    new Map(),
+  );
   // Round 54 — the optimistic reaction backup is the whole triple:
   // the emoji, its author, and whether it is the user's own. A
   // revert must restore all three, or a reverted set would leave a
@@ -872,6 +913,12 @@ function App() {
   // the name/avatar surfaces resolve fresh from the engine's live
   // directory. The value is never read.
   const [, setContactsVersion] = useState(0);
+  // Round 66 — live typing snapshot from the engine (hub → desktop
+  // only): conversation id → sender addresses currently typing
+  // there. Only the app shell reads the callback; ThreadView and
+  // ConversationList render from this state.
+  const [typingByConversation, setTypingByConversation] =
+    useState<TypingSendersByConversation>({});
   const [syncErrorDismissed, setSyncErrorDismissed] = useState(false);
   // True once a delta (reconnect) sync has run past
   // `DELTA_SYNC_DIALOG_DELAY_MS` — the "lasts more than a moment"
@@ -880,6 +927,28 @@ function App() {
   // work (`total > 0`) shows at once too.
   const [deltaSyncElapsed, setDeltaSyncElapsed] = useState(false);
   const engineRef = useRef<SyncEngine | null>(null);
+
+  /**
+   * Round 62 — apply a per-chat accent the phone sent (snapshot or
+   * live `conversation_updated`). `undefined` means the field was
+   * absent on the wire — an older hub, or mock data — and the local
+   * override is left alone, so a desktop-only color survives syncs
+   * with a phone that never sends colors. Otherwise the phone is
+   * the source of truth: the confirmed value is recorded (a later
+   * refusal reverts to it) and a differing local override is
+   * replaced, bumping `chatColorVersion` so the thread re-colors.
+   */
+  const applySyncedChatColor = (
+    conversationId: string,
+    color: string | null | undefined,
+  ) => {
+    if (color === undefined) return;
+    chatColorConfirmedRef.current.set(conversationId, color);
+    if (getChatColor(conversationId) !== color) {
+      setChatColor(conversationId, color);
+      setChatColorVersion((v) => v + 1);
+    }
+  };
 
   // Mount the sync engine once. It subscribes to the backend's
   // `sync-message` event and loads the cache; the connection effect
@@ -906,6 +975,11 @@ function App() {
           ...prev.filter((id) => isNoteRowId(id)),
         ]);
         setBlockedIds(list.filter((c) => c.blocked).map((c) => c.id));
+        // Round 62 — the phone's per-chat accents are the truth
+        // after the first sync, like the flag lists above. Rows
+        // without the field (an older hub, mock data) leave the
+        // local override alone.
+        for (const c of list) applySyncedChatColor(c.id, c.chatColor);
         // Same for pinned messages: the phone's rows are the truth. A
         // desktop-only pin from before the first sync is dropped here
         // — it was never on the phone. Rows without the field (mock
@@ -936,6 +1010,11 @@ function App() {
         lastSyncedMutedCategoriesRef.current = muted;
         setMutedCategories(muted);
       },
+      // Round 66 — the engine's live typing snapshot changed (a
+      // `typing` frame started/stopped a sender, or the expiry
+      // sweep dropped one). Display only: the desktop never sends
+      // typing.
+      onTypingChanged: (typing) => setTypingByConversation(typing),
       onMapsProvider: (remote) => {
         // Last-write-wins: resolve the phone's state against the
         // desktop's local choice + marker. First sync the phone
@@ -1037,6 +1116,11 @@ function App() {
         syncList(setMutedIds, conv.muted);
         syncList(setArchivedIds, conv.archived);
         syncList(setBlockedIds, conv.blocked);
+        // Round 62 — a live push carries the phone's current color
+        // too (including the echo of this desktop's own pick, which
+        // confirms it). Absent on the push leaves the local
+        // override alone, like the snapshot path.
+        applySyncedChatColor(conv.id, conv.chatColor);
         if (conv.pinnedMessageId !== undefined) {
           setPinnedByConversation((prev) => {
             const current = prev[conv.id]?.messageId ?? null;
@@ -1574,6 +1658,20 @@ function App() {
         })();
       },
       onMessageNew: (message) => {
+        // Round 62, item 1 — a new incoming message unarchives the
+        // conversation on the phone, so the desktop follows at once
+        // instead of waiting for the `conversation_updated` push
+        // (which also carries archived:false and corrects this
+        // either way). Outgoing messages don't unarchive: sending
+        // from an archived thread is the user's own action, not a
+        // new arrival.
+        if (!message.isOutgoing) {
+          setArchivedIds((prev) =>
+            prev.includes(message.conversationId)
+              ? prev.filter((id) => id !== message.conversationId)
+              : prev,
+          );
+        }
         setMessagesById((prev) => {
           const thread = prev[message.conversationId] ?? [];
           const existing = thread.find((m) => m.id === message.id);
@@ -1761,6 +1859,15 @@ function App() {
             read: true,
           })),
         }));
+        // Round 62, item 2 — the phone marked this conversation
+        // read, so the desktop dismisses its shown popups for it
+        // (Linux notify-rust popups close; plugin popups only lose
+        // their route). The badge needs no call here: the unread
+        // total above already dropped to 0 and the badge effect
+        // syncs from it.
+        if (isTauri()) {
+          void dismissNotificationsForConversation(conversationId);
+        }
       },
       onOptimisticMessage: (message) => {
         setMessagesById((prev) => ({
@@ -2053,6 +2160,31 @@ function App() {
               body: info.message,
             });
           }
+          return;
+        }
+        if (action === "set_chat_color") {
+          // Revert to the last phone-confirmed color — not a blind
+          // flip-back, for the same reason as the category mutes:
+          // a second pick in flight can't be undone by this one's
+          // failure. The echoed conversation id attributes the
+          // failure. Unlike `set_maps_provider` there is no silent
+          // refusal: the phone holds no newer color the desktop
+          // hasn't already applied (its echo carries it).
+          const conversationId = info.conversationId ?? "";
+          if (conversationId !== "") {
+            const last =
+              chatColorConfirmedRef.current.get(conversationId);
+            // `undefined` here means the phone never sent a color
+            // for this conversation — the pick predates any echo —
+            // so the local override is cleared back to default.
+            setChatColor(conversationId, last ?? null);
+            setChatColorVersion((v) => v + 1);
+          }
+          setDialog({
+            kind: "action-error",
+            title: ACTION_ERROR_TITLES[action] ?? "Change not applied",
+            body: info.message,
+          });
           return;
         }
         if (action === "set_e2e_verified") {
@@ -2658,7 +2790,50 @@ function App() {
   }, [mutedCategories]);
   useEffect(() => {
     saveJson(SCHEDULED_STORAGE_KEY, scheduled);
+    // Round 62, item 10 — the SQLite mirror of the Scheduled view
+    // (the durable copy; localStorage stays as the pre-sync cache
+    // and the non-Tauri fallback).
+    if (isTauri()) {
+      void replaceScheduledMessages(scheduled).catch(() => {});
+    }
   }, [scheduled]);
+  useEffect(() => {
+    saveJson(DELAYED_SEND_SECONDS_STORAGE_KEY, delayedSendSeconds);
+  }, [delayedSendSeconds]);
+
+  // Round 62, item 10 — the SQLite stores, loaded once at startup:
+  // scheduled records (SQLite wins when it has rows; a localStorage
+  // list written after the last SQLite save keeps its local-only
+  // rows, and the save effect above converges the two) and held
+  // delayed sends (past-due rows fire through the ticker below;
+  // future rows resume their countdown). A failure leaves the
+  // localStorage state untouched — the stores are a mirror, never
+  // a gate on launch.
+  useEffect(() => {
+    if (!isTauri()) return;
+    let cancelled = false;
+    void listScheduledMessages()
+      .then((stored) => {
+        if (cancelled || stored.length === 0) return;
+        setScheduled((prev) => {
+          const known = new Set(stored.map((s) => s.id));
+          return [...stored, ...prev.filter((s) => !known.has(s.id))];
+        });
+        // The engine mounted with the localStorage list — restore
+        // the SQLite rows too (tracked keys are skipped, so this
+        // is safe to run after the mount restore).
+        void engineRef.current?.restoreSchedules(stored);
+      })
+      .catch(() => {});
+    void listDelayedSends()
+      .then((stored) => {
+        if (!cancelled) setDelayedSends(stored);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const dark = theme === "dark" || (theme === "system" && systemDark);
 
@@ -3289,8 +3464,12 @@ function App() {
    * real send would double it). Outside the desktop app there is no
    * phone, so the preview keeps the old mock send, signature included
    * — the preview of what the phone does for a real send.
+   *
+   * This is the immediate send. `sendMessage` (below) is the entry
+   * point the composer calls: it holds a text-only send for the
+   * delayed-sending delay first, and calls this when the hold ends.
    */
-  const sendMessage = (
+  const sendMessageNow = (
     conversationId: string,
     body: string,
     replyToMessageId?: string,
@@ -3357,6 +3536,84 @@ function App() {
       replyTo,
       encryptedThread,
     );
+  };
+
+  /**
+   * Round 62, item 10 — the composer's send entry point: a text-only
+   * send waits out the delayed-sending delay (Settings → Sending)
+   * so it can be cancelled from the thread before it goes. The hold
+   * is persisted in SQLite before it shows, so a restart mid-delay
+   * never loses the message — on launch, past-due holds fire through
+   * the ticker below and future holds resume their countdown. A send
+   * with an attachment goes at once (its bytes can't wait in the
+   * same row), and a blank body never holds (there is nothing to
+   * cancel — the composer blocks it anyway). A held reply keeps its
+   * quoted message id; the quote snapshot itself is not persisted,
+   * so the fired message shows its quote once the real row lands.
+   */
+  const sendMessage = (
+    conversationId: string,
+    body: string,
+    replyToMessageId?: string,
+    replyTo?: Message["replyTo"],
+    attachment?: Message["attachment"],
+  ) => {
+    if (
+      attachment === undefined &&
+      delayedSendSeconds > 0 &&
+      body.trim().length > 0
+    ) {
+      const pending = makePendingDelayedSend(
+        conversationId,
+        body,
+        delayedSendSeconds,
+        Date.now(),
+        replyToMessageId,
+      );
+      setDelayedSends((prev) => [...prev, pending]);
+      if (isTauri()) void saveDelayedSendToDb(pending).catch(() => {});
+      return;
+    }
+    sendMessageNow(conversationId, body, replyToMessageId, replyTo, attachment);
+  };
+
+  // Round 62, item 10 — the held-send clock: a 1s tick while any
+  // hold is pending, driving the thread's countdown + the fire
+  // ticker below. No holds, no timer.
+  useEffect(() => {
+    if (delayedSends.length === 0) return;
+    const timer = window.setInterval(
+      () => setDelayedNowMs(Date.now()),
+      1000,
+    );
+    return () => window.clearInterval(timer);
+  }, [delayedSends.length]);
+
+  // Round 62, item 10 — fire the held sends whose time has come.
+  // Only while sending is possible (connected + the hub is the
+  // default SMS app); while offline the holds wait — the clock
+  // above retries every second, so nothing is lost and nothing
+  // fails silently into the void.
+  useEffect(() => {
+    if (delayedSends.length === 0) return;
+    const due = dueDelayedSends(delayedSends, delayedNowMs);
+    if (due.length === 0) return;
+    if (sendDisabledReason !== null) return;
+    for (const send of due) {
+      setDelayedSends((prev) => prev.filter((s) => s.id !== send.id));
+      if (isTauri()) void deleteDelayedSendFromDb(send.id).catch(() => {});
+      sendMessageNow(send.conversationId, send.body, send.replyToMessageId);
+    }
+  }, [delayedSends, delayedNowMs, sendDisabledReason]);
+
+  /**
+   * Cancel a held delayed send: drop it from the thread bar and
+   * the SQLite queue — the message never goes. A send that already
+   * fired is gone from the list, so cancelling it is a no-op.
+   */
+  const cancelDelayedSend = (id: string) => {
+    setDelayedSends((prev) => prev.filter((s) => s.id !== id));
+    if (isTauri()) void deleteDelayedSendFromDb(id).catch(() => {});
   };
 
   /**
@@ -3770,6 +4027,29 @@ function App() {
       if (isNoteRowId(id)) {
         toggleNoteFlag(id, "archived");
         return;
+      }
+      // Round 62, item 14 — archiving marks the conversation read
+      // at the same time: back the unread count up for a revert,
+      // clear it optimistically (row + messages + cache), and tell
+      // the phone — the engine's `setFlag` sends the `mark_read`
+      // frame alongside `set_archived`, and the phone marks read
+      // when it applies the archive, so the read converges on every
+      // linked device through the item-2 signal. Unarchiving never
+      // touches read state.
+      if (!archivedIds.includes(id)) {
+        const prevUnread =
+          conversations.find((c) => c.id === id)?.unread ?? 0;
+        if (prevUnread > 0) {
+          readBackupRef.current.set(id, prevUnread);
+        }
+        setConversations((prev) =>
+          prev.map((c) => (c.id === id ? { ...c, unread: 0 } : c)),
+        );
+        setMessagesById((prev) => ({
+          ...prev,
+          [id]: (prev[id] ?? []).map((m) => ({ ...m, read: true })),
+        }));
+        if (isTauri()) void markConversationRead(id).catch(() => {});
       }
       toggleConversationFlag(archivedIds, setArchivedIds, id, "archived");
     },
@@ -4393,6 +4673,7 @@ function App() {
           avatarFor={avatarFor}
           onRequestAvatar={requestAvatar}
           resolveContactName={resolveContactName}
+          typingByConversation={typingByConversation}
         />
       </div>
 
@@ -4416,6 +4697,8 @@ function App() {
           onPreviewLinesChange={setPreviewLines}
           signature={signature}
           onSignatureChange={setSignature}
+          delayedSendSeconds={delayedSendSeconds}
+          onDelayedSendSecondsChange={setDelayedSendSeconds}
           notificationsEnabled={notificationsEnabled}
           onNotificationsEnabledChange={setNotificationsEnabled}
           previewMode={previewMode}
@@ -4466,6 +4749,9 @@ function App() {
             autoConnectSuppressed={autoConnectSuppressed}
             onSend={sendMessage}
             onSendMedia={sendMediaMessage}
+            delayedSends={delayedSends}
+            delayedNowMs={delayedNowMs}
+            onCancelDelayedSend={cancelDelayedSend}
             onSaveNoteMessage={saveNoteMessage}
             onEditNoteMessage={editNoteMessage}
             attachmentProgress={attachmentProgress}
@@ -4494,6 +4780,7 @@ function App() {
             avatarFor={avatarFor}
             onRequestAvatar={requestAvatar}
             resolveContactName={resolveContactName}
+            typingByConversation={typingByConversation}
             onCall={(party) => {
               // A live call that's hidden (dismissed) comes back
               // instead of dialing — the phone icon is how a
@@ -4532,6 +4819,14 @@ function App() {
               }
               appAccent={accent}
               onChatColorChange={() => setChatColorVersion((v) => v + 1)}
+              onChatColorPick={(id, color) => {
+                // Round 62 — the popup already applied the pick
+                // locally; write it through to the phone. The
+                // phone's `conversation_updated` echo confirms it
+                // (and carries it to the other linked devices); a
+                // refusal reverts it via `onActionReverted`.
+                void engineRef.current?.setChatColor(id, color);
+              }}
               showAvatars={showAvatars}
               scheduleDisabled={sendDisabledReason !== null}
               isOpen={detailOpen}

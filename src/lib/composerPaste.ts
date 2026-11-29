@@ -67,13 +67,16 @@ export function splitPastedFiles(files: readonly File[]): SplitPastedFiles {
  * dropped file and a pasted file take the identical staged-
  * attachment path.
  *
- * The drop itself is a plain DOM drag-and-drop, not a Tauri
- * drag-drop event, on purpose: the Tauri event hands over file
- * *paths*, and reading an arbitrary dropped path would need a new
- * Rust read command (or a widened fs scope) — while a DOM drop
- * hands over the same real `File` objects the file picker
- * produces, so nothing new is read and no scope changes. Files,
- * not just images: whatever the picker accepts, the drop accepts.
+ * Round 62, item 15 — this DOM gate is now the FALLBACK path
+ * only (web preview, and any platform whose webview hands over
+ * real `File`s). In the Tauri app it never matches: Tauri's
+ * drag-drop handler is enabled by default, so Tauri claims every
+ * drop and emits a `DragDropEvent` with paths instead — ThreadView
+ * listens for that event and reads the paths back through
+ * `read_dropped_file` (see `src/lib/fileDrop.ts`). The gate stays
+ * as it is (it must NOT also claim `text/uri-list`: on Linux the
+ * page gets only the URIs and no bytes, so claiming them would
+ * swallow a drop the handler cannot serve).
  */
 export function dragCarriesFiles(types: readonly string[]): boolean {
   return types.includes("Files");

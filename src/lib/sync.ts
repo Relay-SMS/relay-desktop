@@ -54,7 +54,9 @@ import {
   CATEGORY_ORDER,
   classifyMessage,
   computeStickyCategory,
+  parseCustomCategories,
   updateStickyCategory,
+  type CustomCategoriesSyncState,
   type MessageCategory,
 } from "./categories";
 import {
@@ -629,6 +631,14 @@ export interface SyncEngineCallbacks {
    * localStorage copy is only the pre-sync cache.
    */
   onCategoryMutes: (muted: MessageCategory[]) => void;
+  /**
+   * Round 67 item 14 — the phone's full custom-category state
+   * (`custom_categories` frame, sent on connect and on every
+   * change). The phone is the source of truth — this replaces the
+   * desktop's state outright, and an empty state clears the tabs.
+   * Optional: only the app shell reads it.
+   */
+  onCustomCategories?: (state: CustomCategoriesSyncState) => void;
   /**
    * The phone's maps-provider choice plus its write marker
    * (`maps_provider` frame, sent on connect and on every change).
@@ -3945,6 +3955,9 @@ export class SyncEngine {
         case "category_mutes":
           this.onCategoryMutes(payload);
           break;
+        case "custom_categories":
+          this.onCustomCategoriesFrame(payload);
+          break;
         case "maps_provider":
           this.onMapsProviderFrame(payload);
           break;
@@ -4778,6 +4791,18 @@ export class SyncEngine {
    */
   private onCategoryMutes(payload: Record<string, unknown>): void {
     this.callbacks.onCategoryMutes(parseCategoryMutes(payload));
+  }
+
+  /**
+   * Round 67 item 14 — the phone's full custom-category state:
+   * the phone is the source of truth, so the state replaces the
+   * desktop's outright (an empty state clears the tabs). The
+   * parser never throws — a bad frame yields an empty state, so
+   * a malformed frame clears rather than killing the engine
+   * (the same rule as the category mutes).
+   */
+  private onCustomCategoriesFrame(payload: Record<string, unknown>): void {
+    this.callbacks.onCustomCategories?.(parseCustomCategories(payload));
   }
 
   /**

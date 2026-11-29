@@ -47,6 +47,14 @@ interface ConversationListProps {
   onQueryChange: (query: string) => void;
   category: MessageCategory | null;
   categoryById: Map<string, MessageCategory>;
+  /**
+   * Round 67 item 14 — the selected custom-category tab + the
+   * hub's effective membership per conversation (keys
+   * `builtin:<name>` / `custom:<id>`). Optional: without them the
+   * list filters by `category` + `categoryById` as before.
+   */
+  customCategoryId?: string | null;
+  effectiveCategoryKeysById?: Map<string, Set<string>>;
   pinnedIds: string[];
   mutedIds: string[];
   blockedIds: string[];
@@ -138,6 +146,8 @@ export function ConversationList({
   onQueryChange,
   category,
   categoryById,
+  customCategoryId = null,
+  effectiveCategoryKeysById,
   pinnedIds,
   mutedIds,
   blockedIds,
@@ -171,10 +181,29 @@ export function ConversationList({
   const blockedSet = useMemo(() => new Set(blockedIds), [blockedIds]);
 
   const trimmed = query.trim().toLowerCase();
+  // Round 67 item 14 — a selected custom tab filters by the hub's
+  // effective membership (a `custom:<id>` key); a built-in tab
+  // filters by the `builtin:<name>` key in the same map, so a
+  // conversation the hub assigned elsewhere leaves its classifier
+  // tab. Without the map the old single-category lookup applies.
   const filtered = useMemo(() => {
     let list = conversations;
-    if (listView === "conversations" && category !== null) {
-      list = list.filter((c) => categoryById.get(c.id) === category);
+    if (listView === "conversations") {
+      if (customCategoryId !== null) {
+        const key = `custom:${customCategoryId}`;
+        list = list.filter(
+          (c) => effectiveCategoryKeysById?.get(c.id)?.has(key) ?? false,
+        );
+      } else if (category !== null) {
+        if (effectiveCategoryKeysById) {
+          const key = `builtin:${category}`;
+          list = list.filter(
+            (c) => effectiveCategoryKeysById.get(c.id)?.has(key) ?? false,
+          );
+        } else {
+          list = list.filter((c) => categoryById.get(c.id) === category);
+        }
+      }
     }
     if (trimmed) {
       list = list.filter(
@@ -184,7 +213,15 @@ export function ConversationList({
       );
     }
     return list;
-  }, [conversations, listView, category, categoryById, trimmed]);
+  }, [
+    conversations,
+    listView,
+    category,
+    customCategoryId,
+    categoryById,
+    effectiveCategoryKeysById,
+    trimmed,
+  ]);
 
   // Scheduled messages, soonest first, filtered by the search pill
   // (title or message body) like the conversation list.

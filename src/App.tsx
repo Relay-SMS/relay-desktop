@@ -55,7 +55,15 @@ import {
 } from "./lib/lightbox";
 import { MOCK_CONVERSATIONS, MOCK_MESSAGES } from "./lib/mockData";
 import type { SettingsSectionId } from "./lib/settingsSections";
-import { CATEGORY_ORDER, classifyConversation, type MessageCategory } from "./lib/categories";
+import {
+  CATEGORY_ORDER,
+  builtinCategoryKey,
+  classifyConversation,
+  customCategoryKey,
+  resolveEffectiveCategoryKeys,
+  type MessageCategory,
+  type SyncedCustomCategory,
+} from "./lib/categories";
 import {
   parseMapsProvider,
   type MapsProvider,
@@ -205,6 +213,7 @@ const MAPS_PROVIDER_STORAGE_KEY = "relay.mapsProvider";
 const MAPS_PROVIDER_UPDATED_AT_STORAGE_KEY = "relay.mapsProviderUpdatedAt";
 const MUTED_CATEGORIES_STORAGE_KEY = "relay.mutedCategories";
 const SELECTED_CATEGORY_STORAGE_KEY = "relay.selectedCategory";
+const SELECTED_CUSTOM_CATEGORY_STORAGE_KEY = "relay.selectedCustomCategory";
 const SCHEDULED_STORAGE_KEY = "relay.scheduled";
 const DELAYED_SEND_SECONDS_STORAGE_KEY = "relay.delayed-send-seconds";
 const PINNED_MESSAGES_KEY = "relay.pinnedMessages";
@@ -421,6 +430,17 @@ function loadSelectedCategory(): MessageCategory | null {
     : null;
 }
 
+/**
+ * Round 67 item 14 — the last-selected custom category (`null` =
+ * All), like the built-in selection above. Validated against the
+ * synced categories when they arrive (a deleted id falls back to
+ * All), so the stored string needs no check here.
+ */
+function loadSelectedCustomCategory(): string | null {
+  const stored = loadJson<unknown>(SELECTED_CUSTOM_CATEGORY_STORAGE_KEY, null);
+  return typeof stored === "string" && stored !== "" ? stored : null;
+}
+
 function loadMutedCategories(): MessageCategory[] {
   return loadStringArray(MUTED_CATEGORIES_STORAGE_KEY).filter(
     (v): v is MessageCategory => (CATEGORY_ORDER as string[]).includes(v),
@@ -526,6 +546,21 @@ function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<MessageCategory | null>(loadSelectedCategory);
+  /**
+   * Round 67 item 14 — the phone's custom categories + their
+   * effective membership (`custom_categories` frame). The phone is
+   * the source of truth: the synced state replaces this outright,
+   * and the tabs render from it. The custom selection is mutually
+   * exclusive with the built-in one (picking either clears the
+   * other), like the phone's two selections.
+   */
+  const [customCategories, setCustomCategories] = useState<SyncedCustomCategory[]>([]);
+  const [customAssignments, setCustomAssignments] = useState<Map<string, Set<string>>>(
+    () => new Map(),
+  );
+  const [selectedCustomCategoryId, setSelectedCustomCategoryId] = useState<string | null>(
+    loadSelectedCustomCategory,
+  );
   // Settings carried over from mobile (Settings → Appearance /
   // Conversations / Notifications). All persisted; see SettingsView.
   const [amoled, setAmoled] = useState<boolean>(() =>
@@ -739,6 +774,11 @@ function App() {
   // state from callbacks registered once at mount.
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
+  // Round 67 item 14 — same mirror for the `onCustomCategories`
+  // callback (registered once at mount): a selected tab whose
+  // category vanished on the phone falls back to All.
+  const selectedCustomCategoryIdRef = useRef(selectedCustomCategoryId);
+  selectedCustomCategoryIdRef.current = selectedCustomCategoryId;
   const conversationsRef = useRef(conversations);
   conversationsRef.current = conversations;
   // Same mirrors for the notification decision in `onMessageNew` (also
@@ -1009,6 +1049,23 @@ function App() {
         // outright (the localStorage copy is only the pre-sync cache).
         lastSyncedMutedCategoriesRef.current = muted;
         setMutedCategories(muted);
+      },
+      // Round 67 item 14 — the phone's full custom-category state:
+      // the phone wins, the synced state replaces the desktop's
+      // outright. A selected tab whose category vanished (deleted
+      // on the phone) falls back to All, like the phone's
+      // staleness rule.
+      onCustomCategories: (state) => {
+        setCustomCategories(state.categories);
+        setCustomAssignments(state.assignments);
+        if (
+          selectedCustomCategoryIdRef.current !== null &&
+          !state.categories.some(
+            (c) => c.id === selectedCustomCategoryIdRef.current,
+          )
+        ) {
+          setSelectedCustomCategoryId(null);
+        }
       },
       // Round 66 — the engine's live typing snapshot changed (a
       // `typing` frame started/stopped a sender, or the expiry
@@ -2753,6 +2810,9 @@ function App() {
     saveJson(SELECTED_CATEGORY_STORAGE_KEY, category);
   }, [category]);
   useEffect(() => {
+    saveJson(SELECTED_CUSTOM_CATEGORY_STORAGE_KEY, selectedCustomCategoryId);
+  }, [selectedCustomCategoryId]);
+  useEffect(() => {
     saveJson(AMOLED_STORAGE_KEY, amoled);
   }, [amoled]);
   useEffect(() => {
@@ -2854,6 +2914,29 @@ function App() {
     return map;
   }, [conversations, notes]);
 
+  // Round 67 item 14 — one conversation's effective membership
+  // keys: the hub's assignment when it has one, otherwise the
+  // single classifier category (the phone's rule — a conversation
+  // with no explicit assignment shows in its classifier tab).
+  // Notes are always Personal, like in `categoryById` above.
+  const effectiveCategoryKeysById = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    for (const conversation of conversations) {
+      map.set(
+        conversation.id,
+        resolveEffectiveCategoryKeys(
+          conversation.id,
+          customAssignments,
+          classifyConversation(conversation),
+        ),
+      );
+    }
+    for (const note of notes) {
+      map.set(noteRowId(note.id), new Set([builtinCategoryKey("personal")]));
+    }
+    return map;
+  }, [conversations, notes, customAssignments]);
+
   // The list rows: conversations + notes interleaved by recency (the
   // note rows are mapped fresh every render — see `noteToConversation`).
   const displayConversations = useMemo(
@@ -2885,30 +2968,60 @@ function App() {
   // Sidebar rows: All plus every category with at least one visible
   // conversation, each with its unread tally (shown only when > 0).
   // Notes count toward Personal (they're unread 0, so they add the
-  // tab, never a tally).
+  // tab, never a tally). A conversation the hub assigned to two
+  // built-ins counts in both; one assigned only to a custom
+  // category counts in none.
   const tabs = useMemo<CategoryTabData[]>(() => {
-    const unreadByCategory = new Map<MessageCategory, number>();
+    const unreadByKey = new Map<string, number>();
     for (const conversation of displayConversations) {
       if (archivedSet.has(conversation.id)) continue;
-      const cat = categoryById.get(conversation.id);
-      if (cat) {
-        unreadByCategory.set(cat, (unreadByCategory.get(cat) ?? 0) + conversation.unread);
+      const keys = effectiveCategoryKeysById.get(conversation.id);
+      if (keys) {
+        for (const key of keys) {
+          unreadByKey.set(key, (unreadByKey.get(key) ?? 0) + conversation.unread);
+        }
       }
     }
     const list: CategoryTabData[] = [
       { category: null, unread: allUnread, muted: false },
     ];
     for (const cat of CATEGORY_ORDER) {
-      if (unreadByCategory.has(cat)) {
+      const key = builtinCategoryKey(cat);
+      if (unreadByKey.has(key)) {
         list.push({
           category: cat,
-          unread: unreadByCategory.get(cat) ?? 0,
+          unread: unreadByKey.get(key) ?? 0,
           muted: mutedCategories.includes(cat),
         });
       }
     }
+    // Round 67 item 14 — the custom tabs, after the built-ins, in
+    // the phone's order: one per custom category holding at least
+    // one visible conversation (the same empty-category rule as the
+    // built-ins — a brand-new category appears once it has a
+    // conversation). Custom mutes do not sync, so `muted` is false.
+    for (const custom of customCategories) {
+      const key = customCategoryKey(custom.id);
+      if (unreadByKey.has(key)) {
+        list.push({
+          category: null,
+          unread: unreadByKey.get(key) ?? 0,
+          muted: false,
+          customCategoryId: custom.id,
+          label: custom.name,
+          color: custom.color,
+        });
+      }
+    }
     return list;
-  }, [displayConversations, categoryById, archivedSet, allUnread, mutedCategories]);
+  }, [
+    displayConversations,
+    effectiveCategoryKeysById,
+    archivedSet,
+    allUnread,
+    mutedCategories,
+    customCategories,
+  ]);
 
   const sortedConversations = useMemo(() => {
     const visible =
@@ -3310,6 +3423,8 @@ function App() {
   // the list shows every conversation unfiltered. The stored category is
   // kept, so filtering resumes with it when the toggle comes back on.
   const effectiveCategory = showCategories ? category : null;
+  // Round 67 item 14 — the same for the custom selection.
+  const effectiveCustomCategoryId = showCategories ? selectedCustomCategoryId : null;
 
   /**
    * Round 57 — pick a maps provider (Settings → Maps app).
@@ -3430,7 +3545,22 @@ function App() {
 
   const selectCategory = (next: MessageCategory | null) => {
     setCategory(next);
+    // The two selections are mutually exclusive: picking a built-in
+    // clears the custom tab, like the phone's list.
+    setSelectedCustomCategoryId(null);
     // Picking a category returns to the conversation list.
+    setListView("conversations");
+  };
+
+  /**
+   * Round 67 item 14 — pick a custom tab (the twin of
+   * [selectCategory]): picking a custom tab clears the built-in
+   * selection, and tapping the selected tab again clears back to
+   * All (the Sidebar calls with null for that tap).
+   */
+  const selectCustomCategory = (next: string | null) => {
+    setSelectedCustomCategoryId(next);
+    setCategory(null);
     setListView("conversations");
   };
 
@@ -4627,6 +4757,8 @@ function App() {
           tabs={tabs}
           selectedCategory={category}
           onSelectCategory={selectCategory}
+          selectedCustomCategoryId={selectedCustomCategoryId}
+          onSelectCustomCategory={selectCustomCategory}
           showCategories={showCategories}
           collapsed={sidebarCollapsed}
           onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
@@ -4655,6 +4787,8 @@ function App() {
           onQueryChange={setQuery}
           category={effectiveCategory}
           categoryById={categoryById}
+          customCategoryId={effectiveCustomCategoryId}
+          effectiveCategoryKeysById={effectiveCategoryKeysById}
           pinnedIds={pinnedIds}
           mutedIds={mutedIds}
           blockedIds={blockedIds}

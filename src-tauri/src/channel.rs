@@ -190,6 +190,19 @@ const SYNC_MESSAGE_TYPES: &[&str] = &[
     "e2e_notices",
     "set_e2e_verified",
     "retry_e2e_probe",
+    // Round 66 — typing indicators: the peer-typing frame, hub
+    // → desktop only. Without this the desktop never learns a
+    // peer is typing — the forwarder silently drops the frame
+    // (no log, no error) and the list dots / thread bubble never
+    // render. The frontend engine already handles the frame.
+    "typing",
+    // Round 67 item 14 — custom category sync: the phone's full
+    // custom-category state, hub → desktop only. Without this
+    // the desktop never learns the phone's custom tabs — the
+    // forwarder silently drops the frame (no log, no error) and
+    // the tabs never render. The frontend engine already handles
+    // the frame.
+    "custom_categories",
 ];
 
 /// The live WebSocket to the hub (TLS stream over TCP).
@@ -1398,6 +1411,9 @@ mod tests {
             // (`set_category_muted` is client→server, so it stays
             // out of this server→client list).
             "category_mutes",
+            // Round 67 item 14 — custom category sync: the phone's
+            // full custom-category state.
+            "custom_categories",
             // Round 57 — maps provider sync: the phone's choice +
             // write marker (`set_maps_provider` is client→server,
             // so it stays out of this server→client list).

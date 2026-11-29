@@ -640,3 +640,132 @@ export function classifyConversation(conversation: Conversation): MessageCategor
     conversation.isGroup,
   );
 }
+
+// ---------------------------------------------------------------------------
+// Custom category sync (round 67 item 14)
+// ---------------------------------------------------------------------------
+
+/**
+ * One user-created category from the phone, as the desktop renders
+ * its tab. `id` is the hub's Room id as a decimal string (the wire
+ * carries ids as strings, like conversation ids); `color` is the
+ * wire `"#RRGGBB"`, or null when the category has none (the tab
+ * renders in the theme colours); `sortOrder` is the dense position
+ * in the user's order.
+ */
+export interface SyncedCustomCategory {
+  id: string;
+  name: string;
+  color: string | null;
+  sortOrder: number;
+}
+
+/**
+ * The phone's full custom-category state (`custom_categories`
+ * frame, sent on connect and on every change). `assignments` maps
+ * a conversation id to its EFFECTIVE membership keys
+ * (`"builtin:<name>"` / `"custom:<id>"`, the same keys as the
+ * phone's `conversations.categoryOrder`) — the categories the
+ * phone's list shows it in, as computed on the hub. A conversation
+ * with no explicit assignment is absent: the caller falls back to
+ * its own classifier for it.
+ */
+export interface CustomCategoriesSyncState {
+  categories: SyncedCustomCategory[];
+  assignments: Map<string, Set<string>>;
+}
+
+/** A category-membership key: `builtin:<name>` or `custom:<id>`. */
+export function builtinCategoryKey(category: MessageCategory): string {
+  return `builtin:${category}`;
+}
+
+/** The membership key for one custom category. */
+export function customCategoryKey(id: string): string {
+  return `custom:${id}`;
+}
+
+const COLOR_HEX = /^#[0-9A-Fa-f]{6}$/;
+
+/**
+ * Parse a `custom_categories` frame payload: the phone's full
+ * custom-category state. The wire fields are `categories` (an
+ * array of `{id, name, color?, sort_order}`, in the user's order)
+ * and `assignments` (an array of `{conversation_id, categories}`
+ * — only conversations WITH an explicit assignment). Unknown
+ * builtin names are dropped, assignments naming a category the
+ * frame does not define are dropped, duplicates collapse, and
+ * the categories are sorted by `sort_order` (then id) so the
+ * tabs render in the phone's order even if the frame lists them
+ * out of order. Anything malformed yields an empty state — never
+ * a throw (a bad frame must not kill the engine).
+ */
+export function parseCustomCategories(
+  payload: Record<string, unknown>,
+): CustomCategoriesSyncState {
+  const categories: SyncedCustomCategory[] = [];
+  const rawCategories = payload["categories"];
+  if (Array.isArray(rawCategories)) {
+    for (const raw of rawCategories) {
+      if (typeof raw !== "object" || raw === null) continue;
+      const entry = raw as Record<string, unknown>;
+      const id = entry["id"];
+      const name = entry["name"];
+      const sortOrder = entry["sort_order"];
+      if (typeof id !== "string" || id === "") continue;
+      if (typeof name !== "string" || name === "") continue;
+      if (typeof sortOrder !== "number" || !Number.isFinite(sortOrder)) continue;
+      const color = entry["color"];
+      categories.push({
+        id,
+        name,
+        color:
+          typeof color === "string" && COLOR_HEX.test(color) ? color : null,
+        sortOrder,
+      });
+    }
+  }
+  categories.sort((a, b) => a.sortOrder - b.sortOrder || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const knownCustom = new Set(categories.map((c) => customCategoryKey(c.id)));
+  const assignments = new Map<string, Set<string>>();
+  const rawAssignments = payload["assignments"];
+  if (Array.isArray(rawAssignments)) {
+    for (const raw of rawAssignments) {
+      if (typeof raw !== "object" || raw === null) continue;
+      const entry = raw as Record<string, unknown>;
+      const conversationId = entry["conversation_id"];
+      const keys = entry["categories"];
+      if (typeof conversationId !== "string" || conversationId === "") continue;
+      if (!Array.isArray(keys)) continue;
+      const found = new Set<string>();
+      for (const key of keys) {
+        if (typeof key !== "string") continue;
+        if (key.startsWith("builtin:")) {
+          const name = key.slice("builtin:".length);
+          if ((CATEGORY_ORDER as string[]).includes(name)) found.add(key);
+        } else if (key.startsWith("custom:")) {
+          if (knownCustom.has(key)) found.add(key);
+        }
+      }
+      if (found.size > 0) assignments.set(conversationId, found);
+    }
+  }
+  return { categories, assignments };
+}
+
+/**
+ * One conversation's effective membership keys: the hub's
+ * assignment when it has one, otherwise the single classifier
+ * category (the phone's rule — a conversation with no explicit
+ * assignment shows in its classifier tab). The returned set is a
+ * fresh copy; mutating it never touches the synced state.
+ */
+export function resolveEffectiveCategoryKeys(
+  conversationId: string,
+  assignments: Map<string, Set<string>>,
+  classified: MessageCategory,
+): Set<string> {
+  const assigned = assignments.get(conversationId);
+  if (assigned !== undefined) return new Set(assigned);
+  return new Set([builtinCategoryKey(classified)]);
+}

@@ -1437,11 +1437,105 @@ export function ThreadView({
     setBannerHeight(bannerRef.current?.offsetHeight ?? 0);
   }, [shownPinned]);
 
+  // Round 67, item 12 — the composer derivation + drag-drop
+  // effect live ABOVE the `!conversation` early return (a hook
+  // below it breaks the hook count — React error #310).
+  // Everything in this block is null-safe: `conversation` may
+  // be null here, so the placeholder / lock branches guard it.
+  // The composer hint doubles as the disabled-state explanation: while
+  // the hub isn't the default app the list banner carries the full
+  // story, so the placeholder reuses its words in short form.
+  // Round 36: a note isn't SMS, so `hub-not-default` never disables
+  // the note composer (or its placeholder) — only the connection
+  // states do.
+  const effectiveSendDisabledReason =
+    isNote && sendDisabledReason === "hub-not-default"
+      ? null
+      : sendDisabledReason;
+  const composerPlaceholder =
+    effectiveSendDisabledReason === "reconnecting"
+      ? "Reconnecting…"
+      : effectiveSendDisabledReason === "not-connected"
+        ? "Not connected"
+        : effectiveSendDisabledReason === "hub-not-default"
+          ? "Set Relay as the default on your phone to send"
+          : isNote
+            ? "Write a note"
+            : conversation !== null
+              ? composerPlaceholderForConversation(conversation)
+              : "Message";
+  // E2E — the little lock at the end of the input box, on an
+  // encrypted thread (1:1 or group — every member uses Relay).
+  const composerLocked =
+    conversation !== null && showComposerLock(conversation);
+  const composerDisabled = effectiveSendDisabledReason !== null;
+
+  /**
+   * Round 62, item 15 — the Tauri drag-drop event is the REAL drop
+   * path in the app (see the comment above `handleThreadDragOver`):
+   * Tauri claims the drop and hands over OS paths, so this listener
+   * reads each path back through `read_dropped_file` and stages the
+   * resulting `File`s exactly like the DOM drop above. The listener
+   * lives only while a thread is open (this component mounts per
+   * thread), so a drop anywhere on the window with a thread open
+   * stages into that thread's composer — the open thread is the
+   * drop target. Unreadable paths are counted, not thrown: one bad
+   * file must not drop the rest of the drag, and the count shows in
+   * the composer's error line.
+   *
+   * Round 67, item 12 — this effect MUST live above the
+   * `!conversation` early return: it is a hook, and a hook below
+   * the return runs on one render fewer (fresh load, no
+   * conversation) than on the next (a thread open) — React error
+   * #310, the white screen on first tap. The `!conversation`
+   * guard + `conversation` dep mean the listener only registers
+   * while a thread is open. The composer derivation above it
+   * moved up for the same reason (the effect's dep array reads
+   * `composerDisabled`); both blocks are null-safe.
+   */
+  useEffect(() => {
+    if (!conversation) return;
+    if (!isTauri()) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    const onDropEvent = (event: { payload: DragDropEvent }) => {
+      const drop = event.payload;
+      if (drop.type !== "drop") return;
+      if (isNote || composerDisabled) return;
+      void (async () => {
+        const { files, failed } = await droppedPathsToFiles(drop.paths);
+        if (failed > 0) {
+          setStageError(
+            `Couldn't read ${failed} dropped file${failed === 1 ? "" : "s"} — try the attach menu instead.`,
+          );
+        }
+        if (files.length === 0) return;
+        const { images, others } = splitPastedFiles(files);
+        if (images.length > 0) stageFiles(images, "photo");
+        if (others.length > 0) stageFiles(others, "file");
+      })();
+    };
+    void getCurrentWindow()
+      .onDragDropEvent(onDropEvent)
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [isNote, composerDisabled, conversation]);
+
   // Empty state — AFTER all hooks. It used to sit above the banner
   // effect and the OTP memo, so the first render (no conversation) ran
   // fewer hooks than the render after a tap: React error #310, the
   // white screen on first tap (2026-11-13). Everything below sees a
   // non-null conversation; everything above is null-safe.
+  // Round 67, item 12 — the drag-drop effect + composer derivation
+  // moved above this return (they were the only hook / hook input
+  // that sat below it); never move a hook back below this line.
   if (!conversation) {
     // Which empty-state variant shows (see `threadEmptyState`):
     // connected → the select line; a linked phone being reached →
@@ -1918,79 +2012,6 @@ export function ThreadView({
   const headerAvatar =
     threadAddress !== null ? (avatarFor?.(threadAddress) ?? null) : null;
   const showMic = draft.trim().length === 0;
-  // The composer hint doubles as the disabled-state explanation: while
-  // the hub isn't the default app the list banner carries the full
-  // story, so the placeholder reuses its words in short form.
-  // Round 36: a note isn't SMS, so `hub-not-default` never disables
-  // the note composer (or its placeholder) — only the connection
-  // states do.
-  const effectiveSendDisabledReason =
-    isNote && sendDisabledReason === "hub-not-default"
-      ? null
-      : sendDisabledReason;
-  const composerPlaceholder =
-    effectiveSendDisabledReason === "reconnecting"
-      ? "Reconnecting…"
-      : effectiveSendDisabledReason === "not-connected"
-        ? "Not connected"
-        : effectiveSendDisabledReason === "hub-not-default"
-          ? "Set Relay as the default on your phone to send"
-          : isNote
-            ? "Write a note"
-            : composerPlaceholderForConversation(conversation);
-  // E2E — the little lock at the end of the input box, on an
-  // encrypted thread (1:1 or group — every member uses Relay).
-  const composerLocked = showComposerLock(conversation);
-  const composerDisabled = effectiveSendDisabledReason !== null;
-
-  /**
-   * Round 62, item 15 — the Tauri drag-drop event is the REAL drop
-   * path in the app (see the comment above `handleThreadDragOver`):
-   * Tauri claims the drop and hands over OS paths, so this listener
-   * reads each path back through `read_dropped_file` and stages the
-   * resulting `File`s exactly like the DOM drop above. The listener
-   * lives only while a thread is open (this component mounts per
-   * thread), so a drop anywhere on the window with a thread open
-   * stages into that thread's composer — the open thread is the
-   * drop target. Unreadable paths are counted, not thrown: one bad
-   * file must not drop the rest of the drag, and the count shows in
-   * the composer's error line. (Placed here, after
-   * `composerDisabled` is declared: the effect's dependency array
-   * reads it on render.)
-   */
-  useEffect(() => {
-    if (!isTauri()) return;
-    let unlisten: (() => void) | undefined;
-    let cancelled = false;
-    const onDropEvent = (event: { payload: DragDropEvent }) => {
-      const drop = event.payload;
-      if (drop.type !== "drop") return;
-      if (isNote || composerDisabled) return;
-      void (async () => {
-        const { files, failed } = await droppedPathsToFiles(drop.paths);
-        if (failed > 0) {
-          setStageError(
-            `Couldn't read ${failed} dropped file${failed === 1 ? "" : "s"} — try the attach menu instead.`,
-          );
-        }
-        if (files.length === 0) return;
-        const { images, others } = splitPastedFiles(files);
-        if (images.length > 0) stageFiles(images, "photo");
-        if (others.length > 0) stageFiles(others, "file");
-      })();
-    };
-    void getCurrentWindow()
-      .onDragDropEvent(onDropEvent)
-      .then((fn) => {
-        if (cancelled) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-      unlisten?.();
-    };
-  }, [isNote, composerDisabled]);
   const popupMessage = popup
     ? messages.find((m) => m.id === popup.messageId)
     : undefined;

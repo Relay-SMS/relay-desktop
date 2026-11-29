@@ -27,6 +27,16 @@ export interface CategoryTabData {
   unread: number;
   /** True when the category's notifications are muted (phone truth). */
   muted: boolean;
+  /**
+   * Round 67 item 14 — a custom-category tab: the hub's category
+   * id, display name, and colour. Present only for custom tabs —
+   * their `category` is null, like All, so the id is the
+   * discriminator. Custom tabs are never muted (only the built-in
+   * mute set syncs).
+   */
+  customCategoryId?: string;
+  label?: string;
+  color?: string | null;
 }
 
 /** A tally badge caps at 99 — above it the badge reads "99+". */
@@ -38,6 +48,14 @@ interface SidebarProps {
   tabs: CategoryTabData[];
   selectedCategory: MessageCategory | null;
   onSelectCategory: (category: MessageCategory | null) => void;
+  /**
+   * Round 67 item 14 — the selected custom-category tab + its
+   * selector (the custom selection is mutually exclusive with the
+   * built-in one: picking either clears the other). Optional
+   * until App wires them — no custom tabs render without them.
+   */
+  selectedCustomCategoryId?: string | null;
+  onSelectCustomCategory?: (id: string | null) => void;
   /** Settings → Conversations: hide the Categories section when off. */
   showCategories: boolean;
   collapsed: boolean;
@@ -93,6 +111,8 @@ export function Sidebar({
   tabs,
   selectedCategory,
   onSelectCategory,
+  selectedCustomCategoryId = null,
+  onSelectCustomCategory = () => {},
   showCategories,
   collapsed,
   onToggleCollapse,
@@ -136,22 +156,44 @@ export function Sidebar({
           {showCategories && (
             <div className="sidebar-categories" role="tablist" aria-label="Conversation categories">
           {tabs.map((tab) => {
-            const isSelected = tab.category === selectedCategory;
-            const label = tab.category === null ? "All" : CATEGORY_LABELS[tab.category];
+            const isCustom = tab.customCategoryId !== undefined;
+            const isSelected = isCustom
+              ? tab.customCategoryId === selectedCustomCategoryId
+              : tab.category === selectedCategory;
+            const label = isCustom
+              ? (tab.label ?? tab.customCategoryId ?? "")
+              : tab.category === null
+                ? "All"
+                : CATEGORY_LABELS[tab.category];
             return (
               <button
-                key={tab.category ?? "all"}
+                key={tab.customCategoryId ?? tab.category ?? "all"}
                 type="button"
                 role="tab"
                 aria-selected={isSelected}
                 className={`sidebar-category${isSelected ? " selected" : ""}`}
                 onClick={() => {
                   // Tapping the selected row again clears back to All.
-                  onSelectCategory(isSelected ? null : tab.category);
+                  if (isCustom) {
+                    onSelectCustomCategory(
+                      isSelected ? null : (tab.customCategoryId ?? null),
+                    );
+                  } else {
+                    onSelectCategory(isSelected ? null : tab.category);
+                  }
                 }}
               >
                 <span className="sidebar-category-icon">
-                  <CategoryIcon category={tab.category} size={20} />
+                  {isCustom ? (
+                    <span
+                      className="sidebar-category-dot"
+                      style={
+                        tab.color ? { backgroundColor: tab.color } : undefined
+                      }
+                    />
+                  ) : (
+                    <CategoryIcon category={tab.category} size={20} />
+                  )}
                 </span>
                 <span className="sidebar-category-label">{label}</span>
                 {tab.unread > 0 && (
@@ -278,20 +320,46 @@ export function Sidebar({
           {showCategories && (
             <div className="sidebar-rail-categories" role="tablist" aria-label="Conversation categories">
               {tabs.map((tab) => {
-                const isSelected = tab.category === selectedCategory;
-                const label = tab.category === null ? "All" : CATEGORY_LABELS[tab.category];
+                const isCustom = tab.customCategoryId !== undefined;
+                const isSelected = isCustom
+                  ? tab.customCategoryId === selectedCustomCategoryId
+                  : tab.category === selectedCategory;
+                const label = isCustom
+                  ? (tab.label ?? tab.customCategoryId ?? "")
+                  : tab.category === null
+                    ? "All"
+                    : CATEGORY_LABELS[tab.category];
                 return (
                   <RailButton
-                    key={tab.category ?? "all"}
+                    key={tab.customCategoryId ?? tab.category ?? "all"}
                     label={label}
                     onClick={() => {
                       // Same toggle as the full rows: tapping the
                       // selected category again clears back to All.
-                      onSelectCategory(isSelected ? null : tab.category);
+                      if (isCustom) {
+                        onSelectCustomCategory(
+                          isSelected ? null : (tab.customCategoryId ?? null),
+                        );
+                      } else {
+                        onSelectCategory(isSelected ? null : tab.category);
+                      }
                     }}
                     active={isSelected}
                     badge={tab.unread}
-                    icon={<CategoryIcon category={tab.category} size={20} />}
+                    icon={
+                      isCustom ? (
+                        <span
+                          className="sidebar-category-dot"
+                          style={
+                            tab.color
+                              ? { backgroundColor: tab.color }
+                              : undefined
+                          }
+                        />
+                      ) : (
+                        <CategoryIcon category={tab.category} size={20} />
+                      )
+                    }
                   />
                 );
               })}

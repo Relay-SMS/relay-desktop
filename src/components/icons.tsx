@@ -779,6 +779,29 @@ export function ShieldCheckmarkIcon(props: IconProps) {
   );
 }
 
+/** Open folder outline — Kristin's folder-open-outline.svg, 19x19
+ * viewBox. The icon for a custom (user-created) category tab, in
+ * place of the colour dot round 67 used. The stroke follows
+ * currentColor, so the tab tints it with the category's own colour. */
+export function FolderOpenOutlineIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 19 19" fill="none" stroke="currentColor">
+      <path
+        d="M2.375 7.125V4.45312C2.375 4.05944 2.53139 3.68189 2.80976 3.40351C3.08814 3.12514 3.46569 2.96875 3.85938 2.96875H6.67561C6.96869 2.96876 7.25522 3.05553 7.49906 3.21813L8.53219 3.90687C8.77603 4.06947 9.06256 4.15624 9.35564 4.15625H15.1406C15.5343 4.15625 15.9119 4.31264 16.1902 4.59101C16.4686 4.86939 16.625 5.24694 16.625 5.64062V7.125"
+        strokeWidth="1.1875"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M17.8089 8.40713L17.2069 14.5469C17.2069 14.9401 17.0509 15.3173 16.7731 15.5956C16.4953 15.8739 16.1184 16.0306 15.7252 16.0312H3.27497C2.88174 16.0306 2.50485 15.8739 2.22704 15.5956C1.94922 15.3173 1.79319 14.9401 1.79319 14.5469L1.19128 8.40713C1.17821 8.24373 1.19912 8.07939 1.25269 7.92446C1.30625 7.76953 1.39132 7.62738 1.50252 7.50694C1.61372 7.3865 1.74865 7.29039 1.89882 7.22465C2.04899 7.15892 2.21114 7.12499 2.37507 7.125H16.6288C16.7924 7.1255 16.9541 7.15981 17.1039 7.22577C17.2536 7.29173 17.3881 7.38791 17.4989 7.5083C17.6097 7.62868 17.6944 7.77066 17.7477 7.92534C17.8011 8.08001 17.8219 8.24404 17.8089 8.40713Z"
+        strokeWidth="1.1875"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </Base>
+  );
+}
+
 /** Bank card — card-outline.svg, 21x21 viewBox. The Transactions row. */
 export function CardIcon(props: IconProps) {
   return (

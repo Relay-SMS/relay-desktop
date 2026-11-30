@@ -8,6 +8,7 @@ import {
   ChatbubblesIcon,
   CheckmarkIcon,
   CreateIcon,
+  FolderOpenOutlineIcon,
   MoreVertIcon,
   NewGroupIcon,
   NoteIcon,
@@ -186,11 +187,12 @@ export function Sidebar({
                 <span className="sidebar-category-icon">
                   {isCustom ? (
                     <span
-                      className="sidebar-category-dot"
                       style={
-                        tab.color ? { backgroundColor: tab.color } : undefined
+                        tab.color ? { color: tab.color } : undefined
                       }
-                    />
+                    >
+                      <FolderOpenOutlineIcon size={20} />
+                    </span>
                   ) : (
                     <CategoryIcon category={tab.category} size={20} />
                   )}
@@ -349,13 +351,12 @@ export function Sidebar({
                     icon={
                       isCustom ? (
                         <span
-                          className="sidebar-category-dot"
                           style={
-                            tab.color
-                              ? { backgroundColor: tab.color }
-                              : undefined
+                            tab.color ? { color: tab.color } : undefined
                           }
-                        />
+                        >
+                          <FolderOpenOutlineIcon size={20} />
+                        </span>
                       ) : (
                         <CategoryIcon category={tab.category} size={20} />
                       )

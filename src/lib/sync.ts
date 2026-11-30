@@ -146,6 +146,7 @@ import {
   scheduleMessage as invokeScheduleMessage,
   sendMessage,
   sendReadReceipt as invokeSendReadReceipt,
+  sendTyping as invokeSendTyping,
   setCategoryMuted as invokeSetCategoryMuted,
   setChatColor as invokeSetChatColor,
   setE2eVerified as invokeSetE2eVerified,
@@ -611,8 +612,9 @@ export interface SyncEngineCallbacks {
    * started/stopped a sender, or the expiry sweep dropped one).
    * Conversation id → sender addresses currently typing there, in
    * first-seen order; only conversations with a live typist appear.
-   * Hub → desktop only — the desktop never sends typing. Optional:
-   * only the app shell reads it.
+   * Hub → desktop only — this callback is the display half. The
+   * send half is round 70: `sendTyping` (below) + `TypingSender`
+   * (`src/lib/typingSend.ts`). Optional: only the app shell reads it.
    */
   onTypingChanged?: (typing: TypingSendersByConversation) => void;
   /**
@@ -3782,6 +3784,28 @@ export class SyncEngine {
   }
 
   /**
+   * Round 70 — send one typing indication to the hub
+   * (`typing: true` starts it, `false` stops it; the phone
+   * forwards it to the peer as the 0x04/0x05 data SMS). The
+   * caller is `TypingSender` (`src/lib/typingSend.ts`), which
+   * owns the debounce — this method sends exactly one frame,
+   * best-effort like `sendReadReceipt`: a failed invoke is
+   * swallowed, and the next heartbeat (START) or idle STOP
+   * repairs it. The phone owns the gating (its own toggle,
+   * encrypted peer), so the desktop sends whenever the composer
+   * holds text on an encrypted thread.
+   */
+  async sendTyping(conversationId: string, typing: boolean): Promise<void> {
+    try {
+      await invokeSendTyping(conversationId, typing);
+    } catch {
+      // Best-effort: a lost START is repaired by the heartbeat, a
+      // lost STOP by the next idle STOP — and the peer expires a
+      // sender on its own 10s clock anyway.
+    }
+  }
+
+  /**
    * Set one flag (pin / archive / mute / block) on the phone. The caller
    * toggles optimistically first; if the frame never leaves (no
    * session), the revert fires at once — the phone never saw it, so
@@ -5054,8 +5078,10 @@ export class SyncEngine {
   /**
    * Round 66 — a peer's typing frame from the hub:
    * `{"type":"typing","conversation_id":"123","sender":"+14845551234",
-   * "typing":true,"t":1732800000000}`. Hub → desktop only; the
-   * desktop never sends typing.
+   * "typing":true,"t":1732800000000}`. Hub → desktop only — this
+   * handler is the display half. The send half is round 70:
+   * `sendTyping` + `TypingSender` (`src/lib/typingSend.ts`),
+   * which sends a `send_typing` frame (a different wire type).
    *
    * START (`typing: true`) adds the sender — or refreshes its
    * expiry when it is already live (the hub re-sends START every

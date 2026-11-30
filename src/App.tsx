@@ -150,6 +150,7 @@ import { formatPhoneNumberForDisplay } from "./lib/phoneFormat";
 import { toggleReaction } from "./lib/reactions";
 import { voiceLabel } from "./lib/voiceRecorder";
 import type { TypingSendersByConversation } from "./lib/typing";
+import { TypingSender } from "./lib/typingSend";
 import type { PresenceByConversation } from "./lib/presence";
 import { computeReadUpTo } from "./lib/readReceipts";
 import { loadJson, loadStringArray, saveJson } from "./lib/prefs";
@@ -2467,6 +2468,24 @@ function App() {
     };
   }, []);
 
+  // Round 70 — the typing SEND side (desktop → hub → peer): one
+  // `TypingSender` for the app's lifetime, fed from the composer's
+  // draft effect (`onComposerTyping` below). The send function reads
+  // `engineRef` lazily, so it works even if the engine mounts
+  // after this effect. `dispose()` on unmount sends STOP if a
+  // START is live, so the peer's indicator never sticks.
+  const typingSenderRef = useRef<TypingSender | null>(null);
+  useEffect(() => {
+    const sender = new TypingSender((conversationId, typing) => {
+      void engineRef.current?.sendTyping(conversationId, typing);
+    });
+    typingSenderRef.current = sender;
+    return () => {
+      sender.dispose();
+      typingSenderRef.current = null;
+    };
+  }, []);
+
   // HFP (Bluetooth calling) once at startup: queries the session
   // state and subscribes to the HFP events (see `hfp.ts`). Outside
   // the desktop app there is no bridge and this is a no-op — the
@@ -3612,6 +3631,24 @@ function App() {
     );
   }, []);
   markThreadReadRef.current = markThreadRead;
+
+  /**
+   * Round 70 — report composer typing to the hub (typing SEND):
+   * ThreadView's draft effect calls this on every draft change
+   * with whether the draft holds text; the `TypingSender` owns
+   * the debounce (START once, 4s heartbeat, STOP on idle /
+   * send / clear / conversation-switch). Stable identity, so
+   * ThreadView's effect doesn't re-run on App renders. The
+   * sender is null only before its mount effect runs — ThreadView
+   * can't type before that (its mount effect fires with an empty
+   * draft, a no-op STOP).
+   */
+  const reportComposerTyping = useCallback(
+    (conversationId: string, hasText: boolean) => {
+      typingSenderRef.current?.input(conversationId, hasText);
+    },
+    [],
+  );
 
   const selectCategory = (next: MessageCategory | null) => {
     setCategory(next);
@@ -5030,6 +5067,10 @@ function App() {
             onRequestAvatar={requestAvatar}
             resolveContactName={resolveContactName}
             typingByConversation={typingByConversation}
+            // Round 70 — typing SEND: ThreadView's draft effect
+            // reports composer activity here; the TypingSender
+            // debounces it into `send_typing` frames.
+            onComposerTyping={reportComposerTyping}
             // Round 69, item 3(b) — the live presence snapshot for
             // the open thread's header ("Active now" / "Last seen …").
             presenceByConversation={presenceByConversation}

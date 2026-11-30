@@ -2488,9 +2488,10 @@ button.list-banner {
 
 /* Round 48 — plain (not encrypted) composer: the mic/schedule
    button goes green, like mobile's send button; encrypted stays
-   brand blue. Groups are never encrypted, so they're green; notes
-   have no mic/schedule button. A custom accent overrides both
-   (--brand-plain is set by deriveAccentVars). */
+   brand blue. Groups are never encrypted, so they're green. Notes
+   are encrypted, so the note mic stays brand blue (round 70) —
+   it never gets `composer-btn-plain`. A custom accent overrides
+   both (--brand-plain is set by deriveAccentVars). */
 .schedule-button.composer-btn-plain,
 .mic-button.composer-btn-plain {
   background: var(--brand-plain);

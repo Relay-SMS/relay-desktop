@@ -45,7 +45,7 @@ import {
   type PendingDelayedSend,
 } from "../lib/delayedSend";
 import { noteAttachmentId } from "../lib/attachments";
-import { voiceLabel } from "../lib/voiceRecorder";
+import { micButtonClassName, voiceLabel } from "../lib/voiceRecorder";
 import { VoiceRecorder } from "./VoiceRecorder";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import { reactionByName } from "../lib/reactions";
@@ -266,6 +266,15 @@ interface ThreadViewProps {
    * The thread reads only its own conversation's senders.
    */
   typingByConversation?: TypingSendersByConversation;
+  /**
+   * Round 70 — report composer typing to the hub (typing SEND,
+   * App-owned): called on every draft change with whether the
+   * draft holds text; the App's `TypingSender` debounces it into
+   * `send_typing` frames (START once, 4s heartbeat, STOP on
+   * idle / send / clear / conversation-switch). Absent outside
+   * the desktop app (the preview has no sync).
+   */
+  onComposerTyping?: (conversationId: string, hasText: boolean) => void;
   /**
    * Round 69, item 3(b) — the engine's live presence snapshot
    * (App-owned): conversation id → epoch-millis of the peer's last
@@ -534,6 +543,7 @@ export function ThreadView({
   onRequestAvatar,
   resolveContactName,
   typingByConversation,
+  onComposerTyping,
   presenceByConversation,
   onOpenDetail,
   onCall,
@@ -1556,6 +1566,22 @@ export function ThreadView({
   const composerLocked =
     conversation !== null && showComposerLock(conversation);
   const composerDisabled = effectiveSendDisabledReason !== null;
+
+  // Round 70 — typing SEND: the draft is the single source of
+  // typing activity. Every keystroke/paste flows through the
+  // input's onChange into `setDraft`, and every send / clear /
+  // conversation-switch clears it (`setDraft("")`), so watching
+  // the draft covers START, STOP-on-send, STOP-on-clear, and
+  // STOP-on-switch with no extra call sites — and the only
+  // programmatic non-empty set (restoring the pre-edit draft on
+  // cancel) is note-only, which this gate excludes. Gated to
+  // encrypted message threads (`composerLocked`, not a note):
+  // the peer on a plain thread hasn't proven it runs Relay, and
+  // the phone drops the frame there anyway.
+  useEffect(() => {
+    if (isNote || !composerLocked || conversation === null) return;
+    onComposerTyping?.(conversation.id, draft.trim().length > 0);
+  }, [draft, conversation?.id, isNote, composerLocked, onComposerTyping]);
 
   /**
    * Round 62, item 15 — the Tauri drag-drop event is the REAL drop
@@ -3420,11 +3446,12 @@ export function ThreadView({
                 there (Enter saves the entry). Round 48 — the button
                 is green on a plain thread and blue on an encrypted
                 one (composerLocked), like mobile's send button; a
-                plain group stays green. */}
+                plain group stays green. Notes are encrypted, so
+                the note mic stays brand blue too (isNote). */}
             {showMic ? (
               <button
                 type="button"
-                className={`mic-button${composerLocked ? "" : " composer-btn-plain"}`}
+                className={micButtonClassName(composerLocked, isNote)}
                 onClick={() => setVoiceOpen(true)}
                 disabled={composerDisabled}
                 aria-label="Voice message"

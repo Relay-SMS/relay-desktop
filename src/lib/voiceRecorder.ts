@@ -28,6 +28,21 @@
 import { MMS_PAYLOAD_CAP_BYTES } from "./mediaPrep";
 import { formatDurationMs } from "./audioWaveform";
 
+/**
+ * The composer mic button's class: brand blue on an encrypted
+ * thread or in a note (notes are encrypted), green on a plain
+ * thread — the same green/blue rule as the send button (round 48).
+ * Round 70: notes stay blue — they were green before because
+ * `composerLocked` is false for notes, so the button picked up
+ * `composer-btn-plain` (green) instead of staying brand blue.
+ */
+export function micButtonClassName(
+  composerLocked: boolean,
+  isNote: boolean,
+): string {
+  return `mic-button${composerLocked || isNote ? "" : " composer-btn-plain"}`;
+}
+
 /** The MIME type of a recorded voice clip: AMR-NB in 3GP. */
 export const VOICE_MIME_TYPE = "audio/3gpp";
 /** The file name the phone itself stores for a voice clip. */

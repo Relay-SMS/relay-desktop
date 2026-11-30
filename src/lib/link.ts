@@ -494,6 +494,27 @@ export async function sendReadReceipt(
 }
 
 /**
+ * Round 70 — ask the hub to send a typing indication to a
+ * conversation's peer (`typing: true` starts it, `false` stops
+ * it; the phone sends the 0x04/0x05 data SMS and owns the gating
+ * — its own toggle, encrypted peer). Fire-and-forget like
+ * `sendReadReceipt`: rejects with "not connected" when no session
+ * is live, and the caller (the engine's `sendTyping`) swallows
+ * that — a lost START/STOP is repaired by the next heartbeat or
+ * the idle STOP.
+ */
+export async function sendTyping(
+  conversationId: string,
+  typing: boolean,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("send_typing", {
+    conversationId,
+    typing,
+  });
+}
+
+/**
  * Ask the hub to mark every conversation read (Slice 3). Rejects with
  * "not connected" when no session is live.
  */

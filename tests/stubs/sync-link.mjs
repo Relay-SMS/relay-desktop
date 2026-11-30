@@ -59,6 +59,7 @@ export function resetSyncLink() {
   failNextSetChatColorCount = 0;
   markReadCalls.length = 0;
   sendReadReceiptCalls.length = 0;
+  sendTypingCalls.length = 0;
   conversationActionCalls.length = 0;
   setE2eVerifiedCalls.length = 0;
   retryE2eProbeCalls.length = 0;
@@ -169,6 +170,18 @@ export function getSendReadReceiptCalls() {
 
 export async function sendReadReceipt(conversationId, readUpTo) {
   sendReadReceiptCalls.push({ conversationId, readUpTo });
+}
+
+/** `sendTyping` calls, in order — the round-70 typing-send tests assert on them. */
+const sendTypingCalls = [];
+
+/** `{ conversationId, typing }` objects `sendTyping` was called with, in order. */
+export function getSendTypingCalls() {
+  return sendTypingCalls.map((call) => ({ ...call }));
+}
+
+export async function sendTyping(conversationId, typing) {
+  sendTypingCalls.push({ conversationId, typing });
 }
 
 export async function markAllRead() {}

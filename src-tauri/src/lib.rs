@@ -23,6 +23,7 @@ mod notes_crypto;
 mod notifications;
 mod ringtone;
 mod sync;
+mod voice_capture;
 
 use std::sync::Arc;
 
@@ -597,6 +598,34 @@ async fn send_read_receipt(
     });
     let json = serde_json::to_string(&value)
         .map_err(|e| format!("cannot encode send-read-receipt request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Round 70 — ask the hub to send a typing indication to a
+/// conversation's peer: `typing: true` starts it, `false` stops it
+/// (the phone sends the 0x04 typing packet for 1:1 / 0x05 for
+/// groups, mobile round 70). The phone owns the gating — its own
+/// typing toggle, encrypted peer — so the desktop sends whenever
+/// the composer holds text on an encrypted thread, and the phone
+/// drops the frame when the gates fail. Fire-and-forget, like
+/// `send_read_receipt`: no ack frame comes back, and an unknown
+/// type on an older phone is its problem to ignore, not this
+/// command's. Errors with "not connected" when no session is live.
+/// The JS side sends camelCase `conversationId`.
+#[tauri::command]
+async fn send_typing(
+    conversation_id: String,
+    typing: bool,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "send_typing",
+        "conversation_id": conversation_id,
+        "typing": typing,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode send-typing request: {e}"))?;
     manager.send_sync_message(json).await
 }
 
@@ -1280,6 +1309,29 @@ pub fn run() {
                 .add_migrations("sqlite:relay.db", db::migrations())
                 .build(),
         )
+        // Webview permissions (round 70): the app never registered
+        // one, so wry never connected to WebKitGTK's
+        // permission-request signal and WebKitGTK denied every
+        // getUserMedia call by default — which is why voice
+        // recording failed with "not available" while calls (native
+        // Rust audio, no webview involved) worked. Allow the
+        // microphone (voice recording's getUserMedia fallback) and
+        // the camera (video calls); everything else falls through
+        // to the default handling. Tauri 2.12.5: the handler
+        // receives the `PermissionKind` and returns the desired
+        // `PermissionResponse`; Linux is "fully supported via
+        // WebKitGTK's permission-request signal" (wry 0.57.2 maps
+        // `PermissionKind::Microphone` to WebKitGTK's
+        // `UserMediaPermissionRequest`).
+        .on_permission_request(|_, kind| {
+            use tauri::webview::{PermissionKind, PermissionResponse};
+            match kind {
+                PermissionKind::Microphone | PermissionKind::Camera => {
+                    PermissionResponse::Allow
+                }
+                _ => PermissionResponse::Default,
+            }
+        })
         .setup(|app| {
             app.manage(Arc::new(ChannelManager::new(app.handle().clone())));
             // Bluetooth HFP hands-free calling (Linux only — see
@@ -1300,6 +1352,10 @@ pub fn run() {
             // `mic_test.rs`) — one test at a time, driven from
             // Settings → Advanced.
             app.manage(mic_test::MicTestManager::new(app.handle().clone()));
+            // Voice-message recording: the native mic capture (see
+            // `voice_capture.rs`) — one capture at a time, driven
+            // from the composer mic button.
+            app.manage(voice_capture::VoiceCaptureManager::new());
             // Runtime video playback (see `media.rs`): live decode
             // sessions, keyed by the frontend's session id.
             app.manage(Arc::new(media::PlayerState::new()));
@@ -1354,6 +1410,7 @@ pub fn run() {
             mark_read,
             mark_all_read,
             send_read_receipt,
+            send_typing,
             conversation_action,
             set_category_muted,
             set_maps_provider,
@@ -1408,6 +1465,15 @@ pub fn run() {
             audio::test_speaker,
             mic_test::start_mic_test,
             mic_test::stop_mic_test,
+            // Voice-message recording (round 70 — the native mic
+            // capture in `voice_capture.rs`). The webview's
+            // getUserMedia cannot start the audio device on
+            // Kristin's machine, so the composer records through
+            // Rust instead; the getUserMedia path stays as the
+            // fallback.
+            voice_capture::start_voice_capture,
+            voice_capture::stop_voice_capture,
+            voice_capture::cancel_voice_capture,
             // Bluetooth HFP hands-free calling (Linux only — see
             // `hfp.rs`). The commands exist on every platform; on
             // macOS/Windows `hfp_status` reports unavailable and the

@@ -10,6 +10,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import {
   defaultCustomDateTime,
+  formatScheduledFor,
   normalizeHour,
   normalizeMinute,
   parseCustomDateTime,
@@ -93,6 +94,49 @@ describe("schedulePresets", () => {
     const inOneHour = presets.find((p) => p.isInOneHour)!;
     assert.ok(presetLabel(inOneHour, now).startsWith("In 1 hour · "));
     assert.ok(presetLabel(inOneHour, now).includes("11:30"));
+  });
+});
+
+describe("formatScheduledFor", () => {
+  // 2026-11-20 is a Friday; 11-23 is the following Monday.
+  test("same day reads Today", () => {
+    const now = at(2026, 11, 20, 10, 30);
+    assert.equal(
+      formatScheduledFor(at(2026, 11, 20, 22, 49), now),
+      "Scheduled for Today at 10:49 PM",
+    );
+  });
+
+  test("tomorrow reads Tomorrow", () => {
+    const now = at(2026, 11, 20, 10, 30);
+    assert.equal(
+      formatScheduledFor(at(2026, 11, 21, 9, 0), now),
+      "Scheduled for Tomorrow at 9:00 AM",
+    );
+  });
+
+  test("within the week reads the weekday short name", () => {
+    const now = at(2026, 11, 20, 10, 30);
+    assert.equal(
+      formatScheduledFor(at(2026, 11, 23, 10, 49), now),
+      "Scheduled for Mon at 10:49 AM",
+    );
+  });
+
+  test("beyond the week reads M/D", () => {
+    const now = at(2026, 11, 20, 10, 30);
+    assert.equal(
+      formatScheduledFor(at(2026, 11, 30, 10, 49), now),
+      "Scheduled for 11/30 at 10:49 AM",
+    );
+  });
+
+  test("a stale past time falls back to Today", () => {
+    const now = at(2026, 11, 20, 10, 30);
+    assert.equal(
+      formatScheduledFor(at(2026, 11, 20, 9, 0), now),
+      "Scheduled for Today at 9:00 AM",
+    );
   });
 });
 

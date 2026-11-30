@@ -22,7 +22,16 @@ import { ScheduleDialog } from "./components/ScheduleDialog";
 import { SyncDialog } from "./components/SyncDialog";
 import { SyncModePrompt } from "./components/SyncModePrompt";
 import "./components/ChatColors.css";
-import { deriveAccentVars, parseAccentColor } from "./lib/accent";
+import {
+  accentValueString,
+  deriveAccentVars,
+  parseAccentValue,
+} from "./lib/accent";
+import {
+  getChatBackground,
+  getChatBrightness,
+} from "./lib/chatBackground";
+import { resolveAccentGradient } from "./lib/chatGradients";
 import {
   absolutePathFor,
   base64urlDecode,
@@ -149,6 +158,12 @@ import {
 import { formatPhoneNumberForDisplay } from "./lib/phoneFormat";
 import { toggleReaction } from "./lib/reactions";
 import { voiceLabel } from "./lib/voiceRecorder";
+import {
+  loadVoiceCompatMode,
+  loadVoiceLimitLength,
+  saveVoiceCompatMode,
+  saveVoiceLimitLength,
+} from "./lib/voiceSettings";
 import type { TypingSendersByConversation } from "./lib/typing";
 import { TypingSender } from "./lib/typingSend";
 import type { PresenceByConversation } from "./lib/presence";
@@ -249,6 +264,8 @@ const ACTION_ERROR_TITLES: Record<string, string> = {
   set_category_muted: "Couldn't change the category mute",
   set_maps_provider: "Couldn't change the maps app",
   set_chat_color: "Couldn't change the chat color",
+  // Round 71, group UI.
+  rename_conversation: "Couldn't rename the group",
   // Round 42, E2E.
   set_e2e_verified: "Couldn't change the verification",
   retry_e2e_probe: "Couldn't retry encryption",
@@ -334,6 +351,13 @@ function noteMessageToMessage(noteId: string, entry: NoteMessage): Message {
     sendError: entry.saveError,
     syncAttachments: entry.syncAttachments,
     ...(entry.edited ? { edited: true } : {}),
+    // Round 71, item 18 — a reply quote rides the bubble, like a
+    // message's (`replyTo` resolved at sync time; the id is what the
+    // cache keeps).
+    ...(entry.replyToMessageId
+      ? { replyToMessageId: entry.replyToMessageId }
+      : {}),
+    ...(entry.replyTo ? { replyTo: entry.replyTo } : {}),
     clientMessageId: entry.clientMessageId,
     read: true,
   };
@@ -368,7 +392,10 @@ function loadTheme(): ThemePreference {
 function loadAccent(): string | null {
   try {
     const stored = window.localStorage.getItem(ACCENT_STORAGE_KEY);
-    return parseAccentColor(stored);
+    // Round 71, item 14 — the app accent is an accent VALUE (a solid
+    // hex or a `gradient:<id>`), not just a hex.
+    const parsed = parseAccentValue(stored);
+    return parsed === null ? null : accentValueString(parsed);
   } catch {
     // Storage unavailable (private mode, etc.) — fall through to default.
   }
@@ -509,6 +536,10 @@ function App() {
   // pane bumps after a pick, so the thread re-colors live. The value
   // itself is never read.
   const [, setChatColorVersion] = useState(0);
+  // Round 71, item 15 — same pattern for the per-chat background
+  // (chatBackground.ts): the detail pane bumps this after a
+  // background / brightness pick, so the thread re-renders live.
+  const [, setChatBackgroundVersion] = useState(0);
   const [systemDark, setSystemDark] = useState(systemPrefersDark);
   const [view, setView] = useState<View>("chat");
   /**
@@ -743,6 +774,16 @@ function App() {
         loadJson<unknown>(DELAYED_SEND_SECONDS_STORAGE_KEY, 0),
       ),
     );
+  // Round 71, item 20 — voice recording (Settings → Sending):
+  // the compatibility switch and the length-limit toggle. Both
+  // default off (wideband, no limit) and are desktop-local — the
+  // recorder reads them from storage at record time.
+  const [voiceCompatMode, setVoiceCompatMode] = useState<boolean>(() =>
+    loadVoiceCompatMode(),
+  );
+  const [voiceLimitLength, setVoiceLimitLength] = useState<boolean>(() =>
+    loadVoiceLimitLength(),
+  );
   /** Text messages held before sending (see `sendMessage`). */
   const [delayedSends, setDelayedSends] = useState<PendingDelayedSend[]>(
     [],
@@ -2081,6 +2122,64 @@ function App() {
           body: `${message} The message is still scheduled.`,
         });
       },
+      onPhoneSchedules: (entries) => {
+        // Round 71, item 19 — the phone's pending schedules,
+        // wholesale: drop this desktop's previous view of
+        // phone-originated schedules and replace it with the
+        // snapshot. Desktop-created entries (a client key) and legacy
+        // local-only entries (no row id, no client key) are untouched.
+        // A phone-originated record is exactly one with a phone row
+        // id and no client key. The title comes from the snapshot
+        // when the phone sends it, else the live conversation title,
+        // else the conversation id (the row still renders).
+        setScheduled((prev) => [
+          ...prev.filter(
+            (s) =>
+              s.clientMessageId !== undefined || s.messageId === undefined,
+          ),
+          ...entries.map((entry) => ({
+            id: `scheduled-phone-${entry.messageId}`,
+            conversationId: entry.conversationId,
+            title:
+              entry.title ??
+              conversationsRef.current.find(
+                (c) => c.id === entry.conversationId,
+              )?.title ??
+              entry.conversationId,
+            body: entry.body,
+            sendAt: entry.sendAt,
+            messageId: entry.messageId,
+          })),
+        ]);
+      },
+      onPhoneScheduleCancelled: (messageId) => {
+        setScheduled((prev) =>
+          prev.filter(
+            (s) =>
+              !(
+                s.messageId === messageId && s.clientMessageId === undefined
+              ),
+          ),
+        );
+      },
+      onPhoneScheduleCancelFailed: (messageId, _code, message) => {
+        // Same noise guard as `onScheduleCancelFailed`: a late failure
+        // for an entry that already went shows nothing. The entry
+        // STAYS — the phone still holds the schedule, so the user can
+        // retry the cancel.
+        if (
+          !scheduledRef.current.some(
+            (s) => s.messageId === messageId && s.clientMessageId === undefined,
+          )
+        ) {
+          return;
+        }
+        setDialog({
+          kind: "action-error",
+          title: "Couldn't cancel scheduled message",
+          body: `${message} The message is still scheduled.`,
+        });
+      },
       onAttachmentReady: (attachmentId, messageId, localPath) => {
         setFailedAttachmentIds((prev) =>
           prev.filter((id) => id !== attachmentId),
@@ -2264,6 +2363,18 @@ function App() {
             setChatColor(conversationId, last ?? null);
             setChatColorVersion((v) => v + 1);
           }
+          setDialog({
+            kind: "action-error",
+            title: ACTION_ERROR_TITLES[action] ?? "Change not applied",
+            body: info.message,
+          });
+          return;
+        }
+        if (action === "rename_conversation") {
+          // No optimistic change to revert — the rename only lands
+          // when the phone's `conversation_updated` echo carries the
+          // new name. A refusal just tells the user; the dialog
+          // stays closed and the title is unchanged.
           setDialog({
             kind: "action-error",
             title: ACTION_ERROR_TITLES[action] ?? "Change not applied",
@@ -2914,6 +3025,12 @@ function App() {
   useEffect(() => {
     saveJson(DELAYED_SEND_SECONDS_STORAGE_KEY, delayedSendSeconds);
   }, [delayedSendSeconds]);
+  useEffect(() => {
+    saveVoiceCompatMode(voiceCompatMode);
+  }, [voiceCompatMode]);
+  useEffect(() => {
+    saveVoiceLimitLength(voiceLimitLength);
+  }, [voiceLimitLength]);
 
   // Round 62, item 10 — the SQLite stores, loaded once at startup:
   // scheduled records (SQLite wins when it has rows; a localStorage
@@ -3122,6 +3239,23 @@ function App() {
             notes.find((n) => noteRowId(n.id) === selected.id),
           )
         : getChatColor(selected.id)
+      : null;
+  // Round 71, items 14–15 — the selected thread's effective
+  // gradient (the per-chat override wins over the app accent) and
+  // its custom background (+ brightness). Read fresh every render
+  // like `selectedChatColor` above. A note has neither — the detail
+  // pane has no color/background picker in note mode.
+  const selectedChatGradient =
+    selected !== null && !selected.isNote
+      ? resolveAccentGradient(selectedChatColor ?? accent)
+      : null;
+  const selectedChatBackground =
+    selected !== null && !selected.isNote
+      ? getChatBackground(selected.id)
+      : null;
+  const selectedChatBrightness =
+    selected !== null && !selected.isNote
+      ? getChatBrightness(selected.id)
       : null;
   // The contact-photo failure for the SELECTED 1:1 conversation (the
   // detail pane shows it under the name): the stored error's address
@@ -4462,9 +4596,19 @@ function App() {
    * the desktop app there is no phone and no note to open, so the
    * preview never reaches this.
    */
-  const saveNoteMessage = (rowId: string, body: string) => {
+  const saveNoteMessage = (
+    rowId: string,
+    body: string,
+    replyToMessageId?: string,
+    replyTo?: NoteMessage["replyTo"],
+  ) => {
     if (!isTauri()) return;
-    void engineRef.current?.saveNoteMessage(rawNoteId(rowId), body);
+    void engineRef.current?.saveNoteMessage(
+      rawNoteId(rowId),
+      body,
+      replyToMessageId,
+      replyTo,
+    );
   };
 
   /**
@@ -4480,6 +4624,8 @@ function App() {
     rowId: string,
     body: string,
     staged: StagedItem[],
+    replyToMessageId?: string,
+    replyTo?: NoteMessage["replyTo"],
   ): Promise<{ ok: true } | { ok: false; message: string }> => {
     const noteId = rawNoteId(rowId);
     if (!isTauri()) {
@@ -4495,6 +4641,8 @@ function App() {
               ? voiceLabel(voice.durationMs)
               : "",
         timestamp: now,
+        ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
+        ...(replyTo !== undefined ? { replyTo } : {}),
       };
       setNoteMessagesById((prev) => ({
         ...prev,
@@ -4506,7 +4654,7 @@ function App() {
     if (!engine) {
       return { ok: false, message: "Couldn't reach your phone." };
     }
-    return engine.saveNoteMedia(noteId, body, staged);
+    return engine.saveNoteMedia(noteId, body, staged, replyToMessageId, replyTo);
   };
 
   /**
@@ -4856,12 +5004,41 @@ function App() {
    * nothing, so only the connection is checked. Legacy entries
    * without a client key (local-only, from before phone scheduling,
    * or the browser preview) have no phone record and still delete
-   * locally.
+   * locally. Round 71, item 19 — a phone-originated entry (a phone
+   * row id, no client key) cancels through the phone by its row id
+   * (`cancel_scheduled_by_id`), with the same ack / error rules.
    */
   const cancelScheduled = async (id: string) => {
     const entry = scheduled.find((s) => s.id === id);
     if (!entry) return;
     if (!entry.clientMessageId) {
+      if (entry.messageId) {
+        // Phone-originated: the schedule lives on the phone, so
+        // cancelling deletes nothing locally — the entry clears when
+        // the `schedule_cancelled` ack arrives (via
+        // `onPhoneScheduleCancelled`).
+        if (!isConnected) {
+          setDialog({
+            kind: "action-error",
+            title: "Couldn't cancel scheduled message",
+            body: "Your phone isn't connected — the message is still scheduled.",
+          });
+          return;
+        }
+        const result =
+          await engineRef.current?.cancelScheduleById(entry.messageId);
+        if (!result || !result.ok) {
+          setDialog({
+            kind: "action-error",
+            title: "Couldn't cancel scheduled message",
+            body:
+              result && !result.ok && result.message !== "not connected"
+                ? `${result.message} The message is still scheduled.`
+                : "Couldn't reach your phone — the message is still scheduled.",
+          });
+        }
+        return;
+      }
       setScheduled((prev) => prev.filter((s) => s.id !== id));
       return;
     }
@@ -4982,6 +5159,10 @@ function App() {
           onSignatureChange={setSignature}
           delayedSendSeconds={delayedSendSeconds}
           onDelayedSendSecondsChange={setDelayedSendSeconds}
+          voiceCompatMode={voiceCompatMode}
+          onVoiceCompatModeChange={setVoiceCompatMode}
+          voiceLimitLength={voiceLimitLength}
+          onVoiceLimitLengthChange={setVoiceLimitLength}
           notificationsEnabled={notificationsEnabled}
           onNotificationsEnabledChange={setNotificationsEnabled}
           previewMode={previewMode}
@@ -5025,6 +5206,19 @@ function App() {
             messages={selectedMessages}
             conversations={conversations.filter((c) => !archivedSet.has(c.id))}
             showAvatars={showAvatars}
+            dark={dark}
+            chatGradient={selectedChatGradient}
+            chatBackground={selectedChatBackground}
+            chatBackgroundBrightness={selectedChatBrightness}
+            onRenameConversation={async (id, name) => {
+              // Round 71, group UI — the header rename sends the
+              // frame; the phone's `conversation_updated` echo
+              // carries the new name back. A refusal reports via
+              // `onActionReverted` (App shows the error dialog).
+              const result =
+                await engineRef.current?.renameConversation(id, name);
+              return result ?? { ok: false, message: "Couldn't reach your phone." };
+            }}
             isConnected={isConnected}
             connectionState={connection.state}
             connectionError={connection.error}
@@ -5047,6 +5241,14 @@ function App() {
             onDeleteMessage={deleteMessage}
             onForward={forwardMessage}
             onScheduleMessage={scheduleMessage}
+            // Round 71, item 21 — this thread's pending schedules
+            // render inline as 50%-opacity bubbles (both origins:
+            // desktop-created and phone-originated via the item-19
+            // snapshot). Cancel routes by origin in `cancelScheduled`.
+            scheduledMessages={scheduled.filter(
+              (s) => selected !== null && s.conversationId === selected.id,
+            )}
+            onCancelScheduled={cancelScheduled}
             onOpenConversation={selectConversation}
             onOpenLightbox={openLightbox}
             onReportSticker={onReportSticker}
@@ -5111,6 +5313,7 @@ function App() {
                 toggleConversationFlag(mutedIds, setMutedIds, selected.id, "muted")
               }
               appAccent={accent}
+              dark={dark}
               onChatColorChange={() => setChatColorVersion((v) => v + 1)}
               onChatColorPick={(id, color) => {
                 // Round 62 — the popup already applied the pick
@@ -5120,6 +5323,9 @@ function App() {
                 // refusal reverts it via `onActionReverted`.
                 void engineRef.current?.setChatColor(id, color);
               }}
+              onChatBackgroundChange={() =>
+                setChatBackgroundVersion((v) => v + 1)
+              }
               showAvatars={showAvatars}
               scheduleDisabled={sendDisabledReason !== null}
               isOpen={detailOpen}

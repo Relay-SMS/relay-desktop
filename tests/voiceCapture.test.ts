@@ -15,9 +15,11 @@ import assert from "node:assert/strict";
 const {
   base64ToBytes,
   micErrorMessage,
+  rustClipToFile,
   s16BytesToFloat32,
 } = await import("../src/lib/voiceCapture.ts");
 const { micButtonClassName } = await import("../src/lib/voiceRecorder.ts");
+const { extractAmrFrom3gp } = await import("../src/lib/amr.ts");
 
 describe("micErrorMessage (getUserMedia failure → specific message)", () => {
   test("a denial names the permission, not a generic 'not available'", () => {
@@ -139,6 +141,72 @@ describe("micButtonClassName (round 70: notes stay blue)", () => {
     assert.equal(
       micButtonClassName(false, false),
       "mic-button composer-btn-plain",
+    );
+  });
+});
+
+describe("rustClipToFile (round 71, item 20 — the Rust clip → 3GP file)", () => {
+  // One synthetic AMR-WB mode-2 frame (33 B) as raw storage bytes.
+  const wbFrame = new Uint8Array(33);
+  wbFrame[0] = (2 << 3) | 0x04;
+  const wbRaw = new Uint8Array([
+    0x23, 0x21, 0x41, 0x4d, 0x52, 0x2d, 0x57, 0x42, 0x0a, // "#!AMR-WB\n"
+    ...wbFrame,
+    ...wbFrame,
+  ]);
+  const wbB64 = Buffer.from(wbRaw).toString("base64");
+
+  test("a wideband clip wraps its Rust-encoded bytes straight into 3GP", async () => {
+    const { file, durationMs } = await rustClipToFile({
+      encoding: "amr-wb",
+      data_b64: wbB64,
+      sample_rate: 16000,
+      duration_ms: 40,
+    });
+    assert.equal(file.name, "Voice message");
+    assert.equal(file.type, "audio/3gpp");
+    assert.equal(durationMs, 40);
+    const extracted = extractAmrFrom3gp(
+      new Uint8Array(await file.arrayBuffer()),
+    );
+    assert.ok(extracted !== null);
+    assert.deepEqual(extracted, wbRaw);
+  });
+
+  test("a wideband clip with a zero duration is nothing recorded", async () => {
+    await assert.rejects(
+      rustClipToFile({
+        encoding: "amr-wb",
+        data_b64: wbB64,
+        sample_rate: 16000,
+        duration_ms: 0,
+      }),
+      /Nothing was recorded/,
+    );
+  });
+
+  test("wideband bytes that are not AMR-WB fail instead of staging garbage", async () => {
+    const junk = Buffer.from([1, 2, 3, 4]).toString("base64");
+    await assert.rejects(
+      rustClipToFile({
+        encoding: "amr-wb",
+        data_b64: junk,
+        sample_rate: 16000,
+        duration_ms: 40,
+      }),
+      /couldn't be encoded/,
+    );
+  });
+
+  test("a narrowband clip with no samples is nothing recorded", async () => {
+    await assert.rejects(
+      rustClipToFile({
+        encoding: "pcm",
+        data_b64: "",
+        sample_rate: 8000,
+        duration_ms: 40,
+      }),
+      /Nothing was recorded/,
     );
   });
 });

@@ -103,6 +103,13 @@ const SYNC_MESSAGE_TYPES: &[&str] = &[
     // `message_failed`).
     "message_scheduled",
     "schedule_cancelled",
+    // Round 71, item 19 — phone-originated scheduled messages: the
+    // phone's full pending set, sent on (re)connect so a linked
+    // device learns the schedules the phone itself created. Without
+    // this the forwarder silently drops the frame and the desktop's
+    // Scheduled view never shows phone schedules. The frontend
+    // engine already handles the frame.
+    "scheduled_messages",
     // Slice 4: attachment download + upload acks. These five are every
     // server→client type §4 defines — the other three §4 types
     // (`attachment_request`, `attachment_upload_start`,
@@ -207,6 +214,13 @@ const SYNC_MESSAGE_TYPES: &[&str] = &[
     // before any `presence` frame exists to forward. The frontend
     // engine already handles the frame.
     "presence",
+    // Round 71, item 7 — presence backfill: the phone's full
+    // per-conversation last-seen set, sent on (re)connect so a
+    // linked device that missed live `presence` frames learns the
+    // current values. Without this the forwarder silently drops
+    // the frame and the desktop keeps its stale in-memory map.
+    // The frontend engine already handles the frame.
+    "presence_snapshot",
     // Round 67 item 14 — custom category sync: the phone's full
     // custom-category state, hub → desktop only. Without this
     // the desktop never learns the phone's custom tabs — the

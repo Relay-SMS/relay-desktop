@@ -389,3 +389,400 @@ describe("round 69 — read-receipt send dedup", () => {
     }
   });
 });
+
+describe("round 71 — presence snapshot backfill", () => {
+  const CONV_2 = "124";
+  const SEEN_45_MIN_AGO = NOW - 45 * 60_000;
+  const SEEN_2_HOURS_AGO = NOW - 2 * 3_600_000;
+
+  beforeEach(() => {
+    dbStub.resetSyncDb();
+    linkStub.resetSyncLink();
+    cacheHubStub.resetCacheHub();
+    coreStub.resetInvokeCalls();
+    coreStub.resetInvokeImpl();
+    installFakeBridge();
+  });
+
+  function snapshotFrame(overrides) {
+    return {
+      type: "presence_snapshot",
+      entries: [
+        { conversation_id: CONV_1, last_seen: SEEN_45_MIN_AGO },
+        { conversation_id: CONV_2, last_seen: SEEN_2_HOURS_AGO },
+      ],
+      ...overrides,
+    };
+  }
+
+  test("snapshot populates the map with the snapshot's timestamps, not receipt time", async () => {
+    const captured = { presence: [], updated: [] };
+    const engine = newEngine(captured);
+    try {
+      assert.equal(await engine.init(), true);
+      await driveToLive(engine);
+      await linkStub.emitSyncMessage(snapshotFrame({}));
+      assert.equal(captured.presence.length, 1);
+      // Exact equality: the snapshot's timestamps are the last-seen
+      // values — re-stamping Date.now() at receipt would fail this.
+      assert.deepEqual(captured.presence[0], {
+        [CONV_1]: SEEN_45_MIN_AGO,
+        [CONV_2]: SEEN_2_HOURS_AGO,
+      });
+    } finally {
+      engine.dispose();
+      removeFakeBridge();
+    }
+  });
+
+  test("snapshot replaces wholesale — entries the phone no longer lists disappear", async () => {
+    const captured = { presence: [], updated: [] };
+    const engine = newEngine(captured);
+    try {
+      assert.equal(await engine.init(), true);
+      await driveToLive(engine);
+      // Seed the map with a live VIEWING for CONV_1.
+      await linkStub.emitSyncMessage(presenceFrame({}));
+      assert.equal(captured.presence.length, 1);
+      assert.ok(CONV_1 in captured.presence[0]);
+      // A snapshot listing only CONV_2 drops CONV_1.
+      await linkStub.emitSyncMessage(
+        snapshotFrame({
+          entries: [{ conversation_id: CONV_2, last_seen: SEEN_2_HOURS_AGO }],
+        }),
+      );
+      assert.equal(captured.presence.length, 2);
+      assert.deepEqual(captured.presence[1], { [CONV_2]: SEEN_2_HOURS_AGO });
+    } finally {
+      engine.dispose();
+      removeFakeBridge();
+    }
+  });
+
+  test("an empty snapshot clears the map", async () => {
+    const captured = { presence: [], updated: [] };
+    const engine = newEngine(captured);
+    try {
+      assert.equal(await engine.init(), true);
+      await driveToLive(engine);
+      await linkStub.emitSyncMessage(presenceFrame({}));
+      assert.equal(captured.presence.length, 1);
+      await linkStub.emitSyncMessage(snapshotFrame({ entries: [] }));
+      assert.equal(captured.presence.length, 2);
+      assert.deepEqual(captured.presence[1], {});
+    } finally {
+      engine.dispose();
+      removeFakeBridge();
+    }
+  });
+
+  test("a malformed snapshot is dropped silently, keeping the map", async () => {
+    const captured = { presence: [], updated: [] };
+    const engine = newEngine(captured);
+    try {
+      assert.equal(await engine.init(), true);
+      await driveToLive(engine);
+      await linkStub.emitSyncMessage(presenceFrame({}));
+      assert.equal(captured.presence.length, 1);
+      const before = { ...captured.presence[0] };
+      // Neither `entries` nor `last_seen`: not a snapshot at all.
+      await linkStub.emitSyncMessage({ type: "presence_snapshot" });
+      await linkStub.emitSyncMessage({
+        type: "presence_snapshot",
+        entries: "not-an-array",
+      });
+      await linkStub.emitSyncMessage({
+        type: "presence_snapshot",
+        last_seen: "not-an-object",
+      });
+      assert.equal(captured.presence.length, 1);
+      assert.deepEqual(captured.presence[0], before);
+    } finally {
+      engine.dispose();
+      removeFakeBridge();
+    }
+  });
+
+  test("malformed entries are dropped individually, valid ones kept", async () => {
+    const captured = { presence: [], updated: [] };
+    const engine = newEngine(captured);
+    try {
+      assert.equal(await engine.init(), true);
+      await driveToLive(engine);
+      await linkStub.emitSyncMessage(
+        snapshotFrame({
+          entries: [
+            { conversation_id: "", last_seen: SEEN_45_MIN_AGO },
+            { conversation_id: CONV_1, last_seen: "soon" },
+            { conversation_id: CONV_1, last_seen: 0 },
+            { conversation_id: CONV_1, last_seen: -5 },
+            "not-an-object",
+            { conversation_id: CONV_2, last_seen: SEEN_2_HOURS_AGO },
+          ],
+        }),
+      );
+      assert.equal(captured.presence.length, 1);
+      assert.deepEqual(captured.presence[0], {
+        [CONV_2]: SEEN_2_HOURS_AGO,
+      });
+    } finally {
+      engine.dispose();
+      removeFakeBridge();
+    }
+  });
+
+  test("the last_seen map fallback shape is accepted", async () => {
+    const captured = { presence: [], updated: [] };
+    const engine = newEngine(captured);
+    try {
+      assert.equal(await engine.init(), true);
+      await driveToLive(engine);
+      await linkStub.emitSyncMessage({
+        type: "presence_snapshot",
+        last_seen: { [CONV_1]: SEEN_45_MIN_AGO },
+      });
+      assert.equal(captured.presence.length, 1);
+      assert.deepEqual(captured.presence[0], { [CONV_1]: SEEN_45_MIN_AGO });
+    } finally {
+      engine.dispose();
+      removeFakeBridge();
+    }
+  });
+
+  test("a group entry is dropped (presence is 1:1 only)", async () => {
+    const captured = { presence: [], updated: [] };
+    const engine = newEngine(captured);
+    try {
+      assert.equal(await engine.init(), true);
+      await driveToLive(engine);
+      // Teach the engine the conversation is a group first.
+      await linkStub.emitSyncMessage({
+        type: "conversation_updated",
+        conversation: {
+          id: CONV_GROUP,
+          title: "Group",
+          addresses: [ALICE, BOB],
+          last_message_preview: "",
+          last_message_at: 0,
+          unread: 0,
+          message_count: 0,
+          pinned: false,
+          archived: false,
+          muted: false,
+          blocked: false,
+        },
+      });
+      await linkStub.emitSyncMessage(
+        snapshotFrame({
+          entries: [
+            { conversation_id: CONV_1, last_seen: SEEN_45_MIN_AGO },
+            { conversation_id: CONV_GROUP, last_seen: SEEN_45_MIN_AGO },
+          ],
+        }),
+      );
+      assert.equal(captured.presence.length, 1);
+      assert.deepEqual(captured.presence[0], { [CONV_1]: SEEN_45_MIN_AGO });
+    } finally {
+      engine.dispose();
+      removeFakeBridge();
+    }
+  });
+
+  test("a live VIEWING after the snapshot overwrites with receipt time", async () => {
+    const captured = { presence: [], updated: [] };
+    const engine = newEngine(captured);
+    try {
+      assert.equal(await engine.init(), true);
+      await driveToLive(engine);
+      await linkStub.emitSyncMessage(snapshotFrame({}));
+      assert.equal(captured.presence[0][CONV_1], SEEN_45_MIN_AGO);
+      const before = Date.now();
+      await linkStub.emitSyncMessage(presenceFrame({}));
+      const after = Date.now();
+      assert.equal(captured.presence.length, 2);
+      const refreshed = captured.presence[1][CONV_1];
+      assert.ok(refreshed >= before && refreshed <= after);
+      // The other entry survives the live refresh untouched.
+      assert.equal(captured.presence[1][CONV_2], SEEN_2_HOURS_AGO);
+    } finally {
+      engine.dispose();
+      removeFakeBridge();
+    }
+  });
+});
+
+describe("round 71 — last-seen persistence", () => {
+  const CONV_2 = "124";
+  const SEEN_45_MIN_AGO = NOW - 45 * 60_000;
+  const SEEN_2_HOURS_AGO = NOW - 2 * 3_600_000;
+
+  /** Minimal in-memory localStorage, installed as `window` per test. */
+  function installFakeStorage() {
+    const store = new Map();
+    globalThis.window = {
+      __TAURI_INTERNALS__: {},
+      localStorage: {
+        getItem: (key) => store.get(key) ?? null,
+        setItem: (key, value) => {
+          store.set(key, String(value));
+        },
+        removeItem: (key) => {
+          store.delete(key);
+        },
+        clear: () => store.clear(),
+      },
+    };
+    return store;
+  }
+
+  function snapshotFrame(overrides) {
+    return {
+      type: "presence_snapshot",
+      entries: [
+        { conversation_id: CONV_1, last_seen: SEEN_45_MIN_AGO },
+        { conversation_id: CONV_2, last_seen: SEEN_2_HOURS_AGO },
+      ],
+      ...overrides,
+    };
+  }
+
+  beforeEach(() => {
+    dbStub.resetSyncDb();
+    linkStub.resetSyncLink();
+    cacheHubStub.resetCacheHub();
+    coreStub.resetInvokeCalls();
+    coreStub.resetInvokeImpl();
+  });
+
+  test("startup loads the persisted map into the presence snapshot", async () => {
+    const store = installFakeStorage();
+    try {
+      const { PRESENCE_LAST_SEEN_KEY } = await import(
+        "../src/lib/presenceLastSeen.ts"
+      );
+      store.set(
+        PRESENCE_LAST_SEEN_KEY,
+        JSON.stringify({ [CONV_1]: SEEN_45_MIN_AGO }),
+      );
+      const captured = { presence: [], updated: [] };
+      const engine = newEngine(captured);
+      try {
+        // The constructor seeds the map and emits — before any frame.
+        assert.equal(captured.presence.length, 1);
+        assert.deepEqual(captured.presence[0], {
+          [CONV_1]: SEEN_45_MIN_AGO,
+        });
+      } finally {
+        engine.dispose();
+      }
+    } finally {
+      removeFakeBridge();
+    }
+  });
+
+  test("a snapshot writes through to the persisted store", async () => {
+    const store = installFakeStorage();
+    try {
+      const { PRESENCE_LAST_SEEN_KEY } = await import(
+        "../src/lib/presenceLastSeen.ts"
+      );
+      const captured = { presence: [], updated: [] };
+      const engine = newEngine(captured);
+      try {
+        assert.equal(await engine.init(), true);
+        await driveToLive(engine);
+        await linkStub.emitSyncMessage(snapshotFrame({}));
+        assert.equal(captured.presence.length, 1);
+        const stored = JSON.parse(store.get(PRESENCE_LAST_SEEN_KEY));
+        assert.deepEqual(stored, {
+          [CONV_1]: SEEN_45_MIN_AGO,
+          [CONV_2]: SEEN_2_HOURS_AGO,
+        });
+      } finally {
+        engine.dispose();
+      }
+    } finally {
+      removeFakeBridge();
+    }
+  });
+
+  test("a live VIEWING writes through to the persisted store", async () => {
+    const store = installFakeStorage();
+    try {
+      const { PRESENCE_LAST_SEEN_KEY } = await import(
+        "../src/lib/presenceLastSeen.ts"
+      );
+      const captured = { presence: [], updated: [] };
+      const engine = newEngine(captured);
+      try {
+        assert.equal(await engine.init(), true);
+        await driveToLive(engine);
+        const before = Date.now();
+        await linkStub.emitSyncMessage(presenceFrame({}));
+        const after = Date.now();
+        const stored = JSON.parse(store.get(PRESENCE_LAST_SEEN_KEY));
+        const lastSeen = stored[CONV_1];
+        assert.equal(typeof lastSeen, "number");
+        assert.ok(lastSeen >= before && lastSeen <= after);
+      } finally {
+        engine.dispose();
+      }
+    } finally {
+      removeFakeBridge();
+    }
+  });
+
+  test("a restart keeps the values (new engine loads the store)", async () => {
+    const store = installFakeStorage();
+    try {
+      const { PRESENCE_LAST_SEEN_KEY } = await import(
+        "../src/lib/presenceLastSeen.ts"
+      );
+      // First engine: a snapshot writes the store.
+      const captured1 = { presence: [], updated: [] };
+      const engine1 = newEngine(captured1);
+      try {
+        assert.equal(await engine1.init(), true);
+        await driveToLive(engine1);
+        await linkStub.emitSyncMessage(snapshotFrame({}));
+      } finally {
+        engine1.dispose();
+      }
+      assert.ok(store.has(PRESENCE_LAST_SEEN_KEY));
+      // Second engine (the restart): the constructor seeds from it.
+      const captured2 = { presence: [], updated: [] };
+      const engine2 = newEngine(captured2);
+      try {
+        assert.equal(captured2.presence.length, 1);
+        assert.deepEqual(captured2.presence[0], {
+          [CONV_1]: SEEN_45_MIN_AGO,
+          [CONV_2]: SEEN_2_HOURS_AGO,
+        });
+      } finally {
+        engine2.dispose();
+      }
+    } finally {
+      removeFakeBridge();
+    }
+  });
+
+  test("a corrupt stored value reads as empty and never throws", async () => {
+    const store = installFakeStorage();
+    try {
+      const { PRESENCE_LAST_SEEN_KEY } = await import(
+        "../src/lib/presenceLastSeen.ts"
+      );
+      store.set(PRESENCE_LAST_SEEN_KEY, "{not json");
+      const captured = { presence: [], updated: [] };
+      const engine = newEngine(captured);
+      try {
+        // No seed emit: the store was unreadable, so the map is empty.
+        assert.equal(captured.presence.length, 0);
+      } finally {
+        engine.dispose();
+      }
+    } finally {
+      removeFakeBridge();
+    }
+  });
+});

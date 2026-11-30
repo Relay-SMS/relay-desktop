@@ -2,10 +2,32 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ACCENT_PRESETS,
+  accentValueSolidColor,
+  accentValueString,
   DEFAULT_ACCENT,
-  parseAccentColor,
+  parseAccentValue,
 } from "../lib/accent";
+import {
+  clearChatBackground,
+  defaultBrightness,
+  downscaleBackgroundImage,
+  getChatBackground,
+  getChatBrightness,
+  setChatBackground,
+  setChatBrightness,
+  type ChatBackground,
+} from "../lib/chatBackground";
+import {
+  chatBackgroundImageUrl,
+  deleteChatBackgroundFile,
+  saveChatBackgroundImage,
+} from "../lib/chatBackgroundFiles";
 import { getChatColor, setChatColor } from "../lib/chatColors";
+import {
+  GRADIENT_PRESETS,
+  gradientValue,
+  parseGradientValue,
+} from "../lib/chatGradients";
 import { useDialogExit } from "../lib/dialogExit";
 import { CheckmarkIcon } from "./icons";
 import "./ChatColors.css";
@@ -14,30 +36,45 @@ interface ChatColorsPopupProps {
   /** The conversation the override applies to. */
   conversationId: string;
   /** The app accent (null = default Relay blue) — what "Default"
-   * resolves to, and the swatch the Default row shows. */
+   * resolves to, and the swatch the Default row shows. An accent
+   * VALUE: a solid hex or a `gradient:<id>`. */
   appAccent: string | null;
+  /** The current theme — the per-theme default brightness for an
+   * image background (dark 50, light 70). */
+  dark?: boolean;
   /** Viewport position where the popup was invoked (client
    * coordinates) — the Chat colors row's bottom-left corner. */
   x: number;
   y: number;
-  /** Fired after every pick, so App re-reads the store and the
-   * thread re-colors live. */
+  /** Fired after every color pick, so App re-reads the store and
+   * the thread re-colors live. */
   onSelect: () => void;
   /**
-   * Round 62 — fired after every pick with the picked color
-   * (null = Default, i.e. clear), so the caller can write it
+   * Round 62 — fired after every SOLID color pick with the picked
+   * color (null = Default, i.e. clear), so the caller can write it
    * through to the phone. The local store is already updated by
-   * the time this fires.
+   * the time this fires. NOT fired for gradient picks: the phone's
+   * gradient model has not landed (Android item 14) and the phone
+   * answers `invalid_request` for a non-hex `set_chat_color` today
+   * — sending one would revert the pick and show an error dialog.
    */
   onPick?: (conversationId: string, color: string | null) => void;
+  /** Round 71, item 15 — fired after every background / brightness
+   * pick, so App re-reads the background store and the thread
+   * re-renders live. Backgrounds are local-only (no phone
+   * write-through). */
+  onBackgroundChange?: () => void;
   onClose: () => void;
 }
 
 /**
- * Per-chat accent picker, anchored to the detail pane's Chat colors
- * row. Mirrors the Settings accent picker (same 7 presets, same
- * custom color input, same swatch classes) plus a Default row that
- * clears the override. Picks apply immediately and the popup stays
+ * Per-chat accent + background picker, anchored to the detail
+ * pane's "Chat colors and background" row. Mirrors the Settings
+ * accent picker (same presets, same custom color input, same swatch
+ * classes) plus a Default row that clears the override, a Gradients
+ * section (round 71, item 14), and a Background section (round 71,
+ * item 15: a solid color or a custom image, with a brightness
+ * slider for images). Picks apply immediately and the popup stays
  * open, so the thread re-colors live behind it; it closes on an
  * outside pointer-down, Escape, or a scroll/resize, like the
  * context menu.
@@ -54,25 +91,67 @@ interface ChatColorsPopupProps {
 export function ChatColorsPopup({
   conversationId,
   appAccent,
+  dark = false,
   x,
   y,
   onSelect,
   onPick,
+  onBackgroundChange,
   onClose,
 }: ChatColorsPopupProps) {
   const ref = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [pos, setPos] = useState({ left: x, top: y });
   const { closing, requestClose } = useDialogExit(onClose);
   // The override as stored (null = none). This popup is the only
   // writer, so local state + the store stay in sync; every pick
-  // reads back from the store to be sure.
+  // reads back from the store to be sure. An accent VALUE: a solid
+  // hex or a `gradient:<id>`.
   const [color, setColor] = useState<string | null>(() =>
     getChatColor(conversationId),
   );
+  // The background as stored (null = none), its brightness override
+  // (null = per-theme default), and the resolved display URL for an
+  // image background. Same read-back-after-pick rule as the color.
+  const [background, setBackground] = useState<ChatBackground | null>(() =>
+    getChatBackground(conversationId),
+  );
+  const [brightness, setBrightness] = useState<number | null>(() =>
+    getChatBrightness(conversationId),
+  );
+  const [backgroundImageUrl, setBackgroundImageUrl] = useState<string | null>(
+    null,
+  );
 
   // What "no override" looks like: the app accent, or default blue
-  // when the app accent is unset (or unparseable).
-  const effectiveDefault = parseAccentColor(appAccent) ?? DEFAULT_ACCENT;
+  // when the app accent is unset (or unparseable). Normalized, so
+  // comparing a pick against it is a plain string comparison.
+  const effectiveDefaultParsed = parseAccentValue(appAccent);
+  const effectiveDefault =
+    effectiveDefaultParsed === null
+      ? DEFAULT_ACCENT
+      : accentValueString(effectiveDefaultParsed);
+  const effectiveDefaultSolid =
+    effectiveDefaultParsed === null
+      ? DEFAULT_ACCENT
+      : accentValueSolidColor(effectiveDefaultParsed);
+
+  // Resolve an image background's display URL (an `asset://` URL —
+  // see chatBackgroundFiles.ts). A solid color or no background
+  // clears it.
+  useEffect(() => {
+    let cancelled = false;
+    if (background?.kind !== "image") {
+      setBackgroundImageUrl(null);
+      return;
+    }
+    void chatBackgroundImageUrl(background.file).then((url) => {
+      if (!cancelled) setBackgroundImageUrl(url);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [background]);
 
   // Clamp inside the window so the popup never runs off an edge.
   useLayoutEffect(() => {
@@ -115,29 +194,103 @@ export function ChatColorsPopup({
   }, [requestClose]);
 
   const choose = (next: string | null) => {
-    const parsed = next === null ? null : parseAccentColor(next);
+    const parsed = next === null ? null : parseAccentValue(next);
+    const normalized =
+      parsed === null ? null : accentValueString(parsed);
     // Picking the app accent itself is the same as Default — clear
     // the override instead of storing a redundant copy. Mirrors the
     // Settings picker, where the default-blue preset clears.
     const value =
-      parsed !== null && parsed === effectiveDefault ? null : parsed;
+      normalized !== null && normalized === effectiveDefault
+        ? null
+        : normalized;
     setChatColor(conversationId, value);
     setColor(getChatColor(conversationId));
     onSelect();
     // Round 62 — the local store is updated; now write the pick
     // through to the phone (a no-op when the caller has no sync).
-    onPick?.(conversationId, value);
+    // Gradients do NOT sync: the phone rejects a non-hex value
+    // today (see the onPick doc above), so a gradient pick stays
+    // desktop-local until the phone's gradient model lands.
+    if (value === null || parseAccentValue(value)?.kind === "solid") {
+      onPick?.(conversationId, value);
+    }
   };
+
+  const chooseBackgroundColor = (hex: string) => {
+    // Replacing an image background deletes its file; picking a
+    // color resets the brightness to the per-theme default
+    // (setChatBackground drops the stored override).
+    if (background?.kind === "image") {
+      void deleteChatBackgroundFile(background.file);
+    }
+    setChatBackground(conversationId, hex);
+    setBackground(getChatBackground(conversationId));
+    setBrightness(getChatBrightness(conversationId));
+    onBackgroundChange?.();
+  };
+
+  const chooseBackgroundImage = async (file: File) => {
+    const bytes = await downscaleBackgroundImage(file);
+    if (bytes === null) return;
+    const relativePath = await saveChatBackgroundImage(
+      conversationId,
+      bytes,
+    );
+    if (relativePath === null) return;
+    // Replacing an image background deletes the old file (after
+    // the new one lands, so a failed save keeps the old image).
+    if (
+      background?.kind === "image" &&
+      background.file !== relativePath
+    ) {
+      void deleteChatBackgroundFile(background.file);
+    }
+    setChatBackground(conversationId, `file:${relativePath}`);
+    setBackground(getChatBackground(conversationId));
+    setBrightness(getChatBrightness(conversationId));
+    onBackgroundChange?.();
+  };
+
+  const clearBackground = () => {
+    if (background?.kind === "image") {
+      void deleteChatBackgroundFile(background.file);
+    }
+    clearChatBackground(conversationId);
+    setBackground(getChatBackground(conversationId));
+    setBrightness(getChatBrightness(conversationId));
+    onBackgroundChange?.();
+  };
+
+  const changeBrightness = (next: number) => {
+    setChatBrightness(conversationId, next);
+    setBrightness(getChatBrightness(conversationId));
+    // Live preview: the thread behind the popup re-renders on
+    // every drag step (App bumps its background version).
+    onBackgroundChange?.();
+  };
+
+  // The custom color input needs a hex: the current solid, a
+  // gradient's top color, or the app accent's solid when unset.
+  const colorInputValue =
+    color === null
+      ? effectiveDefaultSolid
+      : (parseAccentValue(color)?.kind === "solid"
+          ? color
+          : (parseGradientValue(color)?.top ?? effectiveDefaultSolid));
+
+  // The Default row's swatch: the app accent, solid or gradient.
+  const defaultGradient = parseGradientValue(effectiveDefault);
 
   return createPortal(
     <div
       ref={ref}
       className={`chat-colors-popup${closing ? " closing" : ""}`}
       role="dialog"
-      aria-label="Chat colors"
+      aria-label="Chat colors and background"
       style={{ left: pos.left, top: pos.top }}
     >
-      <p className="chat-colors-title">Chat colors</p>
+      <p className="chat-colors-title">Chat colors and background</p>
       <div className="accent-swatches">
         {ACCENT_PRESETS.map((preset) => {
           // No override reads as the app accent, so the preset
@@ -162,9 +315,31 @@ export function ChatColorsPopup({
           type="color"
           className="accent-custom"
           aria-label="Custom chat color"
-          value={color ?? effectiveDefault}
+          value={colorInputValue}
           onChange={(e) => choose(e.target.value)}
         />
+      </div>
+      <p className="chat-colors-section">Gradients</p>
+      <div className="accent-swatches">
+        {GRADIENT_PRESETS.map((gradient) => {
+          const value = gradientValue(gradient.id);
+          const selected =
+            color === value ||
+            (color === null && value === effectiveDefault);
+          return (
+            <button
+              key={gradient.id}
+              type="button"
+              className={`accent-swatch${selected ? " selected" : ""}`}
+              style={{
+                background: `linear-gradient(180deg, ${gradient.top}, ${gradient.bottom})`,
+              }}
+              aria-label={`Chat gradient ${gradient.name}`}
+              aria-pressed={selected}
+              onClick={() => choose(value)}
+            />
+          );
+        })}
       </div>
       <button
         type="button"
@@ -173,12 +348,89 @@ export function ChatColorsPopup({
       >
         <span
           className="chat-colors-default-swatch"
-          style={{ backgroundColor: effectiveDefault }}
+          style={
+            defaultGradient === null
+              ? { backgroundColor: effectiveDefault }
+              : {
+                  background: `linear-gradient(180deg, ${defaultGradient.top}, ${defaultGradient.bottom})`,
+                }
+          }
           aria-hidden="true"
         />
         <span className="chat-colors-default-label">Default</span>
         {color === null && <CheckmarkIcon size={16} strokeWidth={2} />}
       </button>
+      <p className="chat-colors-section">Background</p>
+      <div className="accent-swatches">
+        {ACCENT_PRESETS.map((preset) => {
+          const selected =
+            background?.kind === "color" && background.color === preset;
+          return (
+            <button
+              key={`bg-${preset}`}
+              type="button"
+              className={`accent-swatch${selected ? " selected" : ""}`}
+              style={{ backgroundColor: preset }}
+              aria-label={`Background color ${preset}`}
+              aria-pressed={selected}
+              onClick={() => chooseBackgroundColor(preset)}
+            />
+          );
+        })}
+      </div>
+      <div className="chat-colors-background-actions">
+        {background?.kind === "image" && backgroundImageUrl !== null && (
+          <span
+            className="chat-colors-background-thumb"
+            style={{ backgroundImage: `url("${backgroundImageUrl}")` }}
+            aria-label="Current background image"
+          />
+        )}
+        <button
+          type="button"
+          className="chat-colors-background-pick"
+          onClick={() => fileInputRef.current?.click()}
+        >
+          Choose image
+        </button>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          hidden
+          aria-label="Choose a background image"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            // Reset so picking the same file again still fires.
+            e.target.value = "";
+            if (file) void chooseBackgroundImage(file);
+          }}
+        />
+        {background !== null && (
+          <button
+            type="button"
+            className="chat-colors-background-clear"
+            onClick={clearBackground}
+          >
+            Default
+          </button>
+        )}
+      </div>
+      {background?.kind === "image" && (
+        <label className="chat-colors-brightness">
+          <span className="chat-colors-brightness-label">Brightness</span>
+          <input
+            type="range"
+            className="chat-colors-brightness-slider"
+            aria-label="Background brightness"
+            min={0}
+            max={100}
+            step={1}
+            value={brightness ?? defaultBrightness(dark)}
+            onChange={(e) => changeBrightness(Number(e.target.value))}
+          />
+        </label>
+      )}
     </div>,
     document.getElementById("overlay-root") ?? document.body,
   );

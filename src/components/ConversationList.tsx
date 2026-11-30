@@ -1,6 +1,9 @@
 import { useMemo, useState } from "react";
 import type { AvatarSource, Conversation, ListView, ScheduledMessage, SortOrder } from "../lib/types";
-import { formatListTime, formatTime } from "../lib/dateGroups";
+import { formatListTime } from "../lib/dateGroups";
+import { deriveAccentVars } from "../lib/accent";
+import { showComposerLock } from "../lib/e2e";
+import { formatScheduledFor } from "../lib/scheduleTime";
 import type { MessageCategory } from "../lib/categories";
 import { sectionConversations } from "../lib/listSections";
 import {
@@ -21,7 +24,7 @@ import { TypingDots } from "./TypingDots";
 import type { TypingSendersByConversation } from "../lib/typing";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { Dialog } from "./Dialog";
-import { AlertCircleOutlineIcon, ArchiveIcon, CloseDrawerIcon, ConnectionLostIcon, FilterIcon, ScheduleIcon, SearchIcon, VolumeMuteIcon } from "./icons";
+import { AlertCircleOutlineIcon, ArchiveIcon, CloseCircleIcon, CloseDrawerIcon, ConnectionLostIcon, FilterIcon, ScheduleIcon, SearchIcon, VolumeMuteIcon } from "./icons";
 
 export interface ConversationListActions {
   onTogglePin: (id: string) => void;
@@ -887,9 +890,28 @@ function ScheduledRowItem({
   onOpen: (conversationId: string) => void;
   onCancel: (id: string) => void;
 }) {
+  // Round 71, item 22 — the Scheduled view as a thread: the
+  // recipient's avatar on the left, then a thread-style bubble at
+  // FULL opacity (the 50% is only for the inline thread display,
+  // item 21), with the Cancel pill below it. The bubble color
+  // follows the thread (blue when encrypted, green when plain);
+  // a per-chat color applies through the same accent vars the
+  // thread uses (a gradient chat reads as its top color here —
+  // the viewport slicing is a thread effect). The title line
+  // above the bubble names the recipient — the list mixes
+  // conversations, so the avatar alone does not identify it.
+  // The whole row still opens the conversation; Cancel stops
+  // propagation, as before. The bubble row is left-aligned (next
+  // to the avatar), not pushed right like an outgoing thread
+  // bubble — see `.scheduled-view-bubble-row`.
+  const locked = conversation !== null && showComposerLock(conversation);
+  const accentVars =
+    conversation?.chatColor != null && conversation.chatColor !== ""
+      ? (deriveAccentVars(conversation.chatColor) as React.CSSProperties)
+      : undefined;
   return (
     <div
-      className="scheduled-row"
+      className="scheduled-thread-row"
       role="button"
       tabIndex={0}
       onClick={() => onOpen(item.conversationId)}
@@ -911,43 +933,36 @@ function ScheduledRowItem({
         ) : (
           <Avatar title={item.title} />
         ))}
-      <span className="row-text">
-        <span className="row-top">
-          <span className="row-title">{item.title}</span>
-          <button
-            type="button"
-            className="scheduled-row-cancel"
-            onClick={(e) => {
-              e.stopPropagation();
-              onCancel(item.id);
-            }}
-            aria-label={`Cancel scheduled message to ${item.title}`}
-            title="Cancel"
-          >
-            ×
-          </button>
-        </span>
-        <span className="row-bottom">
-          <span className="row-preview">{item.body}</span>
-        </span>
-        <span className="row-sends">Sends {formatSendTime(item.sendAt)}</span>
-      </span>
+      <div className="scheduled-thread-main">
+        <div className="row-title">{item.title}</div>
+        <div className="message-row outgoing scheduled-view-bubble-row">
+          <div className="message-row-bubble-wrap">
+            <div
+              className={`bubble${locked ? "" : " bubble-plain"}`}
+              style={accentVars}
+            >
+              <div className="bubble-body">{item.body}</div>
+              <div className="scheduled-bubble-when">
+                {formatScheduledFor(item.sendAt)}
+              </div>
+            </div>
+          </div>
+        </div>
+        <button
+          type="button"
+          className="smart-action-pill scheduled-cancel"
+          onClick={(e) => {
+            e.stopPropagation();
+            onCancel(item.id);
+          }}
+          aria-label={`Cancel scheduled message to ${item.title}`}
+          title="Cancel"
+        >
+          <CloseCircleIcon size={16} /> Cancel
+        </button>
+      </div>
     </div>
   );
 }
 
-/** "Today at 8:00 PM" / "Tomorrow at 9:00 AM" / "11/14 at 12:00 PM". */
-function formatSendTime(sendAt: number): string {
-  const date = new Date(sendAt);
-  const now = new Date();
-  const tomorrow = new Date(now);
-  tomorrow.setDate(now.getDate() + 1);
-  const sameDay = (a: Date, b: Date) =>
-    a.getFullYear() === b.getFullYear() &&
-    a.getMonth() === b.getMonth() &&
-    a.getDate() === b.getDate();
-  const time = formatTime(date);
-  if (sameDay(date, now)) return `Today at ${time}`;
-  if (sameDay(date, tomorrow)) return `Tomorrow at ${time}`;
-  return `${date.getMonth() + 1}/${date.getDate()} at ${time}`;
-}
+

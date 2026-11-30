@@ -1299,6 +1299,27 @@ button.list-banner {
   margin-bottom: 14px;
 }
 
+/* Round 71, group UI — the sender's avatar on an incoming group
+   message: a 24px circle at the bubble's bottom-left corner,
+   overlapping it with a canvas-colored ring (the cut-out look).
+   The row gets the same 14px bottom margin as a reaction row, so
+   the 8px hang never overlaps the next message. The reaction chip
+   sits at the opposite (inner) corner, so the two never collide. */
+.message-row-avatar {
+  position: absolute;
+  left: -8px;
+  bottom: -8px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px var(--canvas);
+  flex-shrink: 0;
+}
+
+.message-row:has(.message-row-avatar) {
+  margin-bottom: 14px;
+}
+
 /* A failed send carries its reason on a line of its own under the
    bubble (danger red, right-aligned under an outgoing bubble). The row
    wraps so the line drops below the bubble instead of beside it. */
@@ -1361,19 +1382,22 @@ button.list-banner {
   font-weight: 600;
 }
 
-/* Reply quote: sender + snippet above the body, like mobile's reply
-   quote. The accent edge is brand blue on incoming bubbles, white on
-   outgoing (brand-blue) ones. */
+/* Reply quote (round 71, item 18 — Kristin's redesign): the quoted
+   message sits INSIDE the replying bubble as a darker box. The
+   background is a translucent black overlay, so the browser darkens
+   the bubble's ACTUAL color beneath it: green → darker green, blue
+   → darker blue, a custom color → a darker shade of it, a gradient
+   slice → a darker slice, the incoming grey → a darker grey. Nothing
+   is hardcoded per color, and a computed hex could never match a
+   gradient slice. The sender's name is always shown (bold, first
+   line — "You" for your own message) and inherits the bubble's text
+   color, like the screenshot; the quoted text is one line, truncated
+   with an ellipsis. */
 .bubble-quote {
-  padding: 6px 10px;
+  padding: 8px 10px;
   margin-bottom: 2px;
   border-radius: 8px;
-  background: rgba(128, 128, 128, 0.18);
-  border-left: 3px solid var(--brand);
-}
-
-.message-row.outgoing .bubble-quote {
-  border-left-color: rgba(255, 255, 255, 0.7);
+  background: rgba(0, 0, 0, 0.25);
 }
 
 .bubble-quote-sender {
@@ -1381,17 +1405,12 @@ button.list-banner {
   font-weight: 600;
 }
 
-.message-row.incoming .bubble-quote-sender {
-  color: var(--brand);
-}
-
 .bubble-quote-body {
   font-size: calc(13px * var(--message-text-scale, 1));
   opacity: 0.8;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
+  white-space: nowrap;
   overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .bubble-body {
@@ -1489,10 +1508,6 @@ button.list-banner {
   color: var(--bubble-meta-incoming);
 }
 
-.message-row.outgoing .bubble.big-emoji .bubble-quote {
-  border-left-color: var(--brand);
-}
-
 /* Media bubble (GIF / sticker), like mobile's MediaAttachmentBubble:
    the image sits in mobile's 240×320 box — contained, never cropped
    (round 49) — with the caption below it. No padding on the bubble
@@ -1545,14 +1560,6 @@ button.list-banner {
    meta color on its colored bubble instead. */
 .message-row.outgoing .bubble.bubble-media > .bubble-meta:not(.overlay) {
   color: var(--bubble-meta-incoming);
-}
-
-/* The quote's accent edge is white on an outgoing (blue) bubble;
-   on a transparent media bubble it takes the brand blue instead,
-   like big-emoji — white would vanish on the thread background
-   in light mode. */
-.message-row.outgoing .bubble.bubble-media .bubble-quote {
-  border-left-color: var(--brand);
 }
 
 .bubble-image {
@@ -2288,6 +2295,38 @@ button.list-banner {
   flex-shrink: 0;
   font-size: calc(13px * var(--message-text-scale, 1));
   color: var(--on-surface-variant);
+}
+
+/* Round 71, group UI — the typers' avatars to the left of the dots
+   bubble: 28px circles (the screenshot's 27px typing avatar),
+   overlapping by 6px with a canvas-colored ring so each reads as
+   cut out from the one behind it. One typer → one avatar. */
+.typing-avatars {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.typing-avatars .avatar {
+  box-shadow: 0 0 0 2px var(--canvas);
+}
+
+.typing-avatars .avatar + .avatar {
+  margin-left: -6px;
+}
+
+/* Round 71, group UI — the dots bubble itself (groups only): the
+   incoming bubble color and radius (18px, 6px tail at the
+   bottom-left like an incoming bubble), sized to the dots. 1:1
+   keeps the bare dots with no bubble. */
+.typing-dots-bubble {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bubble-incoming);
+  border-radius: 18px;
+  border-bottom-left-radius: 6px;
+  padding: 10px 12px;
+  flex-shrink: 0;
 }
 
 .composer {
@@ -4754,12 +4793,63 @@ button.list-banner {
 
 /* ---------- Scheduled rows (the Scheduled list view) ---------- */
 
-/* A scheduled row is a conversation row (same width, margins, padding,
-   radius, hover) with the send time as a blue third line and the
-   cancel × in the timestamp spot. */
-.scheduled-row {
+/* Round 71, item 21 — a scheduled message inline in its thread: a
+   pending outgoing bubble at 50% opacity (the whole bubble, text
+   included — it reads as "not sent yet"), with the "Scheduled
+   for ..." line inside it and a Cancel pill below it. The pill
+   reuses the smart-action pill (icon + text) — the retry button's
+   pattern — at full opacity so it stays readable and tappable.
+   The row is a column: bubble on top, Cancel below, both
+   right-aligned like an outgoing message. The bubble itself is
+   inert (no menu) — `cursor: default`, not the bubble's pointer. */
+.scheduled-message-row {
+  flex-direction: column;
+  align-items: flex-end;
+  margin-bottom: 8px;
+}
+
+.scheduled-message-row .bubble {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.scheduled-bubble-when {
+  font-size: calc(12px * var(--message-text-scale, 1));
+  opacity: 0.8;
+}
+
+.scheduled-cancel {
+  margin-top: 6px;
+}
+
+/* The Cancel pill sits BELOW the bubble, on the thread background —
+   not on the colored bubble — so in light mode it must NOT take
+   the outgoing white-on-color rule (white on a light background
+   would be invisible). Reset it to the base pill colors. */
+.app[data-theme="light"] .message-row.outgoing .smart-action-pill.scheduled-cancel {
+  border-color: var(--on-surface-60);
+  color: var(--on-surface);
+}
+
+.app[data-theme="light"] .message-row.outgoing .smart-action-pill.scheduled-cancel:hover {
+  background: rgba(128, 128, 128, 0.12);
+}
+
+/* Round 71, item 22 — the Scheduled view as a thread: each entry
+   is the recipient's avatar on the left, then a thread-style
+   bubble at FULL opacity (the 50% is only for the inline thread
+   display), with the Cancel pill below it. The row keeps the old
+   scheduled-row geometry (width, margins, padding, radius, hover);
+   the main column holds the title, the bubble, and the Cancel pill.
+   The bubble row is left-aligned (next to the avatar), not pushed
+   right like an outgoing thread bubble — but it keeps the outgoing
+   bubble color (blue/green by encryption, or the per-chat color
+   when set, via the inline accent vars). The Cancel pill is a
+   sibling of the bubble row, not inside it, so the light-mode
+   outgoing white-on-color rule never applies to it. */
+.scheduled-thread-row {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 12px;
   width: calc(100% - 30px);
   margin: 0 15px;
@@ -4769,30 +4859,27 @@ button.list-banner {
   cursor: pointer;
 }
 
-.scheduled-row:hover {
+.scheduled-thread-row:hover {
   background: var(--surface-high);
 }
 
-.row-sends {
-  font-size: 12px;
-  color: var(--brand);
-  margin-top: 2px;
-}
-
-.scheduled-row-cancel {
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
+.scheduled-thread-main {
+  flex: 1;
+  min-width: 0;
   display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 18px;
-  color: var(--on-surface-variant);
-  flex-shrink: 0;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
 }
 
-.scheduled-row-cancel:hover {
-  background: var(--surface-high);
+.scheduled-thread-main .row-title {
+  flex: none;
+  width: 100%;
+}
+
+.scheduled-view-bubble-row {
+  justify-content: flex-start;
+  width: 100%;
 }
 
 /* ---------- Settings ---------- */

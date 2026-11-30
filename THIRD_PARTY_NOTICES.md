@@ -65,6 +65,16 @@ https://github.com/opencore-amr/opencore-amr — licence texts:
 https://opensource.org/licenses/MIT,
 https://www.apache.org/licenses/LICENSE-2.0
 
+## amr-wb (voice recording, wideband)
+
+Voice recording's default wideband codec (AMR-WB, 16 kHz) is
+encoded with the `amr-wb` crate (version 0.4.3, Apache License
+2.0), a pure-Rust port of the vo-amrwbenc encoder and the
+opencore-amr decoder, bit-exact against the 3GPP TS 26.174 test
+vectors (per the crate's documentation). Source:
+https://github.com/jj2218/amr-rs — licence text:
+https://www.apache.org/licenses/LICENSE-2.0
+
 ## Relay's own icons
 
 The remaining icons in this app (including the Relay bubble logo, the

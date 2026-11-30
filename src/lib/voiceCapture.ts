@@ -1,6 +1,7 @@
 /**
- * Desktop voice capture: mic → AMR-NB in 3GP (round 69, item 2;
- * round 70: native Rust capture first).
+ * Desktop voice capture: mic → AMR in 3GP (round 69, item 2;
+ * round 70: native Rust capture first; round 71, item 20: AMR-WB
+ * by default, AMR-NB with the compatibility switch).
  *
  * Two capture paths, in order:
  *
@@ -10,12 +11,16 @@
  *    device" — while the mic works in other apps and in Relay for
  *    calls. So the composer captures the mic natively in Rust (the
  *    same audio stack calls already use: `pw-record` on Linux,
- *    cpal elsewhere) and encodes the returned PCM with the AMR
- *    worker — no `getUserMedia`, no `AudioContext`, no webview
- *    audio at all. The clip the phone receives is byte-identical
- *    in shape to the getUserMedia path's (raw AMR-NB MR122 wrapped
- *    in 3GP). The mic pick is the stored call pick
- *    (`relay.call.micId` — "" = the system default).
+ *    cpal elsewhere) and encodes the returned PCM — no
+ *    `getUserMedia`, no `AudioContext`, no webview audio at all.
+ *    The codec is the compatibility setting (Settings → Sending):
+ *    wideband AMR-WB (16 kHz, mode 2 / 12.65 kbps, encoded in Rust
+ *    with the pure-Rust `amr-wb` crate) by default, or narrowband
+ *    AMR-NB (8 kHz, MR122) with the switch on (encoded here with
+ *    the AMR worker, as before). Either way the clip the phone
+ *    receives is the phone's own recording shape (AMR in 3GP). The
+ *    mic pick is the stored call pick (`relay.call.micId` — "" =
+ *    the system default).
  *
  * 2. GETUSERMEDIA (webview, `benz-amr-recorder`) — the fallback,
  *    kept for when the native command is unavailable (an older
@@ -26,13 +31,23 @@
  *    A getUserMedia failure is mapped by name to a specific
  *    message (see `micErrorMessage`) instead of the old generic
  *    "not available" — the old code discarded the error.
+ *    NOTE: this path is AMR-NB only — `benz-amr-recorder` bundles
+ *    the narrowband opencore-amr encoder and has no wideband
+ *    encoder — so a recording that falls back here is narrowband
+ *    even with the compatibility switch off. The fallback runs
+ *    only when native capture is unavailable, and the clip still
+ *    sends and plays everywhere; it is the safe shape, not an
+ *    error.
  *
- * The encoder is opencore-amr through `benz-amr-recorder` (MIT —
- * see `THIRD_PARTY_NOTICES.md`): its `BenzAMRRecorder` encodes PCM
- * to raw AMR-NB (MR122, mode 7) in a worker. This module wraps the
- * record path, then wraps the raw AMR in 3GP (`voice3gp.ts`), the
- * phone's own recording shape, and hands back a `File` the composer
- * stages like any other attachment.
+ * The encoder for the native path is opencore-amr through
+ * `benz-amr-recorder` (MIT — see `THIRD_PARTY_NOTICES.md`) for
+ * AMR-NB only: its `BenzAMRRecorder` encodes PCM to raw AMR-NB
+ * (MR122, mode 7) in a worker. Wideband encodes in Rust instead
+ * (`amr-wb`, Apache-2.0 — the `stop_voice_capture` command returns
+ * raw AMR-WB bytes and this module wraps them in 3GP, no worker).
+ * This module wraps the record path, then wraps the raw AMR in 3GP
+ * (`voice3gp.ts`), the phone's own recording shape, and hands back
+ * a `File` the composer stages like any other attachment.
  *
  * The import is DYNAMIC (`await import` inside `start()`): the
  * library builds a Blob-URL worker at module scope, so a static
@@ -57,8 +72,10 @@ import { isTauri } from "./link";
 import {
   VOICE_FILE_NAME,
   VOICE_MIME_TYPE,
+  type VoiceCodec,
 } from "./voiceRecorder";
-import { wrapAmrIn3gp } from "./voice3gp";
+import { loadVoiceCompatMode } from "./voiceSettings";
+import { wrapAmrIn3gp, wrapAmrWbIn3gp } from "./voice3gp";
 
 export interface RecordedVoiceClip {
   file: File;
@@ -104,12 +121,85 @@ export function micErrorMessage(error: unknown): string {
   }
 }
 
-/** The clip the Rust capture returns: raw s16le mono PCM as
- * base64, the rate it was captured at, and its duration. */
-interface RustCapturedClip {
-  pcm_b64: string;
+/** The codec a recording uses — from the compatibility setting
+ * (Settings → Sending): wideband by default, narrowband with the
+ * switch on. */
+export function voiceCodec(): VoiceCodec {
+  return loadVoiceCompatMode() ? "nb" : "wb";
+}
+
+/** The clip the Rust capture returns: the encoded bytes or the raw
+ * PCM to encode, base64 — `encoding` says which. Wideband returns
+ * raw AMR-WB bytes (`#!AMR-WB\n` + frames, encoded in Rust);
+ * narrowband returns raw s16le mono PCM at 8 kHz, encoded here
+ * with the AMR worker (the shape round 70 returned). */
+export interface RustCapturedClip {
+  encoding: "amr-wb" | "pcm";
+  /** Raw AMR-WB bytes (WB) or s16le mono PCM bytes (NB), base64. */
+  data_b64: string;
   sample_rate: number;
   duration_ms: number;
+}
+
+/**
+ * Turn a Rust-captured clip into the staged 3GP `File`. Pure given
+ * the clip (the narrowband branch needs the AMR worker — the
+ * dynamic import — so it is async; the wideband branch just wraps
+ * the Rust-encoded bytes). Exported for the node tests: the
+ * wideband branch is coverable without a mic.
+ */
+export async function rustClipToFile(
+  clip: RustCapturedClip,
+): Promise<{ file: File; durationMs: number }> {
+  if (clip.duration_ms <= 0) {
+    throw new Error("Nothing was recorded — try again.");
+  }
+  if (clip.encoding === "amr-wb") {
+    const raw = base64ToBytes(clip.data_b64);
+    const wrapped = wrapAmrWbIn3gp(raw);
+    if (wrapped === null) {
+      throw new Error("The recording couldn't be encoded — try again.");
+    }
+    return {
+      file: new File([wrapped as BlobPart], VOICE_FILE_NAME, {
+        type: VOICE_MIME_TYPE,
+      }),
+      durationMs: clip.duration_ms,
+    };
+  }
+  const bytes = base64ToBytes(clip.data_b64);
+  const samples = s16BytesToFloat32(bytes);
+  if (samples.length === 0) {
+    throw new Error("Nothing was recorded — try again.");
+  }
+  const { default: BenzAMRRecorder } = (await import(
+    "benz-amr-recorder"
+  )) as unknown as { default: BenzRecorderConstructor };
+  const recorder = new BenzAMRRecorder();
+  try {
+    const rawData = await recorder.encodeAMRAsync(
+      samples,
+      clip.sample_rate,
+    );
+    const blob = BenzAMRRecorder.rawAMRData2Blob(rawData);
+    const raw = new Uint8Array(await blob.arrayBuffer());
+    const wrapped = wrapAmrIn3gp(raw);
+    if (wrapped === null) {
+      throw new Error("The recording couldn't be encoded — try again.");
+    }
+    return {
+      file: new File([wrapped as BlobPart], VOICE_FILE_NAME, {
+        type: VOICE_MIME_TYPE,
+      }),
+      durationMs: clip.duration_ms,
+    };
+  } finally {
+    try {
+      recorder.destroy();
+    } catch {
+      // Best effort — the clip (or the error) is already decided.
+    }
+  }
 }
 
 type BenzRecorder = {
@@ -229,19 +319,23 @@ export class VoiceCapture {
   // -- Native (Rust) capture -------------------------------------
 
   /** Start the Rust capture on the stored mic pick ("" = the system
-   * default, sent as `null`). */
+   * default, sent as `null`) and the codec from the compatibility
+   * setting (wideband by default). */
   private async startRust(): Promise<void> {
     const micId = callDeviceStore.getSnapshot().micId;
     await invoke("start_voice_capture", {
       micId: micId === "" ? null : micId,
+      codec: voiceCodec(),
     });
     this.backend = "rust";
     this.recording = true;
   }
 
-  /** Stop the Rust capture, encode the PCM to AMR-NB, and wrap it
-   * in 3GP. The Rust errors are already user-facing ("nothing was
-   * recorded", "no microphone was found") so they pass through. */
+  /** Stop the Rust capture and return the clip as a 3GP `File` —
+   * wideband bytes wrapped directly, narrowband PCM encoded with
+   * the AMR worker first (see `rustClipToFile`). The Rust errors
+   * are already user-facing ("nothing was recorded", "no
+   * microphone was found") so they pass through. */
   private async stopRust(): Promise<RecordedVoiceClip> {
     let clip: RustCapturedClip;
     try {
@@ -256,39 +350,7 @@ export class VoiceCapture {
         error instanceof Error ? error.message : "Nothing was recorded — try again.",
       );
     }
-    const bytes = base64ToBytes(clip.pcm_b64);
-    const samples = s16BytesToFloat32(bytes);
-    if (samples.length === 0 || clip.duration_ms <= 0) {
-      throw new Error("Nothing was recorded — try again.");
-    }
-    const { default: BenzAMRRecorder } = (await import(
-      "benz-amr-recorder"
-    )) as unknown as { default: BenzRecorderConstructor };
-    const recorder = new BenzAMRRecorder();
-    try {
-      const rawData = await recorder.encodeAMRAsync(
-        samples,
-        clip.sample_rate,
-      );
-      const blob = BenzAMRRecorder.rawAMRData2Blob(rawData);
-      const raw = new Uint8Array(await blob.arrayBuffer());
-      const wrapped = wrapAmrIn3gp(raw);
-      if (wrapped === null) {
-        throw new Error("The recording couldn't be encoded — try again.");
-      }
-      return {
-        file: new File([wrapped as BlobPart], VOICE_FILE_NAME, {
-          type: VOICE_MIME_TYPE,
-        }),
-        durationMs: clip.duration_ms,
-      };
-    } finally {
-      try {
-        recorder.destroy();
-      } catch {
-        // Best effort — the clip (or the error) is already decided.
-      }
-    }
+    return rustClipToFile(clip);
   }
 
   // -- Webview (getUserMedia) capture ----------------------------

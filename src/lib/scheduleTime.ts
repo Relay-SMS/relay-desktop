@@ -72,6 +72,33 @@ export function presetLabel(preset: SchedulePreset, nowMillis: number): string {
   return `${day}, ${time}`;
 }
 
+/**
+ * The in-bubble line for a scheduled message (round 71, items 21–22):
+ * "Scheduled for Today at 8:00 PM" / "Scheduled for Tomorrow at 9:00 AM" /
+ * "Scheduled for Mon at 10:49 PM" / "Scheduled for 11/14 at 12:00 PM".
+ * Same day vocabulary as the Scheduled list ("Today" / "Tomorrow" /
+ * weekday / M-D) — the "Scheduled for" prefix is what the bubble
+ * carries, so the list's bare "Sends ..." line is not reused here.
+ * `nowMillis` is injectable for tests. A stale (past) send time reads
+ * as Today — a pending schedule is always a future send.
+ */
+export function formatScheduledFor(sendAt: number, nowMillis: number = Date.now()): string {
+  const date = new Date(sendAt);
+  const time = formatTime(date);
+  const dayMs = 24 * 60 * 60 * 1000;
+  const startOfDayMs = (d: Date) =>
+    new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diffDays = Math.round(
+    (startOfDayMs(date) - startOfDayMs(new Date(nowMillis))) / dayMs,
+  );
+  if (diffDays <= 0) return `Scheduled for Today at ${time}`;
+  if (diffDays === 1) return `Scheduled for Tomorrow at ${time}`;
+  if (diffDays <= 6) {
+    return `Scheduled for ${date.toLocaleDateString(undefined, { weekday: "short" })} at ${time}`;
+  }
+  return `Scheduled for ${date.getMonth() + 1}/${date.getDate()} at ${time}`;
+}
+
 function isSameDay(aMillis: number, bMillis: number): boolean {
   const a = new Date(aMillis);
   const b = new Date(bMillis);

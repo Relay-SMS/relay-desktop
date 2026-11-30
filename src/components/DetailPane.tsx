@@ -98,6 +98,12 @@ interface DetailPaneProps {
    */
   appAccent?: string | null;
   /**
+   * Round 71, item 15 — the current theme, so the popup can show
+   * the per-theme default brightness for an image background.
+   * Absent outside the desktop app (defaults to light).
+   */
+  dark?: boolean;
+  /**
    * Fired after a chat-color pick, so App re-reads the store and
    * the thread re-colors live. Absent outside the desktop app.
    */
@@ -110,6 +116,13 @@ interface DetailPaneProps {
    * the desktop app.
    */
   onChatColorPick?: (conversationId: string, color: string | null) => void;
+  /**
+   * Round 71, item 15 — fired after a background / brightness pick,
+   * so App re-reads the background store and the thread re-renders
+   * live. Absent outside the desktop app. Backgrounds are local-only
+   * (no phone write-through — see chatBackground.ts).
+   */
+  onChatBackgroundChange?: () => void;
   /**
    * Whether the pane is actually open (not just mounted). The wrapper
    * hides a closed pane with CSS only (`width: 0`), so without this
@@ -259,8 +272,10 @@ export function DetailPane({
   muted = false,
   onToggleMute,
   appAccent = null,
+  dark = false,
   onChatColorChange,
   onChatColorPick,
+  onChatBackgroundChange,
   isOpen,
   messages,
   isConnected,
@@ -711,7 +726,7 @@ export function DetailPane({
         />
         <DetailAction
           icon={<ColorPaletteIcon size={20} />}
-          label="Chat colors"
+          label="Chat colors and background"
           onClick={(e) => {
             const rect = e.currentTarget.getBoundingClientRect();
             setColorsAnchor({ x: rect.left, y: rect.bottom + 6 });
@@ -834,10 +849,12 @@ export function DetailPane({
           key={conversation.id}
           conversationId={conversation.id}
           appAccent={appAccent}
+          dark={dark}
           x={colorsAnchor.x}
           y={colorsAnchor.y}
           onSelect={() => onChatColorChange?.()}
           onPick={(id, color) => onChatColorPick?.(id, color)}
+          onBackgroundChange={() => onChatBackgroundChange?.()}
           onClose={() => setColorsAnchor(null)}
         />
       )}

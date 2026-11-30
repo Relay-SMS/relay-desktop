@@ -750,6 +750,200 @@ describe("note message save", () => {
   });
 });
 
+describe("note replies (round 71, item 18)", () => {
+  beforeEach(() => {
+    dbStub.resetSyncNotesDb();
+    linkStub.resetSyncLink();
+    cacheHubStub.resetCacheHub();
+  });
+
+  /** The note row a batch needs before its entries land. */
+  function seedNote() {
+    dbStub.setStoredNotes([
+      {
+        id: "1",
+        title: "Note 1",
+        createdAt: 1,
+        updatedAt: 1,
+        lastMessageAt: null,
+        lastMessagePreview: null,
+        pinned: false,
+        archived: false,
+        messageCount: 0,
+        bubbleColorArgb: null,
+        historyComplete: false,
+        minSyncedId: null,
+      },
+    ]);
+  }
+
+  test("a batch resolves a same-batch quote with sender You", async () => {
+    const events = freshEvents();
+    const engine = await makeEngine(events);
+    await driveToLive(engine);
+    seedNote();
+
+    await linkStub.emitSyncMessage({
+      type: "note_messages_batch",
+      note_id: "1",
+      has_more: false,
+      messages: [
+        wireNoteMessage("10", "1", { body: "original entry" }),
+        wireNoteMessage("11", "1", {
+          body: "replying to the original",
+          reply_to_message_id: "10",
+        }),
+      ],
+    });
+
+    const stored = dbStub.getStoredNoteMessages();
+    // The quoted entry itself carries no quote.
+    assert.equal(stored.find((m) => m.id === "10")?.replyTo, undefined);
+    assert.deepEqual(stored.find((m) => m.id === "11")?.replyTo, {
+      sender: "You",
+      body: "original entry",
+    });
+    engine.dispose();
+  });
+
+  test("a batch resolves a quote from the cache when the original is not in the batch", async () => {
+    const events = freshEvents();
+    const engine = await makeEngine(events);
+    await driveToLive(engine);
+    seedNote();
+    dbStub.setStoredNoteMessages([
+      { id: "10", noteId: "1", body: "cached original", timestamp: 3000 },
+    ]);
+
+    await linkStub.emitSyncMessage({
+      type: "note_messages_batch",
+      note_id: "1",
+      has_more: false,
+      messages: [
+        wireNoteMessage("11", "1", {
+          body: "replying to the cached entry",
+          reply_to_message_id: "10",
+        }),
+      ],
+    });
+
+    const stored = dbStub.getStoredNoteMessages();
+    assert.deepEqual(stored.find((m) => m.id === "11")?.replyTo, {
+      sender: "You",
+      body: "cached original",
+    });
+    engine.dispose();
+  });
+
+  test("a reply to a missing entry gets the unavailable placeholder", async () => {
+    const events = freshEvents();
+    const engine = await makeEngine(events);
+    await driveToLive(engine);
+    seedNote();
+
+    await linkStub.emitSyncMessage({
+      type: "note_messages_batch",
+      note_id: "1",
+      has_more: false,
+      messages: [
+        wireNoteMessage("11", "1", {
+          body: "replying to a deleted entry",
+          reply_to_message_id: "99",
+        }),
+      ],
+    });
+
+    const stored = dbStub.getStoredNoteMessages();
+    assert.deepEqual(stored.find((m) => m.id === "11")?.replyTo, {
+      sender: "",
+      body: "Message unavailable",
+    });
+    engine.dispose();
+  });
+
+  test("a live note_message_new resolves its quote", async () => {
+    const events = freshEvents();
+    const engine = await makeEngine(events);
+    await driveToLive(engine);
+    dbStub.setStoredNoteMessages([
+      { id: "10", noteId: "1", body: "live original", timestamp: 3000 },
+    ]);
+
+    await linkStub.emitSyncMessage({
+      type: "note_message_new",
+      message: wireNoteMessage("12", "1", {
+        body: "live reply",
+        reply_to_message_id: "10",
+      }),
+    });
+
+    assert.deepEqual(events.noteMessageNew, ["12"]);
+    const stored = dbStub.getStoredNoteMessages();
+    assert.deepEqual(stored.find((m) => m.id === "12")?.replyTo, {
+      sender: "You",
+      body: "live original",
+    });
+    engine.dispose();
+  });
+
+  test("saveNoteMessage with a reply sends the quoted id and keeps the snapshot on reconcile", async () => {
+    const events = freshEvents();
+    const engine = await makeEngine(events);
+    await driveToLive(engine);
+
+    await engine.saveNoteMessage("1", "reply body", "10", {
+      sender: "You",
+      body: "original",
+    });
+    const calls = linkStub.getSaveNoteMessageCalls();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].replyToMessageId, "10");
+    // Only the id crosses the wire — never the snapshot.
+    assert.equal("replyTo" in calls[0], false);
+
+    await linkStub.emitSyncMessage({
+      type: "note_message_saved",
+      client_message_id: calls[0].clientMessageId,
+      note_id: "1",
+      message_id: "55",
+    });
+
+    const reconciled = await dbStub.getNoteMessageById("55");
+    assert.deepEqual(reconciled?.replyTo, {
+      sender: "You",
+      body: "original",
+    });
+    assert.equal(reconciled?.replyToMessageId, "10");
+    engine.dispose();
+  });
+
+  test("a failed reply save retries with the same quoted id", async () => {
+    const events = freshEvents();
+    const engine = await makeEngine(events);
+    await driveToLive(engine);
+
+    await engine.saveNoteMessage("1", "reply body", "10", {
+      sender: "You",
+      body: "original",
+    });
+    const localId = events.optimistic[0];
+    const key = linkStub.getSaveNoteMessageCalls()[0].clientMessageId;
+
+    await linkStub.emitSyncMessage({
+      type: "note_message_failed",
+      client_message_id: key,
+      code: "internal",
+      message: "Try again.",
+    });
+    await engine.retryNoteSave(localId);
+
+    const calls = linkStub.getSaveNoteMessageCalls();
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].replyToMessageId, "10");
+    engine.dispose();
+  });
+});
+
 describe("note actions", () => {
   beforeEach(() => {
     dbStub.resetSyncNotesDb();

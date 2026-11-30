@@ -28,7 +28,10 @@
  * prepared upload bytes, kept until reconcile so an `upload_expired`
  * retry can re-upload without re-preparing.
  */
-import { parseAccentColor } from "./accent";
+import {
+  accentValueString,
+  parseAccentValue,
+} from "./accent";
 import {
   AVATAR_ID_PREFIX,
   AttachmentDownloader,
@@ -123,6 +126,7 @@ import {
 import * as notesDb from "./db";
 import {
   cancelScheduled as invokeCancelScheduled,
+  cancelScheduledById as invokeCancelScheduledById,
   conversationAction,
   createConversation as invokeCreateConversation,
   createNote as invokeCreateNote,
@@ -135,6 +139,7 @@ import {
   noteAction as invokeNoteAction,
   noteHubTunnelIp as invokeNoteHubTunnelIp,
   onSyncMessage,
+  renameConversation as invokeRenameConversation,
   renameNote as invokeRenameNote,
   requestAttachment as invokeRequestAttachment,
   requestAvatar as invokeRequestAvatar,
@@ -206,6 +211,11 @@ import type {
 import type { MapsProvider } from "./smartActions";
 import type { TypingSendersByConversation } from "./typing";
 import type { PresenceByConversation } from "./presence";
+import {
+  clearPresenceLastSeen,
+  loadPresenceLastSeen,
+  savePresenceLastSeen,
+} from "./presenceLastSeen";
 
 /**
  * Round 66 — how long a typing sender stays live after its last
@@ -308,6 +318,136 @@ export function parseCategoryMutes(
     if (typeof value === "string") found.add(value);
   }
   return CATEGORY_ORDER.filter((category) => found.has(category));
+}
+
+/**
+ * Parse a `presence_snapshot` frame payload (round 71, item 7 — the
+ * presence backfill): the phone's full per-conversation last-seen
+ * set, sent on (re)connect so a linked device that missed live
+ * `presence` frames learns the current values. The phone is the
+ * source of truth — the snapshot replaces the desktop's map
+ * wholesale.
+ *
+ * The wire field is `entries` (an array of `{conversation_id,
+ * last_seen}` objects, mirroring the `peers` / `notices` arrays of
+ * the other wholesale-replace frames); a `last_seen` object map
+ * (`{conversation_id: epochMillis}`) is accepted as a fallback.
+ * Entries with a missing/blank conversation id or a non-finite,
+ * non-positive timestamp are dropped. A payload carrying neither
+ * field is not a snapshot at all and yields null (the caller drops
+ * it silently, keeping the map — a corrupt frame must not wipe good
+ * data); a valid but empty snapshot yields an empty array, which
+ * the caller applies as "nothing seen". Never a throw — a bad frame
+ * must not kill the engine.
+ */
+export function parsePresenceSnapshot(
+  payload: Record<string, unknown>,
+): Array<{ conversationId: string; lastSeenMs: number }> | null {
+  const found = new Map<string, number>();
+  const raw = payload["entries"];
+  if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      if (!isRecord(entry)) continue;
+      const conversationId = asString(entry["conversation_id"], "");
+      const lastSeenMs = entry["last_seen"];
+      if (conversationId === "") continue;
+      if (
+        typeof lastSeenMs !== "number" ||
+        !Number.isFinite(lastSeenMs) ||
+        lastSeenMs <= 0
+      ) {
+        continue;
+      }
+      found.set(conversationId, lastSeenMs);
+    }
+    return [...found.entries()].map(([conversationId, lastSeenMs]) => ({
+      conversationId,
+      lastSeenMs,
+    }));
+  }
+  const map = payload["last_seen"];
+  if (!isRecord(map)) return null;
+  for (const [conversationId, lastSeenMs] of Object.entries(map)) {
+    if (conversationId === "") continue;
+    if (
+      typeof lastSeenMs !== "number" ||
+      !Number.isFinite(lastSeenMs) ||
+      lastSeenMs <= 0
+    ) {
+      continue;
+    }
+    found.set(conversationId, lastSeenMs);
+  }
+  return [...found.entries()].map(([conversationId, lastSeenMs]) => ({
+    conversationId,
+    lastSeenMs,
+  }));
+}
+
+/**
+ * One phone-originated scheduled message, as carried by a
+ * `scheduled_messages` snapshot (round 71, item 19 — the
+ * phone → desktop scheduled listing): the phone's scheduled-message
+ * row id (`messageId`), the conversation, the body, and the send
+ * time. `title` is the conversation title when the phone sends it;
+ * the app resolves it from its conversation list when absent.
+ */
+export interface PhoneScheduledEntry {
+  messageId: string;
+  conversationId: string;
+  body: string;
+  sendAt: number;
+  title?: string;
+}
+
+/**
+ * Parse a `scheduled_messages` frame payload (round 71, item 19):
+ * the phone's full set of pending schedules, sent on (re)connect so
+ * a linked device learns the schedules the phone itself created.
+ * The phone is the source of truth — the snapshot replaces the
+ * desktop's view of phone-originated schedules wholesale.
+ *
+ * The wire field is `entries` (an array of `{message_id,
+ * conversation_id, body, send_at, state?, title?}` objects).
+ * Entries with a missing/blank row id or conversation id, a
+ * non-string body, or a non-finite, non-positive send time are
+ * dropped; so are entries whose `state` is present and not
+ * `"pending"` (a fired or cancelled row must not render). A payload
+ * carrying no `entries` array is not a snapshot at all and yields
+ * null (the caller drops it silently, keeping the list — a corrupt
+ * frame must not wipe good data); a valid but empty snapshot yields
+ * an empty array, which the caller applies as "no phone schedules".
+ * Never a throw — a bad frame must not kill the engine.
+ */
+export function parseScheduledMessagesSnapshot(
+  payload: Record<string, unknown>,
+): PhoneScheduledEntry[] | null {
+  const raw = payload["entries"];
+  if (!Array.isArray(raw)) return null;
+  const found = new Map<string, PhoneScheduledEntry>();
+  for (const entry of raw) {
+    if (!isRecord(entry)) continue;
+    const messageId = asString(entry["message_id"], "");
+    const conversationId = asString(entry["conversation_id"], "");
+    const body = entry["body"];
+    const sendAt = entry["send_at"];
+    if (messageId === "" || conversationId === "") continue;
+    if (typeof body !== "string") continue;
+    if (typeof sendAt !== "number" || !Number.isFinite(sendAt) || sendAt <= 0) {
+      continue;
+    }
+    const state = entry["state"];
+    if (state !== undefined && state !== "pending") continue;
+    const title = entry["title"];
+    found.set(messageId, {
+      messageId,
+      conversationId,
+      body,
+      sendAt,
+      ...(typeof title === "string" && title !== "" ? { title } : {}),
+    });
+  }
+  return [...found.values()];
 }
 
 // ---------------------------------------------------------------------------
@@ -719,6 +859,34 @@ export interface SyncEngineCallbacks {
     code: string,
     message: string,
   ) => void;
+  // ---- Round 71, item 19: phone-originated scheduled messages ----
+  /**
+   * The phone's full set of pending schedules (`scheduled_messages`
+   * snapshot): the desktop replaces its view of phone-originated
+   * schedules wholesale with these entries. Optional: only the app
+   * shell reads it.
+   */
+  onPhoneSchedules?: (entries: PhoneScheduledEntry[]) => void;
+  /**
+   * The phone cancelled a phone-originated schedule
+   * (`schedule_cancelled` carrying `message_id`): the desktop drops
+   * its local record for that row id. Fires for a cancel this
+   * desktop requested and for one another device requested — either
+   * way the schedule is gone. Optional: only the app shell reads it.
+   */
+  onPhoneScheduleCancelled?: (messageId: string) => void;
+  /**
+   * The phone failed a cancel of a phone-originated schedule
+   * (`message_failed` answering `cancel_scheduled_by_id`) — tell the
+   * user and KEEP the local record: the phone still holds the
+   * schedule, so the entry must stay until it fires or a later cancel
+   * succeeds. Optional: only the app shell reads it.
+   */
+  onPhoneScheduleCancelFailed?: (
+    messageId: string,
+    code: string,
+    message: string,
+  ) => void;
   // ---- Slice 4: attachments ----
   /**
    * An attachment's bytes are cached (`localPath` set) — patch the
@@ -988,17 +1156,21 @@ export function mapWireConversation(
     pinnedMessageAt: asNumberOrNull(value.pinned_message_at),
     // E2E (§9.1): omitted by older hubs — `asBool` defaults to false.
     encrypted: asBool(value.encrypted),
-    // Round 62 — the phone's per-chat accent, normalized to
-    // uppercase `#RRGGBB` (or null for no override). Absent on the
-    // wire stays `undefined` — App leaves the local override alone
-    // then, so a desktop-only color survives syncs with an older
-    // hub that never sends the field. A present-but-invalid value
-    // normalizes to null, so a corrupt wire value clears the
-    // override instead of breaking the theme (same fail-soft rule
-    // as `chatColors.ts`).
+    // Round 62 — the phone's per-chat accent, as its stored accent
+    // value (a solid `#RRGGBB` or a `gradient:<id>` — round 71, item
+    // 14; the phone has not landed gradients yet, so a gradient only
+    // arrives once it does). Absent on the wire stays `undefined` —
+    // App leaves the local override alone then, so a desktop-only
+    // color survives syncs with an older hub that never sends the
+    // field. A present-but-invalid value normalizes to null, so a
+    // corrupt wire value clears the override instead of breaking
+    // the theme (same fail-soft rule as `chatColors.ts`).
     chatColor:
       "chat_color" in value
-        ? parseAccentColor(asStringOrNull(value.chat_color))
+        ? (() => {
+            const parsed = parseAccentValue(asStringOrNull(value.chat_color));
+            return parsed === null ? null : accentValueString(parsed);
+          })()
         : undefined,
   };
 }
@@ -1144,6 +1316,13 @@ function mapWireNoteMessage(value: Record<string, unknown>): NoteMessage | null 
     // reconciles a live push with its optimistic row.
     ...(asString(value.client_message_id, "") !== ""
       ? { clientMessageId: asString(value.client_message_id, "") }
+      : {}),
+    // Round 71, item 18 — the quoted entry's id, when this entry
+    // is a reply. The snapshot (`replyTo`) is resolved by
+    // `resolveNoteQuotes` after mapping; the id is what the cache
+    // keeps (like `Message.replyToMessageId`).
+    ...(asString(value.reply_to_message_id, "") !== ""
+      ? { replyToMessageId: asString(value.reply_to_message_id, "") }
       : {}),
     ...(syncAttachments.length > 0 ? { syncAttachments } : {}),
   };
@@ -1571,6 +1750,19 @@ export class SyncEngine {
    * to the phone, and the ack still clears the record.
    */
   private pendingCancels = new Set<string>();
+  /**
+   * Schedules with a `cancel_scheduled_by_id` frame in flight, by the
+   * phone's scheduled-message row id (round 71, item 19). The set
+   * exists so `message_failed` can tell a failed by-id CANCEL (keep
+   * the entry — the phone still holds the schedule) from any other
+   * failure carrying a `message_id`. Added only once the frame is on
+   * the wire, and cleared by the ack, the failure, or a hub change.
+   * Unlike `pendingCancels`, the `schedule_cancelled` ack for a
+   * by-id cancel does NOT need membership here to clear the record —
+   * the ack means the schedule is gone whoever asked, so it clears
+   * unconditionally (see `onScheduleCancelled`).
+   */
+  private pendingCancelsById = new Set<string>();
 
   constructor(callbacks: SyncEngineCallbacks) {
     this.callbacks = callbacks;
@@ -1711,6 +1903,20 @@ export class SyncEngine {
           final,
         ),
     });
+    // Round 71 — last-seen persistence: seed the presence map from
+    // the durable copy before the phone's snapshot arrives, so the
+    // display shows the last-known "Last seen …" immediately after
+    // an update/restart instead of a bare phone number. The emit
+    // seeds the app's state with it (the callbacks are already set);
+    // an empty store emits nothing, so first launch and tests that
+    // never persisted are unchanged.
+    const persistedPresence = loadPresenceLastSeen();
+    if (persistedPresence.size > 0) {
+      for (const [id, ms] of persistedPresence) {
+        this.presenceByConversation.set(id, ms);
+      }
+      this.emitPresenceChanged();
+    }
   }
 
   /**
@@ -2130,8 +2336,11 @@ export class SyncEngine {
     // Round 69 — the cache is gone: presence keys are hub
     // conversation ids, so they go with it (a new hub's ids are a
     // different namespace), and the read-receipt watermarks with
-    // them (the new hub's threads have nothing sent yet).
+    // them (the new hub's threads have nothing sent yet). Round 71
+    // — the persisted last-seen copy goes with them for the same
+    // reason: stale ids from the old hub must not resurface.
     this.presenceByConversation.clear();
+    clearPresenceLastSeen();
     this.readReceiptLastSentUpTo.clear();
     // The cache is gone: fetch-on-open state goes with it, so the
     // next open re-fetches instead of trusting a wiped cache.
@@ -2412,9 +2621,16 @@ export class SyncEngine {
    * the row fails immediately — the user retries explicitly, with
    * the same key. Text only: attachments go through
    * `saveNoteMedia` below (a note entry saved on the phone with
-   * photos or files syncs down with them).
+   * photos or files syncs down with them). Round 71, item 18 — a
+   * reply carries the quoted entry's id to the phone and the
+   * snapshot on the optimistic row, so the quote renders at once.
    */
-  async saveNoteMessage(noteId: string, body: string): Promise<void> {
+  async saveNoteMessage(
+    noteId: string,
+    body: string,
+    replyToMessageId?: string,
+    replyTo?: NoteMessage["replyTo"],
+  ): Promise<void> {
     const trimmed = body.trim();
     if (trimmed === "") return;
     const key = uuidV4();
@@ -2424,11 +2640,13 @@ export class SyncEngine {
       body: trimmed,
       timestamp: Date.now(),
       clientMessageId: key,
+      ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
+      ...(replyTo !== undefined ? { replyTo } : {}),
     };
     this.pendingNoteSaves.set(key, optimistic);
     this.callbacks.onOptimisticNoteMessage(optimistic);
     try {
-      await invokeSaveNoteMessage(key, noteId, trimmed);
+      await invokeSaveNoteMessage(key, noteId, trimmed, undefined, replyToMessageId);
     } catch (err) {
       this.callbacks.onNoteMessageFailed({
         messageId: optimistic.id,
@@ -2460,12 +2678,16 @@ export class SyncEngine {
    * (the retry reuses the same key and the same wire — the uploads
    * already on the phone are keyed by it, so they are not
    * re-uploaded). A budget refusal returns `{ok: false}` and sends
-   * nothing — the composer keeps the staged items.
+   * nothing — the composer keeps the staged items. Round 71, item
+   * 18 — a reply carries the quoted entry's id to the phone and the
+   * snapshot on the optimistic row, like `saveNoteMessage`.
    */
   async saveNoteMedia(
     noteId: string,
     body: string,
     staged: StagedItem[],
+    replyToMessageId?: string,
+    replyTo?: NoteMessage["replyTo"],
   ): Promise<SendMediaResult> {
     if (staged.length === 0) {
       return { ok: false, message: "Nothing to send." };
@@ -2480,6 +2702,8 @@ export class SyncEngine {
       body: trimmed,
       timestamp: Date.now(),
       clientMessageId: key,
+      ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
+      ...(replyTo !== undefined ? { replyTo } : {}),
     };
     this.pendingNoteSaves.set(key, optimistic);
     this.pendingNoteMediaSends.set(key, {
@@ -2510,7 +2734,13 @@ export class SyncEngine {
       return { ok: true };
     }
     try {
-      await invokeSaveNoteMessage(key, noteId, trimmed, prepared.wire);
+      await invokeSaveNoteMessage(
+        key,
+        noteId,
+        trimmed,
+        prepared.wire,
+        replyToMessageId,
+      );
     } catch (err) {
       this.callbacks.onNoteMessageFailed({
         messageId: optimistic.id,
@@ -2532,7 +2762,8 @@ export class SyncEngine {
    * from another session). A media save retries with its wire array
    * (the uploads already on the phone are keyed by the same key, so
    * they are not re-uploaded) — without it the retry would save a
-   * text-only entry and silently drop the attachments.
+   * text-only entry and silently drop the attachments. A reply
+   * retry carries the quoted id again (round 71, item 18).
    */
   async retryNoteSave(messageId: string): Promise<void> {
     for (const [key, pending] of this.pendingNoteSaves) {
@@ -2544,6 +2775,7 @@ export class SyncEngine {
           pending.noteId,
           pending.body,
           media?.wire,
+          pending.replyToMessageId ?? undefined,
         );
       } catch (err) {
         this.callbacks.onNoteMessageFailed({
@@ -2942,6 +3174,40 @@ export class SyncEngine {
       };
     }
     this.pendingCancels.add(clientMessageId);
+    return { ok: true };
+  }
+
+  /**
+   * Cancel a phone-originated scheduled message through the hub phone
+   * (round 71, item 19): invoke `cancel_scheduled_by_id` with the
+   * phone's scheduled-message row id. The entry clears only when the
+   * `schedule_cancelled` ack arrives (see `onScheduleCancelled`) —
+   * the phone acks idempotently, even for a row id it never held, so
+   * a cancel of a record that survived a restart is safe. An invoke
+   * failure (the session dropped) returns `{ok: false}` and the
+   * caller shows the error and KEEPS the local record — offline,
+   * refuse, don't queue: the schedule stays on the phone. A
+   * `message_failed` answering the cancel is handled the same way
+   * (see `onMessageFailed`): the entry stays, with an error dialog.
+   */
+  async cancelScheduleById(
+    messageId: string,
+  ): Promise<{ ok: true } | { ok: false; message: string }> {
+    if (messageId === "") {
+      return { ok: false, message: "This schedule has no phone record." };
+    }
+    try {
+      await invokeCancelScheduledById(messageId);
+    } catch (err) {
+      return {
+        ok: false,
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      };
+    }
+    this.pendingCancelsById.add(messageId);
     return { ok: true };
   }
 
@@ -3874,6 +4140,48 @@ export class SyncEngine {
   }
 
   /**
+   * Round 71, group UI — ask the phone to rename a group. The wire
+   * field is `custom_name` (see SYNC_PROTOCOL.md). No optimistic
+   * change: the new name rides back on the phone's
+   * `conversation_updated` echo (and to every linked device), and
+   * the hub answers NOTHING either way — so there is no
+   * `action_result` to wait for. A blank name is refused here.
+   * When the frame never leaves (invoke failure / not connected)
+   * the refusal reports at once via `onActionReverted` instead of
+   * waiting for an answer that never comes.
+   */
+  async renameConversation(
+    conversationId: string,
+    name: string,
+  ): Promise<{ ok: true } | { ok: false; message: string }> {
+    const trimmed = name.trim();
+    if (trimmed === "") {
+      return { ok: false, message: "Give the group a name first." };
+    }
+    try {
+      await invokeRenameConversation(conversationId, trimmed);
+    } catch (err) {
+      this.callbacks.onActionReverted({
+        action: "rename_conversation",
+        conversationId,
+        code: "not_connected",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      });
+      return {
+        ok: false,
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      };
+    }
+    return { ok: true };
+  }
+
+  /**
    * Ask the phone to mute or unmute a whole category. Same
    * immediate-revert rule as `setFlag`: when the frame never leaves
    * (invoke failure / not connected) the optimistic toggle reverts at
@@ -4268,6 +4576,12 @@ export class SyncEngine {
         case "presence":
           this.onPresence(payload);
           break;
+        case "presence_snapshot":
+          this.onPresenceSnapshot(payload);
+          break;
+        case "scheduled_messages":
+          this.onPhoneSchedulesSnapshot(payload);
+          break;
         case "dial_result":
           this.onDialResult(payload);
           break;
@@ -4472,6 +4786,10 @@ export class SyncEngine {
       this.noteGapFillActive && this.noteGapFillQueue[0] === noteId;
     const isFetchReply = this.fetchNoteInFlight.has(noteId);
     if (batch.length > 0) {
+      // Round 71, item 18 — resolve reply quotes before the durable
+      // write, like `resolveQuotes` in `onMessagesBatch`: the snapshot
+      // rides the in-memory rows to React; the cache keeps the id.
+      await this.resolveNoteQuotes(batch);
       await notesDb.upsertNoteMessages(batch);
       // The cursor advances only after the durable write (§7).
       for (const m of batch) {
@@ -5220,7 +5538,68 @@ export class SyncEngine {
     if (!payload.viewing) return;
     if (this.isGroupById.get(conversationId) === true) return;
     this.presenceByConversation.set(conversationId, Date.now());
+    this.persistPresence();
     this.emitPresenceChanged();
+  }
+
+  /**
+   * Round 71, item 7 — the presence backfill snapshot: the phone's
+   * full per-conversation last-seen set, sent on (re)connect. The
+   * phone is the source of truth, so the snapshot replaces this
+   * desktop's map wholesale (a conversation the phone no longer
+   * lists disappears, not lingers) — the same rule as the
+   * safety-numbers sync. Unlike the live `presence` frame, the
+   * snapshot's timestamps ARE the last-seen values (the phone's
+   * clock, when the peer was last active) — they are used directly,
+   * never re-stamped with `Date.now()` at receipt, or the actual
+   * last-seen time would be erased. A live VIEWING after the
+   * snapshot still overwrites its entry with receipt time (the
+   * heartbeat keeps a currently-viewing peer fresh). Group entries
+   * are dropped, like the live path (presence is 1:1 only). A
+   * malformed frame (null parse) is dropped silently, keeping the
+   * map; a valid empty snapshot clears it. The snapshot also writes
+   * through to the persisted store (`persistPresence`), so the
+   * values survive a desktop restart until the next snapshot.
+   */
+  private onPresenceSnapshot(payload: Record<string, unknown>): void {
+    const entries = parsePresenceSnapshot(payload);
+    if (entries === null) return;
+    this.presenceByConversation.clear();
+    for (const { conversationId, lastSeenMs } of entries) {
+      if (this.isGroupById.get(conversationId) === true) continue;
+      this.presenceByConversation.set(conversationId, lastSeenMs);
+    }
+    this.persistPresence();
+    this.emitPresenceChanged();
+  }
+
+  /**
+   * The phone's full set of pending schedules (`scheduled_messages`
+   * snapshot, round 71, item 19): the phone is the source of truth
+   * for the schedules it created, so the app replaces its view of
+   * phone-originated schedules wholesale with these entries. A
+   * malformed frame is dropped silently, keeping the list. Note the
+   * snapshot is the only reconciliation for phone-originated
+   * schedules: one created on the phone while this desktop is
+   * already connected appears only on the next (re)connect, and one
+   * that fires or is cancelled elsewhere disappears on the next
+   * snapshot — live updates are a follow-on, not this item.
+   */
+  private onPhoneSchedulesSnapshot(payload: Record<string, unknown>): void {
+    const entries = parseScheduledMessagesSnapshot(payload);
+    if (entries === null) return;
+    this.callbacks.onPhoneSchedules?.(entries);
+  }
+
+  /**
+   * Round 71 — persist the presence map's durable copy (see
+   * `src/lib/presenceLastSeen.ts`): the whole map, newest 200.
+   * Called after every mutation of `presenceByConversation` (live
+   * frame, snapshot) so the store is the durable copy of the same
+   * map. Fail-soft inside the store module.
+   */
+  private persistPresence(): void {
+    savePresenceLastSeen(this.presenceByConversation);
   }
 
   /**
@@ -5335,6 +5714,9 @@ export class SyncEngine {
     if (!isRecord(payload.message)) return;
     const message = mapWireNoteMessage(payload.message);
     if (!message) return;
+    // Round 71, item 18 — resolve the reply quote before the
+    // reconcile branch, so a reconciled own-save keeps its quote.
+    await this.resolveNoteQuotes([message]);
     for (const a of message.syncAttachments ?? []) {
       this.noteAttachmentIds.add(a.id);
     }
@@ -5374,6 +5756,7 @@ export class SyncEngine {
     if (!isRecord(payload.message)) return;
     const message = mapWireNoteMessage(payload.message);
     if (!message) return;
+    await this.resolveNoteQuotes([message]);
     await notesDb.upsertNoteMessages([message]);
     this.callbacks.onNoteMessageUpdated(message.noteId, message);
   }
@@ -5990,10 +6373,24 @@ export class SyncEngine {
    * neither tracks nor cancelled (another device's cancel, or a stale
    * ack after the fired message already cleared the record) is a
    * no-op.
+   *
+   * Round 71, item 19 — the ack to `cancel_scheduled_by_id` carries
+   * no client key, only the phone's scheduled-message row id
+   * (`message_id`): the phone-originated schedule is gone whoever
+   * asked for the cancel (this desktop, or another linked device),
+   * so the record clears unconditionally — no pending-membership
+   * check. A `message_id` on a key-carrying ack is ignored: the key
+   * path above already cleared that schedule.
    */
   private onScheduleCancelled(payload: Record<string, unknown>): void {
     const key = asString(payload.client_message_id, "");
-    if (key === "") return;
+    if (key === "") {
+      const messageId = asString(payload.message_id, "");
+      if (messageId === "") return;
+      this.pendingCancelsById.delete(messageId);
+      this.callbacks.onPhoneScheduleCancelled?.(messageId);
+      return;
+    }
     const tracked =
       this.pendingSchedules.has(key) ||
       this.confirmedSchedules.has(key) ||
@@ -6043,6 +6440,7 @@ export class SyncEngine {
     // never arrive, and a late `message_failed` must not surface as
     // a cancel error for a record that is already gone.
     this.pendingCancels.clear();
+    this.pendingCancelsById.clear();
     for (const key of keys) {
       this.callbacks.onScheduleFailed(
         key,
@@ -6069,12 +6467,26 @@ export class SyncEngine {
     payload: Record<string, unknown>,
   ): Promise<void> {
     const key = asString(payload.client_message_id, "");
-    if (key === "") return;
     const code = asString(payload.code, "internal");
     const message = asString(
       payload.message,
       "Your phone couldn't send this message.",
     );
+    // Round 71, item 19 — a failed by-id CANCEL, answered by
+    // `message_failed` carrying the phone's row id (`message_id`) and
+    // no client key. Only a row id this desktop actually tried to
+    // cancel counts (another device's failed cancel is its own error
+    // to show); the entry stays, with an error dialog. A failure with
+    // neither key is not a failure this desktop can route — it is
+    // dropped silently.
+    if (key === "") {
+      const messageId = asString(payload.message_id, "");
+      if (messageId !== "" && this.pendingCancelsById.has(messageId)) {
+        this.pendingCancelsById.delete(messageId);
+        this.callbacks.onPhoneScheduleCancelFailed?.(messageId, code, message);
+      }
+      return;
+    }
     // A failed CANCEL, answered by `message_failed` (the contract
     // reserves that for a genuine internal failure — an unknown or
     // already-fired key acks instead). Checked BEFORE the failed-
@@ -6599,6 +7011,40 @@ export class SyncEngine {
               (quoted.address !== undefined
                 ? formatPhoneNumberForDisplay(quoted.address)
                 : "")),
+          body:
+            quoted.body.trim().length > 0
+              ? quoted.body
+              : quoted.syncAttachments?.length
+                ? "Attachment"
+                : "",
+        };
+      } else {
+        message.replyTo = { sender: "", body: "Message unavailable" };
+      }
+    }
+  }
+
+  /**
+   * Fill in note reply quotes (round 71, item 18): the mirror of
+   * `resolveQuotes` for note entries. The quoted entry usually sits
+   * in the same batch (checked first, free); otherwise it is looked
+   * up in the cache. Every note entry is the user's own, so the
+   * sender is always "You". A missing original gets a placeholder,
+   * never a crash. The snapshot lives on the in-memory entry only —
+   * the cache keeps just the id (`replyToMessageId`), exactly like
+   * messages, so a restart re-resolves quotes on the next sync.
+   */
+  private async resolveNoteQuotes(batch: NoteMessage[]): Promise<void> {
+    const byId = new Map(batch.map((m) => [m.id, m]));
+    for (const message of batch) {
+      const replyToId = message.replyToMessageId;
+      if (!replyToId) continue;
+      const quoted =
+        byId.get(replyToId) ??
+        (await notesDb.getNoteMessageById(replyToId).catch(() => null));
+      if (quoted) {
+        message.replyTo = {
+          sender: "You",
           body:
             quoted.body.trim().length > 0
               ? quoted.body

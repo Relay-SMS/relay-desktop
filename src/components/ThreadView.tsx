@@ -8,11 +8,22 @@ import type {
   Message,
   MessageAttachment,
   PinnedEntry,
+  ScheduledMessage,
   SendDisabledReason,
   StagedItem,
   SyncAttachment,
 } from "../lib/types";
+import { formatScheduledFor } from "../lib/scheduleTime";
 import { formatTime, startOfDay, threadDateLabel } from "../lib/dateGroups";
+import {
+  chatBackgroundStyle,
+  type ChatBackground,
+} from "../lib/chatBackground";
+import { chatBackgroundImageUrl } from "../lib/chatBackgroundFiles";
+import {
+  gradientSliceColors,
+  type ChatGradient,
+} from "../lib/chatGradients";
 import {
   DECRYPT_FAILED_TEXT,
   composerPlaceholderForConversation,
@@ -118,6 +129,27 @@ interface ThreadViewProps {
   conversations: Conversation[];
   /** Settings → Conversations: hide avatars in the thread header and forward picker when off. */
   showAvatars: boolean;
+  /** Round 71, item 15 — the current theme (dark = the dimming
+   * overlay over an image background is black; light = white). */
+  dark?: boolean;
+  /** Round 71, item 14 — the thread's effective gradient (the
+   * per-chat override wins over the app accent), or null for a
+   * solid accent. ThreadView samples it per visible outgoing
+   * bubble (see the gradient effect below). */
+  chatGradient?: ChatGradient | null;
+  /** Round 71, group UI — rename a group (any member can). The
+   * header name opens the rename dialog for groups; the phone's
+   * `conversation_updated` echo carries the new name back. Absent
+   * in the browser preview (no engine to send through). */
+  onRenameConversation?: (
+    conversationId: string,
+    name: string,
+  ) => Promise<{ ok: true } | { ok: false; message: string }>;
+  /** Round 71, item 15 — the thread's custom background (null =
+   * the theme background), and its brightness override (null =
+   * the per-theme default). Local-only, per conversation. */
+  chatBackground?: ChatBackground | null;
+  chatBackgroundBrightness?: number | null;
   /**
    * True only while the phone is connected right now. Passed down to
    * the attachment views (they only request bytes while connected).
@@ -222,6 +254,17 @@ interface ThreadViewProps {
     sendAt: number,
   ) => Promise<boolean>;
   /**
+   * Round 71, item 21 — this conversation's pending scheduled
+   * messages (App-owned, already filtered by conversation). They
+   * render inline at the bottom of the thread as 50%-opacity
+   * bubbles with a Cancel pill below each — both phone-originated
+   * (item-19 snapshot) and desktop-originated. Empty / absent
+   * outside the app (the browser preview has no schedules).
+   */
+  scheduledMessages?: ScheduledMessage[];
+  /** Cancel one of `scheduledMessages` by its id (App-owned — routes by origin). */
+  onCancelScheduled?: (id: string) => void;
+  /**
    * Round 62, item 10 — text messages held before sending
    * (Settings → Sending → Delayed sending), for this thread's bar
    * above the composer: the held rows, the clock their countdowns
@@ -318,20 +361,31 @@ interface ThreadViewProps {
   /**
    * Round 36, notes: save an entry in the open note (the composer
    * in note mode — `conversation.isNote`). Text only; attachments
-   * go through `onSaveNoteMedia` below.
+   * go through `onSaveNoteMedia` below. Round 71, item 18 — a reply
+   * carries the quoted entry's id + snapshot, like `onSend`: the
+   * entry saves as a reply and the quote renders at once.
    */
-  onSaveNoteMessage?: (noteId: string, body: string) => void;
+  onSaveNoteMessage?: (
+    noteId: string,
+    body: string,
+    replyToMessageId?: string,
+    replyTo?: Message["replyTo"],
+  ) => void;
   /**
    * Round 69, notes: save an entry in the open note WITH staged
    * attachments (photos, files, voice clips) — the note twin of
    * `onSendMedia`. Returns a refusal (the phone's exact words) when
    * the staged items can't fit the budget — the composer shows it
    * and keeps the staged items. Absent outside the desktop app.
+   * Round 71, item 18 — a reply carries the quoted entry's id +
+   * snapshot, like `onSaveNoteMessage`.
    */
   onSaveNoteMedia?: (
     noteId: string,
     body: string,
     staged: StagedItem[],
+    replyToMessageId?: string,
+    replyTo?: Message["replyTo"],
   ) => Promise<{ ok: true } | { ok: false; message: string }>;
   /**
    * Round 36, notes: edit one note entry's text. Resolves
@@ -507,6 +561,11 @@ export function ThreadView({
   messages,
   conversations,
   showAvatars,
+  dark = false,
+  chatGradient = null,
+  chatBackground = null,
+  chatBackgroundBrightness = null,
+  onRenameConversation,
   isConnected,
   connectionState,
   connectionError,
@@ -529,6 +588,8 @@ export function ThreadView({
   onDeleteMessage,
   onForward,
   onScheduleMessage,
+  scheduledMessages = [],
+  onCancelScheduled,
   onOpenConversation,
   detailOpen,
   onToggleDetail,
@@ -555,10 +616,12 @@ export function ThreadView({
   e2eNotices = [],
 }: ThreadViewProps) {
   // Round 36: note mode — the open row is a note, not a conversation.
-  // The composer saves entries, the bubble menu offers Edit instead
-  // of Forward/Reply/Pin, and there is no call button, no schedule
-  // button, no attach, no reactions, no retry. Null-safe: this runs
-  // before the empty-state return below.
+  // The composer saves entries, the bubble menu offers Edit and
+  // Reply instead of Forward/Pin (round 71, item 18 — notes reply
+  // like messages; note content still stays in the note, so no
+  // Forward), and there is no call button, no schedule button, no
+  // attach, no reactions, no retry. Null-safe: this runs before the
+  // empty-state return below.
   const isNote = conversation?.isNote === true;
   const [draft, setDraft] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -615,7 +678,107 @@ export function ThreadView({
   const pinExitTimer = useRef<number | null>(null);
   const pinWasVisible = useRef(false);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  // Round 71, group UI — the group-rename dialog (opened by
+  // clicking the group name in the header). Prefilled with the
+  // current custom name, if one is set.
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [renameValue, setRenameValue] = useState("");
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [renaming, setRenaming] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
+  // Round 71, item 15 — the resolved display URL for an image
+  // background (an `asset://` URL; null for a solid color or no
+  // background, or while the URL is still resolving).
+  const [backgroundImageUrl, setBackgroundImageUrl] = useState<
+    string | null
+  >(null);
+  useEffect(() => {
+    let cancelled = false;
+    if (chatBackground?.kind !== "image") {
+      setBackgroundImageUrl(null);
+      return;
+    }
+    void chatBackgroundImageUrl(chatBackground.file).then((url) => {
+      if (!cancelled) setBackgroundImageUrl(url);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [chatBackground]);
+  // The message-list background for the conversation's custom
+  // background (undefined = the theme background). The dimming
+  // overlay sits over the image but under the bubbles (they are
+  // children of the list, painted above its own background).
+  const listBackgroundStyle = chatBackgroundStyle(
+    chatBackground,
+    backgroundImageUrl,
+    chatBackgroundBrightness,
+    dark,
+  );
+  // Round 71, item 14 — the viewport gradient: the gradient spans
+  // the VISIBLE thread, so each outgoing bubble samples it at its
+  // own top/bottom edges (topmost visible = top color, bottommost
+  // visible = bottom color). Applied as an inline
+  // `background-image` per bubble — the stylesheet's `background:
+  // var(--brand)` still shows through nowhere (the slice is
+  // opaque), and clearing the gradient removes the inline style so
+  // the solid accent returns. Big-emoji, sticker and media bubbles
+  // carry no bubble color (transparent by CSS) and are skipped — an
+  // inline background would wrongly paint them. Incoming bubbles
+  // keep their solid grey. Re-applied on scroll (rAF-throttled, one
+  // run per frame), on resize, and whenever the messages or the
+  // gradient change — so scrolling re-applies it to the newly
+  // visible bubbles.
+  const applyThreadGradient = useCallback(() => {
+    const list = listRef.current;
+    if (list === null) return;
+    const bubbles = list.querySelectorAll(
+      ".message-row.outgoing .bubble:not(.big-emoji):not(.bubble-sticker):not(.bubble-media)",
+    );
+    if (chatGradient === null) {
+      bubbles.forEach((bubble) => {
+        (bubble as HTMLElement).style.backgroundImage = "";
+      });
+      return;
+    }
+    const rect = list.getBoundingClientRect();
+    bubbles.forEach((bubble) => {
+      const el = bubble as HTMLElement;
+      const bubbleRect = el.getBoundingClientRect();
+      const slice = gradientSliceColors(
+        chatGradient,
+        bubbleRect.top,
+        bubbleRect.bottom,
+        rect.top,
+        rect.height,
+      );
+      el.style.backgroundImage = `linear-gradient(180deg, ${slice.top}, ${slice.bottom})`;
+    });
+  }, [chatGradient]);
+  useLayoutEffect(() => {
+    applyThreadGradient();
+    // Round 71, item 21 — the scheduled bubbles match the same
+    // selector, so a schedule added/removed must re-slice too.
+  }, [applyThreadGradient, messages, scheduledMessages, conversation?.id]);
+  useEffect(() => {
+    const list = listRef.current;
+    if (list === null || chatGradient === null) return;
+    let raf = 0;
+    const onScrollOrResize = () => {
+      if (raf !== 0) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        applyThreadGradient();
+      });
+    };
+    list.addEventListener("scroll", onScrollOrResize, { passive: true });
+    window.addEventListener("resize", onScrollOrResize);
+    return () => {
+      if (raf !== 0) cancelAnimationFrame(raf);
+      list.removeEventListener("scroll", onScrollOrResize);
+      window.removeEventListener("resize", onScrollOrResize);
+    };
+  }, [applyThreadGradient, chatGradient, conversation?.id]);
   // Whether the user is pinned to the bottom (within ~40px), tracked
   // by the scroll listener below. The anchoring polyfill and the pin
   // effect read it — a scroll gesture away from the bottom clears it
@@ -1748,18 +1911,29 @@ export function ThreadView({
           conversation.id,
           body,
           staged,
+          replyTo?.messageId,
+          replyTo
+            ? { sender: replyTo.sender, body: replyTo.body }
+            : undefined,
         );
         if (result !== undefined && !result.ok) {
           setStageError(result.message);
           return;
         }
         setDraft("");
+        setReplyTo(null);
         setStageError(null);
         setStaged([]);
         return;
       }
-      onSaveNoteMessage?.(conversation.id, body);
+      onSaveNoteMessage?.(
+        conversation.id,
+        body,
+        replyTo?.messageId,
+        replyTo ? { sender: replyTo.sender, body: replyTo.body } : undefined,
+      );
       setDraft("");
+      setReplyTo(null);
       setStageError(null);
       return;
     }
@@ -2242,12 +2416,21 @@ export function ThreadView({
   // values just above the render. Notes never type (no typing
   // frames arrive for a note row), and a null conversation has no
   // typists — both read as no indicator.
+  //
+  // Round 71, group UI — the typists' addresses too: groups show
+  // each typer's avatar to the left of the dots bubble (one typer
+  // → one avatar, several → overlapping), while 1:1 keeps the plain
+  // dots with no avatar.
+  const typingSenders =
+    conversation !== null && !isNote
+      ? (typingByConversation?.[conversation.id] ?? [])
+      : [];
   const typingText =
     conversation !== null && !isNote
       ? formatTypingText(
           resolveTypingNames(
             conversation,
-            typingByConversation?.[conversation.id] ?? [],
+            typingSenders,
             resolveContactName,
           ),
         )
@@ -2281,16 +2464,30 @@ export function ThreadView({
             is a button, opening — never toggling — details, so a tap
             while details are already open is a no-op. The button
             keeps the text layout exactly (see
-            `.thread-header-text-button` in theme.css). */}
+            `.thread-header-text-button` in theme.css). Round 71,
+            group UI — in a GROUP the name opens the rename dialog
+            instead (any member can rename the group; the name syncs
+            to everyone). Details stays reachable from the MoreVert
+            button below. */}
         <button
           type="button"
           className="thread-header-text thread-header-text-button"
           onClick={() => {
+            if (conversation.isGroup && onRenameConversation) {
+              setRenameValue(conversation.customName ?? "");
+              setRenameError(null);
+              setRenameOpen(true);
+              return;
+            }
             if (onOpenDetail) onOpenDetail();
             else onToggleDetail();
           }}
-          aria-label={`Open details for ${conversation.title}`}
-          title="Open details"
+          aria-label={
+            conversation.isGroup
+              ? `Rename group ${conversation.title}`
+              : `Open details for ${conversation.title}`
+          }
+          title={conversation.isGroup ? "Rename group" : "Open details"}
         >
           <span className="thread-title">{conversation.title}</span>
           {presenceStatus !== null ? (
@@ -2473,7 +2670,13 @@ export function ThreadView({
           </div>
         )}
 
-        <div className="message-list" ref={listRef}>
+        <div
+          className="message-list"
+          ref={listRef}
+          style={
+            listBackgroundStyle as React.CSSProperties | undefined
+          }
+        >
         <div className="message-list-content">
         {visibleMessages.length === 0 && searchQuery.trim() && (
           <div className="empty-state">
@@ -2669,7 +2872,9 @@ export function ThreadView({
                 )}
                 {message.replyTo && (
                   <div className="bubble-quote">
-                    <div className="bubble-quote-sender">{message.replyTo.sender}</div>
+                    {message.replyTo.sender !== "" && (
+                      <div className="bubble-quote-sender">{message.replyTo.sender}</div>
+                    )}
                     <div className="bubble-quote-body">{message.replyTo.body}</div>
                   </div>
                 )}
@@ -2863,6 +3068,44 @@ export function ThreadView({
                   {message.reaction}
                 </button>
               )}
+              {/* Round 71, group UI — the sender's avatar at the
+                  bottom-left corner of the bubble, overlapping it
+                  with a canvas-colored ring (the cut-out look).
+                  Groups only, incoming only: outgoing bubbles are
+                  the user's own (no avatar), and 1:1 threads keep
+                  their current appearance. The avatar does NOT
+                  collide with the reaction chip: on incoming
+                  messages the chip sits at the bubble's INNER edge
+                  (bottom-right), the avatar at the OUTER edge
+                  (bottom-left). Applies to SMS/MMS too — the
+                  address is the sender, whatever the message kind. */}
+              {conversation?.isGroup &&
+                !message.isOutgoing &&
+                message.address !== undefined &&
+                message.address !== "" && (
+                  <span
+                    className="message-row-avatar"
+                    aria-hidden="true"
+                  >
+                    <Avatar
+                      title={
+                        message.senderName ??
+                        resolveContactName?.(message.address) ??
+                        formatPhoneNumberForDisplay(message.address)
+                      }
+                      size={24}
+                      photoSrc={
+                        avatarFor?.(message.address)?.src ?? null
+                      }
+                      photoPath={
+                        avatarFor?.(message.address)?.path ?? null
+                      }
+                      photoVersion={
+                        avatarFor?.(message.address)?.version ?? null
+                      }
+                    />
+                  </span>
+                )}
               {/* The hover strip (copy / react / 3-dots menu): a sibling
                   of the bubble inside the wrap, absolutely positioned
                   beside it on the inner side — CSS shows it only while
@@ -2899,6 +3142,47 @@ export function ThreadView({
         {threadPrefixes.trailing.map((row, i) =>
           renderPrefixRow(row, `trailing-${i}`),
         )}
+        {/* Round 71, item 21 — scheduled messages inline in their
+            thread: a pending outgoing bubble at 50% opacity (the
+            whole bubble, text included — it reads as "not sent
+            yet"), with the "Scheduled for ..." line inside it and
+            a Cancel pill below it. After the last message — their
+            send time is in the future, so they sort last. The
+            bubble color follows the thread (blue when encrypted,
+            green when plain — `composerLocked`), like a sent
+            message; the gradient slicer picks these bubbles up
+            too (same `.message-row.outgoing .bubble` selector).
+            Notes never have schedules; searching hides them
+            (they are not messages). The bubble itself is inert —
+            no menu, no reactions — only Cancel acts on it. */}
+        {!isNote &&
+          searchQuery.trim() === "" &&
+          scheduledMessages.map((item) => (
+            <div
+              key={`scheduled-${item.id}`}
+              className="message-row outgoing scheduled-message-row"
+            >
+              <div className="message-row-bubble-wrap">
+                <div
+                  className={`bubble${composerLocked ? "" : " bubble-plain"}`}
+                >
+                  <div className="bubble-body">{item.body}</div>
+                  <div className="scheduled-bubble-when">
+                    {formatScheduledFor(item.sendAt)}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="smart-action-pill scheduled-cancel"
+                onClick={() => onCancelScheduled?.(item.id)}
+                aria-label="Cancel scheduled message"
+                title="Cancel"
+              >
+                <CloseCircleIcon size={16} /> Cancel
+              </button>
+            </div>
+          ))}
         </div>
         </div>
         {/* Round 42 — the floating date pill (mobile's
@@ -3076,10 +3360,12 @@ export function ThreadView({
                   grid, so a second way in is redundant. Copy is offered
                   only when there is text to copy (mobile passes no
                   onCopy for a caption-less media message). Note mode:
-                  Copy, Edit, Delete only — no Forward (note content
-                  stays in the note), no Reply, no Pin. Edit needs a
-                  phone id (a `local-` row has nothing to edit on the
-                  phone yet) and text to edit. */}
+                  Copy, Edit, Reply, Delete — no Forward (note content
+                  stays in the note), no Pin. Edit needs a phone id (a
+                  `local-` row has nothing to edit on the phone yet)
+                  and text to edit; Reply needs a phone id too (a
+                  `local-` row has nothing for the phone to quote).
+                  Round 71, item 18 — notes reply like messages. */}
               {popupMessage.body.trim().length > 0 && (
                 <button
                   type="button"
@@ -3090,16 +3376,27 @@ export function ThreadView({
                 </button>
               )}
               {isNote ? (
-                popupMessage.body.trim().length > 0 &&
-                !popupMessage.id.startsWith("local-") && (
-                  <button
-                    type="button"
-                    className="bubble-menu-item"
-                    onClick={() => startEdit(popupMessage)}
-                  >
-                    Edit
-                  </button>
-                )
+                <>
+                  {popupMessage.body.trim().length > 0 &&
+                    !popupMessage.id.startsWith("local-") && (
+                      <button
+                        type="button"
+                        className="bubble-menu-item"
+                        onClick={() => startEdit(popupMessage)}
+                      >
+                        Edit
+                      </button>
+                    )}
+                  {!popupMessage.id.startsWith("local-") && (
+                    <button
+                      type="button"
+                      className="bubble-menu-item"
+                      onClick={() => startReply(popupMessage)}
+                    >
+                      Reply
+                    </button>
+                  )}
+                </>
               ) : (
                 <>
                   <button
@@ -3300,10 +3597,40 @@ export function ThreadView({
           {/* Round 66 — the typing indicator sits above the composer
               like the reply chip: the animated dots + "Name is
               typing", in a `role="status"` line so it is announced.
-              It mounts only while someone is typing. */}
+              It mounts only while someone is typing. Round 71,
+              group UI — in a GROUP the typers' avatars sit to the
+              LEFT of the dots, and the dots sit in an incoming-style
+              bubble (one typer → one avatar, several → overlapping);
+              1:1 keeps the plain dots with no avatar and no bubble. */}
           {typingText && (
             <div className="typing-indicator" role="status">
-              <TypingDots />
+              {conversation?.isGroup && typingSenders.length > 0 && (
+                <span className="typing-avatars">
+                  {typingSenders.map((address) => {
+                    const avatar = avatarFor?.(address) ?? null;
+                    const name =
+                      resolveContactName?.(address) ??
+                      formatPhoneNumberForDisplay(address);
+                    return (
+                      <Avatar
+                        key={address}
+                        title={name}
+                        size={28}
+                        photoSrc={avatar?.src ?? null}
+                        photoPath={avatar?.path ?? null}
+                        photoVersion={avatar?.version ?? null}
+                      />
+                    );
+                  })}
+                </span>
+              )}
+              {conversation?.isGroup ? (
+                <span className="typing-dots-bubble">
+                  <TypingDots />
+                </span>
+              ) : (
+                <TypingDots />
+              )}
               <span className="typing-indicator-text">{typingText}</span>
             </div>
           )}
@@ -3564,6 +3891,54 @@ export function ThreadView({
           onConfirm={unpin}
           onClose={() => setPendingUnpin(false)}
         />
+      )}
+
+      {/* Round 71, group UI — rename this group (any member can).
+          The new name syncs to every Relay user in the group via the
+          phone's `conversation_updated` echo. A blank name cannot be
+          saved; a refusal from the phone reports through App's
+          action-error dialog. */}
+      {renameOpen && conversation !== null && conversation.isGroup && (
+        <Dialog
+          title="Rename group"
+          confirmLabel="Save"
+          confirmDisabled={renameValue.trim() === "" || renaming}
+          onConfirm={() => {
+            if (onRenameConversation === undefined) return;
+            setRenaming(true);
+            void onRenameConversation(conversation.id, renameValue).then(
+              (result) => {
+                setRenaming(false);
+                if (result.ok) {
+                  setRenameOpen(false);
+                } else {
+                  setRenameError(result.message);
+                }
+              },
+            );
+          }}
+          onClose={() => {
+            if (!renaming) setRenameOpen(false);
+          }}
+        >
+          <input
+            className="new-group-name-input"
+            type="text"
+            value={renameValue}
+            onChange={(e) => {
+              setRenameValue(e.currentTarget.value);
+              setRenameError(null);
+            }}
+            placeholder="Group name"
+            aria-label="Group name"
+            disabled={renaming}
+            maxLength={40}
+            autoFocus
+          />
+          {renameError !== null && (
+            <p className="new-group-error">{renameError}</p>
+          )}
+        </Dialog>
       )}
     </div>
   );

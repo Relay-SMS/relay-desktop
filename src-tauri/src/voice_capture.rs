@@ -1,4 +1,6 @@
-// Voice-message recording — native mic capture (round 70).
+// Voice-message recording — native mic capture (round 70;
+// round 71, item 20: AMR-WB by default, AMR-NB with the
+// compatibility switch).
 //
 // Why this exists: the webview's `getUserMedia` (WebKitGTK) cannot
 // start the audio device on Kristin's machine — "Failed to start
@@ -11,7 +13,7 @@
 // TWO capture backends, mirroring `mic_test.rs` (which proves both
 // on this stack): on Linux the pick is a PipeWire node name (see
 // `devices.rs`), and cpal cannot open a PipeWire node — so Linux
-// captures through `pw-record` (raw s16le mono 8 kHz on stdout,
+// captures through `pw-record` (raw s16le mono on stdout,
 // `--target` set to the picked node), read by a small reader thread
 // that accumulates the samples. macOS/Windows keep the plain cpal
 // input stream (the pick there is a cpal device name). The capture
@@ -20,16 +22,25 @@
 // test computes an RMS per chunk and throws the samples away, this
 // module keeps every sample and returns them on stop.
 //
-// The sample rate is AMR-NB's native 8 kHz on Linux (`pw-record
-// --rate=8000` — PipeWire resamples from the device's native rate,
-// so the return is small: 16 KB/s, ~2.4 MB for the longest clip
-// the frontend's cap allows). On macOS/Windows cpal captures at the
-// device's default rate and the returned `sample_rate` says what it
-// is — the frontend's AMR worker resamples to 8 kHz (it takes any
-// rate >= 8000). The frontend converts the s16le bytes to f32 and
-// encodes them with the existing AMR worker (`encodeAMRAsync`),
-// then wraps the raw AMR in 3GP exactly as the getUserMedia path
-// did — so the clip the phone receives is byte-identical in shape.
+// CODEC (round 71, item 20): wideband AMR-WB (16 kHz, mode 2 /
+// 12.65 kbps) by default — the clearer sound, what modern apps do
+// — encoded here in Rust with the pure-Rust `amr-wb` crate (no
+// system libraries, no C compiler at build time; verified
+// standalone on this VM: a 2 s tone encodes to 100 × 33-byte
+// frames and decodes back at correlation 0.99). The compatibility
+// switch (Settings → Sending) records narrowband AMR-NB (8 kHz,
+// MR122) instead: the capture runs at 8 kHz and the raw PCM goes
+// back to the frontend, which encodes it with the existing JS AMR
+// worker exactly as round 70 did. The webview fallback path is
+// NB-only (benz-amr-recorder has no wideband encoder).
+//
+// The sample rate is the codec's native rate — 16 kHz for WB,
+// 8 kHz for NB — on Linux (`pw-record --rate` — PipeWire resamples
+// from the device's native rate, so the return is small: 32 KB/s
+// for WB, ~4.8 MB for the longest clip the frontend's cap allows).
+// On macOS/Windows cpal requests the codec's rate from the device;
+// a device that refuses the rate fails the start, and the frontend
+// falls through to the getUserMedia fallback (narrowband).
 //
 // Thread ownership: the capture lives on ONE dedicated thread
 // ("relay-voice-capture"), like the mic test's. No cpal type ever
@@ -76,23 +87,77 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// and draining the last chunk.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The capture rate on Linux (`pw-record --rate`). AMR-NB's native
-/// rate — PipeWire resamples from the device's native rate, so the
-/// returned PCM is small and needs no resampling downstream.
-#[cfg(target_os = "linux")]
-const CAPTURE_SAMPLE_RATE: u32 = 8000;
+/// The capture rate on Linux (`pw-record --rate`): the codec's
+/// native rate — PipeWire resamples from the device's native rate,
+/// so the returned PCM needs no resampling downstream.
+fn capture_sample_rate(codec: VoiceCodec) -> u32 {
+    match codec {
+        VoiceCodec::Wb => 16000,
+        VoiceCodec::Nb => 8000,
+    }
+}
 
-/// The finished clip: raw s16le mono PCM (base64), the rate it was
-/// captured at, and its duration. The frontend decodes the base64,
-/// converts s16 to f32, and encodes it to AMR-NB with the existing
-/// worker (`encodeAMRAsync`), which resamples any rate >= 8000 Hz
-/// down to AMR's 8 kHz.
+/// The voice codec for a capture (round 71, item 20): wideband
+/// AMR-WB by default, narrowband AMR-NB with the compatibility
+/// switch. `Copy` so the command thread can hand it to the
+/// session without moving it out of the command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiceCodec {
+    Wb,
+    Nb,
+}
+
+impl VoiceCodec {
+    /// Parse the frontend's `codec` param (`"wb"` / `"nb"`).
+    /// Anything else — including a missing value — is the wideband
+    /// default, so an older frontend that never sends the param
+    /// still records wideband rather than failing the start.
+    fn parse(value: Option<String>) -> VoiceCodec {
+        match value.as_deref() {
+            Some("nb") => VoiceCodec::Nb,
+            _ => VoiceCodec::Wb,
+        }
+    }
+}
+
+/// Encode 16 kHz mono s16 PCM to raw AMR-WB storage bytes
+/// (`#!AMR-WB\n` + octet-aligned frames, RFC 4867 §5) with the
+/// pure-Rust `amr-wb` crate. Mode 2 (12.65 kbps, 33 bytes per
+/// 20 ms frame) is the standard MMS voice mode — wideband clarity
+/// at the lowest wideband rate, so a clip runs ~2½ minutes before
+/// the 280 KB carrier cap. DTX is off: every frame is a speech
+/// frame, which keeps the frame table trivial for the 3GP muxer.
+/// A trailing partial frame is zero-padded (silence) to a full
+/// 320-sample frame — the encoder takes whole frames only.
+fn encode_amr_wb(samples: &[i16]) -> Result<Vec<u8>, String> {
+    use amr_wb::{rfc4867, Dtx, Encoder, Mode, L_FRAME};
+    if samples.is_empty() {
+        return Err("nothing was recorded".to_string());
+    }
+    let mut encoder = Encoder::new(Dtx::Off);
+    let mut frames: Vec<rfc4867::Frame> = Vec::with_capacity(samples.len() / L_FRAME + 1);
+    for chunk in samples.chunks(L_FRAME) {
+        let mut frame = [0i16; L_FRAME];
+        frame[..chunk.len()].copy_from_slice(chunk);
+        frames.push(encoder.encode(Mode::MD1265, &frame));
+    }
+    rfc4867::write_storage(&frames).map_err(|e| format!("the recording couldn't be encoded: {e}"))
+}
+
+/// The finished clip: the encoded bytes or the raw PCM to encode,
+/// base64 — `encoding` says which. Wideband returns raw AMR-WB
+/// bytes (encoded here); narrowband returns raw s16le mono PCM,
+/// encoded by the frontend's AMR worker (the round-70 shape).
+/// The frontend wraps either in 3GP (`voice3gp.ts`).
 #[derive(Clone, Serialize)]
 pub struct CapturedClip {
-    /// s16le mono PCM bytes, base64-encoded.
-    pub pcm_b64: String,
-    /// The capture sample rate (8000 on Linux; the device's default
-    /// rate on macOS/Windows).
+    /// `"amr-wb"` (raw AMR-WB bytes) or `"pcm"` (s16le mono PCM).
+    pub encoding: String,
+    /// The bytes for `encoding`, base64-encoded.
+    pub data_b64: String,
+    /// The capture sample rate (16000 for WB, 8000 for NB on
+    /// Linux; the device's rate on macOS/Windows for NB — WB
+    /// requests 16000 there too).
     pub sample_rate: u32,
     /// The clip length in milliseconds, from the sample count.
     pub duration_ms: u64,
@@ -104,6 +169,7 @@ pub struct CapturedClip {
 enum VoiceCaptureCommand {
     Start {
         mic_id: Option<String>,
+        codec: VoiceCodec,
         reply: Sender<Result<(), String>>,
     },
     Stop {
@@ -144,12 +210,14 @@ impl VoiceCaptureManager {
     }
 
     /// Start capturing on the selected mic (`None` = the system
-    /// default). A running capture restarts on the newly picked
-    /// device. Errors when the device is gone or can't be opened.
-    pub(crate) fn start(&self, mic_id: Option<String>) -> Result<(), String> {
+    /// default) in the given codec. A running capture restarts on
+    /// the newly picked device. Errors when the device is gone or
+    /// can't be opened.
+    pub(crate) fn start(&self, mic_id: Option<String>, codec: VoiceCodec) -> Result<(), String> {
         let (reply_tx, reply_rx) = mpsc::channel::<Result<(), String>>();
         self.send(VoiceCaptureCommand::Start {
             mic_id,
+            codec,
             reply: reply_tx,
         })
         .map_err(|_| "the voice recorder stopped".to_string())?;
@@ -196,6 +264,9 @@ struct VoiceCaptureSession {
     samples: Vec<i16>,
     /// The capture sample rate.
     sample_rate: u32,
+    /// The codec this session records in — wideband encodes here
+    /// on stop, narrowband returns raw PCM for the JS worker.
+    codec: VoiceCodec,
     /// The capture backend, kept alive for the session's duration.
     #[cfg(not(target_os = "linux"))]
     _stream: Stream,
@@ -252,8 +323,12 @@ fn voice_capture_thread(rx: Receiver<VoiceCaptureCommand>) {
         };
         if let Some(cmd) = cmd {
             match cmd {
-                VoiceCaptureCommand::Start { mic_id, reply } => {
-                    let _ = reply.send(start_session(&mut session, mic_id));
+                VoiceCaptureCommand::Start {
+                    mic_id,
+                    codec,
+                    reply,
+                } => {
+                    let _ = reply.send(start_session(&mut session, mic_id, codec));
                 }
                 VoiceCaptureCommand::Stop { reply } => {
                     let _ = reply.send(stop_session(&mut session));
@@ -274,11 +349,15 @@ fn voice_capture_thread(rx: Receiver<VoiceCaptureCommand>) {
 
 /// Open capture on `mic_id` (`None` = the system default) and
 /// store it as the live session. A restart replaces the old
-/// capture first.
+/// capture first. The stream requests the codec's native rate
+/// (16 kHz wideband, 8 kHz narrowband); a device that refuses the
+/// rate fails the start and the frontend falls through to the
+/// getUserMedia fallback (narrowband).
 #[cfg(not(target_os = "linux"))]
 fn start_session(
     session: &mut Option<VoiceCaptureSession>,
     mic_id: Option<String>,
+    codec: VoiceCodec,
 ) -> Result<(), String> {
     *session = None;
     let device = match mic_id.as_deref() {
@@ -288,10 +367,16 @@ fn start_session(
             .default_input_device()
             .ok_or_else(|| "no microphone was found".to_string())?,
     };
-    let config = device
+    let default_config = device
         .default_input_config()
         .map_err(|e| format!("cannot open the microphone: {e}"))?;
-    let sample_rate = config.sample_rate().0;
+    let sample_rate = capture_sample_rate(codec);
+    let config = rodio::cpal::SupportedStreamConfig::new(
+        1,
+        rodio::cpal::SampleRate(sample_rate),
+        default_config.buffer_size().clone(),
+        default_config.sample_format(),
+    );
     let (chunk_tx, chunk_rx) = mpsc::channel::<Vec<i16>>();
     let (error_tx, error_rx) = mpsc::channel::<()>();
     let stream = build_input_stream(&device, &config, chunk_tx, error_tx)?;
@@ -301,6 +386,7 @@ fn start_session(
     *session = Some(VoiceCaptureSession {
         samples: Vec::new(),
         sample_rate,
+        codec,
         _stream: stream,
         chunk_rx,
         error_rx,
@@ -311,7 +397,7 @@ fn start_session(
 /// Open capture on `mic_id` via `pw-record` (Linux) and store it
 /// as the live session. The pick is a PipeWire node name (see
 /// `devices.rs`) — cpal cannot open a PipeWire node, so the
-/// capture is `pw-record --raw --format=s16 --rate=8000
+/// capture is `pw-record --raw --format=s16 --rate=<codec rate>
 /// --channels=1 --target=<node> -`, raw s16le mono on stdout,
 /// read by a small reader thread that sends PCM chunks to the
 /// capture thread. `None` (the system default) omits `--target`
@@ -321,13 +407,15 @@ fn start_session(
 fn start_session(
     session: &mut Option<VoiceCaptureSession>,
     mic_id: Option<String>,
+    codec: VoiceCodec,
 ) -> Result<(), String> {
     *session = None;
+    let sample_rate = capture_sample_rate(codec);
     let mut cmd = Command::new("pw-record");
     cmd.args([
         "--raw",
         "--format=s16",
-        "--rate=8000",
+        &format!("--rate={sample_rate}"),
         "--channels=1",
     ]);
     if let Some(node) = mic_id.as_deref().filter(|name| !name.is_empty()) {
@@ -352,7 +440,8 @@ fn start_session(
         .map_err(|_| "cannot start the voice recorder".to_string())?;
     *session = Some(VoiceCaptureSession {
         samples: Vec::new(),
-        sample_rate: CAPTURE_SAMPLE_RATE,
+        sample_rate,
+        codec,
         _child: PwRecordChild(child),
         chunk_rx,
     });
@@ -398,12 +487,24 @@ fn stop_session(session: &mut Option<VoiceCaptureSession>) -> Result<CapturedCli
         return Err("nothing was recorded".to_string());
     }
     let duration_ms = clip_duration_ms(active.samples.len(), active.sample_rate);
-    let mut bytes = Vec::with_capacity(active.samples.len() * 2);
-    for sample in &active.samples {
-        bytes.extend_from_slice(&sample.to_le_bytes());
-    }
+    // Wideband encodes here (`amr-wb`); narrowband returns raw PCM
+    // for the frontend's AMR worker (the round-70 shape).
+    let (encoding, data_b64) = match active.codec {
+        VoiceCodec::Wb => (
+            "amr-wb".to_string(),
+            STANDARD.encode(encode_amr_wb(&active.samples)?),
+        ),
+        VoiceCodec::Nb => {
+            let mut bytes = Vec::with_capacity(active.samples.len() * 2);
+            for sample in &active.samples {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            ("pcm".to_string(), STANDARD.encode(&bytes))
+        }
+    };
     Ok(CapturedClip {
-        pcm_b64: STANDARD.encode(&bytes),
+        encoding,
+        data_b64,
         sample_rate: active.sample_rate,
         duration_ms,
     })
@@ -528,17 +629,22 @@ fn stream_error_callback(error_tx: Sender<()>) -> impl FnMut(StreamError) {
 /// Start capturing the microphone for a voice message on the
 /// selected mic. `mic_id` is the stored pick (`None` = the system
 /// default — the JS side sends `null` for it, camelCase `micId`).
-/// A running capture restarts on the newly picked device.
+/// `codec` is `"wb"` (wideband, the default) or `"nb"`
+/// (narrowband, the compatibility switch); a missing or unknown
+/// value records wideband. A running capture restarts on the newly
+/// picked device.
 #[tauri::command]
 pub fn start_voice_capture(
     mic_id: Option<String>,
+    codec: Option<String>,
     manager: tauri::State<'_, VoiceCaptureManager>,
 ) -> Result<(), String> {
-    manager.start(mic_id)
+    manager.start(mic_id, VoiceCodec::parse(codec))
 }
 
-/// Stop capturing and return the clip (raw s16le PCM as base64,
-/// the sample rate, and the duration). Errors when no capture is
+/// Stop capturing and return the clip (raw AMR-WB bytes, or raw
+/// s16le PCM for narrowband, as base64 — see `CapturedClip` — plus
+/// the sample rate and the duration). Errors when no capture is
 /// running, or when nothing was captured.
 #[tauri::command]
 pub fn stop_voice_capture(
@@ -581,5 +687,94 @@ mod tests {
             .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
             .collect();
         assert_eq!(back, samples);
+    }
+
+    /// 2 s of 16 kHz tone encodes to the `.awb` storage shape:
+    /// the `#!AMR-WB\n` magic plus one 33-byte MD1265 frame per
+    /// 20 ms (100 frames).
+    #[test]
+    fn encode_amr_wb_storage_shape() {
+        let pcm = two_second_tone();
+        let bytes = encode_amr_wb(&pcm).expect("encodes");
+        assert_eq!(&bytes[..9], b"#!AMR-WB\n");
+        assert_eq!(bytes.len(), 9 + 100 * 33);
+    }
+
+    /// The encoded bytes decode back to the same tone (the
+    /// `amr-wb` crate is bit-exact against the 3GPP vectors per
+    /// its docs; this checks our wiring, not the crate). The
+    /// codec delay shifts the output, so the correlation is
+    /// searched over lags — the probe standalone run found 0.99
+    /// at lag 51.
+    #[test]
+    fn encode_amr_wb_decodes_back() {
+        use amr_wb::{rfc4867, Decoder, L_FRAME};
+        let pcm = two_second_tone();
+        let bytes = encode_amr_wb(&pcm).expect("encodes");
+        let mut decoder = Decoder::new();
+        let mut out: Vec<i16> = Vec::new();
+        for frame in rfc4867::read_storage(&bytes).expect("read_storage") {
+            let frame = frame.expect("frame");
+            let mut samples = [0i16; L_FRAME];
+            decoder.decode(frame.frame_type, frame.mode, &frame.bits, &mut samples);
+            out.extend_from_slice(&samples);
+        }
+        assert_eq!(out.len(), pcm.len());
+        let (mut best_corr, mut _best_lag) = (-2f64, 0usize);
+        for lag in 0..640usize {
+            let (mut dot, mut e1, mut e2) = (0f64, 0f64, 0f64);
+            for i in 4000..28000usize {
+                let a = pcm[i] as f64;
+                let b = out[i - lag] as f64;
+                dot += a * b;
+                e1 += a * a;
+                e2 += b * b;
+            }
+            let corr = dot / (e1 * e2).sqrt();
+            if corr > best_corr {
+                best_corr = corr;
+                _best_lag = lag;
+            }
+        }
+        assert!(
+            best_corr > 0.9,
+            "decoded must correlate >0.9 at some lag, got {best_corr}"
+        );
+    }
+
+    /// A trailing partial frame is zero-padded to a full frame —
+    /// 100 samples encode to exactly one frame's worth of bytes.
+    #[test]
+    fn encode_amr_wb_pads_a_partial_tail() {
+        let bytes = encode_amr_wb(&vec![0i16; 100]).expect("encodes");
+        assert_eq!(bytes.len(), 9 + 33);
+    }
+
+    #[test]
+    fn encode_amr_wb_rejects_empty() {
+        assert!(encode_amr_wb(&[]).is_err());
+    }
+
+    /// The codec param: `"nb"` is narrowband, anything else —
+    /// including a missing value from an older frontend — is the
+    /// wideband default.
+    #[test]
+    fn voice_codec_parse_defaults_to_wideband() {
+        assert_eq!(VoiceCodec::parse(Some("nb".to_string())), VoiceCodec::Nb);
+        assert_eq!(VoiceCodec::parse(Some("wb".to_string())), VoiceCodec::Wb);
+        assert_eq!(VoiceCodec::parse(None), VoiceCodec::Wb);
+        assert_eq!(VoiceCodec::parse(Some("bogus".to_string())), VoiceCodec::Wb);
+    }
+
+    /// 2 s of 16 kHz tone (440 Hz then 880 Hz), the same input the
+    /// standalone crate probe used.
+    fn two_second_tone() -> Vec<i16> {
+        let mut pcm: Vec<i16> = Vec::with_capacity(32000);
+        for n in 0..32000 {
+            let t = n as f64 / 16000.0;
+            let f = if n < 16000 { 440.0 } else { 880.0 };
+            pcm.push((12000.0 * (f * t * std::f64::consts::TAU).sin()) as i16);
+        }
+        pcm
     }
 }

@@ -227,6 +227,47 @@ describe("saveNoteMedia", () => {
     engine.dispose();
   });
 
+  test("a media save with a reply carries the quoted id (round 71, item 18)", async () => {
+    const events = freshEvents();
+    const engine = await makeEngine(events);
+    await driveToLive(engine);
+
+    const file = new File(["hello"], "note.txt", { type: "text/plain" });
+    const promise = engine.saveNoteMedia(
+      "1",
+      "caption",
+      [{ kind: "file", file }],
+      "10",
+      { sender: "You", body: "original" },
+    );
+    const localId = await waitFor(
+      () => events.optimistic[0],
+      "optimistic note row",
+    );
+    const key = localId.slice("local-".length);
+    await driveUpload(key);
+    const result = await promise;
+
+    assert.deepEqual(result, { ok: true });
+    const saves = linkStub.getSaveNoteMessageCalls();
+    assert.equal(saves.length, 1);
+    assert.equal(saves[0].replyToMessageId, "10");
+    // The optimistic row carries the snapshot, so the quote renders
+    // at once — the stored row after the ack keeps it.
+    await linkStub.emitSyncMessage({
+      type: "note_message_saved",
+      client_message_id: key,
+      note_id: "1",
+      message_id: "55",
+    });
+    const reconciled = await dbStub.getNoteMessageById("55");
+    assert.deepEqual(reconciled?.replyTo, {
+      sender: "You",
+      body: "original",
+    });
+    engine.dispose();
+  });
+
   test("a voice-only note entry uploads as audio/3gpp with duration_ms", async () => {
     const events = freshEvents();
     const engine = await makeEngine(events);

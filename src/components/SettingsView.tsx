@@ -8,6 +8,11 @@ import {
   parseAccentColor,
 } from "../lib/accent";
 import {
+  GRADIENT_PRESETS,
+  gradientValue,
+  parseGradientValue,
+} from "../lib/chatGradients";
+import {
   deleteHubAttachments,
   deleteHubAvatars,
   deleteRestoredAttachments,
@@ -110,7 +115,10 @@ import {
 interface SettingsViewProps {
   theme: ThemePreference;
   onThemeChange: (theme: ThemePreference) => void;
-  /** The accent color (`null` = default Relay blue, no overrides). */
+  /** The accent (null = default Relay blue, no overrides). An
+   * accent VALUE: a solid hex or a `gradient:<id>` (round 71, item
+   * 14 — a gradient shades the thread's own bubbles; brand surfaces
+   * take its top color). */
   accent: string | null;
   onAccentChange: (accent: string | null) => void;
   amoled: boolean;
@@ -130,6 +138,14 @@ interface SettingsViewProps {
   /** Round 62, item 10 — the delayed-sending hold, in seconds. */
   delayedSendSeconds: DelayedSendSeconds;
   onDelayedSendSecondsChange: (value: DelayedSendSeconds) => void;
+  /** Round 71, item 20 — voice compatibility mode: record voice
+   * in AMR-NB (narrowband) instead of the wideband AMR-WB default. */
+  voiceCompatMode: boolean;
+  onVoiceCompatModeChange: (value: boolean) => void;
+  /** Round 71, item 20 — limit voice message length: auto-stop
+   * recordings at the MMS size limit instead of no limit. */
+  voiceLimitLength: boolean;
+  onVoiceLimitLengthChange: (value: boolean) => void;
   notificationsEnabled: boolean;
   onNotificationsEnabledChange: (value: boolean) => void;
   previewMode: PreviewModeOption;
@@ -244,6 +260,10 @@ export function SettingsView({
   onSignatureChange,
   delayedSendSeconds,
   onDelayedSendSecondsChange,
+  voiceCompatMode,
+  onVoiceCompatModeChange,
+  voiceLimitLength,
+  onVoiceLimitLengthChange,
   notificationsEnabled,
   onNotificationsEnabledChange,
   previewMode,
@@ -432,11 +452,41 @@ export function SettingsView({
                       />
                     );
                   })}
+                  {/* Round 71, item 14 — gradient accents: the swatch
+                      shows the gradient; picking one stores
+                      `gradient:<id>`. Brand surfaces take the top
+                      color (deriveAccentVars); threads without an
+                      override shade their own bubbles with it. */}
+                  {GRADIENT_PRESETS.map((gradient) => {
+                    const value = gradientValue(gradient.id);
+                    return (
+                      <button
+                        key={value}
+                        type="button"
+                        className={`accent-swatch${accent === value ? " selected" : ""}`}
+                        style={{
+                          background: `linear-gradient(180deg, ${gradient.top}, ${gradient.bottom})`,
+                        }}
+                        aria-label={`Accent gradient ${gradient.name}`}
+                        aria-pressed={accent === value}
+                        onClick={() => onAccentChange(value)}
+                      />
+                    );
+                  })}
                   <input
                     type="color"
                     className="accent-custom"
                     aria-label="Custom accent color"
-                    value={accent ?? DEFAULT_ACCENT}
+                    // A gradient accent shows its top color here (a
+                    // color input only takes a hex); picking a custom
+                    // color replaces the gradient with the solid.
+                    value={
+                      accent === null
+                        ? DEFAULT_ACCENT
+                        : (parseGradientValue(accent)?.top ??
+                          parseAccentColor(accent) ??
+                          DEFAULT_ACCENT)
+                    }
                     onChange={(e) => {
                       const parsed = parseAccentColor(e.target.value);
                       onAccentChange(
@@ -566,6 +616,33 @@ export function SettingsView({
                 onDelayedSendSecondsChange(
                   parseDelayedSendSeconds(Number(value)),
                 )
+              }
+            />
+            {/* Round 71, item 20 — voice recording: wideband by
+                default, with a compatibility switch and a length
+                limit, both local to this device (the phone has its
+                own matching toggles). */}
+            <CardLabel>Voice messages</CardLabel>
+            <SettingRow
+              title="Voice compatibility mode"
+              subtitle="Record voice messages in the older format (AMR-NB) for carriers that reject wideband audio. Off records in wideband (AMR-WB), which sounds clearer."
+              control={
+                <SwitchControl
+                  checked={voiceCompatMode}
+                  label="Voice compatibility mode"
+                  onToggle={() => onVoiceCompatModeChange(!voiceCompatMode)}
+                />
+              }
+            />
+            <SettingRow
+              title="Limit voice message length"
+              subtitle="Stop voice recordings at the MMS size limit (about 2½ minutes). Off records without a limit — a clip over the limit can't be sent."
+              control={
+                <SwitchControl
+                  checked={voiceLimitLength}
+                  label="Limit voice message length"
+                  onToggle={() => onVoiceLimitLengthChange(!voiceLimitLength)}
+                />
               }
             />
           </div>

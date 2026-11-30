@@ -7,7 +7,12 @@
  * panel shows the pulsing red dot, the live timer, Stop (stages the
  * clip in the composer — Enter sends it, the staged chip's × drops
  * it) and Cancel (discards it). It auto-stops at the cap
- * (`maxVoiceDurationMs`) and stages the clip then, too.
+ * (`maxVoiceDurationMs`) and stages the clip then, too — but ONLY
+ * when the length-limit toggle is on (Settings → Sending, round 71,
+ * item 20); with the toggle off there is no length limit, and the
+ * panel says so once the clip passes the MMS size the send can
+ * carry (the send itself still refuses an over-cap clip visibly —
+ * see `prepareStaged` — so the hint is a warning, not a block).
  *
  * The mic + encoder live in `VoiceCapture` (`voiceCapture.ts`);
  * the state transitions here go through the pure machine in
@@ -27,8 +32,14 @@ import {
 import {
   maxVoiceDurationMs,
   nextVoiceRecorderState,
+  voiceFitsCap,
+  type VoiceCodec,
   type VoiceRecorderState,
 } from "../lib/voiceRecorder";
+import {
+  loadVoiceCompatMode,
+  loadVoiceLimitLength,
+} from "../lib/voiceSettings";
 
 interface VoiceRecorderProps {
   /** Stage the finished clip in the composer (then close). */
@@ -40,6 +51,13 @@ interface VoiceRecorderProps {
 export function VoiceRecorder({ onStageVoice, onClose }: VoiceRecorderProps) {
   const [state, setState] = useState<VoiceRecorderState>({ status: "idle" });
   const [elapsedMs, setElapsedMs] = useState(0);
+  // The recording's codec and length-limit setting, read once at
+  // mount — a recording session is short and Settings is another
+  // view, so these cannot change under a live recording.
+  const [codec] = useState<VoiceCodec>(() =>
+    loadVoiceCompatMode() ? "nb" : "wb",
+  );
+  const [limitLength] = useState<boolean>(() => loadVoiceLimitLength());
   const captureRef = useRef<VoiceCapture | null>(null);
   const startedAtRef = useRef(0);
   const stoppingRef = useRef(false);
@@ -116,13 +134,15 @@ export function VoiceRecorder({ onStageVoice, onClose }: VoiceRecorderProps) {
     }
   };
 
-  // Live timer while recording; the cap auto-stops (and stages).
+  // Live timer while recording; the cap auto-stops (and stages)
+  // only when the length-limit toggle is on — with it off there is
+  // no limit and the timer just runs.
   useEffect(() => {
     if (state.status !== "recording") return;
     const timer = window.setInterval(() => {
       const elapsed = Date.now() - startedAtRef.current;
       setElapsedMs(elapsed);
-      if (elapsed >= maxVoiceDurationMs()) {
+      if (limitLength && elapsed >= maxVoiceDurationMs(codec)) {
         void handleStop();
       }
     }, 250);
@@ -154,6 +174,14 @@ export function VoiceRecorder({ onStageVoice, onClose }: VoiceRecorderProps) {
   const timerText = formatDurationMs(
     state.status === "recording" ? elapsedMs : 0,
   );
+  // With no length limit, a clip can grow past what MMS can carry —
+  // the send still refuses it visibly, but the panel warns first so
+  // the user can stop in time instead of recording a clip that
+  // won't send.
+  const overCap =
+    state.status === "recording" &&
+    !limitLength &&
+    !voiceFitsCap(elapsedMs, codec);
   return (
     <div className="voice-stub" role="status">
       <span className="voice-stub-dot" aria-hidden="true" />
@@ -165,7 +193,9 @@ export function VoiceRecorder({ onStageVoice, onClose }: VoiceRecorderProps) {
           ? "Encoding…"
           : state.status === "requesting"
             ? "Waiting for the microphone…"
-            : "Recording… Tap Stop when you're done."}
+            : overCap
+              ? "Recording… this clip is over the MMS size limit — stop soon or it won't send."
+              : "Recording… Tap Stop when you're done."}
       </span>
       <button
         type="button"

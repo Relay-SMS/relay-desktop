@@ -175,6 +175,9 @@ interface NoteMessageRow {
   timestamp: number;
   attachments_count: number;
   edited: number;
+  /** Round 71, item 18 (schema v15) — the quoted entry's id, when
+   * this entry is a reply. Absent on pre-migration rows. */
+  reply_to_message_id: string | null;
 }
 
 /** Rows of the `note_attachments` table, exactly as SQLite returns them. */
@@ -1455,6 +1458,11 @@ export async function listNoteMessages(noteId: string): Promise<NoteMessage[]> {
     body: bodies[i] ?? UNREADABLE_NOTE_TEXT,
     timestamp: row.timestamp,
     ...(row.edited === 1 ? { edited: true } : {}),
+    // Round 71, item 18 — absent on pre-migration rows, where the
+    // column does not exist yet (undefined, not null).
+    ...(row.reply_to_message_id
+      ? { replyToMessageId: row.reply_to_message_id }
+      : {}),
     ...(byMessage.has(row.id)
       ? { syncAttachments: byMessage.get(row.id) }
       : {}),
@@ -1490,6 +1498,9 @@ export async function listAllNoteMessages(): Promise<
       body: bodies[i] ?? UNREADABLE_NOTE_TEXT,
       timestamp: row.timestamp,
       ...(row.edited === 1 ? { edited: true } : {}),
+      ...(row.reply_to_message_id
+        ? { replyToMessageId: row.reply_to_message_id }
+        : {}),
       ...(byMessage.has(row.id)
         ? { syncAttachments: byMessage.get(row.id) }
         : {}),
@@ -1522,6 +1533,9 @@ export async function getNoteMessageById(
     body: body ?? UNREADABLE_NOTE_TEXT,
     timestamp: rows[0].timestamp,
     ...(rows[0].edited === 1 ? { edited: true } : {}),
+    ...(rows[0].reply_to_message_id
+      ? { replyToMessageId: rows[0].reply_to_message_id }
+      : {}),
     ...(attachments.length > 0
       ? { syncAttachments: attachments.map(rowToNoteAttachment) }
       : {}),
@@ -1611,6 +1625,9 @@ const NOTE_MESSAGE_COLUMNS = [
   "timestamp",
   "attachments_count",
   "edited",
+  // Round 71, item 18 (schema v15): the quoted entry's id, when
+  // this entry is a reply.
+  "reply_to_message_id",
 ];
 
 /**
@@ -1643,6 +1660,7 @@ export async function upsertNoteMessages(
         m.timestamp,
         m.syncAttachments?.length ?? 0,
         m.edited ? 1 : 0,
+        m.replyToMessageId ?? null,
       );
       if (m.syncAttachments) attachments.push(...m.syncAttachments);
     }
@@ -1900,6 +1918,7 @@ export async function insertNoteMessagesIgnore(
         m.timestamp,
         m.syncAttachments?.length ?? 0,
         m.edited ? 1 : 0,
+        m.replyToMessageId ?? null,
       );
     }
     const result = await db.execute(

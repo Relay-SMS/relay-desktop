@@ -57,6 +57,10 @@ export function resetSyncLink() {
   setMapsProviderCalls.length = 0;
   setChatColorCalls.length = 0;
   failNextSetChatColorCount = 0;
+  renameConversationCalls.length = 0;
+  failNextRenameConversationCount = 0;
+  cancelScheduledByIdCalls.length = 0;
+  failNextCancelScheduledByIdCount = 0;
   markReadCalls.length = 0;
   sendReadReceiptCalls.length = 0;
   sendTypingCalls.length = 0;
@@ -234,6 +238,34 @@ export async function scheduleMessage() {}
 
 export async function cancelScheduled() {}
 
+/**
+ * Round 71, item 19: `cancelScheduledById` calls, in order — the
+ * scheduled-messages tests assert on them.
+ * `failNextCancelScheduledById` makes the next one throw, for the
+ * offline path (the engine reports the refusal at once). The engine
+ * imports this from `./link`, so the stub must export it or ESM
+ * linking fails for every engine test.
+ */
+const cancelScheduledByIdCalls = [];
+let failNextCancelScheduledByIdCount = 0;
+
+export function failNextCancelScheduledById() {
+  failNextCancelScheduledByIdCount += 1;
+}
+
+export async function cancelScheduledById(messageId) {
+  if (failNextCancelScheduledByIdCount > 0) {
+    failNextCancelScheduledByIdCount -= 1;
+    throw new Error("not connected");
+  }
+  cancelScheduledByIdCalls.push({ messageId });
+}
+
+/** `{ messageId }` objects `cancelScheduledById` was called with, in order. */
+export function getCancelScheduledByIdCalls() {
+  return cancelScheduledByIdCalls.map((call) => ({ ...call }));
+}
+
 export async function setReaction() {}
 
 export async function setCategoryMuted(category, muted) {
@@ -274,6 +306,34 @@ export async function setChatColor(conversationId, color) {
     throw new Error("not connected");
   }
   setChatColorCalls.push({ conversationId, color });
+}
+
+/**
+ * Round 71, group UI: `renameConversation` calls, in order — the
+ * group-rename tests assert on them. `failNextRenameConversation`
+ * makes the next one throw, for the offline path (the engine
+ * reports the refusal at once). The engine imports this from
+ * `./link`, so the stub must export it or ESM linking fails for
+ * every engine test.
+ */
+const renameConversationCalls = [];
+let failNextRenameConversationCount = 0;
+
+export function failNextRenameConversation() {
+  failNextRenameConversationCount += 1;
+}
+
+export async function renameConversation(conversationId, name) {
+  if (failNextRenameConversationCount > 0) {
+    failNextRenameConversationCount -= 1;
+    throw new Error("not connected");
+  }
+  renameConversationCalls.push({ conversationId, name });
+}
+
+/** `{ conversationId, name }` pairs `renameConversation` was called with, in order. */
+export function getRenameConversationCalls() {
+  return renameConversationCalls.map((call) => ({ ...call }));
 }
 
 /** `{ conversationId, color }` pairs `setChatColor` was called with, in order. */
@@ -395,7 +455,7 @@ export function getCreateNoteCalls() {
   return createNoteCalls.map((call) => ({ ...call }));
 }
 
-export async function saveNoteMessage(clientMessageId, noteId, body, attachments) {
+export async function saveNoteMessage(clientMessageId, noteId, body, attachments, replyToMessageId) {
   saveNoteMessageCalls.push({
     clientMessageId,
     noteId,
@@ -403,6 +463,9 @@ export async function saveNoteMessage(clientMessageId, noteId, body, attachments
     // Round 69: a media save carries the wire array; a text save
     // omits it (the real invoke omits the key entirely).
     ...(attachments !== undefined ? { attachments } : {}),
+    // Round 71, item 18: a reply carries the quoted entry's id;
+    // a non-reply omits it (the real invoke omits the key entirely).
+    ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
   });
   maybeFailNoteCommand();
 }

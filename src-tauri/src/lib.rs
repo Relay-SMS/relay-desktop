@@ -410,6 +410,32 @@ async fn cancel_scheduled(
     manager.send_sync_message(json).await
 }
 
+/// Ask the hub to cancel a phone-originated scheduled message
+/// (round 71, item 19 — the phone → desktop scheduled listing).
+/// `message_id` is the phone's scheduled-message row id for the
+/// schedule — the phone created it, so there is no desktop client key
+/// to cancel by. The phone acks with `schedule_cancelled` carrying
+/// `message_id`, idempotently (an unknown or already-fired row id
+/// still acks); only a genuine internal failure answers
+/// `message_failed`. Errors with "not connected" when no session is
+/// live — the caller refuses the cancel then, instead of queueing it
+/// (the schedule stays on the phone). The JS side sends camelCase
+/// `messageId`.
+#[tauri::command]
+async fn cancel_scheduled_by_id(
+    message_id: String,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "cancel_scheduled_by_id",
+        "message_id": message_id,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode cancel request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
 /// Ask the hub for one attachment's bytes (Slice 4 download). The phone
 /// answers with `attachment_chunk` frames (64 KiB of raw bytes each,
 /// base64url) or one `attachment_error`; `message_id` is the membership
@@ -728,6 +754,33 @@ async fn set_chat_color(
     manager.send_sync_message(json).await
 }
 
+/// Round 71, group UI — ask the hub to rename a group (any member
+/// can rename it; the new name syncs to every Relay user in the
+/// group). The wire field is `custom_name` (null clears — this
+/// command only ever sets). Fire-and-forget: the hub answers
+/// NOTHING either way, and the new name rides back to every session
+/// on the next `conversation_updated` (the hub normalizes the name
+/// to 40 chars and broadcasts the 0x0B packet to the group's Relay
+/// members itself; a linked device never builds one). Errors with
+/// "not connected" when no session is live. The phone side
+/// (Android item 12) documents the frame in SYNC_PROTOCOL.md.
+#[tauri::command]
+async fn rename_conversation(
+    conversation_id: String,
+    name: String,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "rename_conversation",
+        "conversation_id": conversation_id,
+        "custom_name": name,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode rename conversation request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
 /// Round 42 — ask the hub to mark a 1:1 peer's safety number
 /// verified or clear the verification (the phone owns the keys; the
 /// desktop only records the user's manual check). The phone answers
@@ -895,6 +948,7 @@ async fn save_note_message(
     note_id: String,
     body: String,
     attachments: Option<serde_json::Value>,
+    reply_to_message_id: Option<String>,
     manager: tauri::State<'_, Arc<ChannelManager>>,
 ) -> Result<(), String> {
     let manager = manager.inner().clone();
@@ -906,6 +960,12 @@ async fn save_note_message(
     });
     if let Some(attachments) = attachments {
         frame["attachments"] = attachments;
+    }
+    // Round 71, item 18 — a reply carries the quoted entry's id; the
+    // phone stores it and sends it back on `note_messages_batch` /
+    // `note_message_new`. Omitted when this is not a reply.
+    if let Some(reply_to) = reply_to_message_id {
+        frame["reply_to_message_id"] = serde_json::Value::String(reply_to);
     }
     let json = serde_json::to_string(&frame)
         .map_err(|e| format!("cannot encode save note message request: {e}"))?;
@@ -1398,6 +1458,7 @@ pub fn run() {
             send_message,
             schedule_message,
             cancel_scheduled,
+            cancel_scheduled_by_id,
             request_attachment,
             upload_attachment_start,
             upload_attachment_chunk,
@@ -1416,6 +1477,8 @@ pub fn run() {
             set_maps_provider,
             // Round 62: per-chat accent write-back.
             set_chat_color,
+            // Round 71, group UI: group rename.
+            rename_conversation,
             // Round 42: E2E safety-number verification + re-probe.
             set_e2e_verified,
             retry_e2e_probe,

@@ -1,24 +1,30 @@
 /**
- * Desktop voice recording: the pure part (round 69, item 2).
+ * Desktop voice recording: the pure part (round 69, item 2;
+ * round 71, item 20 — default to better sound).
  *
- * Format decision — AMR-NB in 3GP, exactly the phone's own recording
- * shape (`audio/3gpp`, file name "Voice message"): the phone records
- * AMR-NB in 3GP (round-60 note-voice test), the desktop player
- * decodes exactly that, and Android's MediaPlayer plays it natively.
- * The encoder is opencore-amr (MR122, mode 7) through
- * `benz-amr-recorder` (see `voiceCapture.ts`); the raw AMR it emits
- * is wrapped in 3GP by `voice3gp.ts`. No webm/opus anywhere — the
- * phone has no Opus-in-WebM voice path, so shipping it would send
- * clips the phone cannot render as voice.
+ * Format decision — AMR-WB in 3GP by default (`audio/3gpp`, file
+ * name "Voice message"): the phone records wideband AMR-WB in 3GP
+ * now (round 71, item 20 — mobile switched its recorder off the
+ * old narrowband default), the desktop player decodes exactly
+ * that, and Android's MediaPlayer plays it natively. AMR-WB mode 2
+ * (12.65 kbps, 33 bytes per 20 ms frame) is the standard MMS voice
+ * mode — wideband clarity at the lowest wideband rate, so a clip
+ * runs ~2½ minutes before the carrier cap. The compatibility
+ * switch (Settings → Sending) records the old AMR-NB instead
+ * (MR122, mode 7, 32 bytes per frame) for carriers that reject
+ * wideband; the webview fallback path is NB-only (see
+ * `voiceCapture.ts`). No webm/opus anywhere — the phone has no
+ * Opus-in-WebM voice path, so shipping it would send clips the
+ * phone cannot render as voice.
  *
  * Cap — the same 280 KB carrier cap as every other attachment
- * (`MMS_PAYLOAD_CAP_BYTES`): at MR122 an AMR frame is 32 bytes per
- * 20 ms (1600 B/s), so a clip fits while its estimated file size
- * (frames + 6 magic bytes + the 3GP boxes, ~512 B + 4 B per frame
- * for `stsz`) stays under the cap. The recorder auto-stops at that
- * duration (~2½ minutes); `sendMedia` / `saveNoteMedia` re-check
- * the real bytes against the cap before uploading, so an estimate
- * miss is a refusal, never an oversize send.
+ * (`MMS_PAYLOAD_CAP_BYTES`): the cap math below is parameterized
+ * by codec (WB frames are 33 B, NB 32 B). The recorder auto-stops
+ * at that duration ONLY when the length-limit toggle is on
+ * (Settings → Sending); with it off there is no auto-stop, and
+ * `sendMedia` / `saveNoteMedia` re-check the real bytes against
+ * the cap before uploading, so an over-cap clip is a visible
+ * refusal, never an oversize send or a silent drop.
  *
  * This module is pure (no mic, no encoder, no DOM) so the node
  * tests cover it: the state machine, the cap math, and the labels.
@@ -43,12 +49,29 @@ export function micButtonClassName(
   return `mic-button${composerLocked || isNote ? "" : " composer-btn-plain"}`;
 }
 
-/** The MIME type of a recorded voice clip: AMR-NB in 3GP. */
+/** The MIME type of a recorded voice clip: AMR in 3GP (WB or NB). */
 export const VOICE_MIME_TYPE = "audio/3gpp";
 /** The file name the phone itself stores for a voice clip. */
 export const VOICE_FILE_NAME = "Voice message";
+
+/** The voice codec a recording uses — wideband by default (round 71). */
+export type VoiceCodec = "wb" | "nb";
+/** AMR-WB mode 2 (12.65 kbps): 33 bytes per 20 ms frame. */
+export const VOICE_WB_FRAME_BYTES = 33;
+/** Raw AMR-WB magic (`#!AMR-WB\n`) the Rust encoder emits. */
+export const VOICE_WB_MAGIC_BYTES = 9;
+/** AMR-WB mode 2: 33 bytes per 20 ms frame = 1650 bytes per second. */
+export const VOICE_WB_BYTES_PER_SECOND = 1650;
 /** AMR-NB MR122: 32 bytes per 20 ms frame = 1600 bytes per second. */
 export const VOICE_AMR_BYTES_PER_SECOND = 1600;
+/** Frame bytes for a codec (the 3GP `stsz` entry is one per sample). */
+export function voiceFrameBytes(codec: VoiceCodec): number {
+  return codec === "wb" ? VOICE_WB_FRAME_BYTES : 32;
+}
+/** Raw-AMR magic length for a codec (6 for NB, 9 for WB). */
+export function voiceMagicBytes(codec: VoiceCodec): number {
+  return codec === "wb" ? VOICE_WB_MAGIC_BYTES : VOICE_AMR_MAGIC_BYTES;
+}
 /** Raw-AMR magic (`#!AMR\n`) the encoder emits before the frames. */
 export const VOICE_AMR_MAGIC_BYTES = 6;
 /**
@@ -66,13 +89,18 @@ export function voiceLabel(durationMs: number): string {
 }
 
 /** Estimated 3GP file size for a recording of this duration — the
- * frames (50/s × 32 B) + magic + box overhead. The recorder
- * auto-stops on this estimate; the send path checks real bytes. */
-export function estimateVoiceFileBytes(durationMs: number): number {
+ * frames (50/s × frame bytes) + magic + box overhead. The recorder
+ * auto-stops on this estimate when the length limit is on; the send
+ * path checks real bytes. Defaults to the wideband codec. */
+export function estimateVoiceFileBytes(
+  durationMs: number,
+  codec: VoiceCodec = "wb",
+): number {
+  const frameBytes = voiceFrameBytes(codec);
   const frames = Math.max(Math.ceil(durationMs / 20), 0);
   return (
-    VOICE_AMR_MAGIC_BYTES +
-    frames * 32 +
+    voiceMagicBytes(codec) +
+    frames * frameBytes +
     VOICE_3GP_FIXED_OVERHEAD_BYTES +
     frames * VOICE_3GP_PER_FRAME_OVERHEAD_BYTES
   );
@@ -80,24 +108,28 @@ export function estimateVoiceFileBytes(durationMs: number): number {
 
 /** True when a clip of this duration fits the 280 KB cap (with the
  * text bytes it shares the send with — a captioned voice note costs
- * its caption too). */
+ * its caption too). Defaults to the wideband codec. */
 export function voiceFitsCap(
   durationMs: number,
+  codec: VoiceCodec = "wb",
   textBytes = 0,
 ): boolean {
-  return estimateVoiceFileBytes(durationMs) + textBytes <= MMS_PAYLOAD_CAP_BYTES;
+  return (
+    estimateVoiceFileBytes(durationMs, codec) + textBytes <=
+    MMS_PAYLOAD_CAP_BYTES
+  );
 }
 
 /** The longest recording the cap allows (whole 20 ms frames, so the
  * estimate at this duration still fits). The recorder auto-stops
- * here. */
-export function maxVoiceDurationMs(): number {
+ * here when the length limit is on. Defaults to the wideband codec. */
+export function maxVoiceDurationMs(codec: VoiceCodec = "wb"): number {
   const budget =
     MMS_PAYLOAD_CAP_BYTES -
-    VOICE_AMR_MAGIC_BYTES -
+    voiceMagicBytes(codec) -
     VOICE_3GP_FIXED_OVERHEAD_BYTES;
   const frames = Math.floor(
-    budget / (32 + VOICE_3GP_PER_FRAME_OVERHEAD_BYTES),
+    budget / (voiceFrameBytes(codec) + VOICE_3GP_PER_FRAME_OVERHEAD_BYTES),
   );
   return Math.max(frames * 20, 0);
 }

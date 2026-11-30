@@ -152,6 +152,75 @@
   flex: 1;
 }
 
+/* Round 71, items 14–15 — section labels inside the popup
+   (Gradients, Background), same weight as the title. */
+.chat-colors-section {
+  margin: 12px 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--on-surface);
+}
+
+/* Round 71, item 15 — the Background row: the current image's
+   thumb (when set), the Choose image button, and the Default
+   (clear) button. */
+.chat-colors-background-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.chat-colors-background-thumb {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background-size: cover;
+  background-position: center;
+  outline: 1px solid var(--outline);
+}
+
+.chat-colors-background-pick,
+.chat-colors-background-clear {
+  padding: 7px 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--on-surface);
+  background: var(--surface-raised);
+}
+
+.chat-colors-background-pick:hover,
+.chat-colors-background-clear:hover {
+  background: var(--surface);
+}
+
+.chat-colors-background-clear {
+  margin-left: auto;
+}
+
+/* Round 71, item 15 — the brightness slider (image backgrounds
+   only): a label + range input, full width under the actions. The
+   range itself keeps the native track — the value reads live in
+   the thread behind the popup while dragging. */
+.chat-colors-brightness {
+  display: block;
+  margin-top: 12px;
+}
+
+.chat-colors-brightness-label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 13px;
+  color: var(--on-surface);
+}
+
+.chat-colors-brightness-slider {
+  width: 100%;
+  accent-color: var(--brand);
+}
+
 /* ---------- Thread accent wrapper ---------- */
 
 /* The div wrapping ThreadView in App.tsx, carrying the selected

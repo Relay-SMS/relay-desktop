@@ -98,6 +98,7 @@ const SCHEMA = `
       attachments_count INTEGER NOT NULL DEFAULT 0,
       edited INTEGER NOT NULL DEFAULT 0
   );
+  ALTER TABLE note_messages ADD COLUMN reply_to_message_id TEXT; -- schema v15: round 71 note replies
   CREATE TABLE IF NOT EXISTS note_attachments (
       id TEXT PRIMARY KEY,
       note_message_id TEXT NOT NULL REFERENCES note_messages(id) ON DELETE CASCADE,

@@ -383,5 +383,19 @@ pub fn migrations() -> Vec<Migration> {
         ",
             kind: MigrationKind::Up,
         },
+        // Round 71, item 18 — note replies: the quoted entry's id, so
+        // a reply quote survives a restart (the snapshot itself is
+        // resolved at sync time, like messages — only the id is
+        // stored). NULL on every existing row: no reply, or replied
+        // before the phone sent the field — the bubble shows no quote
+        // then, never a fabricated one.
+        Migration {
+            version: 15,
+            description: "round 71 note replies: reply_to_message_id on note_messages",
+            sql: "
+            ALTER TABLE note_messages ADD COLUMN reply_to_message_id TEXT;
+        ",
+            kind: MigrationKind::Up,
+        },
     ]
 }

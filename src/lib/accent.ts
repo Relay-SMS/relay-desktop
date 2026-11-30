@@ -17,6 +17,12 @@
  * the accent (see `ON_BUBBLE` below).
  */
 
+import {
+  gradientById,
+  GRADIENT_VALUE_PREFIX,
+  parseGradientValue,
+} from "./chatGradients";
+
 /** The default accent: Relay blue. Stored as null = no override. */
 export const DEFAULT_ACCENT = "#1E4FD8";
 
@@ -35,6 +41,17 @@ export const ACCENT_PRESETS: readonly string[] = [
   "#BE185D", // Pink
   "#D97706", // Amber
   "#DC2626", // Red
+  "#6F6A59", // Olive
+  // Round 71, item 14 — extra solids in Signal's hue families,
+  // Relay's own values (NOT Signal's exact hexes). Every one keeps
+  // white bubble text readable (contrast vs #FFFFFF ≥ 4.5:1):
+  // Forest 5.48, Dusty rose 6.17, Warm gold 5.02, Grey 5.74,
+  // Crimson 6.29.
+  "#047857", // Forest
+  "#9D4459", // Dusty rose
+  "#B45309", // Warm gold
+  "#6B6560", // Grey
+  "#BE123C", // Crimson
 ];
 
 /**
@@ -96,6 +113,62 @@ export function parseAccentColor(value: unknown): string | null {
   return `#${full.toUpperCase()}`;
 }
 
+/**
+ * An accent VALUE (round 71, item 14): either a solid hex color or
+ * a gradient (`gradient:<id>` — see chatGradients.ts). Stored as one
+ * string in `relay.accent` (the app accent) and
+ * `relay.chatColor.<id>` (the per-chat override); null = no
+ * override (the default accent).
+ */
+export type AccentValue =
+  | { kind: "solid"; hex: string }
+  | { kind: "gradient"; id: string };
+
+/**
+ * Validates a stored accent value and normalizes it: a hex color
+ * becomes `{ kind: "solid", hex }` (uppercase `#RRGGBB`), a
+ * `gradient:<id>` with a known id becomes `{ kind: "gradient",
+ * id }`. Anything else — null, undefined, a non-string, a bad hex,
+ * an unknown gradient id — returns null, and the caller falls back
+ * to the default accent.
+ */
+export function parseAccentValue(value: unknown): AccentValue | null {
+  if (typeof value !== "string") return null;
+  const hex = parseAccentColor(value);
+  if (hex !== null) return { kind: "solid", hex };
+  if (value.startsWith(GRADIENT_VALUE_PREFIX)) {
+    const gradient = parseGradientValue(value);
+    if (gradient !== null) {
+      return { kind: "gradient", id: gradient.id };
+    }
+  }
+  return null;
+}
+
+/**
+ * The stored string for an accent value: the hex itself for a
+ * solid, `gradient:<id>` for a gradient. The inverse of
+ * `parseAccentValue` (for a parsed value).
+ */
+export function accentValueString(value: AccentValue): string {
+  return value.kind === "solid"
+    ? value.hex
+    : `${GRADIENT_VALUE_PREFIX}${value.id}`;
+}
+
+/**
+ * The solid color an accent value reduces to for brand surfaces
+ * (buttons, badges, the plain-outgoing bubble): the hex itself for
+ * a solid, the gradient's TOP (darker) color for a gradient. A
+ * gradient's viewport shading only applies to the thread's own
+ * bubbles (ThreadView) — every other surface takes the solid top
+ * color, so a gradient accent never makes a button unreadable.
+ */
+export function accentValueSolidColor(value: AccentValue): string {
+  if (value.kind === "solid") return value.hex;
+  return gradientById(value.id)?.top ?? DEFAULT_ACCENT;
+}
+
 /** The sRGB channel (0–255) linearized for luminance math. */
 function linearize(channel: number): number {
   const s = channel / 255;
@@ -139,10 +212,13 @@ function lightTint(hex: string): string {
 
 /**
  * The CSS variable overrides for the `.app` element for one accent
- * color. Assumes `hex` is already parsed (see `parseAccentColor`);
- * an invalid value falls back to deriving from `DEFAULT_ACCENT`
- * rather than throwing, so a corrupt stored value can never break
- * the theme.
+ * value. `hex` is a stored accent value — a solid `#RRGGBB` or a
+ * `gradient:<id>`; a gradient derives from its TOP (darker) color,
+ * so brand surfaces stay a solid readable color (the gradient's
+ * viewport shading applies only to the thread's own bubbles, in
+ * ThreadView). An invalid value falls back to deriving from
+ * `DEFAULT_ACCENT` rather than throwing, so a corrupt stored value
+ * can never break the theme.
  *
  * Only the brand family is overridden — every other variable keeps
  * its theme.css value, so the accent works identically in light
@@ -151,7 +227,9 @@ function lightTint(hex: string): string {
  * the plain green too: custom still overrides green/blue.
  */
 export function deriveAccentVars(hex: string): Record<string, string> {
-  const accent = parseAccentColor(hex) ?? DEFAULT_ACCENT;
+  const parsed = parseAccentValue(hex);
+  const accent =
+    parsed === null ? DEFAULT_ACCENT : accentValueSolidColor(parsed);
   const onBrand =
     relativeLuminance(accent) < LUMINANCE_THRESHOLD
       ? "#FFFFFF"

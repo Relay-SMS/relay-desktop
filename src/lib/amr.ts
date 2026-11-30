@@ -42,12 +42,14 @@ export const AMR_NB_FRAME_SIZES = [13, 14, 16, 18, 20, 21, 27, 32, 6, 6, 6, 6, 1
 
 // AMR-WB frame sizes (RFC 4867 §5.4). Modes 0–8 are speech, 9 is
 // comfort noise, 10–13 are no-data, 14 is speech-lost, 15 is no-data.
-const WB_FRAME_SIZES = [18, 24, 33, 37, 41, 47, 51, 59, 61, 6, 1, 1, 1, 1, 1, 1];
+// Exported for the 3GP muxer (`voice3gp.ts`) — the WB half mirrors
+// the NB half (same table the extractor walks).
+export const WB_FRAME_SIZES = [18, 24, 33, 37, 41, 47, 51, 59, 61, 6, 1, 1, 1, 1, 1, 1];
 
 /** The raw-AMR magic, exported for the 3GP muxer (`voice3gp.ts`). */
 export const AMR_NB_MAGIC_BYTES = [0x23, 0x21, 0x41, 0x4d, 0x52, 0x0a]; // "#!AMR\n"
-const AMR_NB_MAGIC = AMR_NB_MAGIC_BYTES;
-const AMR_WB_MAGIC = [0x23, 0x21, 0x41, 0x4d, 0x52, 0x2d, 0x57, 0x42, 0x0a]; // "#!AMR-WB\n"
+/** The raw AMR-WB magic (`#!AMR-WB\n`, 9 bytes). */
+export const AMR_WB_MAGIC_BYTES = [0x23, 0x21, 0x41, 0x4d, 0x52, 0x2d, 0x57, 0x42, 0x0a];
 
 interface Box {
   type: string;
@@ -289,7 +291,7 @@ function extractFromTrak(
     frames.set(part, off);
     off += part.length;
   }
-  return withMagic(isWb ? AMR_WB_MAGIC : AMR_NB_MAGIC, frames);
+  return withMagic(isWb ? AMR_WB_MAGIC_BYTES : AMR_NB_MAGIC_BYTES, frames);
 }
 
 /**
@@ -331,5 +333,5 @@ export function extractAmrFrom3gp(bytes: Uint8Array): Uint8Array | null {
     frames.set(part, off);
     off += part.length;
   }
-  return withMagic(AMR_NB_MAGIC, frames);
+  return withMagic(AMR_NB_MAGIC_BYTES, frames);
 }

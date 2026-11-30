@@ -255,6 +255,18 @@ export interface NoteMessage {
    * stamps it; the marker shows under the bubble). Omitted when
    * false — the phone omits it on the wire too. */
   edited?: boolean;
+  /** Phone id of the note entry this replies to, when it is a
+   * reply (round 71, item 18 — notes reply like messages). The
+   * phone sends it on `note_messages_batch` / `note_message_new`
+   * and stores it in `relay.db` (`note_messages.reply_to_message_id`,
+   * schema v15); the snapshot below is resolved at sync time, like
+   * `Message.replyTo`, and is never stored. */
+  replyToMessageId?: string | null;
+  /** Reply quote, set when this entry was saved as a reply. A
+   * snapshot (sender + quoted text) so the quote still renders if
+   * the original entry is deleted later. The sender is always
+   * "You" — every note entry is the user's own. */
+  replyTo?: { sender: string; body: string };
   /** Synced note attachments (downloaded lazily, like MMS ones —
    * `localPath` is set once the ENCRYPTED bytes are cached). */
   syncAttachments?: SyncAttachment[];
@@ -375,9 +387,14 @@ export interface ScheduledMessage {
    */
   clientMessageId?: string;
   /**
-   * The phone's scheduled-message row id, from the `message_scheduled`
-   * ack — kept for display/debug. Cancelling keys by
-   * `clientMessageId`, not this id.
+   * The phone's scheduled-message row id — from the `message_scheduled`
+   * ack for a desktop-created schedule, or from the
+   * `scheduled_messages` snapshot for a phone-originated one. Kept
+   * for display/debug, and it IS the cancel key for phone-originated
+   * entries (`cancel_scheduled_by_id`); cancelling a
+   * desktop-created entry keys by `clientMessageId`, not this id. A
+   * record with a `messageId` and no `clientMessageId` is a
+   * phone-originated schedule.
    */
   messageId?: string;
 }
@@ -674,6 +691,11 @@ export type WriteBackAction =
   // Round 62: the per-chat accent write — a `conversation_id`
   // write-back like `set_pin`, reverted through `onActionResult`.
   | "set_chat_color"
+  // Round 71, group UI: the group-name write — a `conversation_id`
+  // write-back like `set_chat_color`. No optimistic change (the
+  // phone's `conversation_updated` echo carries the new name), so a
+  // refusal only shows the error dialog.
+  | "rename_conversation"
   // Round 42: the E2E actions — both carry an `address` (not a
   // conversation), echoed by `action_result`, so they branch before
   // the `conversation_id` guard in `onActionResult` like

@@ -131,3 +131,39 @@ describe("chatColors store", () => {
     assert.equal(getChatColor("conv-1"), "#7C3AED");
   });
 });
+
+describe("chatColors store — gradients (round 71)", () => {
+  beforeEach(() => {
+    storage.clear();
+    globalThis.window = { localStorage: storage };
+  });
+
+  afterEach(() => {
+    delete globalThis.window;
+  });
+
+  test("set then get round-trips a gradient value", () => {
+    setChatColor("conv-1", "gradient:olive");
+    assert.equal(getChatColor("conv-1"), "gradient:olive");
+    assert.equal(storage.getItem(chatColorStorageKey("conv-1")), "gradient:olive");
+  });
+
+  test("an unknown gradient id clears instead of storing garbage", () => {
+    setChatColor("conv-1", "#0F766E");
+    setChatColor("conv-1", "gradient:nope");
+    assert.equal(getChatColor("conv-1"), null);
+    assert.equal(storage.getItem(chatColorStorageKey("conv-1")), null);
+  });
+
+  test("a solid still round-trips after a gradient", () => {
+    setChatColor("conv-1", "gradient:blue");
+    setChatColor("conv-1", "#BE123C");
+    assert.equal(getChatColor("conv-1"), "#BE123C");
+  });
+
+  test("clearing removes a gradient override", () => {
+    setChatColor("conv-1", "gradient:teal");
+    clearChatColor("conv-1");
+    assert.equal(getChatColor("conv-1"), null);
+  });
+});

@@ -36,7 +36,9 @@ const { SyncEngine, mapWireConversation } = await import(
   "../src/lib/sync.ts"
 );
 const { ContactDirectory } = await import("../src/lib/contacts.ts");
-const { setChatColor } = await import("../src/lib/link.ts");
+const { setChatColor, renameConversation } = await import(
+  "../src/lib/link.ts"
+);
 const dbStub = await import("./stubs/sync-db.mjs");
 const linkStub = await import("./stubs/sync-link.mjs");
 const cacheHubStub = await import("./stubs/sync-cache-hub.mjs");
@@ -234,5 +236,88 @@ describe("round 62 — per-chat accent sync", () => {
     assert.deepEqual(linkStub.getMarkReadCalls(), [
       { conversationId: CONV_ID },
     ]);
+  });
+});
+
+describe("round 71 — group rename sync", () => {
+  beforeEach(() => {
+    dbStub.resetSyncDb();
+    linkStub.resetSyncLink();
+    cacheHubStub.resetCacheHub();
+    coreStub.resetInvokeCalls();
+    coreStub.resetInvokeImpl();
+  });
+
+  test("renameConversation sends rename_conversation with the id and name", async () => {
+    const captured = { upserts: [], reads: [], reverts: [] };
+    const engine = new SyncEngine(makeCallbacks(captured));
+    const result = await engine.renameConversation(CONV_ID, "Family");
+    assert.deepEqual(result, { ok: true });
+    assert.deepEqual(linkStub.getRenameConversationCalls(), [
+      { conversationId: CONV_ID, name: "Family" },
+    ]);
+    assert.deepEqual(captured.reverts, []);
+  });
+
+  test("renameConversation trims the name", async () => {
+    const captured = { upserts: [], reads: [], reverts: [] };
+    const engine = new SyncEngine(makeCallbacks(captured));
+    await engine.renameConversation(CONV_ID, "  Family  ");
+    assert.deepEqual(linkStub.getRenameConversationCalls(), [
+      { conversationId: CONV_ID, name: "Family" },
+    ]);
+  });
+
+  test("renameConversation refuses a blank name without sending", async () => {
+    const captured = { upserts: [], reads: [], reverts: [] };
+    const engine = new SyncEngine(makeCallbacks(captured));
+    const result = await engine.renameConversation(CONV_ID, "   ");
+    assert.deepEqual(result, {
+      ok: false,
+      message: "Give the group a name first.",
+    });
+    assert.deepEqual(linkStub.getRenameConversationCalls(), []);
+    assert.deepEqual(captured.reverts, []);
+  });
+
+  test("renameConversation failure reports at once (not_connected)", async () => {
+    const captured = { upserts: [], reads: [], reverts: [] };
+    const engine = new SyncEngine(makeCallbacks(captured));
+    linkStub.failNextRenameConversation();
+    const result = await engine.renameConversation(CONV_ID, "Family");
+    assert.equal(result.ok, false);
+    assert.equal(captured.reverts.length, 1);
+    assert.equal(captured.reverts[0].action, "rename_conversation");
+    assert.equal(captured.reverts[0].conversationId, CONV_ID);
+    assert.equal(captured.reverts[0].code, "not_connected");
+  });
+
+  test("a conversation_updated carrying custom_name rides the upsert through", async () => {
+    const captured = { upserts: [], reads: [], reverts: [] };
+    const engine = new SyncEngine(makeCallbacks(captured));
+    assert.equal(await engine.init(), true);
+    await driveToLive(engine);
+    await linkStub.emitSyncMessage({
+      type: "conversation_updated",
+      conversation: wireConversation({ custom_name: "Family" }),
+    });
+    assert.equal(captured.upserts.length, 1);
+    assert.equal(captured.upserts[0].customName, "Family");
+    engine.dispose();
+  });
+
+  test("link renameConversation invokes rename_conversation with camelCase keys", async () => {
+    installFakeBridge();
+    try {
+      await assert.rejects(renameConversation(CONV_ID, "Family"));
+      assert.deepEqual(coreStub.getInvokeCalls(), [
+        {
+          cmd: "rename_conversation",
+          args: { conversationId: CONV_ID, name: "Family" },
+        },
+      ]);
+    } finally {
+      removeFakeBridge();
+    }
   });
 });

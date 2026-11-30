@@ -1,61 +1,116 @@
 /**
- * Wrap raw AMR-NB bytes in a minimal 3GP container (round 69, item 2 —
- * desktop voice recording).
+ * Wrap raw AMR bytes in a minimal 3GP container (round 69, item 2 —
+ * desktop voice recording; round 71, item 20 — AMR-WB).
  *
- * The phone records voice as AMR-NB inside 3GP (`audio/3gpp`, one
+ * The phone records voice as AMR inside 3GP (`audio/3gpp`, one
  * frame per sample — see the round-60 note-voice test in
  * `tests/syncNotes.test.ts`), and the desktop's own player decodes
  * exactly that shape (`extractAmrFrom3gp` + `decodeAmr`). The
  * webview's AMR encoder (`benz-amr-recorder`, opencore-amr) emits
- * RAW AMR (`#!AMR\n` + frames), so a raw upload would arrive on the
- * phone as `audio/amr` — playable by Android's MediaPlayer, but NOT
- * the shape the phone itself produces, and not what its voice-bubble
- * path keys off. This muxer closes that gap: the recorded frames go
- * out as `audio/3gpp`, byte-for-byte the phone's own recording shape.
+ * RAW AMR-NB (`#!AMR\n` + frames), and the Rust capture path
+ * encodes AMR-WB in Rust (`amr-wb` crate, `voice_capture.rs`) and
+ * emits raw AMR-WB (`#!AMR-WB\n` + frames) — so a raw upload would
+ * arrive on the phone as `audio/amr`, playable by Android's
+ * MediaPlayer, but NOT the shape the phone itself produces, and not
+ * what its voice-bubble path keys off. This muxer closes that gap:
+ * the recorded frames go out as `audio/3gpp`, byte-for-byte the
+ * phone's own recording shape.
  *
  * Layout (3GPP TS 26.244 §6.5, §6.7 — values follow FFmpeg's
  * `mov_write_amr_tag`: vendor `FFMP`, decoder version 0, mode set
- * `0x81FF` = all AMR-NB modes, mode change period 0, 1 frame per
- * sample):
+ * `0x81FF`, mode change period 0, 1 frame per sample):
  *
  *   ftyp `3gp4` / moov (mvhd, trak (tkhd, mdia (mdhd, hdlr `soun`,
- *   minf (smhd, dinf, stbl (stsd `samr` + `damr`, stts, stsc, stsz,
- *   stco))))) / mdat (the frames, one sample each)
+ *   minf (smhd, dinf, stbl (stsd `samr`/`sawb` + `damr`/`dawb`,
+ *   stts, stsc, stsz, stco))))) / mdat (the frames, one sample each)
  *
- * Timescale 8000, one frame = 20 ms = 160 timescale units. A single
- * chunk holds every sample, so `stsc` has one entry and `stco` one
- * offset (the `mdat` payload start). Pure bytes — covered by
- * `tests/voice3gp.test.ts`, which round-trips the output through
- * the desktop's own `extractAmrFrom3gp`.
+ * NB: timescale 8000, one frame = 20 ms = 160 timescale units.
+ * WB: timescale 16000, one frame = 20 ms = 320 timescale units.
+ * A single chunk holds every sample, so `stsc` has one entry and
+ * `stco` one offset (the `mdat` payload start). Pure bytes —
+ * covered by `tests/voice3gp.test.ts`, which round-trips the output
+ * through the desktop's own `extractAmrFrom3gp`.
  */
-import { AMR_NB_FRAME_SIZES, AMR_NB_MAGIC_BYTES } from "./amr";
+import {
+  AMR_NB_FRAME_SIZES,
+  AMR_NB_MAGIC_BYTES,
+  AMR_WB_MAGIC_BYTES,
+  WB_FRAME_SIZES,
+} from "./amr";
 
 /** One AMR-NB frame = 20 ms = 160 units at the 8000 Hz timescale. */
 const FRAME_DURATION_UNITS = 160;
 /** The 3GP media timescale for AMR-NB (8000 Hz sample rate). */
 const AMR_TIMESCALE = 8000;
+/** One AMR-WB frame = 20 ms = 320 units at the 16000 Hz timescale. */
+const WB_FRAME_DURATION_UNITS = 320;
+/** The 3GP media timescale for AMR-WB (16000 Hz sample rate). */
+const WB_TIMESCALE = 16000;
+
+/** The per-codec shape of a raw AMR stream, for the frame walk and
+ * the container. `entry` is the 3GP sample-entry 4CC, `decoderBox`
+ * the decoder-config box (`damr` / `dawb`). */
+interface AmrShape {
+  magic: readonly number[];
+  sizes: readonly number[];
+  entry: string;
+  decoderBox: string;
+  timescale: number;
+  frameUnits: number;
+}
+
+const AMR_NB_SHAPE: AmrShape = {
+  magic: AMR_NB_MAGIC_BYTES,
+  sizes: AMR_NB_FRAME_SIZES,
+  entry: "samr",
+  decoderBox: "damr",
+  timescale: AMR_TIMESCALE,
+  frameUnits: FRAME_DURATION_UNITS,
+};
+
+const AMR_WB_SHAPE: AmrShape = {
+  magic: AMR_WB_MAGIC_BYTES,
+  sizes: WB_FRAME_SIZES,
+  entry: "sawb",
+  decoderBox: "dawb",
+  timescale: WB_TIMESCALE,
+  frameUnits: WB_FRAME_DURATION_UNITS,
+};
 
 /** Split raw AMR bytes into their frames (magic stripped). Null when
- * the bytes are not raw AMR-NB: wrong magic, a truncated frame, or
- * no frames at all. The frame walk mirrors `walkFrames` in `amr.ts`
- * — the same table, the same acceptance — so a muxed clip is always
- * one the extractor reads back. */
-export function splitAmrFrames(amrBytes: Uint8Array): Uint8Array[] | null {
-  if (amrBytes.length < AMR_NB_MAGIC_BYTES.length) return null;
-  for (let i = 0; i < AMR_NB_MAGIC_BYTES.length; i++) {
-    if (amrBytes[i] !== AMR_NB_MAGIC_BYTES[i]) return null;
+ * the bytes are not raw AMR of this shape: wrong magic, a truncated
+ * frame, or no frames at all. The frame walk mirrors `walkFrames`
+ * in `amr.ts` — the same table, the same acceptance — so a muxed
+ * clip is always one the extractor reads back. */
+function splitAmr(
+  amrBytes: Uint8Array,
+  shape: AmrShape,
+): Uint8Array[] | null {
+  if (amrBytes.length < shape.magic.length) return null;
+  for (let i = 0; i < shape.magic.length; i++) {
+    if (amrBytes[i] !== shape.magic[i]) return null;
   }
   const frames: Uint8Array[] = [];
-  let pos = AMR_NB_MAGIC_BYTES.length;
+  let pos = shape.magic.length;
   while (pos < amrBytes.length) {
     const mode = (amrBytes[pos] >> 3) & 0x0f;
-    const size = AMR_NB_FRAME_SIZES[mode];
+    const size = shape.sizes[mode];
     if (size <= 0 || pos + size > amrBytes.length) return null;
     frames.push(amrBytes.subarray(pos, pos + size));
     pos += size;
   }
   if (frames.length === 0) return null;
   return frames;
+}
+
+/** Split raw AMR-NB bytes into their frames (magic stripped). */
+export function splitAmrFrames(amrBytes: Uint8Array): Uint8Array[] | null {
+  return splitAmr(amrBytes, AMR_NB_SHAPE);
+}
+
+/** Split raw AMR-WB bytes into their frames (magic stripped). */
+export function splitAmrWbFrames(amrBytes: Uint8Array): Uint8Array[] | null {
+  return splitAmr(amrBytes, AMR_WB_SHAPE);
 }
 
 function u32(value: number): Uint8Array {
@@ -107,18 +162,19 @@ function unityMatrix(): Uint8Array {
 }
 
 /**
- * Wrap raw AMR-NB bytes (`#!AMR\n` + frames) in a 3GP file. Returns
- * null when the input is not raw AMR-NB (see `splitAmrFrames`).
- * The output parses through `extractAmrFrom3gp` back to the same
- * frames — that round-trip is the node test, not a device hope.
+ * Wrap raw AMR bytes (`#!AMR\n` / `#!AMR-WB\n` + frames) in a 3GP
+ * file. Returns null when the input is not raw AMR of this shape
+ * (see `splitAmr`). The output parses through `extractAmrFrom3gp`
+ * back to the same frames — that round-trip is the node test, not
+ * a device hope.
  */
-export function wrapAmrIn3gp(amrBytes: Uint8Array): Uint8Array | null {
-  const frames = splitAmrFrames(amrBytes);
+function wrapAmr(amrBytes: Uint8Array, shape: AmrShape): Uint8Array | null {
+  const frames = splitAmr(amrBytes, shape);
   if (frames === null) return null;
   const frameCount = frames.length;
   const framesBytes = concat(frames);
   const durationMs = frameCount * 20;
-  const trackDuration = frameCount * FRAME_DURATION_UNITS;
+  const trackDuration = frameCount * shape.frameUnits;
 
   const ftyp = box(
     "ftyp",
@@ -127,44 +183,44 @@ export function wrapAmrIn3gp(amrBytes: Uint8Array): Uint8Array | null {
     fourcc("3gp4"),
   );
 
-  // The `damr` box (TS 26.244 §6.7): vendor, decoder version 0,
-  // mode set 0x81FF (every AMR-NB mode + comfort noise), mode
+  // The decoder-config box (TS 26.244 §6.7): vendor, decoder
+  // version 0, mode set 0x81FF (every mode + comfort noise), mode
   // change period 0 (no restriction), 1 frame per sample.
-  const damr = box(
-    "damr",
+  const decoderConfig = box(
+    shape.decoderBox,
     fourcc("FFMP"),
     new Uint8Array([0]),
     u16(0x81ff),
     new Uint8Array([0, 1]),
   );
-  // The `samr` sample entry (TS 26.244 §6.5): reserved, data
-  // reference index 1, reserved, channel count 2 / sample size 16
-  // (fixed values — mono AMR still writes 2 and 16), timescale
-  // 8000, reserved, then `damr`.
-  const samr = box(
-    "samr",
+  // The sample entry (TS 26.244 §6.5): reserved, data reference
+  // index 1, reserved, channel count 2 / sample size 16 (fixed
+  // values — mono AMR still writes 2 and 16), timescale, reserved,
+  // then the decoder-config box.
+  const sampleEntry = box(
+    shape.entry,
     new Uint8Array(6),
     u16(1),
     new Uint8Array(8),
     u16(2),
     u16(16),
     u32(0),
-    u16(AMR_TIMESCALE),
+    u16(shape.timescale),
     u16(0),
-    damr,
+    decoderConfig,
   );
   const stsd = box(
     "stsd",
     u32(0),
     u32(1),
-    samr,
+    sampleEntry,
   );
   const stts = box(
     "stts",
     u32(0),
     u32(1),
     u32(frameCount),
-    u32(FRAME_DURATION_UNITS),
+    u32(shape.frameUnits),
   );
   const stsc = box(
     "stsc",
@@ -222,7 +278,7 @@ export function wrapAmrIn3gp(amrBytes: Uint8Array): Uint8Array | null {
       u32(0),
       u32(0),
       u32(0),
-      u32(AMR_TIMESCALE),
+      u32(shape.timescale),
       u32(trackDuration),
       u16(0x55c4),
       u16(0),
@@ -256,4 +312,14 @@ export function wrapAmrIn3gp(amrBytes: Uint8Array): Uint8Array | null {
   const moov = buildMoov(chunkOffset);
   const mdat = box("mdat", framesBytes);
   return concat([ftyp, moov, mdat]);
+}
+
+/** Wrap raw AMR-NB bytes (`#!AMR\n` + frames) in a 3GP file. */
+export function wrapAmrIn3gp(amrBytes: Uint8Array): Uint8Array | null {
+  return wrapAmr(amrBytes, AMR_NB_SHAPE);
+}
+
+/** Wrap raw AMR-WB bytes (`#!AMR-WB\n` + frames) in a 3GP file. */
+export function wrapAmrWbIn3gp(amrBytes: Uint8Array): Uint8Array | null {
+  return wrapAmr(amrBytes, AMR_WB_SHAPE);
 }

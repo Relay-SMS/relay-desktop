@@ -22,9 +22,10 @@ const { setInvokeImpl } = await import("./stubs/tauri-api-core.mjs");
 
 // The production schema, verbatim from `src-tauri/src/db.rs`
 // (migration 6: the notes tables; migration 11: the `restored`
-// flag on notes; `sync_state` carries the note cursor — its v1
-// shape is inlined here, the notes tests only need the cursor
-// column).
+// flag on notes; migration 15: `reply_to_message_id` on
+// note_messages for round-71 note replies; `sync_state` carries
+// the note cursor — its v1 shape is inlined here, the notes tests
+// only need the cursor column).
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS notes (
       id TEXT PRIMARY KEY,
@@ -49,6 +50,7 @@ const SCHEMA = `
       attachments_count INTEGER NOT NULL DEFAULT 0,
       edited INTEGER NOT NULL DEFAULT 0
   );
+  ALTER TABLE note_messages ADD COLUMN reply_to_message_id TEXT; -- schema v15: round 71 note replies
   CREATE INDEX IF NOT EXISTS note_messages_note_idx
       ON note_messages(note_id, timestamp);
   CREATE TABLE IF NOT EXISTS note_attachments (
@@ -248,6 +250,25 @@ describe("note messages", () => {
     const revised = await db.getNoteMessageById("11");
     assert.equal(revised?.edited, true);
     assert.equal(revised?.body, "plain entry, revised");
+  });
+
+  test("the reply link persists and reads back (round 71, item 18)", async () => {
+    await db.upsertNotes([note("1")]);
+    await db.upsertNoteMessages([
+      noteMessage("10", "1", { body: "original entry" }),
+      noteMessage("11", "1", {
+        body: "replying to the original",
+        replyToMessageId: "10",
+      }),
+      noteMessage("12", "1", { body: "no reply here" }),
+    ]);
+
+    const messages = await db.listNoteMessages("1");
+    assert.equal(messages[1].replyToMessageId, "10");
+    assert.equal(messages[2].replyToMessageId, undefined);
+
+    const found = await db.getNoteMessageById("11");
+    assert.equal(found?.replyToMessageId, "10");
   });
 
   test("attachments ride along and group under their message", async () => {

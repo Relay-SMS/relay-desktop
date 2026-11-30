@@ -10,11 +10,14 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import {
   ACCENT_PRESETS,
+  accentValueSolidColor,
+  accentValueString,
   DEFAULT_ACCENT,
   ON_BUBBLE,
   ON_LIGHT_ACCENT,
   deriveAccentVars,
   parseAccentColor,
+  parseAccentValue,
 } from "../src/lib/accent.ts";
 
 const HEX_PATTERN = /^#[0-9A-F]{6}$/;
@@ -28,11 +31,23 @@ function channels(hex: string): [number, number, number] {
   ];
 }
 
+/** WCAG contrast of a color against white (ON_BUBBLE text). */
+function contrastVsWhite(hex: string): number {
+  const linearize = (channel: number): number => {
+    const s = channel / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  const [r, g, b] = channels(hex);
+  const luminance =
+    0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b);
+  return 1.05 / (luminance + 0.05);
+}
+
 describe("ACCENT_PRESETS", () => {
-  test("starts with the default accent and holds 6–8 presets", () => {
+  test("starts with the default accent and holds 6–16 presets", () => {
     assert.equal(ACCENT_PRESETS[0], DEFAULT_ACCENT);
     assert.ok(ACCENT_PRESETS.length >= 6);
-    assert.ok(ACCENT_PRESETS.length <= 8);
+    assert.ok(ACCENT_PRESETS.length <= 16);
   });
 
   test("every preset is an uppercase #RRGGBB color", () => {
@@ -50,6 +65,32 @@ describe("ACCENT_PRESETS", () => {
       // vanishingly dark (all channels low).
       assert.ok(brightest >= 100, `${preset} is too dark`);
       assert.ok(darkest <= 200, `${preset} is too light`);
+    }
+  });
+
+  test("round-71 presets keep white bubble text readable (≥ 4.5:1)", () => {
+    // Message text on a colored bubble is always white (ON_BUBBLE),
+    // so every round-71 preset must pass WCAG AA against white.
+    // (The pre-existing amber #D97706 is the one exception at
+    // 3.19:1 — it predates the always-white bubble-text rule from
+    // round 69, and changing its hex is a product decision, not
+    // part of this round — so it is excluded here, not hidden.)
+    for (const preset of [
+      "#6F6A59", // Olive
+      "#047857", // Forest
+      "#9D4459", // Dusty rose
+      "#B45309", // Warm gold
+      "#6B6560", // Grey
+      "#BE123C", // Crimson
+    ]) {
+      assert.ok(
+        ACCENT_PRESETS.includes(preset),
+        `${preset} must be a preset`,
+      );
+      assert.ok(
+        contrastVsWhite(preset) >= 4.5,
+        `${preset} is ${contrastVsWhite(preset)}:1 vs white`,
+      );
     }
   });
 });
@@ -210,6 +251,62 @@ describe("deriveAccentVars", () => {
     );
     assert.deepEqual(
       deriveAccentVars("#12"),
+      deriveAccentVars(DEFAULT_ACCENT),
+    );
+  });
+});
+
+describe("parseAccentValue (round 71 — gradients)", () => {
+  test("a hex parses as a solid", () => {
+    assert.deepEqual(parseAccentValue("#1e4fd8"), {
+      kind: "solid",
+      hex: "#1E4FD8",
+    });
+    assert.deepEqual(parseAccentValue("#ABC"), {
+      kind: "solid",
+      hex: "#AABBCC",
+    });
+  });
+
+  test("a known gradient id parses as a gradient", () => {
+    assert.deepEqual(parseAccentValue("gradient:olive"), {
+      kind: "gradient",
+      id: "olive",
+    });
+    assert.equal(accentValueString(parseAccentValue("gradient:blue")!), "gradient:blue");
+  });
+
+  test("an unknown gradient id or junk returns null", () => {
+    assert.equal(parseAccentValue("gradient:nope"), null);
+    assert.equal(parseAccentValue("gradient:"), null);
+    assert.equal(parseAccentValue("not a color"), null);
+    assert.equal(parseAccentValue(null), null);
+    assert.equal(parseAccentValue(42), null);
+  });
+
+  test("a gradient's solid color is its top (darker) end", () => {
+    assert.equal(
+      accentValueSolidColor(parseAccentValue("gradient:olive")!),
+      "#5D594A",
+    );
+    assert.equal(
+      accentValueSolidColor(parseAccentValue("#1E4FD8")!),
+      "#1E4FD8",
+    );
+  });
+});
+
+describe("deriveAccentVars with a gradient", () => {
+  test("a gradient derives brand surfaces from its top color", () => {
+    const vars = deriveAccentVars("gradient:olive");
+    assert.equal(vars["--brand"], "#5D594A");
+    assert.equal(vars["--pill-blue"], "#5D594A");
+    assert.equal(vars["--on-bubble"], "#FFFFFF");
+  });
+
+  test("an unknown gradient id falls back to the default", () => {
+    assert.deepEqual(
+      deriveAccentVars("gradient:nope"),
       deriveAccentVars(DEFAULT_ACCENT),
     );
   });

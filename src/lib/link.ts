@@ -400,6 +400,23 @@ export async function cancelScheduled(clientMessageId: string): Promise<void> {
 }
 
 /**
+ * Ask the hub to cancel a phone-originated scheduled message
+ * (round 71, item 19 — the phone → desktop scheduled listing).
+ * `messageId` is the phone's scheduled-message row id for the
+ * schedule — the phone created it, so there is no desktop client key
+ * to cancel by. The phone acks with `schedule_cancelled` carrying
+ * `message_id` (idempotently — an unknown or already-fired row id
+ * still acks); only a genuine internal failure answers
+ * `message_failed`. Rejects with "not connected" when no session is
+ * live — the caller refuses the cancel then, instead of queueing it.
+ * CamelCase key: `messageId`.
+ */
+export async function cancelScheduledById(messageId: string): Promise<void> {
+  requireTauri();
+  return invoke<void>("cancel_scheduled_by_id", { messageId });
+}
+
+/**
  * Ask the hub for one attachment's bytes (Slice 4 download). The phone
  * answers with `attachment_chunk` frames or one `attachment_error` on
  * the `sync-message` event. Rejects with "not connected" when no
@@ -615,6 +632,28 @@ export async function setChatColor(
 }
 
 /**
+ * Round 71, group UI — ask the hub to rename a group (any member
+ * can rename it; the new name syncs to every Relay user in the
+ * group). The wire field is `custom_name` (see SYNC_PROTOCOL.md).
+ * Fire-and-forget: the hub answers NOTHING either way — the new
+ * name rides back to every session on the next
+ * `conversation_updated` (the hub normalizes it to 40 chars and
+ * broadcasts the 0x0B packet to the group's Relay members itself).
+ * Rejects with "not connected" when no session is live. The arg
+ * key is `conversationId` (camelCase, like `setChatColor`).
+ */
+export async function renameConversation(
+  conversationId: string,
+  name: string,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("rename_conversation", {
+    conversationId,
+    name,
+  });
+}
+
+/**
  * Round 42 — ask the hub to mark a 1:1 peer's safety number verified
  * or clear the verification (the phone owns the keys; the desktop
  * only records the user's manual check). The phone answers with
@@ -726,17 +765,22 @@ export async function createNote(
  * and the phone's dedup makes the retry safe instead of
  * double-saving. `attachments` reuses the media-send wire shape (an
  * upload must already be on the phone); a text save omits it
- * entirely. The phone answers with `note_message_saved`
+ * entirely. Round 71, item 18 — a reply carries the quoted entry's
+ * id (`replyToMessageId`, omitted when this is not a reply); the
+ * phone stores it and sends it back on `note_messages_batch` /
+ * `note_message_new`. The phone answers with `note_message_saved`
  * (`client_message_id` + `message_id` + `note_id`) or
  * `note_message_failed` (`code` + `message`, `unknown_note` when the
  * note is gone). Rejects with "not connected" when no session is
- * live. CamelCase keys: `clientMessageId` / `noteId` / `attachments`.
+ * live. CamelCase keys: `clientMessageId` / `noteId` / `attachments`
+ * / `replyToMessageId`.
  */
 export async function saveNoteMessage(
   clientMessageId: string,
   noteId: string,
   body: string,
   attachments?: SendAttachmentWire[],
+  replyToMessageId?: string,
 ): Promise<void> {
   requireTauri();
   return invoke<void>("save_note_message", {
@@ -744,6 +788,7 @@ export async function saveNoteMessage(
     noteId,
     body,
     ...(attachments !== undefined ? { attachments } : {}),
+    ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
   });
 }
 

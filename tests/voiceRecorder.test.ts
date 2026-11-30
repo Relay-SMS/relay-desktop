@@ -12,6 +12,7 @@ import assert from "node:assert/strict";
 
 const {
   VOICE_AMR_BYTES_PER_SECOND,
+  VOICE_WB_BYTES_PER_SECOND,
   estimateVoiceFileBytes,
   maxVoiceDurationMs,
   nextVoiceRecorderState,
@@ -24,24 +25,56 @@ describe("voice cap math (MR122 AMR-NB in 3GP, 280 KB cap)", () => {
   test("a second of audio is 1600 bytes of frames plus the envelope", () => {
     assert.equal(VOICE_AMR_BYTES_PER_SECOND, 1600);
     // 50 frames × 32 B + 6 magic + 512 fixed boxes + 50 × 4 B stsz.
-    assert.equal(estimateVoiceFileBytes(1000), 6 + 1600 + 512 + 200);
-    assert.equal(estimateVoiceFileBytes(0), 6 + 512);
+    assert.equal(estimateVoiceFileBytes(1000, "nb"), 6 + 1600 + 512 + 200);
+    assert.equal(estimateVoiceFileBytes(0, "nb"), 6 + 512);
   });
 
   test("the max duration fits the cap and one frame more does not", () => {
-    const max = maxVoiceDurationMs();
+    const max = maxVoiceDurationMs("nb");
     assert.ok(max > 0);
     assert.equal(max % 20, 0);
-    assert.ok(voiceFitsCap(max));
-    assert.ok(!voiceFitsCap(max + 20));
-    assert.ok(estimateVoiceFileBytes(max) <= MMS_PAYLOAD_CAP_BYTES);
+    assert.ok(voiceFitsCap(max, "nb"));
+    assert.ok(!voiceFitsCap(max + 20, "nb"));
+    assert.ok(estimateVoiceFileBytes(max, "nb") <= MMS_PAYLOAD_CAP_BYTES);
     // ~2½ minutes at MR122 — the recorder auto-stops here.
     assert.ok(max >= 150_000 && max <= 170_000);
   });
 
   test("a caption shares the cap with the clip", () => {
-    assert.ok(!voiceFitsCap(maxVoiceDurationMs(), 1024));
-    assert.ok(voiceFitsCap(60_000, 1024));
+    assert.ok(!voiceFitsCap(maxVoiceDurationMs("nb"), "nb", 1024));
+    assert.ok(voiceFitsCap(60_000, "nb", 1024));
+  });
+});
+
+describe("voice cap math (AMR-WB mode 2 in 3GP, 280 KB cap)", () => {
+  test("a second of wideband audio is 1650 bytes of frames plus the envelope", () => {
+    assert.equal(VOICE_WB_BYTES_PER_SECOND, 1650);
+    // 50 frames × 33 B + 9 magic + 512 fixed boxes + 50 × 4 B stsz.
+    assert.equal(estimateVoiceFileBytes(1000, "wb"), 9 + 1650 + 512 + 200);
+    assert.equal(estimateVoiceFileBytes(0, "wb"), 9 + 512);
+  });
+
+  test("the wideband max duration fits the cap and one frame more does not", () => {
+    const max = maxVoiceDurationMs("wb");
+    assert.ok(max > 0);
+    assert.equal(max % 20, 0);
+    assert.ok(voiceFitsCap(max, "wb"));
+    assert.ok(!voiceFitsCap(max + 20, "wb"));
+    assert.ok(estimateVoiceFileBytes(max, "wb") <= MMS_PAYLOAD_CAP_BYTES);
+    // ~2½ minutes at MD1265 — a touch shorter than NB (33 B frames).
+    assert.ok(max >= 150_000 && max <= 160_000);
+  });
+
+  test("the codec-less calls default to wideband (the round-71 default)", () => {
+    assert.equal(estimateVoiceFileBytes(1000), 9 + 1650 + 512 + 200);
+    assert.equal(maxVoiceDurationMs(), maxVoiceDurationMs("wb"));
+    assert.ok(voiceFitsCap(maxVoiceDurationMs()));
+    assert.ok(!voiceFitsCap(maxVoiceDurationMs() + 20));
+  });
+
+  test("a caption shares the cap with the wideband clip", () => {
+    assert.ok(!voiceFitsCap(maxVoiceDurationMs("wb"), "wb", 1024));
+    assert.ok(voiceFitsCap(60_000, "wb", 1024));
   });
 });
 

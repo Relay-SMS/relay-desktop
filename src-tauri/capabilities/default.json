@@ -38,7 +38,7 @@
     },
     {
       "identifier": "fs:allow-write-file",
-      "allow": [{ "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }, { "path": "$APPDATA/link_previews/**" }]
+      "allow": [{ "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }, { "path": "$APPDATA/link_previews/**" }, { "path": "$APPDATA/chat_backgrounds/**" }]
     },
     {
       "identifier": "fs:allow-write-text-file",
@@ -46,7 +46,7 @@
     },
     {
       "identifier": "fs:allow-mkdir",
-      "allow": [{ "path": "$APPDATA/attachments" }, { "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }, { "path": "$APPDATA/link_previews" }]
+      "allow": [{ "path": "$APPDATA/attachments" }, { "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }, { "path": "$APPDATA/link_previews" }, { "path": "$APPDATA/chat_backgrounds" }, { "path": "$APPDATA/chat_backgrounds/**" }]
     },
     {
       "identifier": "fs:allow-exists",
@@ -54,7 +54,7 @@
     },
     {
       "identifier": "fs:allow-remove",
-      "allow": [{ "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }, { "path": "$APPDATA/link_previews/**" }]
+      "allow": [{ "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }, { "path": "$APPDATA/link_previews/**" }, { "path": "$APPDATA/chat_backgrounds/**" }]
     },
     {
       "identifier": "fs:allow-rename",

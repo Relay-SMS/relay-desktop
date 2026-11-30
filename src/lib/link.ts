@@ -475,6 +475,25 @@ export async function markRead(conversationId: string): Promise<void> {
 }
 
 /**
+ * Round 69, item 3(a) — ask the hub to send one read receipt to a
+ * conversation's peer: "everything dated at or before [readUpToMs]
+ * has been read" (the phone sends the 0x07 data SMS; it owns the
+ * gating — its own toggle, 1:1 only, live E2E session). Fire-and-
+ * forget like `markRead`: rejects with "not connected" when no
+ * session is live, and the caller retries on the next mark-read.
+ */
+export async function sendReadReceipt(
+  conversationId: string,
+  readUpToMs: number,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("send_read_receipt", {
+    conversationId,
+    readUpTo: readUpToMs,
+  });
+}
+
+/**
  * Ask the hub to mark every conversation read (Slice 3). Rejects with
  * "not connected" when no session is live.
  */

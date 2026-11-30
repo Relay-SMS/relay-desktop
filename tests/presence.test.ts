@@ -1,0 +1,136 @@
+/**
+ * node:test for the round-69, item 3(b) presence display: the pure
+ * half in `src/lib/presence.ts`, mirroring mobile round 67's
+ * `PresencePolicy` exactly (same 45 s active window, same
+ * Telegram-style buckets, same wording). Run with plain node:
+ *
+ *   node --test --import ./tests/register-hooks.mjs tests/presence.test.ts
+ */
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  PRESENCE_ACTIVE_WINDOW_MS,
+  isPresenceActive,
+  lastSeenBucket,
+  resolvePresenceStatus,
+} from "../src/lib/presence.ts";
+
+const NOW = 1_800_000_000_000;
+const MINUTE = 60_000;
+const HOUR = 3_600_000;
+const DAY = 86_400_000;
+
+describe("presence active window (mobile PresencePolicy)", () => {
+  test("the window is 45 s", () => {
+    assert.equal(PRESENCE_ACTIVE_WINDOW_MS, 45_000);
+  });
+
+  test("a signal 45 s ago is still active; 45 s + 1 ms is not", () => {
+    assert.equal(isPresenceActive(NOW - 45_000, NOW), true);
+    assert.equal(isPresenceActive(NOW - 45_001, NOW), false);
+  });
+
+  test("a future signal (clock skew) is active", () => {
+    assert.equal(isPresenceActive(NOW + 1_000, NOW), true);
+  });
+});
+
+describe("last-seen buckets (mobile PresencePolicy.lastSeenBucket)", () => {
+  test("under a minute is just now (negative age too)", () => {
+    assert.deepEqual(lastSeenBucket(NOW - 59_999, NOW), { kind: "justNow" });
+    assert.deepEqual(lastSeenBucket(NOW + 5_000, NOW), { kind: "justNow" });
+  });
+
+  test("1–59 minutes are minutes", () => {
+    assert.deepEqual(lastSeenBucket(NOW - MINUTE, NOW), {
+      kind: "minutes",
+      minutes: 1,
+    });
+    assert.deepEqual(lastSeenBucket(NOW - 59 * MINUTE, NOW), {
+      kind: "minutes",
+      minutes: 59,
+    });
+  });
+
+  test("the second hour is an hour; 2–23 hours are hours", () => {
+    assert.deepEqual(lastSeenBucket(NOW - HOUR, NOW), { kind: "anHour" });
+    assert.deepEqual(lastSeenBucket(NOW - 119 * MINUTE, NOW), {
+      kind: "anHour",
+    });
+    assert.deepEqual(lastSeenBucket(NOW - 2 * HOUR, NOW), {
+      kind: "hours",
+      hours: 2,
+    });
+    assert.deepEqual(lastSeenBucket(NOW - 23 * HOUR, NOW), {
+      kind: "hours",
+      hours: 23,
+    });
+  });
+
+  test("the second day is yesterday; 2–6 days are days", () => {
+    assert.deepEqual(lastSeenBucket(NOW - DAY, NOW), { kind: "yesterday" });
+    assert.deepEqual(lastSeenBucket(NOW - 47 * HOUR, NOW), {
+      kind: "yesterday",
+    });
+    assert.deepEqual(lastSeenBucket(NOW - 2 * DAY, NOW), {
+      kind: "days",
+      days: 2,
+    });
+    assert.deepEqual(lastSeenBucket(NOW - 6 * DAY, NOW), {
+      kind: "days",
+      days: 6,
+    });
+  });
+
+  test("a week or more is a long time ago", () => {
+    assert.deepEqual(lastSeenBucket(NOW - 7 * DAY, NOW), { kind: "longAgo" });
+    assert.deepEqual(lastSeenBucket(NOW - 365 * DAY, NOW), {
+      kind: "longAgo",
+    });
+  });
+});
+
+describe("resolvePresenceStatus (mobile PresenceStatus wording)", () => {
+  test("no signal (0) shows nothing — the header keeps the number", () => {
+    assert.equal(resolvePresenceStatus(0, NOW), null);
+  });
+
+  test("inside the window is green Active now", () => {
+    assert.deepEqual(resolvePresenceStatus(NOW - 10_000, NOW), {
+      text: "Active now",
+      active: true,
+    });
+  });
+
+  test("outside the window is grey Last seen …", () => {
+    assert.deepEqual(resolvePresenceStatus(NOW - 50_000, NOW), {
+      text: "Last seen just now",
+      active: false,
+    });
+    assert.deepEqual(resolvePresenceStatus(NOW - 5 * MINUTE, NOW), {
+      text: "Last seen 5 mins ago",
+      active: false,
+    });
+    assert.deepEqual(resolvePresenceStatus(NOW - 90 * MINUTE, NOW), {
+      text: "Last seen an hour ago",
+      active: false,
+    });
+    assert.deepEqual(resolvePresenceStatus(NOW - 5 * HOUR, NOW), {
+      text: "Last seen 5 hours ago",
+      active: false,
+    });
+    assert.deepEqual(resolvePresenceStatus(NOW - 30 * HOUR, NOW), {
+      text: "Last seen yesterday",
+      active: false,
+    });
+    assert.deepEqual(resolvePresenceStatus(NOW - 3 * DAY, NOW), {
+      text: "Last seen 3 days ago",
+      active: false,
+    });
+    assert.deepEqual(resolvePresenceStatus(NOW - 30 * DAY, NOW), {
+      text: "Last seen a long time ago",
+      active: false,
+    });
+  });
+});

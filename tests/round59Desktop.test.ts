@@ -44,12 +44,20 @@ describe("round 59 — raw URLs wrap (item 1)", () => {
     );
   });
 
-  test("the body and the link spans break at any character once capped", () => {
-    for (const selector of [
-      ".bubble-body",
-      ".bubble-smart-link",
-      ".bubble-smart-action",
-    ]) {
+  test("the link spans break at any character once capped; the body wraps normally", () => {
+    // Round 69 item 4: normal words must NOT break mid-word — only
+    // URLs (the smart-link / smart-action spans) break at any
+    // character. The body keeps overflow-wrap: anywhere, which only
+    // breaks a word when it cannot fit on its own line.
+    assert.ok(
+      !rule(".bubble-body").includes("word-break: break-all;"),
+      ".bubble-body must NOT carry word-break: break-all (round 69: mid-word breaks)",
+    );
+    assert.ok(
+      rule(".bubble-body").includes("overflow-wrap: anywhere;"),
+      ".bubble-body must keep overflow-wrap: anywhere",
+    );
+    for (const selector of [".bubble-smart-link", ".bubble-smart-action"]) {
       assert.ok(
         rule(selector).includes("word-break: break-all;"),
         `${selector} must carry word-break: break-all`,
@@ -118,7 +126,10 @@ describe("round 59 — smart-action pills all white on outgoing bubbles (item 6)
     const pill = rule(
       '.app[data-theme="light"] .message-row.outgoing .smart-action-pill',
     );
-    assert.ok(pill.includes("color: var(--on-brand);"));
+    // Round 69 item 6: message text inside the outgoing bubble is
+    // always white (--on-bubble), no matter the chat color — the old
+    // --on-brand derivation goes dark on light chat colors.
+    assert.ok(pill.includes("color: var(--on-bubble);"));
     assert.ok(pill.includes("border-color: rgba(255, 255, 255, 0.6);"));
     const hover = rule(
       '.app[data-theme="light"] .message-row.outgoing .smart-action-pill:hover',

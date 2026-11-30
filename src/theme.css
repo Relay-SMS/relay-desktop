@@ -27,6 +27,10 @@
   --brand-plain: #3ba803;
   --brand-plain-pressed: #2f8602;
   --on-brand: #ffffff;
+  /* Round 69 — message text on a colored bubble is always white,
+     whatever the accent (see `ON_BUBBLE` in accent.ts); the
+     luminance-derived `--on-brand` above stays for buttons/badges. */
+  --on-bubble: #ffffff;
   /* Menu links (sidebar + detail actions): muted grey by default, the
      on-surface colour on hover, white on the blue pill. The dark
      values are sampled from Kristin's mockup (#999999 / #ffffff);
@@ -67,6 +71,9 @@
      #353535 on light, white in dark mode where it would vanish). */
   --voice-control-incoming: #353535;
   --danger: #e5484d;
+  /* Round 69, item 3(b) — presence "Active now" green (mobile's
+     BrandSuccessLight #2E7D32; dark uses BrandSuccessDark below). */
+  --presence-active: #2e7d32;
   /* Blocked-conversation label text (mobile's blockedTextColor): the raw
      BrandBlocked orange is too low-contrast for text on light surfaces,
      so light uses the brand orange and dark a lighter orange. */
@@ -90,6 +97,9 @@
   --brand-plain: #3ba803;
   --brand-plain-pressed: #2f8602;
   --on-brand: #ffffff;
+  /* Round 69 — message text on a colored bubble is always white,
+     whatever the accent (see the light block). */
+  --on-bubble: #ffffff;
   /* Menu links (sidebar + detail actions): muted grey by default, white
      on hover, white on the blue pill. Sampled from Kristin's mockup
      (#999999 grey, #214FDF pill blue — a hair off brand #1E4FD8). */
@@ -110,6 +120,9 @@
   --bubble-meta-outgoing: rgba(255, 255, 255, 0.75);
   /* Round 41 — the delivery-status label's grey (see light). */
   --bubble-status: #c9c9c9;
+  /* Round 69, item 3(b) — presence "Active now" green, dark theme
+     (mobile's BrandSuccessDark #81C784). */
+  --presence-active: #81c784;
   /* Voice-player controls on an incoming bubble (mobile's `voiceDark`
      #353535 on light, white in dark mode where it would vanish). */
   --voice-control-incoming: #ffffff;
@@ -1078,6 +1091,54 @@ button.list-banner {
   min-width: 0;
 }
 
+/* Round 69, item 3(c) — the header name block is a button (opens
+   Details): reset the button chrome so the layout is identical to
+   the div it replaced — no background, border, or padding, text
+   aligned left, same font. Only the cursor and the focus ring say
+   it is clickable. */
+.thread-header-text-button {
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.thread-header-text-button:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* Round 69, item 3(b) — the presence subtitle (mobile's
+   `PresenceSubtitle`): an 8px solid dot + the status text, green
+   while the peer is active, the subtitle grey once they were last
+   seen. */
+.thread-presence {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.thread-presence-dot {
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--on-surface-variant);
+}
+
+.thread-presence-active {
+  color: var(--presence-active);
+}
+
+.thread-presence-active .thread-presence-dot {
+  background: var(--presence-active);
+}
+
 .thread-title {
   font-size: 15px;
   font-weight: 600;
@@ -1212,8 +1273,9 @@ button.list-banner {
    pulls max-content down, so on a wide pane no line ever needs
    breaking. The cap below is what creates the constraint: a bubble
    carrying a smart link binds at the 350px media/preview width and
-   the token wraps mid-token there (`break-all` on the body + the
-   link spans, below). A max, not a floor — short messages still hug
+   the token wraps mid-token there (`break-all` on the link spans,
+   below — the body dropped its own `break-all` in round 69, it
+   split normal words mid-word). A max, not a floor — short messages still hug
    their content; only URL-driven bubbles bind at 350px. The
    preview card already caps at 350px, so card + URL line up. */
 .message-row-bubble-wrap:has(.bubble-smart-link),
@@ -1266,9 +1328,17 @@ button.list-banner {
   cursor: pointer;
 }
 
+/* Round 69 — the text on a colored outgoing bubble is always
+   white (`--on-bubble`), whatever the app accent or the per-chat
+   color: a light accent used to flip it dark through the
+   luminance-derived `--on-brand`. The bubble background still
+   follows the chosen color (`--brand` / `--brand-plain`); only the
+   text is pinned. Incoming bubbles are untouched — their text is
+   `--on-surface`, never derived from the chat color. Big-emoji and
+   sticker bubbles override this below (transparent, surface text). */
 .message-row.outgoing .bubble {
   background: var(--brand);
-  color: var(--on-brand);
+  color: var(--on-bubble);
   border-bottom-right-radius: 6px;
 }
 
@@ -1337,11 +1407,13 @@ button.list-banner {
      min-content, so the bubble can narrow to the column/card width
      and the URL wraps mid-token onto the next line. */
   overflow-wrap: anywhere;
-  /* Round 59 — `break-all` as well: once the wrap is capped (the
-     `:has(.bubble-smart-link)` rule above), the token breaks at any
-     character at the cap instead of holding its line. `anywhere`
-     alone never constrained the bubble on a wide pane (see above). */
-  word-break: break-all;
+  /* Round 69 — NO `word-break: break-all` here (removed): it broke
+     EVERY word at any character, so normal words split mid-word
+     ("prom / pt") on a narrow line. `anywhere` alone breaks a token
+     mid-token only when the token can't fit on its own line, and
+     normal words wrap at word boundaries. Long URLs still wrap: the
+     `:has(.bubble-smart-link)` wrap cap above binds the bubble, and
+     the link spans keep their own `break-all` below. */
 }
 
 .bubble-meta {
@@ -2548,6 +2620,48 @@ button.list-banner {
   flex: 1;
   font-size: 14px;
   color: var(--on-surface-variant);
+}
+
+/* Round 69 — the live voice recorder (replaces the voice stub):
+   the timer reads tabular so it doesn't jitter as it counts, Stop
+   is the brand pill (the clip stages on tap), Cancel is the plain
+   text button — a recording is cancelled, not dismissed, so it
+   gets a word, not an × (same rule as the delayed-send row). */
+.voice-recorder-timer {
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--on-surface);
+  flex-shrink: 0;
+}
+
+.voice-recorder-stop {
+  border: none;
+  background: var(--brand);
+  color: #fff;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 6px 16px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.voice-recorder-stop:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.voice-recorder-action {
+  border: none;
+  background: none;
+  color: var(--brand);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 4px 8px;
+  flex-shrink: 0;
 }
 
 /* ---------- Picker drawer ---------- */
@@ -5591,10 +5705,13 @@ button.sync-attachment.failed:hover {
    `--on-surface-60` value; the hover wash is white, not the grey
    `rgba(128,128,128,0.12)` above, which would read as mud on color.
    Incoming bubbles keep the base rule — their bubble is grey, and
-   white text on grey would be unreadable. */
+   white text on grey would be unreadable. Round 69 — the pill sits
+   on the colored bubble, so it takes the always-white bubble text
+   (`--on-bubble`), not the luminance-derived `--on-brand` (a light
+   accent would flip it dark on the bubble). */
 .app[data-theme="light"] .message-row.outgoing .smart-action-pill {
   border-color: rgba(255, 255, 255, 0.6);
-  color: var(--on-brand);
+  color: var(--on-bubble);
 }
 
 .app[data-theme="light"] .message-row.outgoing .smart-action-pill:hover {

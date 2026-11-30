@@ -108,11 +108,14 @@ export const GENERIC_NOTIFICATION_BODY = "New message";
 export const INCOMING_CALL_BODY = "Incoming call";
 
 /**
- * Body for an incoming-call popup when Bluetooth HFP is down: no
- * Answer/Decline buttons exist then (both go over HFP), so the
- * body says to answer on the phone — the in-app popup's note, same
- * wording ("Bluetooth isn't connected – answer or decline on your
- * phone"). The title still names the caller.
+ * Body for an incoming-call popup when Bluetooth HFP is down: the
+ * OS popup carries no Answer/Decline buttons then (the Rust side
+ * adds them together — see `sendCallNotification` — so there is no
+ * Decline-only notification), and the body says to answer or
+ * decline on the phone. NOTE: this no longer matches the in-app
+ * popup's note — the in-app popup declines over the sync link
+ * without Bluetooth (round 69), so its note says decline works
+ * there. The title still names the caller.
  */
 export const INCOMING_CALL_NO_HFP_BODY =
   "Incoming call\nBluetooth isn't connected – answer or decline on your phone";

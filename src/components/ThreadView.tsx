@@ -45,6 +45,8 @@ import {
   type PendingDelayedSend,
 } from "../lib/delayedSend";
 import { noteAttachmentId } from "../lib/attachments";
+import { voiceLabel } from "../lib/voiceRecorder";
+import { VoiceRecorder } from "./VoiceRecorder";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import { reactionByName } from "../lib/reactions";
 import { isEmojiOnlyMessage, stickerSvgUrl } from "../lib/twemoji";
@@ -69,6 +71,14 @@ import {
 import { Avatar } from "./Avatar";
 import { TypingDots } from "./TypingDots";
 import { formatTypingText, resolveTypingNames, type TypingSendersByConversation } from "../lib/typing";
+import {
+  PRESENCE_ACTIVE_TICK_MS,
+  PRESENCE_TICK_MS,
+  isPresenceActive,
+  resolvePresenceStatus,
+  type PresenceByConversation,
+} from "../lib/presence";
+import { formatReadLabel, isReadOutgoing } from "../lib/readReceipts";
 import { BubbleHoverActions } from "./BubbleHoverActions";
 import { BubbleText } from "./BubbleText";
 import { Dialog } from "./Dialog";
@@ -257,6 +267,22 @@ interface ThreadViewProps {
    */
   typingByConversation?: TypingSendersByConversation;
   /**
+   * Round 69, item 3(b) — the engine's live presence snapshot
+   * (App-owned): conversation id → epoch-millis of the peer's last
+   * VIEWING signal. Absent outside the desktop app (the preview has
+   * no sync). The thread reads only its own conversation's entry,
+   * 1:1 only — presence is a 1:1 signal, so groups never show it.
+   */
+  presenceByConversation?: PresenceByConversation;
+  /**
+   * Round 69, item 3(c) — open the Details column for the open
+   * thread (App-owned: `setDetailOpen(true)`). The header name tap
+   * OPENS details — it never toggles them closed, so tapping the
+   * name while details are already open is a no-op. Absent outside
+   * the desktop app, where the tap falls back to `onToggleDetail`.
+   */
+  onOpenDetail?: () => void;
+  /**
    * Start an outgoing call for the open 1:1 (App-owned — the
    * engine's dial path, Wi-Fi first with the HFP fallback). Absent
    * outside the desktop app, where the header button just opens the
@@ -282,10 +308,22 @@ interface ThreadViewProps {
   liveCallDismissed?: boolean;
   /**
    * Round 36, notes: save an entry in the open note (the composer
-   * in note mode — `conversation.isNote`). The note composer is
-   * text-only this round: no attachments, no schedule, no reply.
+   * in note mode — `conversation.isNote`). Text only; attachments
+   * go through `onSaveNoteMedia` below.
    */
   onSaveNoteMessage?: (noteId: string, body: string) => void;
+  /**
+   * Round 69, notes: save an entry in the open note WITH staged
+   * attachments (photos, files, voice clips) — the note twin of
+   * `onSendMedia`. Returns a refusal (the phone's exact words) when
+   * the staged items can't fit the budget — the composer shows it
+   * and keeps the staged items. Absent outside the desktop app.
+   */
+  onSaveNoteMedia?: (
+    noteId: string,
+    body: string,
+    staged: StagedItem[],
+  ) => Promise<{ ok: true } | { ok: false; message: string }>;
   /**
    * Round 36, notes: edit one note entry's text. Resolves
    * `{ok: false}` with the phone's message when the edit didn't go
@@ -363,6 +401,15 @@ export function stagedAttachment(item: StagedItem): MessageAttachment | undefine
       title: item.file.name,
     };
   }
+  if (item.kind === "voice") {
+    return {
+      kind: "file",
+      url: "",
+      width: 0,
+      height: 0,
+      title: voiceLabel(item.durationMs),
+    };
+  }
   return {
     kind: "file",
     url: "",
@@ -409,6 +456,7 @@ function messageTextFallback(message: Message): string {
 /** Display name for a staged chip. */
 function stagedLabel(item: StagedItem): string {
   if (item.kind === "file" || item.kind === "photo") return item.file.name;
+  if (item.kind === "voice") return voiceLabel(item.durationMs);
   if (item.kind === "gif") return item.gif.title || "GIF";
   return `Sticker ${item.emoji}`;
 }
@@ -486,10 +534,13 @@ export function ThreadView({
   onRequestAvatar,
   resolveContactName,
   typingByConversation,
+  presenceByConversation,
+  onOpenDetail,
   onCall,
   mapsProvider,
   liveCallDismissed = false,
   onSaveNoteMessage,
+  onSaveNoteMedia,
   onEditNoteMessage,
   e2eNotices = [],
 }: ThreadViewProps) {
@@ -1104,6 +1155,42 @@ export function ThreadView({
             ? formatPhoneNumberForDisplay(conversation.phoneNumber)
             : "Text messages"
           : null;
+  // Round 69, item 3(b) — the presence status for the open 1:1's
+  // header second line (mobile round 67): "Active now" (green) while
+  // the peer views the thread, Telegram-style "Last seen …" (grey)
+  // after. It REPLACES the phone-number subtitle while a signal is
+  // known — a null status keeps the number, like mobile with no
+  // presence. 1:1 only: presence is a 1:1 signal, so groups keep
+  // their member list. Null-safe: this runs before the empty-state
+  // return below, when no conversation is selected yet.
+  // `presenceNowMs` is the clock the status resolves against: it
+  // re-resolves on a ticker while a status is shown — every 5 s
+  // while "Active now" (the 45 s window flips off on the ticker),
+  // every 60 s for a last-seen status (the buckets only move on
+  // minute boundaries, mobile's PRESENCE_TICK_MS).
+  const presenceLastSeenMs =
+    conversation !== null && !conversation.isGroup
+      ? (presenceByConversation?.[conversation.id] ?? 0)
+      : 0;
+  const [presenceNowMs, setPresenceNowMs] = useState(() => Date.now());
+  const presenceStatus =
+    presenceLastSeenMs > 0
+      ? resolvePresenceStatus(presenceLastSeenMs, presenceNowMs)
+      : null;
+  const presenceActive =
+    presenceLastSeenMs > 0 &&
+    isPresenceActive(presenceLastSeenMs, presenceNowMs);
+  useEffect(() => {
+    if (presenceStatus === null) return;
+    const intervalMs = presenceActive
+      ? PRESENCE_ACTIVE_TICK_MS
+      : PRESENCE_TICK_MS;
+    const timer = window.setInterval(
+      () => setPresenceNowMs(Date.now()),
+      intervalMs,
+    );
+    return () => window.clearInterval(timer);
+  }, [presenceStatus !== null, presenceActive]);
   // Request the 1:1 contact photo on render (groups keep title
   // initials). Null-safe: this runs before the empty-state return
   // below, when no conversation is selected yet.
@@ -1501,7 +1588,10 @@ export function ThreadView({
     const onDropEvent = (event: { payload: DragDropEvent }) => {
       const drop = event.payload;
       if (drop.type !== "drop") return;
-      if (isNote || composerDisabled) return;
+      // Round 69: notes take drops too — the note composer stages
+      // and sends attachments through `saveNoteMedia`, the same
+      // staged path as a message. Only a disabled composer refuses.
+      if (composerDisabled) return;
       void (async () => {
         const { files, failed } = await droppedPathsToFiles(drop.paths);
         if (failed > 0) {
@@ -1526,7 +1616,7 @@ export function ThreadView({
       cancelled = true;
       unlisten?.();
     };
-  }, [isNote, composerDisabled, conversation]);
+  }, [composerDisabled, conversation]);
 
   // Empty state — AFTER all hooks. It used to sit above the banner
   // effect and the OTP memo, so the first render (no conversation) ran
@@ -1596,12 +1686,17 @@ export function ThreadView({
         : sendDisabledReason;
     if (disabledReason !== null) return;
     const body = draft.trim();
-    // Round 36: note mode — no staged items (the attach button is
-    // hidden), no reply. An edit saves through the edit handler;
-    // anything else saves a new entry.
+    // Round 69: note mode takes staged attachments (photos, files,
+    // voice clips) through `onSaveNoteMedia` — the note twin of the
+    // media send. An edit stays text-only (the edit handler takes
+    // no attachments; `startEdit` clears anything staged). A
+    // voice-only entry has no body, so the blank-body refusal does
+    // not apply when anything is staged. A budget refusal keeps the
+    // staged items and shows the phone's words.
     if (isNote) {
-      if (!body) return;
+      if (!body && staged.length === 0) return;
       if (editingMessage !== null) {
+        if (!body) return;
         // Unchanged text is not an edit — just close the editor.
         if (body === editingMessage.body) {
           cancelEdit();
@@ -1620,6 +1715,21 @@ export function ThreadView({
         setEditingMessage(null);
         setEditError(null);
         preEditDraftRef.current = null;
+        return;
+      }
+      if (staged.length > 0) {
+        const result = await onSaveNoteMedia?.(
+          conversation.id,
+          body,
+          staged,
+        );
+        if (result !== undefined && !result.ok) {
+          setStageError(result.message);
+          return;
+        }
+        setDraft("");
+        setStageError(null);
+        setStaged([]);
         return;
       }
       onSaveNoteMessage?.(conversation.id, body);
@@ -1707,6 +1817,21 @@ export function ThreadView({
   };
 
   /**
+   * Round 69 — stage a finished voice recording (the recorder
+   * panel's Stop, messages + notes alike). The clip already fits
+   * the cap — the recorder auto-stops on the estimate — but the
+   * real bytes are checked here too, so an estimate miss is a
+   * refusal, never a staged clip that cannot send.
+   */
+  const stageVoice = (file: File, durationMs: number) => {
+    if (file.size > MMS_PAYLOAD_CAP_BYTES) {
+      setStageError(MMS_CAP_MESSAGE);
+      return;
+    }
+    setStaged((prev) => [...prev, { kind: "voice", file, durationMs }]);
+  };
+
+  /**
    * Round 53 — paste into the composer: images (and files) stage
    * through the existing attachment pipeline, exactly like picking
    * them from the attach menu — the staged chip, the MMS cap
@@ -1718,13 +1843,14 @@ export function ThreadView({
    * the text is not pasted, or the draft would gain a bare URL
    * next to the staged image. A pasted screenshot has no file
    * name — the staged chip would render blank — so unnamed files
-   * get one in `splitPastedFiles`. Note mode stays text-only (the note composer can't
-   * send media), and a disabled composer stages nothing.
+   * get one in `splitPastedFiles`. Round 69: notes take pastes
+   * too (the note composer sends attachments through
+   * `saveNoteMedia`); a disabled composer stages nothing.
    */
   const handleComposerPaste = (
     e: React.ClipboardEvent<HTMLInputElement>,
   ) => {
-    if (isNote || composerDisabled) return;
+    if (composerDisabled) return;
     const files = e.clipboardData?.files;
     if (!files || files.length === 0) return;
     const { images, others } = splitPastedFiles(Array.from(files));
@@ -1746,9 +1872,9 @@ export function ThreadView({
    *
    * Only file drags are claimed: the drag-over lets a text drag
    * through untouched (dropping text into the input still pastes
-   * it), and a drop with no files does nothing. The same guards
-   * as paste — note mode stays text-only and a disabled composer
-   * stages nothing. Dropping onto the thread while no conversation
+   * it), and a drop with no files does nothing. The same guard as
+   * paste — a disabled composer stages nothing (round 69: notes
+   * take drops too). Dropping onto the thread while no conversation
    * is open is impossible (the empty pane has no drop target).
    *
    * Round 62, item 15 — the DOM path above is the FALLBACK (web
@@ -1763,14 +1889,14 @@ export function ThreadView({
    * `text/uri-list` for an OS file drag.)
    */
   const handleThreadDragOver = (e: React.DragEvent) => {
-    if (isNote || composerDisabled) return;
+    if (composerDisabled) return;
     if (!dragCarriesFiles(Array.from(e.dataTransfer.types))) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "copy";
   };
 
   const handleThreadDrop = (e: React.DragEvent) => {
-    if (isNote || composerDisabled) return;
+    if (composerDisabled) return;
     const files = e.dataTransfer.files;
     if (!files || files.length === 0) return;
     e.preventDefault();
@@ -1910,9 +2036,12 @@ export function ThreadView({
 
   // Round 36: edit a note entry in the composer — the draft takes
   // the entry's text, and send() saves the edit. The pre-edit draft
-  // restores if the edit is cancelled.
+  // restores if the edit is cancelled. Round 69: an edit is
+  // text-only, so starting one in note mode drops anything staged
+  // (it cannot ride along with the edit).
   const startEdit = (message: Message) => {
     preEditDraftRef.current = draft;
+    if (isNote) setStaged([]);
     setEditingMessage(message);
     setEditError(null);
     setDraft(message.body);
@@ -2121,12 +2250,39 @@ export function ThreadView({
             unknown={conversation.isContact === false}
           />
         )}
-        <div className="thread-header-text">
+        {/* Round 69, item 3(c) — the header name opens the Details
+            column (mobile round 67, item 12): the whole name block
+            is a button, opening — never toggling — details, so a tap
+            while details are already open is a no-op. The button
+            keeps the text layout exactly (see
+            `.thread-header-text-button` in theme.css). */}
+        <button
+          type="button"
+          className="thread-header-text thread-header-text-button"
+          onClick={() => {
+            if (onOpenDetail) onOpenDetail();
+            else onToggleDetail();
+          }}
+          aria-label={`Open details for ${conversation.title}`}
+          title="Open details"
+        >
           <span className="thread-title">{conversation.title}</span>
-          {threadSubtitle !== null && (
-            <span className="thread-subtitle">{threadSubtitle}</span>
+          {presenceStatus !== null ? (
+            <span
+              className={`thread-subtitle thread-presence${presenceStatus.active ? " thread-presence-active" : ""}`}
+            >
+              <span
+                className="thread-presence-dot"
+                aria-hidden="true"
+              />
+              {presenceStatus.text}
+            </span>
+          ) : (
+            threadSubtitle !== null && (
+              <span className="thread-subtitle">{threadSubtitle}</span>
+            )
           )}
-        </div>
+        </button>
         <div className="thread-header-actions">
           <button
             type="button"
@@ -2400,18 +2556,22 @@ export function ThreadView({
           // message is still sending, like the click that does nothing
           // then; copy only with text, react only with a phone id.
           const hover = hoverActionsFor(message);
-          // Round 61 — the timestamp/status/lock line, rendered either
-          // inside the media caption bubble (its own normal bubble, so
-          // never the overlay) or in its usual spot below the text.
-          // No caption on a media message: the time overlays the
-          // image's bottom-right corner (white on a dark scrim),
-          // like mobile's media bubble. Otherwise it sits below the
-          // text as usual. The status shows on the last outgoing
-          // message — and on ANY failed one, so a failed send is
-          // visible even after newer messages arrive.
+          // Round 69, item 3(a) — read receipts (mobile round 68):
+          // a read last-outgoing message shows "Read 2:34 PM" (the
+          // peer's FIRST-read time) INSTEAD of "time • Delivered" —
+          // the read time is the news, and the sent time drops off
+          // this line. It rides the same gate as Delivered (last
+          // outgoing message of a burst), and a failed message never
+          // shows it (a failed send was never read). A `read` status
+          // with no time (older hub) falls back to the plain "Read"
+          // label after the time, like Delivered.
+          const showRead =
+            message.isOutgoing &&
+            message.id === lastOutgoing?.id &&
+            isReadOutgoing(message);
           const renderMeta = (overlay: boolean) => (
             <div className={`bubble-meta${overlay ? " overlay" : ""}`}>
-              {formatTime(new Date(message.timestamp))}
+              {!showRead && formatTime(new Date(message.timestamp))}
               {message.edited && (
                 <span className="bubble-status">
                   {" · "}
@@ -2428,11 +2588,17 @@ export function ThreadView({
                         : "bubble-status"
                     }
                   >
-                    {" · "}
-                    {message.status === "failed" &&
-                    retryableIds.has(message.id)
-                      ? "Failed · Tap to retry"
-                      : statusLabel(message.status)}
+                    {showRead
+                      ? formatReadLabel(message.readAt as number)
+                      : (
+                        <>
+                          {" · "}
+                          {message.status === "failed" &&
+                          retryableIds.has(message.id)
+                            ? "Failed · Tap to retry"
+                            : statusLabel(message.status)}
+                        </>
+                      )}
                   </span>
                 )}
               {/* E2E (§6.3): the lock on the timestamp/status
@@ -3033,20 +3199,10 @@ export function ThreadView({
           ))}
 
       {voiceOpen ? (
-        <div className="voice-stub">
-          <span className="voice-stub-dot" aria-hidden="true" />
-          <span className="voice-stub-text">
-            Voice messages arrive with phone sync — recording is not available yet.
-          </span>
-          <button
-            type="button"
-            className="icon-button"
-            onClick={() => setVoiceOpen(false)}
-            aria-label="Dismiss voice message note"
-          >
-            ×
-          </button>
-        </div>
+        <VoiceRecorder
+          onStageVoice={stageVoice}
+          onClose={() => setVoiceOpen(false)}
+        />
       ) : (
         <>
           {replyTo && (
@@ -3132,10 +3288,10 @@ export function ThreadView({
               void send();
             }}
           >
-            {/* No attach in note mode — the note composer is
-                text-only this round (desktop note-attachment upload
-                is deferred); the + would stage files it cannot send. */}
-            {!isNote && (
+            {/* Round 69: the attach + is in note mode too — the note
+                composer stages and sends attachments through
+                `saveNoteMedia` (photos, files, and voice clips,
+                encrypted + synced like mobile notes). */}
             <div className="attach-anchor" ref={attachRef}>
               {/* The + stays a + while the drawer is open: on desktop there
                   is a physical keyboard, so the mobile backspace swap is
@@ -3179,7 +3335,6 @@ export function ThreadView({
                 </div>
               )}
             </div>
-            )}
             <input
               ref={photoInputRef}
               type="file"
@@ -3259,14 +3414,14 @@ export function ThreadView({
                 </span>
               )}
             </div>
-            {/* No mic and no schedule button in note mode: voice
-                recording isn't available for notes, and notes don't
-                schedule — Enter saves the entry (the form submits).
-                Round 48 — the button is green on a plain thread and
-                blue on an encrypted one (composerLocked), like
-                mobile's send button; a plain group stays green. */}
-            {!isNote &&
-              (showMic ? (
+            {/* Round 69: the mic records in note mode too — notes
+                take voice attachments like mobile — but notes don't
+                schedule, so once text is typed the spot stays empty
+                there (Enter saves the entry). Round 48 — the button
+                is green on a plain thread and blue on an encrypted
+                one (composerLocked), like mobile's send button; a
+                plain group stays green. */}
+            {showMic ? (
               <button
                 type="button"
                 className={`mic-button${composerLocked ? "" : " composer-btn-plain"}`}
@@ -3277,7 +3432,7 @@ export function ThreadView({
               >
                 <MicIcon size={24} />
               </button>
-            ) : (
+            ) : !isNote ? (
               /* No physical send button on desktop — Enter sends (the form
                  submits). Once text is typed, this spot becomes the
                  schedule button instead: the alarm clock opens the
@@ -3293,7 +3448,7 @@ export function ThreadView({
               >
                 <ScheduleIcon size={24} />
               </button>
-            ))}
+            ) : null}
           </form>
         </>
       )}

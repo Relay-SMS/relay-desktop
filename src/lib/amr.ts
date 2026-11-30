@@ -36,13 +36,17 @@ export async function decodeAmr(bytes: Uint8Array): Promise<DecodedPcm> {
 // the frame-type nibble 0–15 (RFC 4867 §5.3). Modes 0–7 are speech,
 // 8 is comfort noise, 9–11 are unused in NB (6-byte frames the
 // decoder skips), 12–14 are silence/no-data (1 byte), 15 is unused.
-const NB_FRAME_SIZES = [13, 14, 16, 18, 20, 21, 27, 32, 6, 6, 6, 6, 1, 1, 1, 1];
+// Exported for the 3GP muxer (`voice3gp.ts`) — the same table the
+// extractor walks, so a muxed clip and its reader can never drift.
+export const AMR_NB_FRAME_SIZES = [13, 14, 16, 18, 20, 21, 27, 32, 6, 6, 6, 6, 1, 1, 1, 1];
 
 // AMR-WB frame sizes (RFC 4867 §5.4). Modes 0–8 are speech, 9 is
 // comfort noise, 10–13 are no-data, 14 is speech-lost, 15 is no-data.
 const WB_FRAME_SIZES = [18, 24, 33, 37, 41, 47, 51, 59, 61, 6, 1, 1, 1, 1, 1, 1];
 
-const AMR_NB_MAGIC = [0x23, 0x21, 0x41, 0x4d, 0x52, 0x0a]; // "#!AMR\n"
+/** The raw-AMR magic, exported for the 3GP muxer (`voice3gp.ts`). */
+export const AMR_NB_MAGIC_BYTES = [0x23, 0x21, 0x41, 0x4d, 0x52, 0x0a]; // "#!AMR\n"
+const AMR_NB_MAGIC = AMR_NB_MAGIC_BYTES;
 const AMR_WB_MAGIC = [0x23, 0x21, 0x41, 0x4d, 0x52, 0x2d, 0x57, 0x42, 0x0a]; // "#!AMR-WB\n"
 
 interface Box {
@@ -198,7 +202,7 @@ function extractFromTrak(
   const format = boxType(bytes, stsd.start + 8);
   const isWb = format === "sawb";
   if (!isWb && format !== "samr") return null;
-  const sizes = isWb ? WB_FRAME_SIZES : NB_FRAME_SIZES;
+  const sizes = isWb ? WB_FRAME_SIZES : AMR_NB_FRAME_SIZES;
 
   // Sample sizes (stsz): a nonzero sample_size means every sample
   // is that size; otherwise the per-sample table follows.
@@ -316,7 +320,7 @@ export function extractAmrFrom3gp(bytes: Uint8Array): Uint8Array | null {
   let totalBytes = 0;
   for (const mdat of top.filter((b) => b.type === "mdat")) {
     if (mdat.end - mdat.start < 1) continue;
-    if (walkFrames(bytes, mdat.start, mdat.end, NB_FRAME_SIZES) <= 0) continue;
+    if (walkFrames(bytes, mdat.start, mdat.end, AMR_NB_FRAME_SIZES) <= 0) continue;
     parts.push(bytes.subarray(mdat.start, mdat.end));
     totalBytes += mdat.end - mdat.start;
   }

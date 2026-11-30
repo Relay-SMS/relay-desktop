@@ -52,6 +52,19 @@ the GNU Lesser General Public License v2.1 or later
 (LGPL-2.1-or-later). Source: https://ffmpeg.org — licence text:
 https://www.gnu.org/licenses/lgpl-2.1.html
 
+## benz-amr-recorder (voice recording)
+
+Voice recording encodes the microphone to AMR-NB with
+`benz-amr-recorder` (version 1.1.5, MIT License, Copyright Benz
+Leung), which bundles the opencore-amr encoder through `amr.js`
+and captures with `benz-recorderjs` (version 1.0.5, MIT License).
+The opencore-amr code is licensed under the Apache License 2.0.
+Sources: https://github.com/BenzLeung/benz-amr-recorder,
+https://github.com/jpemartins/amr.js,
+https://github.com/opencore-amr/opencore-amr — licence texts:
+https://opensource.org/licenses/MIT,
+https://www.apache.org/licenses/LICENSE-2.0
+
 ## Relay's own icons
 
 The remaining icons in this app (including the Relay bubble logo, the

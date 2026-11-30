@@ -196,6 +196,17 @@ const SYNC_MESSAGE_TYPES: &[&str] = &[
     // (no log, no error) and the list dots / thread bubble never
     // render. The frontend engine already handles the frame.
     "typing",
+    // Round 69, item 3(b) — contact presence: the peer-viewing
+    // frame, hub → desktop only, mirroring `typing` exactly
+    // (same fields, same `t` semantics). Without this the
+    // desktop never learns a peer is viewing the thread — the
+    // forwarder silently drops the frame and the header keeps the
+    // phone number. THE PHONE DOES NOT SEND THIS FRAME YET: the
+    // hub needs a `PresenceSyncForwarder` (a copy of
+    // `TypingSyncForwarder`, fed by the presence receive path)
+    // before any `presence` frame exists to forward. The frontend
+    // engine already handles the frame.
+    "presence",
     // Round 67 item 14 — custom category sync: the phone's full
     // custom-category state, hub → desktop only. Without this
     // the desktop never learns the phone's custom tabs — the

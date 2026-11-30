@@ -148,7 +148,10 @@ import {
 } from "./lib/hfp";
 import { formatPhoneNumberForDisplay } from "./lib/phoneFormat";
 import { toggleReaction } from "./lib/reactions";
+import { voiceLabel } from "./lib/voiceRecorder";
 import type { TypingSendersByConversation } from "./lib/typing";
+import type { PresenceByConversation } from "./lib/presence";
+import { computeReadUpTo } from "./lib/readReceipts";
 import { loadJson, loadStringArray, saveJson } from "./lib/prefs";
 import type {
   Conversation,
@@ -630,7 +633,8 @@ function App() {
   // The call snapshot (calls UI round): App subscribes once and
   // mounts the incoming / large call popups from it. The popups
   // also read the HFP session state: without Bluetooth the incoming
-  // popup is display-only and the large popup's mutes disable.
+  // popup's Accept disables (Decline falls back to the sync link)
+  // and the large popup's mutes disable.
   const call = useCallState();
   const hfp = useHfpStatus();
   // The popup sliding out after its call state left (decline /
@@ -838,6 +842,15 @@ function App() {
   // so it calls through this mirror, kept current every render.
   const selectConversationRef = useRef<(id: string) => void>(() => {});
   // (Assigned below, right after `selectConversation` is defined.)
+  // Same mirror for the read receipt: the mount-once engine's
+  // `onMessageNew` callback (a live incoming message in the open
+  // thread) marks the thread read + sends its receipt through this
+  // ref — `markThreadRead` is defined below, next to
+  // `selectConversation`.
+  const markThreadReadRef = useRef<(conversationId: string) => void>(
+    () => {},
+  );
+  // (Assigned below, right after `markThreadRead` is defined.)
   // Same mirror for the media send: the conversation-created callback
   // (registered at mount) sends a pending lightbox forward into the
   // new 1:1, so it calls the current send through this ref.
@@ -959,6 +972,13 @@ function App() {
   // ConversationList render from this state.
   const [typingByConversation, setTypingByConversation] =
     useState<TypingSendersByConversation>({});
+  // Round 69, item 3(b) — live presence snapshot from the engine
+  // (hub → desktop only): conversation id → epoch-millis of the
+  // peer's last VIEWING signal. Only the app shell reads the
+  // callback; ThreadView renders the open thread's status from
+  // this state.
+  const [presenceByConversation, setPresenceByConversation] =
+    useState<PresenceByConversation>({});
   const [syncErrorDismissed, setSyncErrorDismissed] = useState(false);
   // True once a delta (reconnect) sync has run past
   // `DELTA_SYNC_DIALOG_DELAY_MS` — the "lasts more than a moment"
@@ -1072,6 +1092,11 @@ function App() {
       // sweep dropped one). Display only: the desktop never sends
       // typing.
       onTypingChanged: (typing) => setTypingByConversation(typing),
+      // Round 69, item 3(b) — the engine's live presence snapshot
+      // changed (a `presence` frame refreshed a peer's last-seen
+      // time). Display only: the desktop never sends presence.
+      onPresenceChanged: (presence) =>
+        setPresenceByConversation(presence),
       onMapsProvider: (remote) => {
         // Last-write-wins: resolve the phone's state against the
         // desktop's local choice + marker. First sync the phone
@@ -1761,12 +1786,13 @@ function App() {
           };
         });
         // An incoming message in the open thread is read at once —
-        // the user is looking at it.
+        // the user is looking at it — so it is marked read on the
+        // phone and its read receipt goes out (round 69, item 3(a)).
         if (
           !message.isOutgoing &&
           message.conversationId === selectedIdRef.current
         ) {
-          void engineRef.current?.markRead(message.conversationId);
+          markThreadReadRef.current(message.conversationId);
         }
         // Live inbound message → desktop popup. Live frames ONLY:
         // this callback fires solely for `message_new` frames
@@ -2703,7 +2729,16 @@ function App() {
   useEffect(() => {
     void engineRef.current?.handleConnection(connection);
     if (connection.state === "connected" && selectedIdRef.current) {
-      void engineRef.current?.markRead(selectedIdRef.current);
+      // A mark-read sent while offline never reached the phone, and
+      // the phone's markRead is idempotent — so re-mark the open
+      // thread, with its receipt (round 69, item 3(a)), when it has
+      // unread to report. The engine dedups the receipt by
+      // watermark, so a re-mark with nothing new sends nothing.
+      const openId = selectedIdRef.current;
+      const openUnread =
+        conversationsRef.current.find((c) => c.id === openId)?.unread ?? 0;
+      if (openUnread > 0) markThreadReadRef.current(openId);
+      else void engineRef.current?.markRead(openId);
     }
     if (connection.state !== "connected") {
       setAttachmentProgress({});
@@ -3523,7 +3558,7 @@ function App() {
       conversations.find((c) => c.id === id)?.unread ?? 0;
     if (prevUnread > 0) {
       readBackupRef.current.set(id, prevUnread);
-      if (isTauri()) void engineRef.current?.markRead(id);
+      if (isTauri()) markThreadRead(id);
     }
     setConversations((prev) =>
       prev.map((c) => (c.id === id ? { ...c, unread: 0 } : c)),
@@ -3542,6 +3577,41 @@ function App() {
   // Keep the engine-callback mirror current (see its declaration
   // above the engine mount effect).
   selectConversationRef.current = selectConversation;
+
+  /**
+   * Round 69, item 3(a) — mark one thread read on the phone AND send
+   * its read receipt: the phone marks the thread read (`mark_read`)
+   * and, for a 1:1 encrypted thread, sends the 0x07 "read up to"
+   * data SMS to the peer (`send_read_receipt`). The receipt's
+   * watermark is `max(now, newest incoming date)` (mobile's
+   * `maybeSendReadReceipt`); the engine dedups by watermark, so a
+   * call with nothing new to report sends nothing. Groups and
+   * unencrypted threads send no receipt — a group "read" needs
+   * per-member tracking (round 68 doesn't build it) and a peer
+   * without a session hasn't proven it runs Relay. The phone owns
+   * the final gates (its own toggle, live session), so this only
+   * narrows to 1:1 + encrypted here.
+   *
+   * Call sites: opening a thread (prevUnread > 0), a live incoming
+   * message in the open thread, and the reconnect re-mark (open
+   * thread with unread). The `mark_all_read` path sends no receipts
+   * — that is a phone-side decision for a later round.
+   */
+  const markThreadRead = useCallback((conversationId: string) => {
+    void engineRef.current?.markRead(conversationId);
+    const conversation = conversationsRef.current.find(
+      (c) => c.id === conversationId,
+    );
+    if (!conversation || conversation.isGroup || !conversation.encrypted) {
+      return;
+    }
+    const thread = messagesByIdRef.current[conversationId] ?? [];
+    void engineRef.current?.sendReadReceipt(
+      conversationId,
+      computeReadUpTo(Date.now(), thread),
+    );
+  }, []);
+  markThreadReadRef.current = markThreadRead;
 
   const selectCategory = (next: MessageCategory | null) => {
     setCategory(next);
@@ -4361,6 +4431,48 @@ function App() {
   };
 
   /**
+   * Round 69 — save a note entry WITH staged attachments (the note
+   * composer with the attach + / drop / mic): the engine prepares,
+   * uploads, and saves, like `sendMediaMessage` for messages. In
+   * the browser preview there is no phone and no upload, so the
+   * entry is appended locally — a voice-only entry shows the
+   * phone's voice label (`🎤 0:04`), like a synced voice entry
+   * with its player still loading.
+   */
+  const saveNoteMedia = async (
+    rowId: string,
+    body: string,
+    staged: StagedItem[],
+  ): Promise<{ ok: true } | { ok: false; message: string }> => {
+    const noteId = rawNoteId(rowId);
+    if (!isTauri()) {
+      const voice = staged.find((item) => item.kind === "voice");
+      const now = Date.now();
+      const entry: NoteMessage = {
+        id: `local-${now}`,
+        noteId,
+        body:
+          body.trim().length > 0
+            ? body.trim()
+            : voice !== undefined
+              ? voiceLabel(voice.durationMs)
+              : "",
+        timestamp: now,
+      };
+      setNoteMessagesById((prev) => ({
+        ...prev,
+        [noteId]: [...(prev[noteId] ?? []), entry],
+      }));
+      return { ok: true };
+    }
+    const engine = engineRef.current;
+    if (!engine) {
+      return { ok: false, message: "Couldn't reach your phone." };
+    }
+    return engine.saveNoteMedia(noteId, body, staged);
+  };
+
+  /**
    * Edit one note entry's text (the note composer in edit mode).
    * Optimistic: the bubble shows the new text at once, backed up
    * for a revert. The engine does NOT revert on an invoke failure
@@ -4887,6 +4999,7 @@ function App() {
             delayedNowMs={delayedNowMs}
             onCancelDelayedSend={cancelDelayedSend}
             onSaveNoteMessage={saveNoteMessage}
+            onSaveNoteMedia={saveNoteMedia}
             onEditNoteMessage={editNoteMessage}
             attachmentProgress={attachmentProgress}
             failedAttachments={failedAttachmentSet}
@@ -4903,6 +5016,8 @@ function App() {
             stickerIds={stickerIdSet}
             detailOpen={detailOpen}
             onToggleDetail={() => setDetailOpen((v) => !v)}
+            // Round 69, item 3(c) — the header name tap OPENS details.
+            onOpenDetail={() => setDetailOpen(true)}
             onOpenSettings={() => openSettings(null)}
             sendDisabledReason={sendDisabledReason}
             retryableIds={retryableIdSet}
@@ -4915,6 +5030,9 @@ function App() {
             onRequestAvatar={requestAvatar}
             resolveContactName={resolveContactName}
             typingByConversation={typingByConversation}
+            // Round 69, item 3(b) — the live presence snapshot for
+            // the open thread's header ("Active now" / "Last seen …").
+            presenceByConversation={presenceByConversation}
             onCall={(party) => {
               // A live call that's hidden (dismissed) comes back
               // instead of dialing — the phone icon is how a
@@ -5181,8 +5299,9 @@ function App() {
           Mounted at the App root (not inside the chat branch) so a
           call shows even while Settings is open. Both popups read
           the HFP session state: without Bluetooth the incoming
-          popup is display-only and the large popup's mutes and
-          hangup disable. The large popup's message button disables
+          popup's Accept disables — Decline and the large popup's
+          hangup fall back to the sync link — and the large popup's
+          mutes disable. The large popup's message button disables
           when the party's thread is already open
           (`isPartyThreadOpen`). A dismissed call (`dismissCall`,
           the large popup's close button, no Bluetooth only) hides

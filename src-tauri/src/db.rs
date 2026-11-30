@@ -369,5 +369,19 @@ pub fn migrations() -> Vec<Migration> {
         ",
             kind: MigrationKind::Up,
         },
+        // Round 69, item 3(a) — read receipts: the peer's first-read
+        // time for an outgoing message (epoch millis), synced from
+        // the phone's `read_at` (mobile round 68). NULL on every
+        // existing row: never read, or read before the phone sent
+        // the field — the bubble shows "Delivered" then, never a
+        // fabricated read time.
+        Migration {
+            version: 14,
+            description: "round 69 read receipts: read_at on messages",
+            sql: "
+            ALTER TABLE messages ADD COLUMN read_at INTEGER;
+        ",
+            kind: MigrationKind::Up,
+        },
     ]
 }

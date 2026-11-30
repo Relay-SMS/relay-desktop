@@ -11,7 +11,10 @@
  *
  * The text color on the accent is derived from the accent's
  * luminance (dark accent → light text, light accent → dark text),
- * mirroring how the phone app derives its on-primary color.
+ * mirroring how the phone app derives its on-primary color — for
+ * buttons, badges and other brand surfaces. Message text is the
+ * exception: text on a colored bubble is always white, whatever
+ * the accent (see `ON_BUBBLE` below).
  */
 
 /** The default accent: Relay blue. Stored as null = no override. */
@@ -40,6 +43,18 @@ export const ACCENT_PRESETS: readonly string[] = [
  * of a different hue).
  */
 export const ON_LIGHT_ACCENT = "#111827";
+
+/**
+ * Text on a colored message bubble: ALWAYS white, whatever the
+ * accent (Kristin's call, round 69 — a light chat color used to
+ * flip bubble text dark through the luminance-derived `--on-brand`,
+ * so "prompt" read dark-on-amber). `--on-brand` keeps its
+ * luminance derivation for buttons, badges and other brand
+ * surfaces, where dark-on-light stays the readable choice; only
+ * message text is pinned to white. Applies to the app accent and
+ * the per-chat color alike — both go through `deriveAccentVars`.
+ */
+export const ON_BUBBLE = "#FFFFFF";
 
 /**
  * Text on the light brand tint: the existing theme value. The tint
@@ -147,6 +162,7 @@ export function deriveAccentVars(hex: string): Record<string, string> {
     "--brand-tint": lightTint(accent),
     "--on-brand": onBrand,
     "--on-brand-tint": ON_BRAND_TINT,
+    "--on-bubble": ON_BUBBLE,
     "--pill-blue": accent,
     "--brand-plain": accent,
     "--brand-plain-pressed": pressedShade(accent),

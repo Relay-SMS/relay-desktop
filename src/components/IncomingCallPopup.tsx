@@ -4,12 +4,14 @@
  * the thread pane; accept → active ("Connected", the large popup
  * takes over), decline → ended → idle.
  *
- * Answering and declining both go over Bluetooth HFP (`hfp.ts`) —
- * without the HFP session there is no way to answer OR decline from
- * the desktop, so with no Bluetooth the popup is display-only: both
- * buttons disable and a note says so honestly ("Bluetooth isn't
- * connected — answer or decline on your phone."). The buttons
- * enable the moment the session comes up.
+ * Answering goes over Bluetooth HFP (`hfp.ts`) — without the HFP
+ * session there is no audio path, so the green button disables and
+ * the note says so honestly. Declining does NOT need Bluetooth:
+ * without HFP it goes over the sync link instead (the phone ends
+ * the call itself — `declineIncomingCall` in `hfp.ts`, the same
+ * round-51 fallback as the large popup's hangup), so the red
+ * button stays enabled and the popup dismisses when the call ends
+ * either way.
  *
  * Frosted glass (rgba(255,255,255,0.10) + blur 30, radius 20) in
  * both themes, like the large popup — and draggable too, for
@@ -39,8 +41,9 @@ export function IncomingCallPopup({
 }: {
   /** The call snapshot — rendered only for `incoming`. */
   snapshot: CallSnapshot;
-  /** Whether the Bluetooth HFP session is up — both buttons disable
-   * without it (see the header note). */
+  /** Whether the Bluetooth HFP session is up — only Accept
+   * disables without it (answering needs the audio path); Decline
+   * falls back to the sync link (see the header note). */
   hfpConnected: boolean;
   /** The exit slide: the call state left (accepted or declined),
    * and this render is the popup sliding up before App unmounts
@@ -80,14 +83,15 @@ export function IncomingCallPopup({
       {/* With no Bluetooth the note gets its own section — the
           unavailable icon + the two-line note — between the name
           and the buttons (the mockup), instead of sitting under
-          the name in the text column. */}
+          the name in the text column. Only answering needs
+          Bluetooth: declining works here over the sync link. */}
       {!hfpConnected && (
         <div className="incoming-call-bluetooth">
           <BluetoothUnavailableIcon size={24} />
           <span className="incoming-call-note">
             Bluetooth isn&apos;t connected –
             <br />
-            answer or decline on your phone
+            you can decline here, or answer on your phone
           </span>
         </div>
       )}
@@ -96,11 +100,8 @@ export function IncomingCallPopup({
           type="button"
           className="call-btn call-btn-small call-btn-decline"
           onClick={() => void declineIncomingCall()}
-          disabled={!hfpConnected}
           aria-label="Decline call"
-          title={
-            hfpConnected ? "Decline" : "Bluetooth isn't connected"
-          }
+          title="Decline"
         >
           <PhoneHangupIcon size={31} />
         </button>

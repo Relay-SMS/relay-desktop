@@ -426,10 +426,15 @@ export interface PreparedPhoto {
  * the Klipy entry (its bytes download at send time); a sticker is
  * just its emoji (the phone renders it — no bytes cross at all).
  * `prepared` is the send-time prepared photo, when one was built.
+ * A voice clip (round 69) is a recorded 3GP `File` (`audio/3gpp`,
+ * "Voice message") with its duration — it uploads like a file, but
+ * the wire carries `duration_ms` so the phone renders a voice
+ * bubble, not a file row.
  */
 export type StagedItem =
   | { kind: "photo"; file: File; prepared?: PreparedPhoto }
   | { kind: "file"; file: File }
+  | { kind: "voice"; file: File; durationMs: number }
   | { kind: "gif"; gif: KlipyGif }
   | { kind: "sticker"; emoji: string };
 
@@ -441,6 +446,16 @@ export interface Message {
   /** Unix milliseconds. */
   timestamp: number;
   status: MessageStatus;
+  /**
+   * Round 69, item 3(a) — the peer's FIRST-read time for an outgoing
+   * message (epoch millis), synced from the phone's `read_at`
+   * (`MessageDao.markOutgoingReadUpTo`, mobile round 68). Only the
+   * first read is kept: later receipts never rewrite it, so the
+   * bubble shows when the peer FIRST read it. Absent on pre-sync
+   * rows and on incoming messages; the bubble shows "Read 2:34 PM"
+   * from it, in place of "time • Delivered".
+   */
+  readAt?: number | null;
   /** Sender name on incoming group messages; omitted otherwise. */
   senderName?: string;
   /**

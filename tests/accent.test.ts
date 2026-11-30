@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import {
   ACCENT_PRESETS,
   DEFAULT_ACCENT,
+  ON_BUBBLE,
   ON_LIGHT_ACCENT,
   deriveAccentVars,
   parseAccentColor,
@@ -121,6 +122,28 @@ describe("deriveAccentVars", () => {
     assert.equal(vars["--on-brand"], "#FFFFFF");
   });
 
+  test("message text on the bubble is always white, whatever the accent", () => {
+    // Round 69 (Kristin): a light chat color flipped bubble text
+    // dark through the luminance-derived --on-brand. --on-bubble
+    // is a constant white — every preset, a light custom color
+    // (amber, pale yellow, near-white), and a dark one alike.
+    for (const accent of [
+      ...ACCENT_PRESETS,
+      "#D97706",
+      "#F5D90A",
+      "#FDE68A",
+      "#FFFFFF",
+      "#1E1B4B",
+    ]) {
+      assert.equal(
+        deriveAccentVars(accent)["--on-bubble"],
+        "#FFFFFF",
+        `${accent} must keep white bubble text`,
+      );
+      assert.equal(ON_BUBBLE, "#FFFFFF");
+    }
+  });
+
   test("light accent: on-brand is the dark color", () => {
     const vars = deriveAccentVars("#F5D90A");
     assert.equal(vars["--brand"], "#F5D90A");
@@ -165,7 +188,7 @@ describe("deriveAccentVars", () => {
     }
   });
 
-  test("returns exactly the eight brand variables", () => {
+  test("returns exactly the nine brand variables", () => {
     const keys = Object.keys(deriveAccentVars(DEFAULT_ACCENT)).sort();
     assert.deepEqual(keys, [
       "--brand",
@@ -175,6 +198,7 @@ describe("deriveAccentVars", () => {
       "--brand-tint",
       "--on-brand",
       "--on-brand-tint",
+      "--on-bubble",
       "--pill-blue",
     ]);
   });

@@ -1,6 +1,6 @@
 /**
  * SQLite cache API. The local cache lives in `relay.db` (schema in
- * `src-tauri/src/db.rs`, v11). The hub phone is the source of truth; this
+ * `src-tauri/src/db.rs`, v14). The hub phone is the source of truth; this
  * database only ever holds copies synced down from it — except rows
  * restored from a backup file (round 50, part 5), which are local-only
  * until the phone claims them (see the `restored` flag, schema v11:
@@ -114,6 +114,8 @@ interface MessageRow {
   reaction_by?: string | null;
   /** Round 54 — 1 when the reaction is the user's own. Absent on pre-migration rows. */
   reaction_is_own?: number | null;
+  /** Round 69, item 3(a) (schema v14) — the peer's first-read time (epoch ms). Absent on pre-migration rows. */
+  read_at?: number | null;
   attachments_count: number;
   /** E2E (schema v7) — absent on pre-migration rows. */
   encrypted?: number | null;
@@ -292,6 +294,12 @@ function rowToMessage(
       ? { reactionBy: row.reaction_by }
       : {}),
     reactionIsOwn: row.reaction_is_own === 1,
+    // Round 69, item 3(a) — absent on pre-migration rows: no
+    // `readAt` key (never read, or unknown) — the bubble shows
+    // the status, never a fabricated read time.
+    ...(row.read_at !== null && row.read_at !== undefined
+      ? { readAt: row.read_at }
+      : {}),
     ...(attachments.length > 0 ? { syncAttachments: attachments } : {}),
     // E2E (schema v7): absent on pre-migration rows — undefined
     // reads as false everywhere the flags are consumed.
@@ -621,6 +629,8 @@ const MESSAGE_COLUMNS = [
   // Round 54 (schema v12): the reaction's author, synced from the phone.
   "reaction_by",
   "reaction_is_own",
+  // Round 69, item 3(a) (schema v14): the peer's first-read time.
+  "read_at",
   "attachments_count",
   // E2E (schema v7): wire-owned, like the rest of the row.
   "encrypted",
@@ -660,6 +670,7 @@ export async function upsertMessages(messages: Message[]): Promise<void> {
         m.reaction ?? null,
         m.reactionBy ?? null,
         m.reactionIsOwn ? 1 : 0,
+        m.readAt ?? null,
         m.syncAttachments?.length ?? 0,
         m.encrypted ? 1 : 0,
         m.decryptFailed ? 1 : 0,
@@ -934,6 +945,9 @@ export async function insertMessagesIgnore(messages: Message[]): Promise<number>
         m.reaction ?? null,
         m.reactionBy ?? null,
         m.reactionIsOwn ? 1 : 0,
+        // Round 69, item 3(a) — a restored message carries no read
+        // receipt: `read_at` is NULL (never read, or unknown).
+        null,
         0,
         m.encrypted ? 1 : 0,
         m.decryptFailed ? 1 : 0,
@@ -1085,6 +1099,8 @@ export interface MessageFieldPatch {
   reactionIsOwn?: boolean;
   read?: boolean;
   starred?: boolean;
+  /** Round 69, item 3(a) — the peer's first-read time (epoch ms). */
+  readAt?: number | null;
 }
 
 export async function updateMessageFields(
@@ -1113,6 +1129,10 @@ export async function updateMessageFields(
   if (patch.read !== undefined) {
     sets.push(`read = $${n++}`);
     values.push(patch.read ? 1 : 0);
+  }
+  if (patch.readAt !== undefined) {
+    sets.push(`read_at = $${n++}`);
+    values.push(patch.readAt);
   }
   if (patch.starred !== undefined) {
     sets.push(`starred = $${n++}`);

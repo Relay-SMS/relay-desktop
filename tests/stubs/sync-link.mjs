@@ -58,11 +58,14 @@ export function resetSyncLink() {
   setChatColorCalls.length = 0;
   failNextSetChatColorCount = 0;
   markReadCalls.length = 0;
+  sendReadReceiptCalls.length = 0;
   conversationActionCalls.length = 0;
   setE2eVerifiedCalls.length = 0;
   retryE2eProbeCalls.length = 0;
   failNextE2eCommandCount = 0;
   requestAttachmentCalls.length = 0;
+  uploadAttachmentStartCalls.length = 0;
+  uploadAttachmentChunkCalls.length = 0;
   createNoteCalls.length = 0;
   saveNoteMessageCalls.length = 0;
   editNoteMessageCalls.length = 0;
@@ -154,6 +157,18 @@ export async function markRead(conversationId) {
 /** `{ conversationId }` objects `markRead` was called with, in order. */
 export function getMarkReadCalls() {
   return markReadCalls.map((call) => ({ ...call }));
+}
+
+/** `sendReadReceipt` calls, in order — the round-69 read-receipt tests assert on them. */
+const sendReadReceiptCalls = [];
+
+/** `{ conversationId, readUpTo }` objects `sendReadReceipt` was called with, in order. */
+export function getSendReadReceiptCalls() {
+  return sendReadReceiptCalls.map((call) => ({ ...call }));
+}
+
+export async function sendReadReceipt(conversationId, readUpTo) {
+  sendReadReceiptCalls.push({ conversationId, readUpTo });
 }
 
 export async function markAllRead() {}
@@ -294,9 +309,52 @@ export function getRetryE2eProbeCalls() {
 
 export async function setContactPhoto() {}
 
-export async function uploadAttachmentStart() {}
+/** Round 69: attachment-upload calls, in order — the note-media
+ * tests assert the upload precedes the save frame. */
+const uploadAttachmentStartCalls = [];
+const uploadAttachmentChunkCalls = [];
 
-export async function uploadAttachmentChunk() {}
+export async function uploadAttachmentStart(
+  clientMessageId,
+  index,
+  mimeType,
+  fileName,
+  sizeBytes,
+  sha256,
+) {
+  uploadAttachmentStartCalls.push({
+    clientMessageId,
+    index,
+    mimeType,
+    fileName,
+    sizeBytes,
+    sha256,
+  });
+}
+
+export function getUploadAttachmentStartCalls() {
+  return uploadAttachmentStartCalls.map((call) => ({ ...call }));
+}
+
+export async function uploadAttachmentChunk(
+  clientMessageId,
+  index,
+  offset,
+  dataBase64url,
+  isFinal,
+) {
+  uploadAttachmentChunkCalls.push({
+    clientMessageId,
+    index,
+    offset,
+    dataBase64url,
+    isFinal,
+  });
+}
+
+export function getUploadAttachmentChunkCalls() {
+  return uploadAttachmentChunkCalls.map((call) => ({ ...call }));
+}
 
 // ---------------------------------------------------------------------------
 // Round 36: note commands. Each records its calls (the notes tests assert on
@@ -324,8 +382,15 @@ export function getCreateNoteCalls() {
   return createNoteCalls.map((call) => ({ ...call }));
 }
 
-export async function saveNoteMessage(clientMessageId, noteId, body) {
-  saveNoteMessageCalls.push({ clientMessageId, noteId, body });
+export async function saveNoteMessage(clientMessageId, noteId, body, attachments) {
+  saveNoteMessageCalls.push({
+    clientMessageId,
+    noteId,
+    body,
+    // Round 69: a media save carries the wire array; a text save
+    // omits it (the real invoke omits the key entirely).
+    ...(attachments !== undefined ? { attachments } : {}),
+  });
   maybeFailNoteCommand();
 }
 

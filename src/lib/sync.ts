@@ -145,6 +145,7 @@ import {
   saveNoteMessage as invokeSaveNoteMessage,
   scheduleMessage as invokeScheduleMessage,
   sendMessage,
+  sendReadReceipt as invokeSendReadReceipt,
   setCategoryMuted as invokeSetCategoryMuted,
   setChatColor as invokeSetChatColor,
   setE2eVerified as invokeSetE2eVerified,
@@ -170,6 +171,7 @@ import {
   utf8ByteLength,
 } from "./mediaPrep";
 import { formatPhoneNumberForDisplay } from "./phoneFormat";
+import { voiceLabel } from "./voiceRecorder";
 import { stickerSvgUrl } from "./twemoji";
 import type {
   ActionRevertInfo,
@@ -202,6 +204,7 @@ import type {
 } from "./types";
 import type { MapsProvider } from "./smartActions";
 import type { TypingSendersByConversation } from "./typing";
+import type { PresenceByConversation } from "./presence";
 
 /**
  * Round 66 — how long a typing sender stays live after its last
@@ -592,6 +595,7 @@ export interface SyncEngineCallbacks {
       Pick<
         Message,
         | "status"
+        | "readAt"
         | "reaction"
         | "reactionBy"
         | "reactionIsOwn"
@@ -611,6 +615,15 @@ export interface SyncEngineCallbacks {
    * only the app shell reads it.
    */
   onTypingChanged?: (typing: TypingSendersByConversation) => void;
+  /**
+   * Round 69, item 3(b) — the live presence snapshot changed (a
+   * `presence` frame refreshed a peer's last-seen time). Conversation
+   * id → epoch-millis of the peer's last VIEWING signal, on this
+   * desktop's clock; only conversations with a signal appear. Hub →
+   * desktop only — the desktop never sends presence. Optional: only
+   * the app shell reads it.
+   */
+  onPresenceChanged?: (presence: PresenceByConversation) => void;
   // ---- Slice 3: send + write-back ----
   /** A send just started: the optimistic row, to append to the thread. */
   onOptimisticMessage: (message: Message) => void;
@@ -875,13 +888,26 @@ const STATUS_MAP: Record<string, MessageStatus> = {
   pending: "sending",
   sent: "sent",
   delivered: "delivered",
+  // Round 69, item 3(a) — the phone may report an outgoing message
+  // as `read` once a receipt lands (older hubs send `read_at`
+  // instead — see `mapStatus`); either way the bubble shows Read.
+  read: "read",
   received: "sent",
   failed: "failed",
   scheduled: "sent",
 };
 
-function mapStatus(wire: string, incoming: boolean, read: boolean): MessageStatus {
+function mapStatus(
+  wire: string,
+  incoming: boolean,
+  read: boolean,
+  readAtMs: number | null = null,
+): MessageStatus {
   const status = STATUS_MAP[wire] ?? "sent";
+  // An outgoing message the peer read shows as read — the `read_at`
+  // the phone stamps on first receipt (mobile round 68) wins over
+  // any earlier `sent` / `delivered` wire status.
+  if (!incoming && readAtMs !== null) return "read";
   // An incoming message the phone already marked read shows as read,
   // like the messages the app rendered before sync.
   return incoming && read && status === "sent" ? "read" : status;
@@ -991,6 +1017,10 @@ export function mapWireMessage(
   const incoming = asString(value.direction, "incoming") !== "outgoing";
   const address = asString(value.address, "");
   const read = asBool(value.read);
+  // Round 69, item 3(a) — the peer's first-read time (epoch ms),
+  // stamped by the phone on first receipt (mobile round 68) and
+  // absent on older hubs (null = never read, or unknown).
+  const readAt = asNumberOrNull(value.read_at);
   const attachmentsRaw = Array.isArray(value.attachments)
     ? value.attachments
     : [];
@@ -1004,7 +1034,8 @@ export function mapWireMessage(
     body: asString(value.body, ""),
     isOutgoing: !incoming,
     timestamp: asNumber(value.date, 0),
-    status: mapStatus(asString(value.status, "received"), incoming, read),
+    status: mapStatus(asString(value.status, "received"), incoming, read, readAt),
+    ...(readAt !== null ? { readAt } : {}),
     // Group senders resolve to contact names at MAP time (the resolved
     // name is what gets stored in `relay.db` and React state, so a
     // message rendered from cache already carries its name); an
@@ -1380,6 +1411,22 @@ export class SyncEngine {
   private typingByConversation = new Map<string, Map<string, number>>();
   /** The 1s expiry sweep, running only while any sender is live. */
   private typingSweepTimer: ReturnType<typeof setInterval> | null = null;
+  // Round 69, item 3(b) — live presence state: conversation id →
+  // epoch-millis of the peer's last VIEWING signal (receipt time on
+  // this desktop's clock — the frame's `t` is informational only,
+  // like typing's, never used for expiry). The last-seen timestamp
+  // itself never expires — the header keeps showing "Last seen X
+  // ago" from it until a newer signal arrives — so there is no
+  // sweep: "Active now" flips off on the render side, from the
+  // 45 s window in `src/lib/presence.ts`. Hub → desktop only.
+  private presenceByConversation = new Map<string, number>();
+  // Round 69, item 3(a) — the highest "read up to" watermark already
+  // sent per conversation: a receipt only goes out when the watermark
+  // is higher than the last one sent (mobile's
+  // `readReceiptLastSentUpToMs`, per thread there — here per
+  // conversation id, since the desktop has no ViewModel per thread).
+  // Opening a thread with nothing new to report sends nothing.
+  private readReceiptLastSentUpTo = new Map<string, number>();
   // Round 36: the note gap-fill queue — same shape, walked with
   // `note_messages_request` after the conversation queue drains.
   private noteGapFillQueue: string[] = [];
@@ -1488,6 +1535,17 @@ export class SyncEngine {
    * and the phone's dedup re-dispatches instead of double-saving.
    */
   private pendingNoteSaves = new Map<string, NoteMessage>();
+  /**
+   * Media saves awaiting their ack, by client key (round 69): the
+   * wire array a `saveNoteMedia` retry re-sends with the same key —
+   * the uploads already on the phone are keyed by it, so the retry
+   * re-uses them instead of re-uploading. Cleared with the pending
+   * save (reconcile, drop, disconnect); a text save never has one.
+   */
+  private pendingNoteMediaSends = new Map<
+    string,
+    { noteId: string; body: string; wire: SendAttachmentWire[] }
+  >();
   /**
    * Schedules the phone confirmed (`message_scheduled`), by client
    * key — waiting for the fired message (`message_new` carrying the
@@ -1684,6 +1742,8 @@ export class SyncEngine {
     this.repairRecheckTimers.clear();
     this.stopTypingSweep();
     this.typingByConversation.clear();
+    this.presenceByConversation.clear();
+    this.readReceiptLastSentUpTo.clear();
     this.unlisten?.();
     this.unlisten = null;
   }
@@ -2065,6 +2125,12 @@ export class SyncEngine {
     this.uploader.failAllPending();
     this.markReadInFlight.clear();
     this.markAllReadInFlight = false;
+    // Round 69 — the cache is gone: presence keys are hub
+    // conversation ids, so they go with it (a new hub's ids are a
+    // different namespace), and the read-receipt watermarks with
+    // them (the new hub's threads have nothing sent yet).
+    this.presenceByConversation.clear();
+    this.readReceiptLastSentUpTo.clear();
     // The cache is gone: fetch-on-open state goes with it, so the
     // next open re-fetches instead of trusting a wiped cache.
     this.fetchInFlight.clear();
@@ -2076,6 +2142,7 @@ export class SyncEngine {
     this.fetchedNotesThisSession.clear();
     this.noteAttachmentIds.clear();
     this.pendingNoteSaves.clear();
+    this.pendingNoteMediaSends.clear();
     this.callbacks.onConversations([]);
     this.callbacks.onMessages({});
     this.callbacks.onNotes([]);
@@ -2341,10 +2408,9 @@ export class SyncEngine {
    * (after trim) is refused here and never sent. If the invoke
    * itself fails (session dropped between the check and the send),
    * the row fails immediately — the user retries explicitly, with
-   * the same key. Text only in this round: note attachments arrive
-   * from the phone (a note entry saved on the phone with photos or
-   * files syncs down with them); the desktop composer stages no
-   * attachments yet.
+   * the same key. Text only: attachments go through
+   * `saveNoteMedia` below (a note entry saved on the phone with
+   * photos or files syncs down with them).
    */
   async saveNoteMessage(noteId: string, body: string): Promise<void> {
     const trimmed = body.trim();
@@ -2375,16 +2441,108 @@ export class SyncEngine {
   }
 
   /**
+   * Save a note entry WITH attachments (round 69, item 1): the note
+   * twin of `sendMedia`. The staged items prepare against the same
+   * 280 KB budget (`prepareStaged` — photos recompress, files and
+   * voice clips count as-is), upload through the same uploader (the
+   * uploads must already be on the phone when the save frame
+   * arrives), and the save carries the same wire array
+   * (`save_note_message` accepts `attachments` — the phone stores
+   * them as note attachments, encrypted with the note key like a
+   * phone-saved entry, and the live push brings them back down).
+   * The optimistic row is text-only (a `NoteMessage` carries no
+   * local `attachment` — the real row, with its attachments,
+   * replaces it on the ack / live push). A voice-only entry has an
+   * empty body, so the blank-body refusal does not apply when
+   * anything is staged. An upload failure fails the row at once
+   * (the retry reuses the same key and the same wire — the uploads
+   * already on the phone are keyed by it, so they are not
+   * re-uploaded). A budget refusal returns `{ok: false}` and sends
+   * nothing — the composer keeps the staged items.
+   */
+  async saveNoteMedia(
+    noteId: string,
+    body: string,
+    staged: StagedItem[],
+  ): Promise<SendMediaResult> {
+    if (staged.length === 0) {
+      return { ok: false, message: "Nothing to send." };
+    }
+    const trimmed = body.trim();
+    const prepared = await this.prepareStaged(staged, trimmed);
+    if (!prepared.ok) return prepared;
+    const key = uuidV4();
+    const optimistic: NoteMessage = {
+      id: `local-${key}`,
+      noteId,
+      body: trimmed,
+      timestamp: Date.now(),
+      clientMessageId: key,
+    };
+    this.pendingNoteSaves.set(key, optimistic);
+    this.pendingNoteMediaSends.set(key, {
+      noteId,
+      body: trimmed,
+      wire: prepared.wire,
+    });
+    this.callbacks.onOptimisticNoteMessage(optimistic);
+    try {
+      for (const item of prepared.items) {
+        if (item.bytes === null || item.uploadIndex < 0) continue;
+        await this.uploader.upload(
+          key,
+          item.uploadIndex,
+          item.bytes,
+          item.mimeType,
+          item.fileName,
+        );
+      }
+    } catch (err) {
+      this.callbacks.onNoteMessageFailed({
+        messageId: optimistic.id,
+        noteId,
+        code: err instanceof UploadError ? err.code : "internal",
+        message:
+          err instanceof Error ? err.message : "Couldn't reach your phone.",
+      });
+      return { ok: true };
+    }
+    try {
+      await invokeSaveNoteMessage(key, noteId, trimmed, prepared.wire);
+    } catch (err) {
+      this.callbacks.onNoteMessageFailed({
+        messageId: optimistic.id,
+        noteId,
+        code: "not_connected",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      });
+    }
+    return { ok: true };
+  }
+
+  /**
    * Retry a failed note save with the SAME key — the phone's dedup
    * makes the retry safe even if the entry went through before the
    * drop. A no-op when the key is unknown (already reconciled, or
-   * from another session).
+   * from another session). A media save retries with its wire array
+   * (the uploads already on the phone are keyed by the same key, so
+   * they are not re-uploaded) — without it the retry would save a
+   * text-only entry and silently drop the attachments.
    */
   async retryNoteSave(messageId: string): Promise<void> {
     for (const [key, pending] of this.pendingNoteSaves) {
       if (pending.id !== messageId) continue;
+      const media = this.pendingNoteMediaSends.get(key);
       try {
-        await invokeSaveNoteMessage(key, pending.noteId, pending.body);
+        await invokeSaveNoteMessage(
+          key,
+          pending.noteId,
+          pending.body,
+          media?.wire,
+        );
       } catch (err) {
         this.callbacks.onNoteMessageFailed({
           messageId: pending.id,
@@ -2411,6 +2569,7 @@ export class SyncEngine {
     for (const [key, pending] of this.pendingNoteSaves) {
       if (pending.id === messageId) {
         this.pendingNoteSaves.delete(key);
+        this.pendingNoteMediaSends.delete(key);
         return;
       }
     }
@@ -2604,6 +2763,7 @@ export class SyncEngine {
   private failTrackedNoteSaves(): void {
     const pending = [...this.pendingNoteSaves.values()];
     this.pendingNoteSaves.clear();
+    this.pendingNoteMediaSends.clear();
     for (const optimistic of pending) {
       this.callbacks.onNoteMessageFailed({
         messageId: optimistic.id,
@@ -2905,8 +3065,11 @@ export class SyncEngine {
     let otherBytes = 0;
     let imageCount = 0;
     for (const item of staged) {
-      if (item.kind === "file") otherBytes += item.file.size;
-      else if (item.kind === "sticker") {
+      if (item.kind === "file" || item.kind === "voice") {
+        // Non-compressible: served first, never recompressed — a
+        // voice clip is AMR in 3GP, already far under the cap.
+        otherBytes += item.file.size;
+      } else if (item.kind === "sticker") {
         // Stickers carry no bytes and take no budget share.
       } else imageCount += 1;
     }
@@ -2955,6 +3118,32 @@ export class SyncEngine {
           upload_index: i,
           mime_type: mimeType,
           file_name: item.file.name,
+        });
+        continue;
+      }
+      if (item.kind === "voice") {
+        // A recorded voice clip: uploads like a file, but the wire
+        // carries `duration_ms` so the phone renders a voice bubble
+        // (with its duration) instead of a file row — the same
+        // metadata the phone's own recordings carry.
+        const bytes = new Uint8Array(await item.file.arrayBuffer());
+        const mimeType = item.file.type || "audio/3gpp";
+        items.push({
+          uploadIndex: i,
+          bytes,
+          sizeBytes: bytes.length,
+          mimeType,
+          fileName: item.file.name,
+          width: 0,
+          height: 0,
+          previewKind: "file",
+          previewTitle: voiceLabel(item.durationMs),
+        });
+        wire.push({
+          upload_index: i,
+          mime_type: mimeType,
+          file_name: item.file.name,
+          duration_ms: item.durationMs,
         });
         continue;
       }
@@ -3565,6 +3754,34 @@ export class SyncEngine {
   }
 
   /**
+   * Round 69, item 3(a) — ask the hub to send one read receipt to
+   * this conversation's peer: "everything dated at or before
+   * [readUpToMs] has been read" (mobile round 68, the 0x07 data SMS).
+   * The phone owns the gating — its own read-receipt toggle, 1:1
+   * only, live E2E session — so the desktop sends whenever it marks
+   * a 1:1 encrypted thread read (see `App.markThreadRead`), and the
+   * phone drops the frame when the gates fail. Best-effort, like
+   * `markRead`: a failed invoke leaves the watermark unrecorded, so
+   * the next mark-read retries with a newer one. A receipt only goes
+   * out when the watermark is higher than the last one sent — opening
+   * a thread with nothing new to report sends nothing.
+   */
+  async sendReadReceipt(
+    conversationId: string,
+    readUpToMs: number,
+  ): Promise<void> {
+    const lastSent = this.readReceiptLastSentUpTo.get(conversationId) ?? 0;
+    if (readUpToMs <= lastSent) return;
+    try {
+      await invokeSendReadReceipt(conversationId, readUpToMs);
+      this.readReceiptLastSentUpTo.set(conversationId, readUpToMs);
+    } catch {
+      // Best-effort: the watermark stays unrecorded, so the next
+      // mark-read retries with a newer one.
+    }
+  }
+
+  /**
    * Set one flag (pin / archive / mute / block) on the phone. The caller
    * toggles optimistically first; if the frame never leaves (no
    * session), the revert fires at once — the phone never saw it, so
@@ -4023,6 +4240,9 @@ export class SyncEngine {
           break;
         case "typing":
           this.onTyping(payload);
+          break;
+        case "presence":
+          this.onPresence(payload);
           break;
         case "dial_result":
           this.onDialResult(payload);
@@ -4686,12 +4906,25 @@ export class SyncEngine {
       patch.reactionBy = asStringOrNull(payload.reaction_by);
       patch.reactionIsOwn = payload.reaction_is_own === true;
     }
+    // Round 69, item 3(a) — the phone stamps `read_at` on a message
+    // when its first receipt lands (mobile round 68): the bubble's
+    // status becomes Read with the first-read time. The phone sends
+    // this on `message_updated` — the `read` flag alone never meant
+    // "peer read it" for an outgoing message, so `read_at` is the
+    // signal, not `read`. Only the first receipt is kept: the phone
+    // never rewrites an earlier `read_at`, and neither does this
+    // patch (a later frame carries the same value).
+    if (typeof payload.read_at === "number") {
+      patch.readAt = payload.read_at;
+      patch.status = "read";
+    }
     if (typeof payload.read === "boolean") patch.read = payload.read;
     if (typeof payload.starred === "boolean") patch.starred = payload.starred;
     if (Object.keys(patch).length === 0) return;
     await updateMessageFields(messageId, patch);
     this.callbacks.onMessageUpdated(conversationId, messageId, {
       ...(patch.status !== undefined ? { status: patch.status } : {}),
+      ...(patch.readAt !== undefined ? { readAt: patch.readAt } : {}),
       ...(patch.reaction !== undefined
         ? {
             reaction: patch.reaction ?? undefined,
@@ -4921,6 +5154,68 @@ export class SyncEngine {
   }
 
   /**
+   * Round 69, item 3(b) — a peer's presence frame from the hub:
+   * `{"type":"presence","conversation_id":"123","sender":"+14845551234",
+   * "viewing":true,"t":1732800000000}`. Hub → desktop only; the
+   * desktop never sends presence. THE PHONE DOES NOT SEND THIS FRAME
+   * YET — there is no `PresenceSyncForwarder` on the hub (only
+   * typing has one, `TypingSyncForwarder`): until the phone gains
+   * one, this handler never fires and the header keeps the phone
+   * number. The frame mirrors `typing` exactly (same fields, same
+   * decimal-string conversation id, same `t` semantics), so the
+   * phone side is a copy of the typing forwarder fed by the
+   * presence receive path (`PresencePacket` 0x06 VIEWING / STOP).
+   *
+   * VIEWING (`viewing: true`) records receipt time as the peer's
+   * last-seen time — the hub re-sends VIEWING every 20 s as a
+   * heartbeat while the peer keeps viewing (mobile's
+   * `PresencePolicy.HEARTBEAT_MS`), so a live viewer always
+   * refreshes inside the 45 s active window. STOP (`false`) records
+   * nothing: the last-seen timestamp is the last VIEWING, and the
+   * header ages from it ("Last seen …") — a STOP only means the
+   * peer left, not that the timestamp is gone. A malformed frame
+   * (missing conversation id or sender, or a non-boolean `viewing`)
+   * is dropped silently, never a throw — a bad frame must not kill
+   * the engine. 1:1 only on the phone; a group frame would carry a
+   * sender the header never shows, so it is dropped here too.
+   *
+   * Expiry runs on this desktop's OWN clock, from receipt time; the
+   * frame's `t` (the hub's receipt time) is informational only and
+   * never read here (clock skew). The snapshot emits on every
+   * VIEWING — a heartbeat refresh moves the last-seen time, and the
+   * header's ticker re-resolves from it.
+   */
+  private onPresence(payload: Record<string, unknown>): void {
+    const conversationId = asString(payload.conversation_id, "");
+    const sender = asString(payload.sender, "");
+    if (conversationId === "" || sender === "") return;
+    if (typeof payload.viewing !== "boolean") return;
+    // `t` is informational only — last-seen is receipt time.
+    if (!payload.viewing) return;
+    if (this.isGroupById.get(conversationId) === true) return;
+    this.presenceByConversation.set(conversationId, Date.now());
+    this.emitPresenceChanged();
+  }
+
+  /**
+   * The live presence snapshot for the app shell: conversation id →
+   * epoch-millis of the peer's last VIEWING signal. Only
+   * conversations with a signal appear — a plain object, so React
+   * state can hold it as-is.
+   */
+  private presenceSnapshot(): PresenceByConversation {
+    const snapshot: PresenceByConversation = {};
+    for (const [conversationId, lastSeenMs] of this.presenceByConversation) {
+      snapshot[conversationId] = lastSeenMs;
+    }
+    return snapshot;
+  }
+
+  private emitPresenceChanged(): void {
+    this.callbacks.onPresenceChanged?.(this.presenceSnapshot());
+  }
+
+  /**
    * The phone's full set of per-peer safety numbers — the phone is
    * the source of truth, so the set replaces the cache wholesale
    * (a peer the phone no longer lists must disappear, not linger)
@@ -5116,7 +5411,10 @@ export class SyncEngine {
       payload.message,
       "Your phone couldn't save this note entry.",
     );
-    if (code === "unknown_note") this.pendingNoteSaves.delete(key);
+    if (code === "unknown_note") {
+      this.pendingNoteSaves.delete(key);
+      this.pendingNoteMediaSends.delete(key);
+    }
     this.callbacks.onNoteMessageFailed({
       messageId: pending.id,
       noteId: pending.noteId,
@@ -5141,6 +5439,7 @@ export class SyncEngine {
     const optimistic = this.pendingNoteSaves.get(key);
     if (!optimistic) return;
     this.pendingNoteSaves.delete(key);
+    this.pendingNoteMediaSends.delete(key);
     this.callbacks.onNoteMessageReconciled(optimistic.id, realMessage);
     await notesDb.upsertNoteMessages([realMessage]);
     this.maxStoredNoteId = maxId(this.maxStoredNoteId, realMessage.id);

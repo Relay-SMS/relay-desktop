@@ -351,7 +351,7 @@ describe("hfp bridge", () => {
     connectHfp();
     startIncomingCall(MAYA);
     coreStub.resetInvokeCalls();
-    await declineIncomingCall();
+    assert.equal(await declineIncomingCall(), "ended");
     // Declining ends the call, which stops the incoming ring.
     assert.deepEqual(hfpInvokeCalls(), [
       { cmd: "hfp_hangup", args: undefined },
@@ -360,12 +360,80 @@ describe("hfp bridge", () => {
     assert.equal(callStore.getSnapshot().state, "ended");
   });
 
-  test("decline: not connected does not attempt and stays incoming", async () => {
+  test("decline: a failed hfp_hangup leaves the call up", async () => {
+    connectHfp();
+    startIncomingCall(MAYA);
+    coreStub.setInvokeImpl((cmd) => {
+      if (cmd === "hfp_hangup") throw new Error("at error");
+      if (cmd === "hfp_status") return { ...cannedStatus };
+      return undefined;
+    });
+    try {
+      coreStub.resetInvokeCalls();
+      assert.equal(await declineIncomingCall(), "failed");
+      assert.equal(callStore.getSnapshot().state, "incoming");
+    } finally {
+      coreStub.setInvokeImpl((cmd) => {
+        if (cmd === "hfp_status") return { ...cannedStatus };
+        return undefined;
+      });
+    }
+  });
+
+  test("decline: not connected falls back to the sync frame and ends the call", async () => {
     startIncomingCall(MAYA);
     coreStub.resetInvokeCalls();
-    await declineIncomingCall();
-    assert.deepEqual(hfpInvokeCalls(), []);
+    const declining = declineIncomingCall();
+    // The frame left before the answer arrived — no HFP command.
+    assert.deepEqual(hfpInvokeCalls(), [
+      { cmd: "end_call_request", args: undefined },
+    ]);
+    assert.equal(resolveEndCallResult(true), true);
+    assert.equal(await declining, "ended");
+    assert.equal(callStore.getSnapshot().state, "ended");
+  });
+
+  test("decline: a refused sync decline leaves the call up", async () => {
+    startIncomingCall(MAYA);
+    const declining = declineIncomingCall();
+    assert.equal(resolveEndCallResult(false, "failed"), true);
+    assert.equal(await declining, "failed");
     assert.equal(callStore.getSnapshot().state, "incoming");
+  });
+
+  test("decline: a permission refusal reports permission_denied", async () => {
+    startIncomingCall(MAYA);
+    const declining = declineIncomingCall();
+    assert.equal(resolveEndCallResult(false, "permission_denied"), true);
+    assert.equal(await declining, "permission_denied");
+    assert.equal(callStore.getSnapshot().state, "incoming");
+  });
+
+  test("decline: no_call ends the popup (nothing left to end)", async () => {
+    startIncomingCall(MAYA);
+    const declining = declineIncomingCall();
+    assert.equal(resolveEndCallResult(false, "no_call"), true);
+    assert.equal(await declining, "ended");
+    assert.equal(callStore.getSnapshot().state, "ended");
+  });
+
+  test("decline: a failed sync send reports failed and leaves the call up", async () => {
+    startIncomingCall(MAYA);
+    coreStub.setInvokeImpl((cmd) => {
+      if (cmd === "end_call_request") throw new Error("not connected");
+      if (cmd === "hfp_status") return { ...cannedStatus };
+      return undefined;
+    });
+    try {
+      coreStub.resetInvokeCalls();
+      assert.equal(await declineIncomingCall(), "failed");
+      assert.equal(callStore.getSnapshot().state, "incoming");
+    } finally {
+      coreStub.setInvokeImpl((cmd) => {
+        if (cmd === "hfp_status") return { ...cannedStatus };
+        return undefined;
+      });
+    }
   });
 
   test("hangup: connected invokes hfp_hangup and ends the call", async () => {

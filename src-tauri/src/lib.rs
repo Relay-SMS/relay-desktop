@@ -573,6 +573,33 @@ async fn mark_all_read(
     manager.send_sync_message(json).await
 }
 
+/// Round 69, item 3(a) — ask the hub to send one read receipt to a
+/// conversation's peer: "everything dated at or before `read_up_to`
+/// has been read" (the phone sends the 0x07 data SMS, mobile round
+/// 68). The phone owns the gating — its own read-receipt toggle, 1:1
+/// only, live E2E session — so the desktop sends whenever it marks a
+/// 1:1 encrypted thread read, and the phone drops the frame when the
+/// gates fail. Fire-and-forget, like `mark_read`: no ack frame comes
+/// back, and an unknown type on an older phone is its problem to
+/// ignore, not this command's. Errors with "not connected" when no
+/// session is live. The JS side sends camelCase `readUpTo`.
+#[tauri::command]
+async fn send_read_receipt(
+    conversation_id: String,
+    read_up_to: i64,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "send_read_receipt",
+        "conversation_id": conversation_id,
+        "read_up_to": read_up_to,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode send-read-receipt request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
 /// Ask the hub to set one flag on one conversation (Slice 3): `action`
 /// is the wire type itself — `set_pin` | `set_archived` | `set_muted` |
 /// `set_blocked` — and `value` the new state. One command for the
@@ -1326,6 +1353,7 @@ pub fn run() {
             end_call_request,
             mark_read,
             mark_all_read,
+            send_read_receipt,
             conversation_action,
             set_category_muted,
             set_maps_provider,

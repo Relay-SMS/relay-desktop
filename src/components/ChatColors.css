@@ -171,6 +171,14 @@
   margin-top: 10px;
 }
 
+/* Round 72 — a failed image pick / save, shown in the Background
+   section instead of silently keeping the old background. */
+.chat-colors-background-error {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--danger);
+}
+
 .chat-colors-background-thumb {
   width: 30px;
   height: 30px;

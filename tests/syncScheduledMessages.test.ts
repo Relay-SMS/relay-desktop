@@ -1,6 +1,6 @@
 /**
  * node:test for round 71, item 19 — the phone → desktop scheduled
- * listing:
+ * listing — and round 72, item 1 — the live scheduled updates:
  *
  * - `parseScheduledMessagesSnapshot` (`src/lib/sync.ts`): the phone's
  *   full pending set. Malformed entries are dropped (missing row id
@@ -11,6 +11,16 @@
  *   the desktop's view of phone-originated schedules wholesale (a
  *   second snapshot with fewer entries replaces the first); a
  *   malformed frame is dropped silently.
+ * - `parseScheduledMessageNew` (round 72, item 1): one live entry,
+ *   the same shape flat — a valid entry parses, a malformed one
+ *   yields null, never a throw.
+ * - `SyncEngine.onPhoneScheduleNew` (round 72, item 1): a
+ *   `scheduled_message_new` frame fires the entry (the app upserts
+ *   it by row id); a malformed frame is dropped silently.
+ * - `SyncEngine.onPhoneScheduleCancelledLive` (round 72, item 1): a
+ *   `scheduled_message_cancelled` frame fires the row id — whether
+ *   this desktop asked for the cancel or another device did; a blank
+ *   row id is dropped silently.
  * - `SyncEngine.cancelScheduleById`: the `cancel_scheduled_by_id`
  *   frame goes out once per row id; an invoke failure refuses at
  *   once; a blank row id refuses without sending.
@@ -34,9 +44,8 @@ register("./sync-reconnect-hooks.mjs", import.meta.url);
 import { beforeEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
 
-const { SyncEngine, parseScheduledMessagesSnapshot } = await import(
-  "../src/lib/sync.ts"
-);
+const { SyncEngine, parseScheduledMessagesSnapshot, parseScheduledMessageNew } =
+  await import("../src/lib/sync.ts");
 const dbStub = await import("./stubs/sync-db.mjs");
 const linkStub = await import("./stubs/sync-link.mjs");
 const cacheHubStub = await import("./stubs/sync-cache-hub.mjs");
@@ -74,6 +83,7 @@ function makeCallbacks(captured) {
     onScheduleCancelled: (key) => captured.cancelledKeys.push(key),
     onScheduleCancelFailed: noop,
     onPhoneSchedules: (entries) => captured.phoneSchedules.push(entries),
+    onPhoneScheduleNew: (entry) => captured.phoneNew.push(entry),
     onPhoneScheduleCancelled: (messageId) =>
       captured.phoneCancelled.push(messageId),
     onPhoneScheduleCancelFailed: (messageId, code, message) =>
@@ -222,6 +232,62 @@ describe("parseScheduledMessagesSnapshot", () => {
       parseScheduledMessagesSnapshot({ entries: ["nope", null, 42] }),
       [],
     );
+  });
+});
+
+describe("parseScheduledMessageNew (round 72, item 1)", () => {
+  const valid = {
+    message_id: "4242",
+    conversation_id: CONVERSATION_ID,
+    body: BODY,
+    send_at: SEND_AT,
+    state: "pending",
+    title: "Mom",
+  };
+
+  test("a valid live entry parses, title carried through", () => {
+    assert.deepEqual(parseScheduledMessageNew(valid), {
+      messageId: "4242",
+      conversationId: CONVERSATION_ID,
+      body: BODY,
+      sendAt: SEND_AT,
+      title: "Mom",
+    });
+  });
+
+  test("state and title are optional; a blank title is dropped", () => {
+    const { state, title, ...rest } = valid;
+    assert.deepEqual(parseScheduledMessageNew(rest), {
+      messageId: "4242",
+      conversationId: CONVERSATION_ID,
+      body: BODY,
+      sendAt: SEND_AT,
+    });
+    assert.deepEqual(parseScheduledMessageNew({ ...rest, title: "" }), {
+      messageId: "4242",
+      conversationId: CONVERSATION_ID,
+      body: BODY,
+      sendAt: SEND_AT,
+    });
+  });
+
+  test("malformed entries yield null, never a throw", () => {
+    assert.equal(parseScheduledMessageNew({ ...valid, message_id: "" }), null);
+    assert.equal(
+      parseScheduledMessageNew({ ...valid, conversation_id: "" }),
+      null,
+    );
+    assert.equal(parseScheduledMessageNew({ ...valid, body: 42 }), null);
+    assert.equal(parseScheduledMessageNew({ ...valid, send_at: 0 }), null);
+    assert.equal(
+      parseScheduledMessageNew({ ...valid, send_at: Number.NaN }),
+      null,
+    );
+    assert.equal(
+      parseScheduledMessageNew({ ...valid, state: "fired" }),
+      null,
+    );
+    assert.equal(parseScheduledMessageNew({}), null);
   });
 });
 
@@ -464,6 +530,131 @@ describe("scheduled-messages snapshot + by-id cancel", () => {
       message: "Some other device's failure.",
     });
     assert.deepEqual(captured.phoneCancelFailed, []);
+    engine.dispose();
+  });
+});
+
+describe("live scheduled updates (round 72, item 1)", () => {
+  beforeEach(() => {
+    dbStub.resetSyncDb();
+    linkStub.resetSyncLink();
+    cacheHubStub.resetCacheHub();
+  });
+
+  test("a scheduled_message_new frame fires the entry", async () => {
+    const captured = {
+      phoneSchedules: [],
+      phoneNew: [],
+      phoneCancelled: [],
+      phoneCancelFailed: [],
+      cancelledKeys: [],
+    };
+    const engine = new SyncEngine(makeCallbacks(captured));
+    assert.equal(await engine.init(), true);
+    await driveToLive(engine);
+
+    await linkStub.emitSyncMessage({
+      type: "scheduled_message_new",
+      message_id: "4242",
+      conversation_id: CONVERSATION_ID,
+      body: BODY,
+      send_at: SEND_AT,
+      state: "pending",
+      title: "Mom",
+    });
+    assert.deepEqual(captured.phoneNew, [
+      {
+        messageId: "4242",
+        conversationId: CONVERSATION_ID,
+        body: BODY,
+        sendAt: SEND_AT,
+        title: "Mom",
+      },
+    ]);
+    // A re-sent frame for the same row id fires again — the app
+    // upserts it by id, so it replaces, never duplicates.
+    await linkStub.emitSyncMessage({
+      type: "scheduled_message_new",
+      message_id: "4242",
+      conversation_id: CONVERSATION_ID,
+      body: "Edited body",
+      send_at: SEND_AT + 60_000,
+    });
+    assert.equal(captured.phoneNew.length, 2);
+    assert.equal(captured.phoneNew[1].body, "Edited body");
+    engine.dispose();
+  });
+
+  test("a malformed scheduled_message_new frame is dropped silently", async () => {
+    const captured = {
+      phoneSchedules: [],
+      phoneNew: [],
+      phoneCancelled: [],
+      phoneCancelFailed: [],
+      cancelledKeys: [],
+    };
+    const engine = new SyncEngine(makeCallbacks(captured));
+    assert.equal(await engine.init(), true);
+    await driveToLive(engine);
+
+    await linkStub.emitSyncMessage({
+      type: "scheduled_message_new",
+      message_id: "",
+      conversation_id: CONVERSATION_ID,
+      body: BODY,
+      send_at: SEND_AT,
+    });
+    await linkStub.emitSyncMessage({
+      type: "scheduled_message_new",
+      message_id: "4242",
+      conversation_id: CONVERSATION_ID,
+      body: BODY,
+      send_at: 0,
+    });
+    assert.deepEqual(captured.phoneNew, []);
+    engine.dispose();
+  });
+
+  test("a scheduled_message_cancelled frame fires the row id", async () => {
+    const captured = {
+      phoneSchedules: [],
+      phoneNew: [],
+      phoneCancelled: [],
+      phoneCancelFailed: [],
+      cancelledKeys: [],
+    };
+    const engine = new SyncEngine(makeCallbacks(captured));
+    assert.equal(await engine.init(), true);
+    await driveToLive(engine);
+
+    // No pending cancel for this row id — a live cancel from the
+    // phone (or another device) still clears the record.
+    await linkStub.emitSyncMessage({
+      type: "scheduled_message_cancelled",
+      message_id: "4242",
+    });
+    assert.deepEqual(captured.phoneCancelled, ["4242"]);
+    engine.dispose();
+  });
+
+  test("a scheduled_message_cancelled with a blank row id is silent", async () => {
+    const captured = {
+      phoneSchedules: [],
+      phoneNew: [],
+      phoneCancelled: [],
+      phoneCancelFailed: [],
+      cancelledKeys: [],
+    };
+    const engine = new SyncEngine(makeCallbacks(captured));
+    assert.equal(await engine.init(), true);
+    await driveToLive(engine);
+
+    await linkStub.emitSyncMessage({
+      type: "scheduled_message_cancelled",
+      message_id: "",
+    });
+    await linkStub.emitSyncMessage({ type: "scheduled_message_cancelled" });
+    assert.deepEqual(captured.phoneCancelled, []);
     engine.dispose();
   });
 });

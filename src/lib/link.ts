@@ -632,6 +632,40 @@ export async function setChatColor(
 }
 
 /**
+ * Round 72 — background sync: ask the hub to set one
+ * conversation's background (`set_chat_background` frame). `kind`
+ * is the frame kind — `image` (with `imageB64`, the downscaled
+ * JPEG as standard base64, and the effective `brightness` 0–100),
+ * `color` (with `color`, a `#RRGGBB`), or `clear`. The hub
+ * applies it and forwards it to the other linked devices; it
+ * answers nothing, and the applied background rides back to every
+ * session on the hub's `set_chat_background` echo (and to this
+ * desktop on the next (re)connect). Fire-and-forget, like
+ * `rename_conversation`: no ack to wait for. Rejects with "not
+ * connected" when no session is live — the caller keeps the local
+ * pick (it stays local-only until re-picked; there is no reconnect
+ * re-send, which could clobber a newer phone-side pick). Absent
+ * fields are null (the Rust side reads them as `Option`). The arg
+ * keys are camelCase, like `setChatColor`.
+ */
+export async function setChatBackground(
+  conversationId: string,
+  kind: "image" | "color" | "clear",
+  color: string | null,
+  imageB64: string | null,
+  brightness: number | null,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("set_chat_background", {
+    conversationId,
+    kind,
+    color,
+    imageB64,
+    brightness,
+  });
+}
+
+/**
  * Round 71, group UI — ask the hub to rename a group (any member
  * can rename it; the new name syncs to every Relay user in the
  * group). The wire field is `custom_name` (see SYNC_PROTOCOL.md).

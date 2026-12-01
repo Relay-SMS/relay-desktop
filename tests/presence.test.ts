@@ -13,6 +13,7 @@ import {
   PRESENCE_ACTIVE_WINDOW_MS,
   isPresenceActive,
   lastSeenBucket,
+  resolveGroupPresenceStatus,
   resolvePresenceStatus,
 } from "../src/lib/presence.ts";
 
@@ -132,5 +133,73 @@ describe("resolvePresenceStatus (mobile PresenceStatus wording)", () => {
       text: "Last seen a long time ago",
       active: false,
     });
+  });
+});
+
+describe("resolveGroupPresenceStatus (round 72, item 3)", () => {
+  const ALICE = "+14845551234";
+  const BOB = "+14845555678";
+  const CAROL = "+14845559999";
+  const names = { [ALICE]: "Alice", [BOB]: "Bob", [CAROL]: "Carol" };
+  const resolveName = (sender: string) => names[sender] ?? sender;
+
+  test("no members with a signal shows nothing", () => {
+    assert.equal(resolveGroupPresenceStatus([], NOW, resolveName), null);
+    assert.equal(
+      resolveGroupPresenceStatus(
+        [{ sender: ALICE, lastSeenMs: 0 }],
+        NOW,
+        resolveName,
+      ),
+      null,
+    );
+  });
+
+  test("one active member reads '{name} active now'", () => {
+    assert.deepEqual(
+      resolveGroupPresenceStatus(
+        [{ sender: ALICE, lastSeenMs: NOW - 10_000 }],
+        NOW,
+        resolveName,
+      ),
+      { text: "Alice active now", active: true },
+    );
+  });
+
+  test("several active members join with ', '", () => {
+    assert.deepEqual(
+      resolveGroupPresenceStatus(
+        [
+          { sender: ALICE, lastSeenMs: NOW - 10_000 },
+          { sender: BOB, lastSeenMs: NOW - 5_000 },
+          { sender: CAROL, lastSeenMs: NOW - 3 * DAY },
+        ],
+        NOW,
+        resolveName,
+      ),
+      { text: "Alice, Bob active now", active: true },
+    );
+  });
+
+  test("nobody active reads the most recently seen member", () => {
+    assert.deepEqual(
+      resolveGroupPresenceStatus(
+        [
+          { sender: ALICE, lastSeenMs: NOW - 3 * DAY },
+          { sender: BOB, lastSeenMs: NOW - 5 * MINUTE },
+        ],
+        NOW,
+        resolveName,
+      ),
+      { text: "Bob last seen 5 mins ago", active: false },
+    );
+    assert.deepEqual(
+      resolveGroupPresenceStatus(
+        [{ sender: CAROL, lastSeenMs: NOW - 30 * HOUR }],
+        NOW,
+        resolveName,
+      ),
+      { text: "Carol last seen yesterday", active: false },
+    );
   });
 });

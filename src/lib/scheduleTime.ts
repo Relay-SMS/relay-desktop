@@ -73,30 +73,25 @@ export function presetLabel(preset: SchedulePreset, nowMillis: number): string {
 }
 
 /**
- * The in-bubble line for a scheduled message (round 71, items 21–22):
- * "Scheduled for Today at 8:00 PM" / "Scheduled for Tomorrow at 9:00 AM" /
- * "Scheduled for Mon at 10:49 PM" / "Scheduled for 11/14 at 12:00 PM".
- * Same day vocabulary as the Scheduled list ("Today" / "Tomorrow" /
- * weekday / M-D) — the "Scheduled for" prefix is what the bubble
- * carries, so the list's bare "Sends ..." line is not reused here.
- * `nowMillis` is injectable for tests. A stale (past) send time reads
- * as Today — a pending schedule is always a future send.
+ * The in-bubble line for a scheduled message (round 71, items 21–22;
+ * round 72 aligned it to the phone's full-date list-screen format):
+ * "Scheduled for: Nov 30, 2026, 10:49 PM" — always the full date,
+ * never "Today at…", "Tomorrow at…", a weekday, or M/D. The phone
+ * already uses this form (Kristin's decision, 2026-11-30), so the
+ * desktop matches it in the inline bubble and the Scheduled view.
+ * The date is pinned to en-US so the month abbreviation is always
+ * English, like the phone's. There is no `nowMillis` anymore: the
+ * format no longer depends on when "now" is — a stale (past) send
+ * time shows its real date.
  */
-export function formatScheduledFor(sendAt: number, nowMillis: number = Date.now()): string {
+export function formatScheduledFor(sendAt: number): string {
   const date = new Date(sendAt);
-  const time = formatTime(date);
-  const dayMs = 24 * 60 * 60 * 1000;
-  const startOfDayMs = (d: Date) =>
-    new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-  const diffDays = Math.round(
-    (startOfDayMs(date) - startOfDayMs(new Date(nowMillis))) / dayMs,
-  );
-  if (diffDays <= 0) return `Scheduled for Today at ${time}`;
-  if (diffDays === 1) return `Scheduled for Tomorrow at ${time}`;
-  if (diffDays <= 6) {
-    return `Scheduled for ${date.toLocaleDateString(undefined, { weekday: "short" })} at ${time}`;
-  }
-  return `Scheduled for ${date.getMonth() + 1}/${date.getDate()} at ${time}`;
+  const day = date.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+  return `Scheduled for: ${day}, ${formatTime(date)}`;
 }
 
 function isSameDay(aMillis: number, bMillis: number): boolean {

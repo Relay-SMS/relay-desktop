@@ -36,6 +36,7 @@ import type {
 } from "../lib/types";
 import { getVideoThumbnail } from "../lib/videoThumbnails";
 import { useNearViewport } from "../lib/useNearViewport";
+import type { ChatBackgroundPick } from "../lib/chatBackground";
 import { Avatar } from "./Avatar";
 import { ChatColorsPopup } from "./ChatColorsPopup";
 import { ContextMenu } from "./ContextMenu";
@@ -119,10 +120,20 @@ interface DetailPaneProps {
   /**
    * Round 71, item 15 — fired after a background / brightness pick,
    * so App re-reads the background store and the thread re-renders
-   * live. Absent outside the desktop app. Backgrounds are local-only
-   * (no phone write-through — see chatBackground.ts).
+   * live. Absent outside the desktop app.
    */
   onChatBackgroundChange?: () => void;
+  /**
+   * Round 72 — background sync: fired on a background pick COMMIT
+   * (a color pick, an image pick, a clear, or a brightness slider
+   * release), so App can send the pick to the hub. The local store
+   * is already updated by the popup itself; this is only the sync
+   * send. Absent outside the desktop app.
+   */
+  onChatBackgroundPick?: (
+    conversationId: string,
+    pick: ChatBackgroundPick,
+  ) => void;
   /**
    * Whether the pane is actually open (not just mounted). The wrapper
    * hides a closed pane with CSS only (`width: 0`), so without this
@@ -276,6 +287,7 @@ export function DetailPane({
   onChatColorChange,
   onChatColorPick,
   onChatBackgroundChange,
+  onChatBackgroundPick,
   isOpen,
   messages,
   isConnected,
@@ -855,6 +867,7 @@ export function DetailPane({
           onSelect={() => onChatColorChange?.()}
           onPick={(id, color) => onChatColorPick?.(id, color)}
           onBackgroundChange={() => onChatBackgroundChange?.()}
+          onBackgroundPick={(id, pick) => onChatBackgroundPick?.(id, pick)}
           onClose={() => setColorsAnchor(null)}
         />
       )}

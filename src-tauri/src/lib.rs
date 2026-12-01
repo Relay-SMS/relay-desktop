@@ -754,6 +754,49 @@ async fn set_chat_color(
     manager.send_sync_message(json).await
 }
 
+/// Round 72 — background sync: ask the hub to set one
+/// conversation's background (`set_chat_background` frame). `kind`
+/// is `image` (with `image_b64`, the downscaled JPEG as standard
+/// base64, and the effective `brightness` 0–100), `color` (with
+/// `color`, a `#RRGGBB`), or `clear`. The hub applies it and
+/// forwards it to the other linked devices; it answers nothing, and
+/// the applied background rides back on the hub's
+/// `set_chat_background` echo. An unknown kind is refused here
+/// rather than sent to the phone as an unknown frame. Errors with
+/// "not connected" when no session is live. The JS side sends
+/// camelCase keys (`conversationId`, `imageB64`).
+#[tauri::command]
+async fn set_chat_background(
+    conversation_id: String,
+    kind: String,
+    color: Option<String>,
+    image_b64: Option<String>,
+    brightness: Option<i64>,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    if !matches!(kind.as_str(), "image" | "color" | "clear") {
+        return Err(format!("unknown chat background kind: {kind}"));
+    }
+    let manager = manager.inner().clone();
+    let mut value = serde_json::json!({
+        "type": "set_chat_background",
+        "conversation_id": conversation_id,
+        "kind": kind,
+    });
+    if let Some(color) = color {
+        value["color"] = serde_json::Value::String(color);
+    }
+    if let Some(image_b64) = image_b64 {
+        value["image_b64"] = serde_json::Value::String(image_b64);
+    }
+    if let Some(brightness) = brightness {
+        value["brightness"] = serde_json::json!(brightness);
+    }
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode chat background request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
 /// Round 71, group UI — ask the hub to rename a group (any member
 /// can rename it; the new name syncs to every Relay user in the
 /// group). The wire field is `custom_name` (null clears — this
@@ -1477,6 +1520,8 @@ pub fn run() {
             set_maps_provider,
             // Round 62: per-chat accent write-back.
             set_chat_color,
+            // Round 72: background sync write-back.
+            set_chat_background,
             // Round 71, group UI: group rename.
             rename_conversation,
             // Round 42: E2E safety-number verification + re-probe.

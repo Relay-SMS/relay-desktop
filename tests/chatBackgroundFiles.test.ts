@@ -72,4 +72,58 @@ describe("chatBackgroundFiles", () => {
     assert.ok(url!.startsWith("asset://"));
     assert.ok(url!.includes("chat_backgrounds"));
   });
+
+  test("a failed asset URL falls back to a blob URL (round 72)", async (t) => {
+    // The asset protocol doesn't serve the file on the device (the
+    // probe fails) — the background must still show via the blob
+    // fallback, the same fallback every media element carries.
+    await freshRoot(t);
+    const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 9, 9, 9]);
+    const relativePath = await saveChatBackgroundImage("124", bytes);
+    const url = await chatBackgroundImageUrl(
+      relativePath!,
+      async () => false,
+    );
+    assert.ok(url !== null);
+    assert.ok(url!.startsWith("blob:"));
+    // The blob URL carries the file's bytes.
+    const res = await fetch(url!);
+    assert.deepEqual(new Uint8Array(await res.arrayBuffer()), bytes);
+  });
+
+  test("a loading asset URL is used as-is (round 72)", async (t) => {
+    await freshRoot(t);
+    const relativePath = await saveChatBackgroundImage(
+      "125",
+      new Uint8Array([8, 8, 8]),
+    );
+    const url = await chatBackgroundImageUrl(
+      relativePath!,
+      async () => true,
+    );
+    assert.ok(url !== null);
+    assert.ok(url!.startsWith("asset://"));
+  });
+
+  test("a blob fallback is reused on the next resolve (round 72)", async (t) => {
+    // Once a path has fallen back to a blob URL, a remount goes
+    // straight to the blob instead of failing the asset URL again.
+    await freshRoot(t);
+    const relativePath = await saveChatBackgroundImage(
+      "126",
+      new Uint8Array([5, 5, 5]),
+    );
+    const first = await chatBackgroundImageUrl(
+      relativePath!,
+      async () => false,
+    );
+    assert.ok(first !== null && first.startsWith("blob:"));
+    const second = await chatBackgroundImageUrl(
+      relativePath!,
+      async () => {
+        throw new Error("probe must not run for a cached blob URL");
+      },
+    );
+    assert.equal(second, first);
+  });
 });

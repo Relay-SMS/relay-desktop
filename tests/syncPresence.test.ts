@@ -6,7 +6,8 @@
  *   this desktop's clock — the frame's `t` is never used) and emits a
  *   snapshot; a STOP records nothing (the last-seen timestamp is the
  *   last VIEWING); malformed frames are dropped silently; a group
- *   frame is dropped (presence is 1:1 only).
+ *   frame records the viewing MEMBER per-member (round 72, item 3)
+ *   and emits the group snapshot instead of the 1:1 one.
  * - Read receipts (`mapWireMessage` / `onMessageUpdated`): an outgoing
  *   message carrying `read_at` maps to status `read` with the
  *   first-read time, and a `message_updated` carrying `read_at`
@@ -60,6 +61,15 @@ function makeCallbacks(captured) {
     onTypingChanged: noop,
     onPresenceChanged: (presence) =>
       captured.presence.push({ ...presence }),
+    onGroupPresenceChanged: (presence) =>
+      captured.groupPresence.push(
+        Object.fromEntries(
+          Object.entries(presence).map(([id, members]) => [
+            id,
+            { ...members },
+          ]),
+        ),
+      ),
     onOptimisticMessage: noop,
     onSendReconciled: noop,
     onSendFailed: noop,
@@ -195,8 +205,8 @@ describe("round 69 — presence engine state", () => {
     }
   });
 
-  test("a group frame is dropped (presence is 1:1 only)", async () => {
-    const captured = { presence: [], updated: [] };
+  test("a group frame records the viewing member (round 72, item 3)", async () => {
+    const captured = { presence: [], groupPresence: [], updated: [] };
     const engine = newEngine(captured);
     try {
       assert.equal(await engine.init(), true);
@@ -218,10 +228,94 @@ describe("round 69 — presence engine state", () => {
           blocked: false,
         },
       });
+      const before = Date.now();
       await linkStub.emitSyncMessage(
         presenceFrame({ conversation_id: CONV_GROUP, sender: BOB }),
       );
+      const after = Date.now();
+      // The 1:1 snapshot stays empty — the member lands in the
+      // group snapshot instead.
       assert.deepEqual(captured.presence, []);
+      assert.equal(captured.groupPresence.length, 1);
+      const memberSeen = captured.groupPresence[0][CONV_GROUP]?.[BOB];
+      assert.equal(typeof memberSeen, "number");
+      assert.ok(memberSeen >= before && memberSeen <= after);
+    } finally {
+      engine.dispose();
+      removeFakeBridge();
+    }
+  });
+
+  test("a second member joins the same group's map", async () => {
+    const captured = { presence: [], groupPresence: [], updated: [] };
+    const engine = newEngine(captured);
+    try {
+      assert.equal(await engine.init(), true);
+      await driveToLive(engine);
+      await linkStub.emitSyncMessage({
+        type: "conversation_updated",
+        conversation: {
+          id: CONV_GROUP,
+          title: "Group",
+          addresses: [ALICE, BOB],
+          last_message_preview: "",
+          last_message_at: 0,
+          unread: 0,
+          message_count: 0,
+          pinned: false,
+          archived: false,
+          muted: false,
+          blocked: false,
+        },
+      });
+      await linkStub.emitSyncMessage(
+        presenceFrame({ conversation_id: CONV_GROUP, sender: ALICE }),
+      );
+      await linkStub.emitSyncMessage(
+        presenceFrame({ conversation_id: CONV_GROUP, sender: BOB }),
+      );
+      assert.equal(captured.groupPresence.length, 2);
+      const members = captured.groupPresence[1][CONV_GROUP];
+      assert.deepEqual(Object.keys(members).sort(), [ALICE, BOB].sort());
+    } finally {
+      engine.dispose();
+      removeFakeBridge();
+    }
+  });
+
+  test("a group STOP records nothing for the member", async () => {
+    const captured = { presence: [], groupPresence: [], updated: [] };
+    const engine = newEngine(captured);
+    try {
+      assert.equal(await engine.init(), true);
+      await driveToLive(engine);
+      await linkStub.emitSyncMessage({
+        type: "conversation_updated",
+        conversation: {
+          id: CONV_GROUP,
+          title: "Group",
+          addresses: [ALICE, BOB],
+          last_message_preview: "",
+          last_message_at: 0,
+          unread: 0,
+          message_count: 0,
+          pinned: false,
+          archived: false,
+          muted: false,
+          blocked: false,
+        },
+      });
+      await linkStub.emitSyncMessage(
+        presenceFrame({ conversation_id: CONV_GROUP, sender: BOB }),
+      );
+      await linkStub.emitSyncMessage(
+        presenceFrame({
+          conversation_id: CONV_GROUP,
+          sender: BOB,
+          viewing: false,
+        }),
+      );
+      assert.equal(captured.groupPresence.length, 1);
     } finally {
       engine.dispose();
       removeFakeBridge();

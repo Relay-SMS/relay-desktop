@@ -57,6 +57,8 @@ export function resetSyncLink() {
   setMapsProviderCalls.length = 0;
   setChatColorCalls.length = 0;
   failNextSetChatColorCount = 0;
+  setChatBackgroundCalls.length = 0;
+  failNextSetChatBackgroundCount = 0;
   renameConversationCalls.length = 0;
   failNextRenameConversationCount = 0;
   cancelScheduledByIdCalls.length = 0;
@@ -339,6 +341,46 @@ export function getRenameConversationCalls() {
 /** `{ conversationId, color }` pairs `setChatColor` was called with, in order. */
 export function getSetChatColorCalls() {
   return setChatColorCalls.map((call) => ({ ...call }));
+}
+
+/**
+ * Round 72: `setChatBackground` calls, in order — the background-sync
+ * tests assert on them. `failNextSetChatBackground` makes the next
+ * one throw, for the offline path (the engine keeps the local pick —
+ * no revert for backgrounds). The engine imports this from `./link`,
+ * so the stub must export it or ESM linking fails for every engine
+ * test.
+ */
+const setChatBackgroundCalls = [];
+let failNextSetChatBackgroundCount = 0;
+
+export function failNextSetChatBackground() {
+  failNextSetChatBackgroundCount += 1;
+}
+
+export async function setChatBackground(
+  conversationId,
+  kind,
+  color,
+  imageB64,
+  brightness,
+) {
+  if (failNextSetChatBackgroundCount > 0) {
+    failNextSetChatBackgroundCount -= 1;
+    throw new Error("not connected");
+  }
+  setChatBackgroundCalls.push({
+    conversationId,
+    kind,
+    color,
+    imageB64,
+    brightness,
+  });
+}
+
+/** The `setChatBackground` calls, in order. */
+export function getSetChatBackgroundCalls() {
+  return setChatBackgroundCalls.map((call) => ({ ...call }));
 }
 
 export async function setPinnedMessage() {}

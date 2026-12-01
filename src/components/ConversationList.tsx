@@ -897,13 +897,12 @@ function ScheduledRowItem({
   // follows the thread (blue when encrypted, green when plain);
   // a per-chat color applies through the same accent vars the
   // thread uses (a gradient chat reads as its top color here —
-  // the viewport slicing is a thread effect). The title line
-  // above the bubble names the recipient — the list mixes
-  // conversations, so the avatar alone does not identify it.
-  // The whole row still opens the conversation; Cancel stops
-  // propagation, as before. The bubble row is left-aligned (next
-  // to the avatar), not pushed right like an outgoing thread
-  // bubble — see `.scheduled-view-bubble-row`.
+  // the viewport slicing is a thread effect). Round 72 — no
+  // recipient-name line above the bubble: the avatar identifies
+  // the recipient. The whole row still opens the conversation;
+  // Cancel stops propagation, as before. The bubble row is
+  // left-aligned (next to the avatar), not pushed right like an
+  // outgoing thread bubble — see `.scheduled-view-bubble-row`.
   const locked = conversation !== null && showComposerLock(conversation);
   const accentVars =
     conversation?.chatColor != null && conversation.chatColor !== ""
@@ -934,7 +933,6 @@ function ScheduledRowItem({
           <Avatar title={item.title} />
         ))}
       <div className="scheduled-thread-main">
-        <div className="row-title">{item.title}</div>
         <div className="message-row outgoing scheduled-view-bubble-row">
           <div className="message-row-bubble-wrap">
             <div

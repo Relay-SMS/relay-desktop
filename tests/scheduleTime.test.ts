@@ -98,44 +98,43 @@ describe("schedulePresets", () => {
 });
 
 describe("formatScheduledFor", () => {
-  // 2026-11-20 is a Friday; 11-23 is the following Monday.
-  test("same day reads Today", () => {
-    const now = at(2026, 11, 20, 10, 30);
+  // Round 72 — the full-date list-screen format, matching the phone
+  // (Kristin's decision, 2026-11-30): "Scheduled for: Nov 30, 2026,
+  // 10:49 PM", always, whatever the day. No more Today / Tomorrow /
+  // weekday / M-D, and no `now` argument — the format no longer
+  // depends on it. 2026-11-20 is a Friday; 11-23 the Monday after.
+  test("same day reads the full date", () => {
     assert.equal(
-      formatScheduledFor(at(2026, 11, 20, 22, 49), now),
-      "Scheduled for Today at 10:49 PM",
+      formatScheduledFor(at(2026, 11, 20, 22, 49)),
+      "Scheduled for: Nov 20, 2026, 10:49 PM",
     );
   });
 
-  test("tomorrow reads Tomorrow", () => {
-    const now = at(2026, 11, 20, 10, 30);
+  test("tomorrow reads the full date", () => {
     assert.equal(
-      formatScheduledFor(at(2026, 11, 21, 9, 0), now),
-      "Scheduled for Tomorrow at 9:00 AM",
+      formatScheduledFor(at(2026, 11, 21, 9, 0)),
+      "Scheduled for: Nov 21, 2026, 9:00 AM",
     );
   });
 
-  test("within the week reads the weekday short name", () => {
-    const now = at(2026, 11, 20, 10, 30);
+  test("within the week reads the full date, not the weekday", () => {
     assert.equal(
-      formatScheduledFor(at(2026, 11, 23, 10, 49), now),
-      "Scheduled for Mon at 10:49 AM",
+      formatScheduledFor(at(2026, 11, 23, 10, 49)),
+      "Scheduled for: Nov 23, 2026, 10:49 AM",
     );
   });
 
-  test("beyond the week reads M/D", () => {
-    const now = at(2026, 11, 20, 10, 30);
+  test("beyond the week reads the full date, not M/D", () => {
     assert.equal(
-      formatScheduledFor(at(2026, 11, 30, 10, 49), now),
-      "Scheduled for 11/30 at 10:49 AM",
+      formatScheduledFor(at(2026, 11, 30, 10, 49)),
+      "Scheduled for: Nov 30, 2026, 10:49 AM",
     );
   });
 
-  test("a stale past time falls back to Today", () => {
-    const now = at(2026, 11, 20, 10, 30);
+  test("a stale past time reads its real date, not Today", () => {
     assert.equal(
-      formatScheduledFor(at(2026, 11, 20, 9, 0), now),
-      "Scheduled for Today at 9:00 AM",
+      formatScheduledFor(at(2026, 11, 20, 9, 0)),
+      "Scheduled for: Nov 20, 2026, 9:00 AM",
     );
   });
 });

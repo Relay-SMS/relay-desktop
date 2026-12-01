@@ -11,6 +11,12 @@
 
 .app[data-theme="light"] {
   --canvas: #ffffff;
+  /* Round 72 — floating composer + glass fade: the tint of the
+     frosted scrim behind the thread header and composer, strongest
+     at the very top/bottom and fading to transparent into the
+     thread (see `.thread-header` / `.composer`). Per theme so the
+     frost matches the canvas it sits over. */
+  --glass-tint: rgba(255, 255, 255, 0.72);
   --surface: #f5f5f5;
   --surface-high: #e9e9e9;
   --surface-raised: #e9e9e9;
@@ -83,6 +89,7 @@
 
 .app[data-theme="dark"] {
   --canvas: #1b1b1b;
+  --glass-tint: rgba(27, 27, 27, 0.72);
   --surface: #1f1f1f;
   --surface-high: #292929;
   --surface-raised: #333333;
@@ -137,6 +144,7 @@
    with it, exactly as on mobile; the text stays fully readable. */
 .app[data-theme="dark"].amoled {
   --canvas: #000000;
+  --glass-tint: rgba(0, 0, 0, 0.72);
   --surface: #000000;
   --surface-high: #000000;
   --surface-raised: #000000;
@@ -813,7 +821,10 @@ button.list-banner {
   gap: 12px;
   width: calc(100% - 30px);
   margin: 0 15px;
-  padding: 10px;
+  /* Round 72 — roomier left edge: the avatar sits on 20px of left
+     padding (35px from the list edge with the margin) instead of
+     10px, so it no longer crowds the screen's left edge. */
+  padding: 10px 10px 10px 20px;
   text-align: left;
   /* Hover/active rounding matches the Files rows (16px). */
   border-radius: 16px;
@@ -822,11 +833,11 @@ button.list-banner {
 /* List density (Settings → Appearance): row padding variants.
    Standard is the default 10px above. */
 .app[data-density="comfort"] .conversation-row {
-  padding: 14px 10px;
+  padding: 14px 10px 14px 20px;
 }
 
 .app[data-density="compact"] .conversation-row {
-  padding: 6px 10px;
+  padding: 6px 10px 6px 20px;
 }
 
 .conversation-row:hover,
@@ -1028,7 +1039,31 @@ button.list-banner {
   justify-content: center;
   flex-shrink: 0;
   user-select: none;
-  overflow: hidden;
+  /* Round 72 — the backing disc (below) must not be clipped, so the
+     avatar no longer clips its content: the <img> already clips
+     itself with its own border-radius, and the initials / glyphs fit.
+     `relative` anchors the disc. */
+  position: relative;
+}
+
+/* Round 72 — the backing disc: a solid circle in the canvas color,
+   2px larger on each side, drawn BEHIND the avatar. It replaces the
+   box-shadow ring (whose edge anti-aliased into a light, pixelated
+   fringe on black) and gives overlapping avatars a clean separation
+   — the front avatar's disc occludes the one behind it. On a canvas
+   background the disc blends in (no visible border); it only shows
+   as the clean gap between overlapping avatars. Scoped to the
+   conversation list, the thread's group avatars, and the typing
+   avatars. */
+.conversation-row .avatar::before,
+.message-row-avatar .avatar::before,
+.typing-avatars .avatar::before {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  border-radius: 50%;
+  background: var(--canvas);
+  z-index: -1;
 }
 
 /* An unknown number's avatar: the solid person glyph on the neutral
@@ -1083,6 +1118,21 @@ button.list-banner {
   gap: 12px;
   padding: 12px 20px;
   flex-shrink: 0;
+  /* Round 72 — floating composer + glass fade: no solid panel
+     behind the header — it floats over the thread background
+     (the pane carries the background now, see ThreadView). The
+     frost is the `backdrop-filter` blur of the background image
+     behind the bar, plus a tint scrim strongest at the very top
+     and fading to transparent at the bar's bottom edge, so the
+     glass fades into the thread. The avatar, title and action
+     buttons are in-flow content, untouched by the blur. The scrim
+     carries the fade on its own if a WebKitGTK build ever drops
+     the blur (backdrop-filter is supported since WebKitGTK 2.30;
+     the 2.54.0 layer/memory issue was fixed in 2.54.2, and only
+     two bars use it here). */
+  background: linear-gradient(to bottom, var(--glass-tint), transparent);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
 }
 
 .thread-header-text {
@@ -1232,6 +1282,31 @@ button.list-banner {
   flex: 1;
   overflow-y: auto;
   padding: 16px 20px;
+  /* Round 72 — floating composer + glass fade: the list's top and
+     bottom edges fade out (48px each end), so message bubbles
+     softly fade as they scroll toward the frosted header above
+     and the frosted composer below, instead of being cut by a
+     hard edge — the glass fading into the thread. The mask only
+     touches the list's content: the pane's background image
+     behind it stays full-strength, and the pinned banner,
+     floating date pill and scroll-down arrow live in
+     `.message-list-wrap` (outside this element), so they are not
+     faded. The blur itself lives on the bars; the mask is the
+     fade that carries the bubbles out. */
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    black 48px,
+    black calc(100% - 48px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    black 48px,
+    black calc(100% - 48px),
+    transparent 100%
+  );
 }
 
 /* The list's content box: the column flex + gap the list itself used
@@ -1305,14 +1380,17 @@ button.list-banner {
    The row gets the same 14px bottom margin as a reaction row, so
    the 8px hang never overlaps the next message. The reaction chip
    sits at the opposite (inner) corner, so the two never collide. */
+/* Round 72 — no box-shadow ring here any more: the inner avatar's
+   backing disc (see .avatar::before) is the separation now. `left`
+   moved from -8px to -4px so the avatar sits further from the
+   screen's left edge. */
 .message-row-avatar {
   position: absolute;
-  left: -8px;
+  left: -4px;
   bottom: -8px;
   width: 24px;
   height: 24px;
   border-radius: 50%;
-  box-shadow: 0 0 0 2px var(--canvas);
   flex-shrink: 0;
 }
 
@@ -1398,6 +1476,11 @@ button.list-banner {
   margin-bottom: 2px;
   border-radius: 8px;
   background: rgba(0, 0, 0, 0.25);
+  cursor: pointer;
+}
+
+.bubble-quote:hover {
+  background: rgba(0, 0, 0, 0.35);
 }
 
 .bubble-quote-sender {
@@ -2307,9 +2390,8 @@ button.list-banner {
   flex-shrink: 0;
 }
 
-.typing-avatars .avatar {
-  box-shadow: 0 0 0 2px var(--canvas);
-}
+/* Round 72 — the typing-avatar box-shadow ring is gone: the backing
+   disc (see .avatar::before) separates overlapping avatars now. */
 
 .typing-avatars .avatar + .avatar {
   margin-left: -6px;
@@ -2335,6 +2417,17 @@ button.list-banner {
   gap: 4px;
   padding: 12px 20px 14px;
   flex-shrink: 0;
+  /* Round 72 — floating composer + glass fade: no solid panel
+     behind the input bar — only the input pill (its own solid
+     `--surface-high`) and the blue send/mic circle (its own solid
+     brand/green) float over the thread background. The frost
+     mirrors the header's: blur + tint scrim, strongest at the
+     very bottom and fading to transparent at the bar's top edge.
+     The in-flow icon buttons and input keep their own
+     backgrounds, so they stay readable over any background. */
+  background: linear-gradient(to top, var(--glass-tint), transparent);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
 }
 
 .composer-icon-button {
@@ -4813,9 +4906,16 @@ button.list-banner {
   cursor: default;
 }
 
+/* Round 72 — the "Scheduled for" line matches the message
+   timestamp/status line exactly: `.bubble-meta` is 11px and an
+   outgoing bubble's meta is `var(--bubble-meta-outgoing)`
+   (white 75% in both themes). No extra opacity — the color value
+   itself is the timestamp's. (On the inline thread bubble the
+   whole bubble is still at 50% opacity, so the line reads dimmer
+   there, the same as the message text above it.) */
 .scheduled-bubble-when {
-  font-size: calc(12px * var(--message-text-scale, 1));
-  opacity: 0.8;
+  font-size: 11px;
+  color: var(--bubble-meta-outgoing);
 }
 
 .scheduled-cancel {
@@ -4872,14 +4972,26 @@ button.list-banner {
   gap: 6px;
 }
 
-.scheduled-thread-main .row-title {
-  flex: none;
+/* Round 72 — the Scheduled view bubble row: left-aligned next to
+   the avatar, NOT pushed right like an outgoing thread bubble.
+   The three-class selector is deliberate: `.message-row.outgoing`
+   (0,2,0) sets `justify-content: flex-end`, and a bare
+   `.scheduled-view-bubble-row` (0,1,0) LOSES to it — the bubble
+   was pushed right, leaving the massive gap on the left. (0,3,0)
+   wins, so the bubble sits next to the avatar. */
+.message-row.outgoing.scheduled-view-bubble-row {
+  justify-content: flex-start;
   width: 100%;
 }
 
-.scheduled-view-bubble-row {
-  justify-content: flex-start;
-  width: 100%;
+/* Round 72 — the Scheduled view bubble fills the space: the thread
+   wrap caps at 70% (and `min(70%, 350px)` for smart links), which
+   kept even a left-aligned scheduled bubble narrow. The scheduled
+   bubble may use the full main-column width; short messages still
+   hug their content (shrink-to-fit), only long ones stretch. */
+.message-row.outgoing.scheduled-view-bubble-row
+  .message-row-bubble-wrap {
+  max-width: 100%;
 }
 
 /* ---------- Settings ---------- */

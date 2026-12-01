@@ -11,11 +11,13 @@ import {
   clearChatBackground,
   defaultBrightness,
   downscaleBackgroundImage,
+  effectiveBrightness,
   getChatBackground,
   getChatBrightness,
   setChatBackground,
   setChatBrightness,
   type ChatBackground,
+  type ChatBackgroundPick,
 } from "../lib/chatBackground";
 import {
   chatBackgroundImageUrl,
@@ -61,9 +63,23 @@ interface ChatColorsPopupProps {
   onPick?: (conversationId: string, color: string | null) => void;
   /** Round 71, item 15 — fired after every background / brightness
    * pick, so App re-reads the background store and the thread
-   * re-renders live. Backgrounds are local-only (no phone
-   * write-through). */
+   * re-renders live. (The sync send is the separate
+   * `onBackgroundPick` below.) */
   onBackgroundChange?: () => void;
+  /**
+   * Round 72 — background sync: fired on every background pick
+   * COMMIT (a color pick, an image pick, a clear, or a brightness
+   * slider release), so App can send the pick to the hub. The local
+   * store is already updated by the time this fires. Carries the
+   * pick itself — for a fresh image pick the downscaled bytes ride
+   * along (no extra file read); a brightness commit carries no
+   * bytes (the sender re-reads the local file). Gradients do NOT
+   * sync (a background is a color or an image, never a gradient).
+   */
+  onBackgroundPick?: (
+    conversationId: string,
+    pick: ChatBackgroundPick,
+  ) => void;
   onClose: () => void;
 }
 
@@ -97,6 +113,7 @@ export function ChatColorsPopup({
   onSelect,
   onPick,
   onBackgroundChange,
+  onBackgroundPick,
   onClose,
 }: ChatColorsPopupProps) {
   const ref = useRef<HTMLDivElement>(null);
@@ -122,6 +139,14 @@ export function ChatColorsPopup({
   const [backgroundImageUrl, setBackgroundImageUrl] = useState<string | null>(
     null,
   );
+  // Round 72 — a failed image pick / save, shown in the Background
+  // section instead of silently keeping the old background.
+  const [backgroundError, setBackgroundError] = useState<string | null>(
+    null,
+  );
+  // Round 72 — the brightness last synced to the hub, so a slider
+  // release that changed nothing sends no redundant frame.
+  const lastSyncedBrightness = useRef<number | null>(null);
 
   // What "no override" looks like: the app accent, or default blue
   // when the app accent is unset (or unparseable). Normalized, so
@@ -227,17 +252,31 @@ export function ChatColorsPopup({
     setChatBackground(conversationId, hex);
     setBackground(getChatBackground(conversationId));
     setBrightness(getChatBrightness(conversationId));
+    setBackgroundError(null);
     onBackgroundChange?.();
+    // Round 72 — background sync: the color pick goes to the hub.
+    onBackgroundPick?.(conversationId, { kind: "color", color: hex });
   };
 
   const chooseBackgroundImage = async (file: File) => {
+    setBackgroundError(null);
     const bytes = await downscaleBackgroundImage(file);
-    if (bytes === null) return;
+    if (bytes === null) {
+      // A file that cannot be read or decoded — say so instead of
+      // silently keeping the old background.
+      setBackgroundError("Couldn't read that image. Try a different file.");
+      return;
+    }
     const relativePath = await saveChatBackgroundImage(
       conversationId,
       bytes,
     );
-    if (relativePath === null) return;
+    if (relativePath === null) {
+      // The write failed (missing scope, full disk) — say so instead
+      // of silently keeping the old background.
+      setBackgroundError("Couldn't save the background. Try again.");
+      return;
+    }
     // Replacing an image background deletes the old file (after
     // the new one lands, so a failed save keeps the old image).
     if (
@@ -250,6 +289,20 @@ export function ChatColorsPopup({
     setBackground(getChatBackground(conversationId));
     setBrightness(getChatBrightness(conversationId));
     onBackgroundChange?.();
+    // Round 72 — background sync: the image pick goes to the hub
+    // with its downscaled bytes and the effective brightness
+    // (picking resets the stored override, so this is the
+    // per-theme default).
+    const effective = effectiveBrightness(
+      getChatBrightness(conversationId),
+      dark,
+    );
+    lastSyncedBrightness.current = effective;
+    onBackgroundPick?.(conversationId, {
+      kind: "image",
+      bytes,
+      brightness: effective,
+    });
   };
 
   const clearBackground = () => {
@@ -259,7 +312,11 @@ export function ChatColorsPopup({
     clearChatBackground(conversationId);
     setBackground(getChatBackground(conversationId));
     setBrightness(getChatBrightness(conversationId));
+    setBackgroundError(null);
     onBackgroundChange?.();
+    // Round 72 — background sync: the clear goes to the hub.
+    lastSyncedBrightness.current = null;
+    onBackgroundPick?.(conversationId, { kind: "clear" });
   };
 
   const changeBrightness = (next: number) => {
@@ -268,6 +325,20 @@ export function ChatColorsPopup({
     // Live preview: the thread behind the popup re-renders on
     // every drag step (App bumps its background version).
     onBackgroundChange?.();
+  };
+
+  // Round 72 — background sync: the brightness commit (slider
+  // release / keyboard commit), NOT every drag step — a full image
+  // frame per step would spam the hub. The bytes ride along only
+  // for a fresh pick; here the sender re-reads the local file. A
+  // release that changed nothing sends nothing.
+  const commitBrightness = (value: number) => {
+    if (lastSyncedBrightness.current === value) return;
+    lastSyncedBrightness.current = value;
+    onBackgroundPick?.(conversationId, {
+      kind: "image",
+      brightness: value,
+    });
   };
 
   // The custom color input needs a hex: the current solid, a
@@ -416,6 +487,11 @@ export function ChatColorsPopup({
           </button>
         )}
       </div>
+      {backgroundError !== null && (
+        <p className="chat-colors-background-error" role="alert">
+          {backgroundError}
+        </p>
+      )}
       {background?.kind === "image" && (
         <label className="chat-colors-brightness">
           <span className="chat-colors-brightness-label">Brightness</span>
@@ -428,6 +504,12 @@ export function ChatColorsPopup({
             step={1}
             value={brightness ?? defaultBrightness(dark)}
             onChange={(e) => changeBrightness(Number(e.target.value))}
+            onPointerUp={(e) =>
+              commitBrightness(Number(e.currentTarget.value))
+            }
+            onKeyUp={(e) =>
+              commitBrightness(Number(e.currentTarget.value))
+            }
           />
         </label>
       )}

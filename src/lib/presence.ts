@@ -8,11 +8,12 @@
  * fed by `presence` frames; this module resolves that map to header
  * text, following the `typing.ts` split.
  *
- * The phone does NOT forward presence yet (no `PresenceSyncForwarder`
- * on the hub — only typing has one): until it does, the engine's map
- * stays empty and the header keeps the phone number, exactly like
- * mobile with no signal. The frame the phone must send is documented
- * on `onPresence` in `sync.ts`.
+ * The phone forwards presence (a `PresenceSyncForwarder` on the hub,
+ * round 69) and sends the full last-seen set on (re)connect (the
+ * presence snapshot, round 71, item 7); the engine (`src/lib/sync.ts`)
+ * owns the live per-conversation last-seen map fed by `presence`
+ * frames, and this module resolves that map to header text,
+ * following the `typing.ts` split.
  */
 
 /** A peer counts as "Active now" this long after its last VIEWING. */
@@ -37,10 +38,33 @@ export const PRESENCE_ACTIVE_TICK_MS = 5_000;
  * The live presence snapshot for the app shell: conversation id →
  * the epoch-millis of the peer's last VIEWING signal (receipt time
  * on this desktop's clock). Only conversations with a signal appear.
- * 1:1 only — the phone's presence packet is 1:1 (no group id), so
- * groups never get an entry.
+ * 1:1 only — a group conversation's presence lives in
+ * `GroupPresenceByConversation` instead (per member), so groups
+ * never get an entry here.
  */
 export type PresenceByConversation = Record<string, number>;
+
+/** One group member's last VIEWING signal (sender = canonical address). */
+export interface GroupPresenceMember {
+  sender: string;
+  lastSeenMs: number;
+}
+
+/**
+ * The live group-presence snapshot for the app shell (round 72,
+ * item 3): group conversation id → member address → the
+ * epoch-millis of that member's last VIEWING signal (receipt time
+ * on this desktop's clock). Only members with a signal appear.
+ * Live only — the phone's presence snapshot carries no per-member
+ * group entries, so this map is in-memory (it clears on a cache
+ * wipe, like the 1:1 map) and fills from live `presence` frames.
+ * Entries age naturally: the header re-resolves against `now`, so
+ * a stale timestamp reads as "Last seen …", never as active.
+ */
+export type GroupPresenceByConversation = Record<
+  string,
+  Record<string, number>
+>;
 
 /** Whether the peer counts as active from a signal last seen at [lastSeenMs]. */
 export function isPresenceActive(lastSeenMs: number, nowMs: number): boolean {
@@ -110,4 +134,44 @@ export function resolvePresenceStatus(
     case "longAgo":
       return { text: "Last seen a long time ago", active: false };
   }
+}
+
+/**
+ * The header status for a group's members (round 72, item 3) —
+ * the group counterpart of `resolvePresenceStatus`, per member:
+ *
+ * - one or more members inside the active window → "{names} active
+ *   now" (green), the active members' display names joined with
+ *   ", ";
+ * - nobody active but members with a signal → the most recently
+ *   seen member's "Last seen …" (grey), e.g. "Alice last seen 5
+ *   mins ago" — the 1:1 wording with the member's name in front
+ *   (the leading "Last" lowercases to "last");
+ * - no member with a signal → null, and the header keeps the
+ *   member list, like a 1:1 with no presence.
+ *
+ * `resolveName` turns a member's canonical address into its display
+ * name (contact name, else the formatted number) — the caller owns
+ * that mapping, this module owns the wording.
+ */
+export function resolveGroupPresenceStatus(
+  members: GroupPresenceMember[],
+  nowMs: number,
+  resolveName: (sender: string) => string,
+): { text: string; active: boolean } | null {
+  const known = members.filter((m) => m.lastSeenMs > 0);
+  if (known.length === 0) return null;
+  const active = known.filter((m) => isPresenceActive(m.lastSeenMs, nowMs));
+  if (active.length > 0) {
+    const names = active.map((m) => resolveName(m.sender));
+    return { text: `${names.join(", ")} active now`, active: true };
+  }
+  const latest = known.reduce((a, b) =>
+    b.lastSeenMs > a.lastSeenMs ? b : a,
+  );
+  const status = resolvePresenceStatus(latest.lastSeenMs, nowMs);
+  if (status === null) return null;
+  const lastSeen =
+    status.text.charAt(0).toLowerCase() + status.text.slice(1);
+  return { text: `${resolveName(latest.sender)} ${lastSeen}`, active: false };
 }

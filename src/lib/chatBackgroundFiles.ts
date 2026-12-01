@@ -17,7 +17,11 @@
  */
 import { BaseDirectory } from "@tauri-apps/api/path";
 import { mkdir, remove, writeFile } from "@tauri-apps/plugin-fs";
-import { displayUrlFor } from "./attachments";
+import {
+  blobDisplayUrlFor,
+  cachedDisplayUrl,
+  displayUrlFor,
+} from "./attachments";
 import {
   CHAT_BACKGROUND_DIR,
   chatBackgroundRelativePath,
@@ -62,15 +66,70 @@ export async function deleteChatBackgroundFile(
 }
 
 /**
- * The display URL for a stored background image (an `asset://` URL,
- * memoized per path by `displayUrlFor`). Null when the path cannot
- * be resolved (the caller falls back to no background).
+ * Probe whether a URL actually loads (a `new Image()` load test).
+ * A CSS `background-image` fails SILENTLY — there is no `onerror`
+ * — so the background URL is verified before it is handed to a
+ * background. Resolves false on any load error, or on a load that
+ * never settles within the timeout. In a non-DOM environment (the
+ * node tests) there is no `Image` — the asset URL is assumed to
+ * load, so the node tests keep asserting the asset URL.
+ */
+function preloadImage(url: string): Promise<boolean> {
+  if (typeof Image === "undefined") return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const img = new Image();
+    const done = (ok: boolean) => {
+      clearTimeout(timer);
+      img.onload = null;
+      img.onerror = null;
+      resolve(ok);
+    };
+    const timer = setTimeout(() => done(false), 5000);
+    img.onload = () => done(true);
+    img.onerror = () => done(false);
+    img.src = url;
+  });
+}
+
+/**
+ * The display URL for a stored background image.
+ *
+ * The `asset://` URL is preferred (the webview loads it natively,
+ * no file read) — but whether the asset protocol serves app-data
+ * files is a device check, and a CSS `background-image` fails
+ * SILENTLY when it doesn't (no `onerror`). So the asset URL is
+ * preloaded with a JS `Image` first: when it loads, the asset URL
+ * is used; when it doesn't, the Blob-URL fallback
+ * (`blobDisplayUrlFor`, backgrounds are downscaled JPEGs) is used
+ * instead — the same fallback every media element carries, which
+ * is why message images and avatars show while a background
+ * picture never did. A path that already fell back to a blob URL
+ * keeps it (the fallback is recorded as the path's display URL, so
+ * a remount goes straight to the blob). Null when the file cannot
+ * be read at all (the caller falls back to no background).
+ *
+ * `probe` is injectable for the node tests (the real preload needs
+ * a DOM `Image`); callers pass nothing.
  */
 export async function chatBackgroundImageUrl(
   relativePath: string,
+  probe: (url: string) => Promise<boolean> = preloadImage,
 ): Promise<string | null> {
   try {
-    return await displayUrlFor(relativePath);
+    const cached = cachedDisplayUrl(relativePath);
+    if (cached !== null && cached.startsWith("blob:")) return cached;
+    let assetUrl: string;
+    try {
+      assetUrl = await displayUrlFor(relativePath);
+    } catch {
+      assetUrl = "";
+    }
+    if (assetUrl === "") {
+      return await blobDisplayUrlFor(relativePath, "image/jpeg");
+    }
+    if (assetUrl.startsWith("blob:")) return assetUrl;
+    if (await probe(assetUrl)) return assetUrl;
+    return await blobDisplayUrlFor(relativePath, "image/jpeg");
   } catch {
     return null;
   }

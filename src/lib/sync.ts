@@ -30,6 +30,7 @@
  */
 import {
   accentValueString,
+  parseAccentColor,
   parseAccentValue,
 } from "./accent";
 import {
@@ -49,6 +50,7 @@ import {
   localAvatarRelativePath,
   noteAttachmentId,
   rawNoteAttachmentId,
+  readCachedFile,
   writeVerifiedFile,
 } from "./attachments";
 import { findRestoredNoteTwins } from "./backup";
@@ -72,6 +74,20 @@ import {
   startOutgoingCall,
   type CallParty,
 } from "./calls";
+import {
+  chatBackgroundFileValue,
+  chatBackgroundRelativePath,
+  clearChatBackground as clearStoredChatBackground,
+  getChatBackground,
+  setChatBackground as storeChatBackground,
+  setChatBrightness as storeChatBrightness,
+  type ChatBackgroundPick,
+} from "./chatBackground";
+import {
+  deleteChatBackgroundFile,
+  saveChatBackgroundImage,
+} from "./chatBackgroundFiles";
+import { base64Decode, base64Encode } from "./notesCrypto";
 import {
   ContactDirectory,
   normalizePhone,
@@ -153,6 +169,7 @@ import {
   sendReadReceipt as invokeSendReadReceipt,
   sendTyping as invokeSendTyping,
   setCategoryMuted as invokeSetCategoryMuted,
+  setChatBackground as invokeSetChatBackground,
   setChatColor as invokeSetChatColor,
   setE2eVerified as invokeSetE2eVerified,
   setMapsProvider as invokeSetMapsProvider,
@@ -210,7 +227,10 @@ import type {
 } from "./types";
 import type { MapsProvider } from "./smartActions";
 import type { TypingSendersByConversation } from "./typing";
-import type { PresenceByConversation } from "./presence";
+import type {
+  GroupPresenceByConversation,
+  PresenceByConversation,
+} from "./presence";
 import {
   clearPresenceLastSeen,
   loadPresenceLastSeen,
@@ -401,6 +421,54 @@ export interface PhoneScheduledEntry {
 }
 
 /**
+ * One phone-originated scheduled entry, validated: a missing/blank
+ * row id or conversation id, a non-string body, or a non-finite,
+ * non-positive send time is malformed; so is an entry whose `state`
+ * is present and not `"pending"` (a fired or cancelled row must not
+ * render). A `title` is carried only when a non-empty string. Null
+ * when malformed — never a throw, so a bad frame can't kill the
+ * engine. Shared by the snapshot parser below and the live
+ * `scheduled_message_new` frame (round 72, item 1): the two carry
+ * the same entry shape, one in an `entries` array, one flat.
+ */
+function parsePhoneScheduledEntry(
+  entry: unknown,
+): PhoneScheduledEntry | null {
+  if (!isRecord(entry)) return null;
+  const messageId = asString(entry["message_id"], "");
+  const conversationId = asString(entry["conversation_id"], "");
+  const body = entry["body"];
+  const sendAt = entry["send_at"];
+  if (messageId === "" || conversationId === "") return null;
+  if (typeof body !== "string") return null;
+  if (typeof sendAt !== "number" || !Number.isFinite(sendAt) || sendAt <= 0) {
+    return null;
+  }
+  const state = entry["state"];
+  if (state !== undefined && state !== "pending") return null;
+  const title = entry["title"];
+  return {
+    messageId,
+    conversationId,
+    body,
+    sendAt,
+    ...(typeof title === "string" && title !== "" ? { title } : {}),
+  };
+}
+
+/**
+ * Parse a `scheduled_message_new` frame payload (round 72, item 1):
+ * the phone created a schedule live, so the payload IS one entry —
+ * the same shape as a snapshot entry, flat. Null when malformed
+ * (the caller drops it silently); never a throw.
+ */
+export function parseScheduledMessageNew(
+  payload: Record<string, unknown>,
+): PhoneScheduledEntry | null {
+  return parsePhoneScheduledEntry(payload);
+}
+
+/**
  * Parse a `scheduled_messages` frame payload (round 71, item 19):
  * the phone's full set of pending schedules, sent on (re)connect so
  * a linked device learns the schedules the phone itself created.
@@ -409,15 +477,12 @@ export interface PhoneScheduledEntry {
  *
  * The wire field is `entries` (an array of `{message_id,
  * conversation_id, body, send_at, state?, title?}` objects).
- * Entries with a missing/blank row id or conversation id, a
- * non-string body, or a non-finite, non-positive send time are
- * dropped; so are entries whose `state` is present and not
- * `"pending"` (a fired or cancelled row must not render). A payload
- * carrying no `entries` array is not a snapshot at all and yields
- * null (the caller drops it silently, keeping the list — a corrupt
- * frame must not wipe good data); a valid but empty snapshot yields
- * an empty array, which the caller applies as "no phone schedules".
- * Never a throw — a bad frame must not kill the engine.
+ * A payload carrying no `entries` array is not a snapshot at all
+ * and yields null (the caller drops it silently, keeping the list
+ * — a corrupt frame must not wipe good data); a valid but empty
+ * snapshot yields an empty array, which the caller applies as "no
+ * phone schedules". Duplicate row ids keep the last entry. Never a
+ * throw — a bad frame must not kill the engine.
  */
 export function parseScheduledMessagesSnapshot(
   payload: Record<string, unknown>,
@@ -426,28 +491,67 @@ export function parseScheduledMessagesSnapshot(
   if (!Array.isArray(raw)) return null;
   const found = new Map<string, PhoneScheduledEntry>();
   for (const entry of raw) {
-    if (!isRecord(entry)) continue;
-    const messageId = asString(entry["message_id"], "");
-    const conversationId = asString(entry["conversation_id"], "");
-    const body = entry["body"];
-    const sendAt = entry["send_at"];
-    if (messageId === "" || conversationId === "") continue;
-    if (typeof body !== "string") continue;
-    if (typeof sendAt !== "number" || !Number.isFinite(sendAt) || sendAt <= 0) {
-      continue;
-    }
-    const state = entry["state"];
-    if (state !== undefined && state !== "pending") continue;
-    const title = entry["title"];
-    found.set(messageId, {
-      messageId,
-      conversationId,
-      body,
-      sendAt,
-      ...(typeof title === "string" && title !== "" ? { title } : {}),
-    });
+    const parsed = parsePhoneScheduledEntry(entry);
+    if (parsed === null) continue;
+    found.set(parsed.messageId, parsed);
   }
   return [...found.values()];
+}
+
+/** One parsed `set_chat_background` frame (round 72 — background
+ * sync): a discriminated union, so `kind` narrows the payload. */
+export type SetChatBackgroundFrame =
+  | {
+      conversationId: string;
+      kind: "image";
+      /** Standard-base64 JPEG. */
+      imageB64: string;
+      /** Effective brightness 0–100 (null = absent). */
+      brightness: number | null;
+    }
+  | {
+      conversationId: string;
+      kind: "color";
+      /** `#RRGGBB`. */
+      color: string;
+    }
+  | { conversationId: string; kind: "clear" };
+
+/**
+ * Parse a `set_chat_background` frame payload (round 72 —
+ * background sync): the hub's background for one conversation —
+ * a background set on another linked device, or one of the hub's
+ * current backgrounds on (re)connect. Null when malformed (the
+ * caller drops it silently — a corrupt frame must not wipe a good
+ * background); never a throw. `brightness`, when present and
+ * numeric, is clamped to 0–100; a non-numeric brightness reads as
+ * absent (the image still applies).
+ */
+export function parseSetChatBackground(
+  payload: Record<string, unknown>,
+): SetChatBackgroundFrame | null {
+  const conversationId = asString(payload["conversation_id"], "");
+  if (conversationId === "") return null;
+  const kind = asString(payload["kind"], "");
+  if (kind === "image") {
+    const imageB64 = asString(payload["image_b64"], "");
+    if (imageB64 === "") return null;
+    const rawBrightness = asNumberOrNull(payload["brightness"]);
+    const brightness =
+      rawBrightness === null
+        ? null
+        : Math.min(100, Math.max(0, Math.round(rawBrightness)));
+    return { conversationId, kind: "image", imageB64, brightness };
+  }
+  if (kind === "color") {
+    const color = parseAccentColor(asString(payload["color"], ""));
+    if (color === null) return null;
+    return { conversationId, kind: "color", color };
+  }
+  if (kind === "clear") {
+    return { conversationId, kind: "clear" };
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -766,6 +870,17 @@ export interface SyncEngineCallbacks {
    * the app shell reads it.
    */
   onPresenceChanged?: (presence: PresenceByConversation) => void;
+  /**
+   * Round 72, item 3 — the live group-presence snapshot changed (a
+   * `presence` frame refreshed a group member's last-seen time).
+   * Group conversation id → member address → epoch-millis of that
+   * member's last VIEWING signal, on this desktop's clock; only
+   * members with a signal appear. Hub → desktop only — the desktop
+   * never sends presence. Optional: only the app shell reads it.
+   */
+  onGroupPresenceChanged?: (
+    presence: GroupPresenceByConversation,
+  ) => void;
   // ---- Slice 3: send + write-back ----
   /** A send just started: the optimistic row, to append to the thread. */
   onOptimisticMessage: (message: Message) => void;
@@ -868,6 +983,14 @@ export interface SyncEngineCallbacks {
    */
   onPhoneSchedules?: (entries: PhoneScheduledEntry[]) => void;
   /**
+   * The phone created a schedule live (`scheduled_message_new`,
+   * round 72, item 1): one new phone-originated schedule. The app
+   * merges it into its phone-originated view (upsert by phone row
+   * id) — the snapshot stays the reconciler. Optional: only the app
+   * shell reads it.
+   */
+  onPhoneScheduleNew?: (entry: PhoneScheduledEntry) => void;
+  /**
    * The phone cancelled a phone-originated schedule
    * (`schedule_cancelled` carrying `message_id`): the desktop drops
    * its local record for that row id. Fires for a cancel this
@@ -875,6 +998,16 @@ export interface SyncEngineCallbacks {
    * way the schedule is gone. Optional: only the app shell reads it.
    */
   onPhoneScheduleCancelled?: (messageId: string) => void;
+  // ---- Round 72: background sync ----
+  /**
+   * The hub set a conversation's background (`set_chat_background`
+   * frame — another linked device picked it, or the hub's own
+   * current backgrounds on (re)connect): the engine already stored
+   * it (file + localStorage), so the app just re-reads the
+   * background store and re-renders the thread. Optional: only the
+   * app shell reads it.
+   */
+  onChatBackgroundChanged?: (conversationId: string) => void;
   /**
    * The phone failed a cancel of a phone-originated schedule
    * (`message_failed` answering `cancel_scheduled_by_id`) — tell the
@@ -1601,6 +1734,14 @@ export class SyncEngine {
   // sweep: "Active now" flips off on the render side, from the
   // 45 s window in `src/lib/presence.ts`. Hub → desktop only.
   private presenceByConversation = new Map<string, number>();
+  // Round 72, item 3 — live group-presence state: group conversation
+  // id → member address → epoch-millis of that member's last VIEWING
+  // signal (receipt time, like the 1:1 map). In-memory only — the
+  // phone's presence snapshot carries no per-member group entries,
+  // so this fills from live `presence` frames and clears on a cache
+  // wipe, like the 1:1 map. Entries age naturally (the header
+  // re-resolves against now), so there is no sweep.
+  private groupPresenceByConversation = new Map<string, Map<string, number>>();
   // Round 69, item 3(a) — the highest "read up to" watermark already
   // sent per conversation: a receipt only goes out when the watermark
   // is higher than the last one sent (mobile's
@@ -1951,6 +2092,7 @@ export class SyncEngine {
     this.stopTypingSweep();
     this.typingByConversation.clear();
     this.presenceByConversation.clear();
+    this.groupPresenceByConversation.clear();
     this.readReceiptLastSentUpTo.clear();
     this.unlisten?.();
     this.unlisten = null;
@@ -2339,7 +2481,10 @@ export class SyncEngine {
     // them (the new hub's threads have nothing sent yet). Round 71
     // — the persisted last-seen copy goes with them for the same
     // reason: stale ids from the old hub must not resurface.
+    // Round 72 — the group-presence map goes with them for the
+    // same reason (its keys are the old hub's group ids).
     this.presenceByConversation.clear();
+    this.groupPresenceByConversation.clear();
     clearPresenceLastSeen();
     this.readReceiptLastSentUpTo.clear();
     // The cache is gone: fetch-on-open state goes with it, so the
@@ -4140,6 +4285,59 @@ export class SyncEngine {
   }
 
   /**
+   * Round 72 — background sync: send this desktop's background pick
+   * to the hub (`set_chat_background` frame). The hub applies it and
+   * forwards it to the other linked devices; it answers nothing, and
+   * the applied background rides back on the hub's
+   * `set_chat_background` echo. Unlike `setChatColor` there is NO
+   * revert on failure: the local pick already applied and stays —
+   * a background picked while offline stays local-only until
+   * re-picked (there is no reconnect re-send, which could clobber a
+   * newer phone-side pick). An image pick carries its downscaled
+   * bytes; a brightness-only change carries no bytes and the local
+   * file is re-read here, so the hub still gets the full frame.
+   * A missing image file sends nothing (the local background is
+   * broken too — there is nothing to sync).
+   */
+  async setChatBackground(
+    conversationId: string,
+    pick: ChatBackgroundPick,
+  ): Promise<void> {
+    try {
+      let color: string | null = null;
+      let imageB64: string | null = null;
+      let brightness: number | null = null;
+      if (pick.kind === "color") {
+        color = pick.color;
+      } else if (pick.kind === "image") {
+        brightness = pick.brightness ?? null;
+        let bytes = pick.bytes;
+        if (bytes === undefined) {
+          try {
+            bytes = await readCachedFile(
+              chatBackgroundRelativePath(conversationId),
+            );
+          } catch {
+            bytes = undefined;
+          }
+        }
+        if (bytes === undefined) return;
+        imageB64 = base64Encode(bytes);
+      }
+      await invokeSetChatBackground(
+        conversationId,
+        pick.kind,
+        color,
+        imageB64,
+        brightness,
+      );
+    } catch {
+      // Not connected (or the file read failed): the local pick
+      // stays, per the doc above — no revert, no error.
+    }
+  }
+
+  /**
    * Round 71, group UI — ask the phone to rename a group. The wire
    * field is `custom_name` (see SYNC_PROTOCOL.md). No optimistic
    * change: the new name rides back on the phone's
@@ -4581,6 +4779,15 @@ export class SyncEngine {
           break;
         case "scheduled_messages":
           this.onPhoneSchedulesSnapshot(payload);
+          break;
+        case "scheduled_message_new":
+          this.onPhoneScheduleNew(payload);
+          break;
+        case "scheduled_message_cancelled":
+          this.onPhoneScheduleCancelledLive(payload);
+          break;
+        case "set_chat_background":
+          await this.onChatBackground(payload);
           break;
         case "dial_result":
           this.onDialResult(payload);
@@ -5501,13 +5708,11 @@ export class SyncEngine {
    * Round 69, item 3(b) — a peer's presence frame from the hub:
    * `{"type":"presence","conversation_id":"123","sender":"+14845551234",
    * "viewing":true,"t":1732800000000}`. Hub → desktop only; the
-   * desktop never sends presence. THE PHONE DOES NOT SEND THIS FRAME
-   * YET — there is no `PresenceSyncForwarder` on the hub (only
-   * typing has one, `TypingSyncForwarder`): until the phone gains
-   * one, this handler never fires and the header keeps the phone
-   * number. The frame mirrors `typing` exactly (same fields, same
-   * decimal-string conversation id, same `t` semantics), so the
-   * phone side is a copy of the typing forwarder fed by the
+   * desktop never sends presence. The phone forwards it (a
+   * `PresenceSyncForwarder` on the hub, round 69) and sends the full
+   * last-seen set on (re)connect (the presence snapshot, round 71).
+   * The frame mirrors `typing` exactly (same fields, same
+   * decimal-string conversation id, same `t` semantics), fed by the
    * presence receive path (`PresencePacket` 0x06 VIEWING / STOP).
    *
    * VIEWING (`viewing: true`) records receipt time as the peer's
@@ -5520,8 +5725,10 @@ export class SyncEngine {
    * peer left, not that the timestamp is gone. A malformed frame
    * (missing conversation id or sender, or a non-boolean `viewing`)
    * is dropped silently, never a throw — a bad frame must not kill
-   * the engine. 1:1 only on the phone; a group frame would carry a
-   * sender the header never shows, so it is dropped here too.
+   * the engine. For a group conversation (round 72, item 3) the
+   * frame carries the viewing MEMBER as `sender`, and the signal is
+   * stored per-member in the group map (the 1:1 map is per
+   * conversation, so a group entry there would be meaningless).
    *
    * Expiry runs on this desktop's OWN clock, from receipt time; the
    * frame's `t` (the hub's receipt time) is informational only and
@@ -5536,7 +5743,19 @@ export class SyncEngine {
     if (typeof payload.viewing !== "boolean") return;
     // `t` is informational only — last-seen is receipt time.
     if (!payload.viewing) return;
-    if (this.isGroupById.get(conversationId) === true) return;
+    if (this.isGroupById.get(conversationId) === true) {
+      // Round 72, item 3 — a group member's VIEWING: per-member,
+      // keyed by the sender. In-memory only (the snapshot carries
+      // no per-member group entries).
+      let members = this.groupPresenceByConversation.get(conversationId);
+      if (members === undefined) {
+        members = new Map<string, number>();
+        this.groupPresenceByConversation.set(conversationId, members);
+      }
+      members.set(sender, Date.now());
+      this.emitGroupPresenceChanged();
+      return;
+    }
     this.presenceByConversation.set(conversationId, Date.now());
     this.persistPresence();
     this.emitPresenceChanged();
@@ -5555,7 +5774,9 @@ export class SyncEngine {
    * last-seen time would be erased. A live VIEWING after the
    * snapshot still overwrites its entry with receipt time (the
    * heartbeat keeps a currently-viewing peer fresh). Group entries
-   * are dropped, like the live path (presence is 1:1 only). A
+   * are dropped — the snapshot carries no per-member sender, so
+   * group presence stays live-only (see `onPresence`): a group
+   * member's last-seen arrives on a live frame, not here. A
    * malformed frame (null parse) is dropped silently, keeping the
    * map; a valid empty snapshot clears it. The snapshot also writes
    * through to the persisted store (`persistPresence`), so the
@@ -5578,17 +5799,107 @@ export class SyncEngine {
    * snapshot, round 71, item 19): the phone is the source of truth
    * for the schedules it created, so the app replaces its view of
    * phone-originated schedules wholesale with these entries. A
-   * malformed frame is dropped silently, keeping the list. Note the
-   * snapshot is the only reconciliation for phone-originated
-   * schedules: one created on the phone while this desktop is
-   * already connected appears only on the next (re)connect, and one
-   * that fires or is cancelled elsewhere disappears on the next
-   * snapshot — live updates are a follow-on, not this item.
+   * malformed frame is dropped silently, keeping the list. The
+   * snapshot is the reconciler for phone-originated schedules — the
+   * live `scheduled_message_new` / `scheduled_message_cancelled`
+   * frames (round 72, item 1) merge between snapshots, so a schedule
+   * created or cancelled while this desktop is already connected
+   * lands at once instead of waiting for the next (re)connect.
    */
   private onPhoneSchedulesSnapshot(payload: Record<string, unknown>): void {
     const entries = parseScheduledMessagesSnapshot(payload);
     if (entries === null) return;
     this.callbacks.onPhoneSchedules?.(entries);
+  }
+
+  /**
+   * The phone created a schedule live (`scheduled_message_new`,
+   * round 72, item 1): one entry, the same shape as a snapshot
+   * entry, flat. A malformed frame is dropped silently — the next
+   * snapshot reconciles. The app upserts it by phone row id; the
+   * snapshot stays the reconciler, so a missed live frame heals on
+   * the next (re)connect.
+   */
+  private onPhoneScheduleNew(payload: Record<string, unknown>): void {
+    const entry = parseScheduledMessageNew(payload);
+    if (entry === null) return;
+    this.callbacks.onPhoneScheduleNew?.(entry);
+  }
+
+  /**
+   * The phone cancelled a schedule live (`scheduled_message_cancelled`,
+   * round 72, item 1): the schedule is gone, whoever cancelled it —
+   * the phone itself, this desktop, or another linked device. The
+   * wire field is the phone's scheduled-message row id
+   * (`message_id`); a blank id is dropped silently. Fires the same
+   * `onPhoneScheduleCancelled` as the `schedule_cancelled` ack, so
+   * the app's removal path is one place. A pending by-id cancel for
+   * the row clears too (its ack is now moot — the schedule is gone
+   * either way).
+   */
+  private onPhoneScheduleCancelledLive(
+    payload: Record<string, unknown>,
+  ): void {
+    const messageId = asString(payload.message_id, "");
+    if (messageId === "") return;
+    this.pendingCancelsById.delete(messageId);
+    this.callbacks.onPhoneScheduleCancelled?.(messageId);
+  }
+
+  /**
+   * The hub set a conversation's background (`set_chat_background`,
+   * round 72 — background sync): a background picked on another
+   * linked device, or one of the hub's current backgrounds on
+   * (re)connect. Applies it locally (file + store) and tells the
+   * app to re-read the background store — the ThreadView
+   * background effect picks it up. A malformed frame, undecodable
+   * base64, or a failed file write drops silently, keeping the old
+   * background (the next (re)connect re-sends the hub's current
+   * set). Never re-sends to the hub: this is the receive path, not
+   * a pick — echoing it back would loop the frame between devices.
+   */
+  private async onChatBackground(
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const parsed = parseSetChatBackground(payload);
+    if (parsed === null) return;
+    const { conversationId } = parsed;
+    if (parsed.kind === "image") {
+      let bytes: Uint8Array;
+      try {
+        bytes = base64Decode(parsed.imageB64);
+      } catch {
+        return;
+      }
+      const relativePath = await saveChatBackgroundImage(
+        conversationId,
+        bytes,
+      );
+      if (relativePath === null) return;
+      // Storing the background resets the brightness override, so
+      // the received brightness is stored after it.
+      storeChatBackground(
+        conversationId,
+        chatBackgroundFileValue(relativePath),
+      );
+      if (parsed.brightness !== null) {
+        storeChatBrightness(conversationId, parsed.brightness);
+      }
+    } else {
+      // Replacing an image background deletes its file (the image
+      // path is per-conversation, so a new image overwrites it in
+      // place above — only a color or a clear needs the delete).
+      const current = getChatBackground(conversationId);
+      if (current?.kind === "image") {
+        void deleteChatBackgroundFile(current.file);
+      }
+      if (parsed.kind === "color") {
+        storeChatBackground(conversationId, parsed.color);
+      } else {
+        clearStoredChatBackground(conversationId);
+      }
+    }
+    this.callbacks.onChatBackgroundChanged?.(conversationId);
   }
 
   /**
@@ -5618,6 +5929,28 @@ export class SyncEngine {
 
   private emitPresenceChanged(): void {
     this.callbacks.onPresenceChanged?.(this.presenceSnapshot());
+  }
+
+  /**
+   * The live group-presence snapshot for the app shell: group
+   * conversation id → member address → epoch-millis of that
+   * member's last VIEWING signal. Only members with a signal
+   * appear — a plain object, so React state can hold it as-is.
+   */
+  private groupPresenceSnapshot(): GroupPresenceByConversation {
+    const snapshot: GroupPresenceByConversation = {};
+    for (const [conversationId, members] of this.groupPresenceByConversation) {
+      const perMember: Record<string, number> = {};
+      for (const [sender, lastSeenMs] of members) {
+        perMember[sender] = lastSeenMs;
+      }
+      snapshot[conversationId] = perMember;
+    }
+    return snapshot;
+  }
+
+  private emitGroupPresenceChanged(): void {
+    this.callbacks.onGroupPresenceChanged?.(this.groupPresenceSnapshot());
   }
 
   /**
@@ -6995,22 +7328,54 @@ export class SyncEngine {
    * Fill in reply quotes: the quoted message usually sits in the same
    * batch (checked first, free); otherwise it is looked up in the
    * cache. A missing original gets a placeholder, never a crash.
+   *
+   * Round 72 — the quoted sender's display name: 1:1 incoming
+   * messages carry no `senderName` at map time (the thread header
+   * already says who it is), so a bare `senderName ??` number
+   * fallback showed the NUMBER in the quote. Resolve through the
+   * contact directory, then the 1:1 conversation title (the other
+   * participant's name), before falling back to the number. Group
+   * titles are group names, never sender names, so the title
+   * fallback only applies to 1:1 conversations.
    */
   private async resolveQuotes(batch: Message[]): Promise<void> {
     const byId = new Map(batch.map((m) => [m.id, m]));
+    // Lazily-loaded 1:1 conversation titles, fetched once per batch
+    // and only when a quote actually needs one.
+    let oneToOneTitles: Map<string, string> | null = null;
+    const getOneToOneTitle = async (
+      conversationId: string,
+    ): Promise<string | null> => {
+      if (!oneToOneTitles) {
+        oneToOneTitles = new Map(
+          (await listConversations().catch(() => []))
+            .filter((c) => !c.isGroup)
+            .map((c) => [c.id, c.title]),
+        );
+      }
+      return oneToOneTitles.get(conversationId) ?? null;
+    };
     for (const message of batch) {
       const replyToId = message.replyToMessageId;
       if (!replyToId) continue;
       const quoted =
         byId.get(replyToId) ?? (await getMessageById(replyToId));
       if (quoted) {
+        let sender: string;
+        if (quoted.isOutgoing) {
+          sender = "You";
+        } else if (quoted.senderName) {
+          sender = quoted.senderName;
+        } else if (quoted.address !== undefined && quoted.address !== "") {
+          sender =
+            this.directory.lookup(quoted.address)?.displayName ??
+            (await getOneToOneTitle(quoted.conversationId)) ??
+            formatPhoneNumberForDisplay(quoted.address);
+        } else {
+          sender = "";
+        }
         message.replyTo = {
-          sender: quoted.isOutgoing
-            ? "You"
-            : (quoted.senderName ??
-              (quoted.address !== undefined
-                ? formatPhoneNumberForDisplay(quoted.address)
-                : "")),
+          sender,
           body:
             quoted.body.trim().length > 0
               ? quoted.body

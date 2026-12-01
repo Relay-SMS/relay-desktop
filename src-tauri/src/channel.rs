@@ -110,6 +110,22 @@ const SYNC_MESSAGE_TYPES: &[&str] = &[
     // Scheduled view never shows phone schedules. The frontend
     // engine already handles the frame.
     "scheduled_messages",
+    // Round 72, item 1 — the live scheduled updates: the phone
+    // pushes one new schedule (`scheduled_message_new`) or one
+    // live cancel (`scheduled_message_cancelled`) while the desktop
+    // is already connected, so the Scheduled view updates at once
+    // instead of waiting for the next snapshot. Same allowlist rule
+    // as the snapshot above — without these the forwarder drops
+    // them and the live merge never runs.
+    "scheduled_message_new",
+    "scheduled_message_cancelled",
+    // Round 72 — background sync: the hub's `set_chat_background`
+    // frame (a background set on another linked device, or the
+    // hub's own current backgrounds on (re)connect). Without this
+    // the forwarder silently drops the frame and the desktop never
+    // learns a phone-side background. The frontend engine already
+    // handles the frame.
+    "set_chat_background",
     // Slice 4: attachment download + upload acks. These five are every
     // server→client type §4 defines — the other three §4 types
     // (`attachment_request`, `attachment_upload_start`,
@@ -1439,6 +1455,9 @@ mod tests {
             // Round 67 item 14 — custom category sync: the phone's
             // full custom-category state.
             "custom_categories",
+            // Round 72 — background sync: the hub's
+            // `set_chat_background` frame.
+            "set_chat_background",
             // Round 57 — maps provider sync: the phone's choice +
             // write marker (`set_maps_provider` is client→server,
             // so it stays out of this server→client list).

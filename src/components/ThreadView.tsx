@@ -55,6 +55,7 @@ import {
   delayedSendCountdownLabel,
   type PendingDelayedSend,
 } from "../lib/delayedSend";
+import { planJumpToMessage } from "../lib/messageJump";
 import { noteAttachmentId } from "../lib/attachments";
 import { micButtonClassName, voiceLabel } from "../lib/voiceRecorder";
 import { VoiceRecorder } from "./VoiceRecorder";
@@ -85,8 +86,9 @@ import { formatTypingText, resolveTypingNames, type TypingSendersByConversation 
 import {
   PRESENCE_ACTIVE_TICK_MS,
   PRESENCE_TICK_MS,
-  isPresenceActive,
+  resolveGroupPresenceStatus,
   resolvePresenceStatus,
+  type GroupPresenceByConversation,
   type PresenceByConversation,
 } from "../lib/presence";
 import { formatReadLabel, isReadOutgoing } from "../lib/readReceipts";
@@ -326,6 +328,15 @@ interface ThreadViewProps {
    * 1:1 only — presence is a 1:1 signal, so groups never show it.
    */
   presenceByConversation?: PresenceByConversation;
+  /**
+   * Round 72, item 3 — the engine's live group-presence snapshot
+   * (App-owned): group conversation id → member address →
+   * epoch-millis of that member's last VIEWING signal. Absent
+   * outside the desktop app (the preview has no sync). The thread
+   * reads only its own conversation's members, groups only — the
+   * 1:1 status above covers one-to-ones.
+   */
+  groupPresenceByConversation?: GroupPresenceByConversation;
   /**
    * Round 69, item 3(c) — open the Details column for the open
    * thread (App-owned: `setDetailOpen(true)`). The header name tap
@@ -606,6 +617,7 @@ export function ThreadView({
   typingByConversation,
   onComposerTyping,
   presenceByConversation,
+  groupPresenceByConversation,
   onOpenDetail,
   onCall,
   mapsProvider,
@@ -705,11 +717,15 @@ export function ThreadView({
       cancelled = true;
     };
   }, [chatBackground]);
-  // The message-list background for the conversation's custom
-  // background (undefined = the theme background). The dimming
-  // overlay sits over the image but under the bubbles (they are
-  // children of the list, painted above its own background).
-  const listBackgroundStyle = chatBackgroundStyle(
+  // Round 72 — the thread-pane background for the conversation's
+  // custom background (undefined = the theme background). It lives
+  // on the whole pane, not the message list, so the background
+  // image shows behind the header and composer too instead of
+  // being cut off at the list's edges (floating composer + glass
+  // fade). The dimming overlay sits over the image but under the
+  // bubbles (they are children of the pane, painted above its own
+  // background).
+  const paneBackgroundStyle = chatBackgroundStyle(
     chatBackground,
     backgroundImageUrl,
     chatBackgroundBrightness,
@@ -1350,12 +1366,36 @@ export function ThreadView({
     presenceLastSeenMs > 0
       ? resolvePresenceStatus(presenceLastSeenMs, presenceNowMs)
       : null;
-  const presenceActive =
-    presenceLastSeenMs > 0 &&
-    isPresenceActive(presenceLastSeenMs, presenceNowMs);
+  // Round 72, item 3 — the presence status for the open GROUP's
+  // header second line, per member: "{names} active now" (green)
+  // while members view the thread, the most recently seen member's
+  // "Last seen …" (grey) after. Like the 1:1 status, it REPLACES
+  // the member-list subtitle while a signal is known — a null
+  // status keeps the member list. The header shows one status or
+  // the other, never both: `headerPresenceStatus` is the group's
+  // status for a group, the 1:1 status otherwise.
+  const groupPresenceMembers =
+    conversation !== null && conversation.isGroup
+      ? Object.entries(
+          groupPresenceByConversation?.[conversation.id] ?? {},
+        ).map(([sender, lastSeenMs]) => ({ sender, lastSeenMs }))
+      : [];
+  const groupPresenceStatus =
+    groupPresenceMembers.length > 0
+      ? resolveGroupPresenceStatus(
+          groupPresenceMembers,
+          presenceNowMs,
+          (sender) =>
+            resolveContactName?.(sender) ??
+            formatPhoneNumberForDisplay(sender),
+        )
+      : null;
+  const headerPresenceStatus =
+    conversation?.isGroup === true ? groupPresenceStatus : presenceStatus;
+  const headerPresenceActive = headerPresenceStatus?.active ?? false;
   useEffect(() => {
-    if (presenceStatus === null) return;
-    const intervalMs = presenceActive
+    if (headerPresenceStatus === null) return;
+    const intervalMs = headerPresenceActive
       ? PRESENCE_ACTIVE_TICK_MS
       : PRESENCE_TICK_MS;
     const timer = window.setInterval(
@@ -1363,7 +1403,7 @@ export function ThreadView({
       intervalMs,
     );
     return () => window.clearInterval(timer);
-  }, [presenceStatus !== null, presenceActive]);
+  }, [headerPresenceStatus !== null, headerPresenceActive]);
   // Request the 1:1 contact photo on render (groups keep title
   // initials). Null-safe: this runs before the empty-state return
   // below, when no conversation is selected yet.
@@ -2297,32 +2337,36 @@ export function ThreadView({
     setPendingDelete(null);
   };
 
-  const jumpToPinned = (message: Message) => {
-    const idx = visibleMessages.findIndex((m) => m.id === message.id);
-    if (idx === -1) return;
-    if (idx < effectiveStart || idx >= effectiveEnd) {
-      // Outside the mounted window: SLIDE the window to center the
-      // pinned message (a bounded window — growing to include it
-      // would mount the whole thread above it), then jump once it
-      // mounts — the layout effect above completes the jump.
-      pendingJumpRef.current = message.id;
+  // Jump to a message by id — scroll it into view and briefly
+  // highlight it. Used by the pinned banner and by tapping a reply
+  // quote (the quote carries the original's id in
+  // `replyToMessageId`). When the original sits in the loaded list
+  // but outside the mounted window, the window slides to center it
+  // and the layout effect completes the jump once it mounts; when
+  // it is not in the loaded list at all, nothing happens (no crash).
+  const jumpToMessageId = (id: string) => {
+    const plan = planJumpToMessage(
+      id,
+      visibleMessages.map((m) => m.id),
+      effectiveStart,
+      effectiveEnd,
+      MAX_WINDOW,
+    );
+    if (plan.action === "none") return;
+    if (plan.action === "slide") {
+      pendingJumpRef.current = plan.id;
       scrollAdjustRef.current = { kind: "hold" };
-      const size = Math.min(MAX_WINDOW, visibleMessages.length);
-      const start = Math.min(
-        Math.max(0, idx - Math.floor(size / 2)),
-        Math.max(0, visibleMessages.length - size),
-      );
       setRenderWindow({
         id: conversation?.id ?? null,
-        start,
-        end: start + size,
+        start: plan.start,
+        end: plan.end,
       });
       return;
     }
-    const el = document.getElementById(`message-${message.id}`);
+    const el = document.getElementById(`message-${plan.id}`);
     if (!el) return;
     el.scrollIntoView({ block: "center", behavior: "smooth" });
-    setHighlightedId(message.id);
+    setHighlightedId(plan.id);
     if (highlightTimer.current !== null) {
       window.clearTimeout(highlightTimer.current);
     }
@@ -2330,6 +2374,10 @@ export function ThreadView({
       () => setHighlightedId(null),
       1500,
     );
+  };
+
+  const jumpToPinned = (message: Message) => {
+    jumpToMessageId(message.id);
   };
 
   const lastOutgoing = [...messages].reverse().find((m) => m.isOutgoing);
@@ -2439,6 +2487,7 @@ export function ThreadView({
   return (
     <div
       className="thread-pane"
+      style={paneBackgroundStyle as React.CSSProperties | undefined}
       onDragOver={handleThreadDragOver}
       onDrop={handleThreadDrop}
     >
@@ -2490,15 +2539,15 @@ export function ThreadView({
           title={conversation.isGroup ? "Rename group" : "Open details"}
         >
           <span className="thread-title">{conversation.title}</span>
-          {presenceStatus !== null ? (
+          {headerPresenceStatus !== null ? (
             <span
-              className={`thread-subtitle thread-presence${presenceStatus.active ? " thread-presence-active" : ""}`}
+              className={`thread-subtitle thread-presence${headerPresenceStatus.active ? " thread-presence-active" : ""}`}
             >
               <span
                 className="thread-presence-dot"
                 aria-hidden="true"
               />
-              {presenceStatus.text}
+              {headerPresenceStatus.text}
             </span>
           ) : (
             threadSubtitle !== null && (
@@ -2673,9 +2722,6 @@ export function ThreadView({
         <div
           className="message-list"
           ref={listRef}
-          style={
-            listBackgroundStyle as React.CSSProperties | undefined
-          }
         >
         <div className="message-list-content">
         {visibleMessages.length === 0 && searchQuery.trim() && (
@@ -2871,7 +2917,22 @@ export function ThreadView({
                   <div className="bubble-sender">{message.senderName}</div>
                 )}
                 {message.replyTo && (
-                  <div className="bubble-quote">
+                  <div
+                    className="bubble-quote"
+                    role="button"
+                    title="Jump to original message"
+                    onClick={(e) => {
+                      // The quote is its own clickable region: stop
+                      // the click reaching the bubble (which would
+                      // open the popup) and jump to the original
+                      // message. A quote without an original id, or
+                      // whose original is not loaded, does nothing.
+                      e.stopPropagation();
+                      if (message.replyToMessageId) {
+                        jumpToMessageId(message.replyToMessageId);
+                      }
+                    }}
+                  >
                     {message.replyTo.sender !== "" && (
                       <div className="bubble-quote-sender">{message.replyTo.sender}</div>
                     )}

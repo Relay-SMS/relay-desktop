@@ -166,7 +166,10 @@ import {
 } from "./lib/voiceSettings";
 import type { TypingSendersByConversation } from "./lib/typing";
 import { TypingSender } from "./lib/typingSend";
-import type { PresenceByConversation } from "./lib/presence";
+import type {
+  GroupPresenceByConversation,
+  PresenceByConversation,
+} from "./lib/presence";
 import { computeReadUpTo } from "./lib/readReceipts";
 import { loadJson, loadStringArray, saveJson } from "./lib/prefs";
 import type {
@@ -1021,6 +1024,11 @@ function App() {
   // this state.
   const [presenceByConversation, setPresenceByConversation] =
     useState<PresenceByConversation>({});
+  // Round 72, item 3 — the live group-presence snapshot (group id →
+  // member → last VIEWING); ThreadView renders the open group's
+  // per-member status from this state.
+  const [groupPresenceByConversation, setGroupPresenceByConversation] =
+    useState<GroupPresenceByConversation>({});
   const [syncErrorDismissed, setSyncErrorDismissed] = useState(false);
   // True once a delta (reconnect) sync has run past
   // `DELTA_SYNC_DIALOG_DELAY_MS` — the "lasts more than a moment"
@@ -1139,6 +1147,10 @@ function App() {
       // time). Display only: the desktop never sends presence.
       onPresenceChanged: (presence) =>
         setPresenceByConversation(presence),
+      // Round 72, item 3 — a group member's presence changed; the
+      // open group's header re-resolves from this state.
+      onGroupPresenceChanged: (presence) =>
+        setGroupPresenceByConversation(presence),
       onMapsProvider: (remote) => {
         // Last-write-wins: resolve the phone's state against the
         // desktop's local choice + marker. First sync the phone
@@ -2152,6 +2164,30 @@ function App() {
           })),
         ]);
       },
+      onPhoneScheduleNew: (entry) => {
+        // Round 72, item 1 — the phone created a schedule live: merge
+        // the one entry into the phone-originated view, upsert by
+        // phone row id (a re-sent frame replaces, never duplicates).
+        // Same record shape and title fallback as the snapshot merge
+        // above; the snapshot stays the reconciler.
+        const id = `scheduled-phone-${entry.messageId}`;
+        setScheduled((prev) => [
+          ...prev.filter((s) => s.id !== id),
+          {
+            id,
+            conversationId: entry.conversationId,
+            title:
+              entry.title ??
+              conversationsRef.current.find(
+                (c) => c.id === entry.conversationId,
+              )?.title ??
+              entry.conversationId,
+            body: entry.body,
+            sendAt: entry.sendAt,
+            messageId: entry.messageId,
+          },
+        ]);
+      },
       onPhoneScheduleCancelled: (messageId) => {
         setScheduled((prev) =>
           prev.filter(
@@ -2179,6 +2215,14 @@ function App() {
           title: "Couldn't cancel scheduled message",
           body: `${message} The message is still scheduled.`,
         });
+      },
+      onChatBackgroundChanged: () => {
+        // Round 72 — background sync: the hub set a conversation's
+        // background (another device picked it, or the hub's current
+        // set on (re)connect). The engine already stored it; bump
+        // the version so App re-reads the background store and the
+        // thread re-renders with the new background.
+        setChatBackgroundVersion((v) => v + 1);
       },
       onAttachmentReady: (attachmentId, messageId, localPath) => {
         setFailedAttachmentIds((prev) =>
@@ -5276,6 +5320,9 @@ function App() {
             // Round 69, item 3(b) — the live presence snapshot for
             // the open thread's header ("Active now" / "Last seen …").
             presenceByConversation={presenceByConversation}
+            // Round 72, item 3 — the live group-presence snapshot
+            // for the open group's header (per member).
+            groupPresenceByConversation={groupPresenceByConversation}
             onCall={(party) => {
               // A live call that's hidden (dismissed) comes back
               // instead of dialing — the phone icon is how a
@@ -5326,6 +5373,15 @@ function App() {
               onChatBackgroundChange={() =>
                 setChatBackgroundVersion((v) => v + 1)
               }
+              onChatBackgroundPick={(id, pick) => {
+                // Round 72 — background sync: the popup already
+                // applied the pick locally; send it to the hub. The
+                // hub's `set_chat_background` echo confirms it (and
+                // carries it to the other linked devices). A pick
+                // made while offline stays local-only until
+                // re-picked (no revert, no error — see the engine).
+                void engineRef.current?.setChatBackground(id, pick);
+              }}
               showAvatars={showAvatars}
               scheduleDisabled={sendDisabledReason !== null}
               isOpen={detailOpen}

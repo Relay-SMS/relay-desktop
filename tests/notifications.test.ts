@@ -137,6 +137,7 @@ function baseDecision(overrides = {}) {
     mutedCategories: [],
     windowFocused: false,
     conversationSelected: false,
+    decryptFailed: false,
     ...overrides,
   };
   return input;
@@ -157,6 +158,20 @@ describe("shouldNotify", () => {
 
   test("never notifies for an own/sent message", () => {
     assert.equal(shouldNotify(baseDecision({ isIncoming: false })), false);
+  });
+
+  test("never notifies for a message that failed to decrypt", () => {
+    assert.equal(
+      shouldNotify(baseDecision({ decryptFailed: true })),
+      false,
+    );
+  });
+
+  test("notifies when the message decrypted (decryptFailed false)", () => {
+    assert.equal(
+      shouldNotify(baseDecision({ decryptFailed: false })),
+      true,
+    );
   });
 
   test("never notifies when the master switch is off", () => {

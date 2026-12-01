@@ -346,3 +346,114 @@ describe("reply quote sender name (round 72)", () => {
     engine.dispose();
   });
 });
+
+describe("reply quotes re-resolved on DB loads (launch / sync-complete)", () => {
+  beforeEach(() => {
+    dbStub.resetSyncDb();
+    linkStub.resetSyncLink();
+    cacheHubStub.resetCacheHub();
+  });
+
+  /** Seed a cached original + a reply (id only, no snapshot) plus the 1:1 thread. */
+  function seedCachedReply() {
+    dbStub.setContactPhones([
+      {
+        number: ALICE,
+        displayName: "Alice",
+        hasPhoto: false,
+        photoUpdatedAt: null,
+        avatarLocalPath: null,
+      },
+    ]);
+    dbStub.setStoredConversations([
+      {
+        id: "conv-alice",
+        title: "Alice",
+        isGroup: false,
+        participants: [ALICE],
+        phoneNumber: ALICE,
+        isContact: true,
+        lastMessage: "",
+        lastMessageAt: 0,
+        unread: 0,
+        addresses: [ALICE],
+        historyComplete: true,
+      },
+    ]);
+    // The cache keeps only `replyToMessageId` — the snapshot is
+    // resolved at load time, never stored. Neither row carries
+    // `replyTo` here, exactly like a real `relay.db` after restart.
+    dbStub.setStoredMessages([
+      {
+        id: "1",
+        conversationId: "conv-alice",
+        body: "Hello tonight",
+        isOutgoing: false,
+        timestamp: 1000,
+        address: ALICE,
+      },
+      {
+        id: "2",
+        conversationId: "conv-alice",
+        body: "Sounds good",
+        isOutgoing: true,
+        timestamp: 1100,
+        address: ALICE,
+        replyToMessageId: "1",
+      },
+    ]);
+  }
+
+  /** Capture every `onMessages` payload the engine hands to the UI. */
+  function capturingCallbacks() {
+    const callbacks = makeCallbacks();
+    const emitted = [];
+    callbacks.onMessages = (byId) => {
+      emitted.push(byId);
+    };
+    return { callbacks, emitted };
+  }
+
+  /** The reply's resolved quote, from any captured `onMessages` payload. */
+  function emittedQuote(emitted, conversationId, replyId) {
+    for (const byId of emitted) {
+      const reply = (byId[conversationId] ?? []).find((m) => m.id === replyId);
+      if (reply?.replyTo) return reply.replyTo;
+    }
+    return undefined;
+  }
+
+  test("launch load (loadCache) re-resolves the quote", async () => {
+    seedCachedReply();
+    const { callbacks, emitted } = capturingCallbacks();
+    const engine = new SyncEngine(callbacks);
+    assert.equal(await engine.init(), true);
+    await engine.loadCache();
+
+    const quote = emittedQuote(emitted, "conv-alice", "2");
+    assert.ok(quote, "loadCache should emit the reply with a resolved quote");
+    assert.equal(quote.sender, "Alice");
+    assert.equal(quote.body, "Hello tonight");
+
+    // The snapshot is never persisted — the stored rows still carry
+    // only the id, so the next launch re-resolves it the same way.
+    const stored = await dbStub.listAllMessages();
+    const storedReply = (stored["conv-alice"] ?? []).find((m) => m.id === "2");
+    assert.equal(storedReply?.replyTo, undefined);
+    engine.dispose();
+  });
+
+  test("sync-complete refresh re-resolves the quote", async () => {
+    seedCachedReply();
+    const { callbacks, emitted } = capturingCallbacks();
+    const engine = new SyncEngine(callbacks);
+    assert.equal(await engine.init(), true);
+    await driveToLive(engine, HUB_ID, [wireContact("Alice", ALICE)]);
+
+    const quote = emittedQuote(emitted, "conv-alice", "2");
+    assert.ok(quote, "sync_complete should emit the reply with a resolved quote");
+    assert.equal(quote.sender, "Alice");
+    assert.equal(quote.body, "Hello tonight");
+    engine.dispose();
+  });
+});

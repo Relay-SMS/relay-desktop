@@ -701,7 +701,54 @@ export type WriteBackAction =
   // the `conversation_id` guard in `onActionResult` like
   // `set_category_muted`.
   | "set_e2e_verified"
-  | "retry_e2e_probe";
+  | "retry_e2e_probe"
+  // GAP 12-desktop: the Encryption-settings write — it carries a
+  // `setting` (not a conversation), so it branches before the
+  // `conversation_id` guard in `onActionResult` like
+  // `set_category_muted`.
+  | "set_encryption_setting";
+
+/**
+ * One of the phone's Encryption-settings toggles, keyed by the
+ * snapshot field name (GAP 12-desktop — the phone's
+ * `AppSettings.EncryptionSettings` wire shape, verbatim):
+ * `auto_discover_relay_contacts` (the hub's auto-probe toggle),
+ * `typing_indicators`, `presence_indicators`, `read_receipts`.
+ * All four are send-only toggles.
+ */
+export type EncryptionSettingKey =
+  | "auto_discover_relay_contacts"
+  | "typing_indicators"
+  | "presence_indicators"
+  | "read_receipts";
+
+/**
+ * The phone's Encryption-settings snapshot (GAP 12-desktop): the
+ * four send-only toggles, as carried by the `encryption_settings`
+ * frame (sent after every `sync_request` and on any toggle change).
+ * The phone is the source of truth — the snapshot replaces the
+ * desktop's values wholesale.
+ */
+export interface EncryptionSettings {
+  autoDiscoverRelayContacts: boolean;
+  typingIndicators: boolean;
+  presenceIndicators: boolean;
+  readReceipts: boolean;
+}
+
+/**
+ * The phone's defaults for the four toggles (GAP 12-desktop):
+ * auto-discover off, the three indicators on. The desktop shows
+ * these until the first `encryption_settings` frame arrives — the
+ * hub sends the frame after every sync, so the pre-sync display is
+ * brief, and it matches what a fresh phone holds.
+ */
+export const DEFAULT_ENCRYPTION_SETTINGS: EncryptionSettings = {
+  autoDiscoverRelayContacts: false,
+  typingIndicators: true,
+  presenceIndicators: true,
+  readReceipts: true,
+};
 
 /**
  * A send the phone refused (`message_failed`) or that never reached the
@@ -741,7 +788,10 @@ export interface CallDialFailureInfo {
  * toggled category in its `action_result`, like `conversation_id` for
  * the flag actions). `address` is present for the round-42 E2E
  * actions (`set_e2e_verified` / `retry_e2e_probe`) — the phone
- * echoes the peer address the same way.
+ * echoes the peer address the same way. `setting` is present for
+ * the GAP 12-desktop encryption write (`set_encryption_setting`) —
+ * the phone echoes the toggled setting the same way, when it sends
+ * one.
  */
 export interface ActionRevertInfo {
   action: WriteBackAction;
@@ -749,6 +799,7 @@ export interface ActionRevertInfo {
   messageId?: string;
   category?: MessageCategory;
   address?: string;
+  setting?: EncryptionSettingKey;
   code: string;
   message: string;
 }

@@ -23,6 +23,8 @@ const setMapsProviderCalls = [];
 /** Round 42: E2E command calls, in order — the E2E tests assert on them. */
 const setE2eVerifiedCalls = [];
 const retryE2eProbeCalls = [];
+/** GAP 12-desktop: `setEncryptionSetting` calls, in order. */
+const setEncryptionSettingCalls = [];
 let failNextE2eCommandCount = 0;
 /** `requestAttachment` calls, in order — the notes tests assert the prefixed ids. */
 const requestAttachmentCalls = [];
@@ -65,10 +67,13 @@ export function resetSyncLink() {
   failNextCancelScheduledByIdCount = 0;
   markReadCalls.length = 0;
   sendReadReceiptCalls.length = 0;
+  sendGroupReadReceiptCalls.length = 0;
   sendTypingCalls.length = 0;
+  sendPresenceCalls.length = 0;
   conversationActionCalls.length = 0;
   setE2eVerifiedCalls.length = 0;
   retryE2eProbeCalls.length = 0;
+  setEncryptionSettingCalls.length = 0;
   failNextE2eCommandCount = 0;
   requestAttachmentCalls.length = 0;
   uploadAttachmentStartCalls.length = 0;
@@ -178,6 +183,18 @@ export async function sendReadReceipt(conversationId, readUpTo) {
   sendReadReceiptCalls.push({ conversationId, readUpTo });
 }
 
+/** `sendGroupReadReceipt` calls, in order — the gap-4b group read-receipt tests assert on them. */
+const sendGroupReadReceiptCalls = [];
+
+/** `{ conversationId, readUpTo }` objects `sendGroupReadReceipt` was called with, in order. */
+export function getSendGroupReadReceiptCalls() {
+  return sendGroupReadReceiptCalls.map((call) => ({ ...call }));
+}
+
+export async function sendGroupReadReceipt(conversationId, readUpTo) {
+  sendGroupReadReceiptCalls.push({ conversationId, readUpTo });
+}
+
 /** `sendTyping` calls, in order — the round-70 typing-send tests assert on them. */
 const sendTypingCalls = [];
 
@@ -188,6 +205,18 @@ export function getSendTypingCalls() {
 
 export async function sendTyping(conversationId, typing) {
   sendTypingCalls.push({ conversationId, typing });
+}
+
+/** `sendPresence` calls, in order — the gap-2 presence-send tests assert on them. */
+const sendPresenceCalls = [];
+
+/** `{ conversationId, viewing }` objects `sendPresence` was called with, in order. */
+export function getSendPresenceCalls() {
+  return sendPresenceCalls.map((call) => ({ ...call }));
+}
+
+export async function sendPresence(conversationId, viewing) {
+  sendPresenceCalls.push({ conversationId, viewing });
 }
 
 export async function markAllRead() {}
@@ -293,7 +322,10 @@ export function getSetMapsProviderCalls() {
  * assert on them. `failNextSetChatColor` makes the next one throw,
  * for the offline path (the engine reverts the optimistic pick at
  * once). The engine imports this from `./link`, so the stub must
- * export it or ESM linking fails for every engine test.
+ * export it or ESM linking fails for every engine test. A gradient
+ * pick records `gradient` (the bare preset id) with `color` null;
+ * a solid records `color` with `gradient` null; a clear records
+ * both null.
  */
 const setChatColorCalls = [];
 let failNextSetChatColorCount = 0;
@@ -302,12 +334,12 @@ export function failNextSetChatColor() {
   failNextSetChatColorCount += 1;
 }
 
-export async function setChatColor(conversationId, color) {
+export async function setChatColor(conversationId, color, gradient) {
   if (failNextSetChatColorCount > 0) {
     failNextSetChatColorCount -= 1;
     throw new Error("not connected");
   }
-  setChatColorCalls.push({ conversationId, color });
+  setChatColorCalls.push({ conversationId, color, gradient });
 }
 
 /**
@@ -420,6 +452,16 @@ export async function retryE2eProbe(address, method = "standard") {
 /** `{ address, method }` pairs `retryE2eProbe` was called with, in order. */
 export function getRetryE2eProbeCalls() {
   return retryE2eProbeCalls.map((call) => ({ ...call }));
+}
+
+export async function setEncryptionSetting(setting, value) {
+  setEncryptionSettingCalls.push({ setting, value });
+  maybeFailE2eCommand();
+}
+
+/** `{ setting, value }` pairs `setEncryptionSetting` was called with, in order. */
+export function getSetEncryptionSettingCalls() {
+  return setEncryptionSettingCalls.map((call) => ({ ...call }));
 }
 
 export async function setContactPhoto() {}

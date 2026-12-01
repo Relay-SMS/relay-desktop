@@ -20,6 +20,7 @@ import {
   type ChatBackgroundPick,
 } from "../lib/chatBackground";
 import {
+  chatBackgroundFileExists,
   chatBackgroundImageUrl,
   deleteChatBackgroundFile,
   saveChatBackgroundImage,
@@ -52,13 +53,13 @@ interface ChatColorsPopupProps {
    * the thread re-colors live. */
   onSelect: () => void;
   /**
-   * Round 62 — fired after every SOLID color pick with the picked
-   * color (null = Default, i.e. clear), so the caller can write it
-   * through to the phone. The local store is already updated by
-   * the time this fires. NOT fired for gradient picks: the phone's
-   * gradient model has not landed (Android item 14) and the phone
-   * answers `invalid_request` for a non-hex `set_chat_color` today
-   * — sending one would revert the pick and show an error dialog.
+   * Round 62 — fired after every color pick with the picked accent
+   * value (a solid `#RRGGBB`, a `gradient:<id>`, or null = Default,
+   * i.e. clear), so the caller can write it through to the phone.
+   * The local store is already updated by the time this fires. A
+   * gradient rides the `set_chat_color` frame's `gradient` field
+   * (with `color` null) — the phone's gradient model has landed,
+   * so gradient picks sync like solids.
    */
   onPick?: (conversationId: string, color: string | null) => void;
   /** Round 71, item 15 — fired after every background / brightness
@@ -163,15 +164,33 @@ export function ChatColorsPopup({
 
   // Resolve an image background's display URL (an `asset://` URL —
   // see chatBackgroundFiles.ts). A solid color or no background
-  // clears it.
+  // clears it. When the URL cannot be resolved at all AND the file
+  // is confirmed absent — not merely a failed probe, which can be
+  // transient — the store entry is dangling, so clear it: the
+  // slider hides and the thread falls back to the theme background.
+  // The next (re)connect re-sends the hub's current background via
+  // the snapshot, which restores it. The store is only cleared when
+  // it still points at the same file, so a newer pick made while
+  // the check was in flight is never clobbered.
   useEffect(() => {
     let cancelled = false;
     if (background?.kind !== "image") {
       setBackgroundImageUrl(null);
       return;
     }
-    void chatBackgroundImageUrl(background.file).then((url) => {
-      if (!cancelled) setBackgroundImageUrl(url);
+    const file = background.file;
+    void chatBackgroundImageUrl(file).then(async (url) => {
+      if (cancelled) return;
+      setBackgroundImageUrl(url);
+      if (url !== null) return;
+      const present = await chatBackgroundFileExists(file);
+      if (cancelled || present) return;
+      const current = getChatBackground(conversationId);
+      if (current?.kind !== "image" || current.file !== file) return;
+      clearChatBackground(conversationId);
+      setBackground(getChatBackground(conversationId));
+      setBrightness(getChatBrightness(conversationId));
+      onBackgroundChange?.();
     });
     return () => {
       cancelled = true;
@@ -234,12 +253,9 @@ export function ChatColorsPopup({
     onSelect();
     // Round 62 — the local store is updated; now write the pick
     // through to the phone (a no-op when the caller has no sync).
-    // Gradients do NOT sync: the phone rejects a non-hex value
-    // today (see the onPick doc above), so a gradient pick stays
-    // desktop-local until the phone's gradient model lands.
-    if (value === null || parseAccentValue(value)?.kind === "solid") {
-      onPick?.(conversationId, value);
-    }
+    // Solids and gradients both sync: a gradient rides the frame's
+    // `gradient` field (see the onPick doc above).
+    onPick?.(conversationId, value);
   };
 
   const chooseBackgroundColor = (hex: string) => {
@@ -492,7 +508,13 @@ export function ChatColorsPopup({
           {backgroundError}
         </p>
       )}
-      {background?.kind === "image" && (
+      {/* The slider keys off the RESOLVED image URL, like the
+          thumbnail above — not just the store's kind. The store can
+          say "image" while the file is unreadable (a dangling
+          reference), and then there is no image to dim: showing the
+          slider anyway reads as "there is an image here" when there
+          isn't. */}
+      {background?.kind === "image" && backgroundImageUrl !== null && (
         <label className="chat-colors-brightness">
           <span className="chat-colors-brightness-label">Brightness</span>
           <input

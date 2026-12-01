@@ -30,7 +30,7 @@
     "sql:allow-select",
     {
       "identifier": "fs:allow-read-file",
-      "allow": [{ "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }, { "path": "$APPDATA/link_previews/**" }]
+      "allow": [{ "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }, { "path": "$APPDATA/link_previews/**" }, { "path": "$APPDATA/chat_backgrounds/**" }]
     },
     {
       "identifier": "fs:allow-read-dir",
@@ -50,7 +50,7 @@
     },
     {
       "identifier": "fs:allow-exists",
-      "allow": [{ "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }]
+      "allow": [{ "path": "$APPDATA/attachments/**" }, { "path": "$APPDATA/avatars/**" }, { "path": "$APPDATA/chat_backgrounds/**" }]
     },
     {
       "identifier": "fs:allow-remove",

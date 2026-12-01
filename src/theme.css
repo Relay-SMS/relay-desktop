@@ -1055,8 +1055,10 @@ button.list-banner {
    as the clean gap between overlapping avatars. Scoped to the
    conversation list, the thread's group avatars, the typing
    avatars, and the group avatars (list rows, detail pane, new-group
-   preview — all three share GroupAvatar, and all three sit on
-   canvas, so the disc is invisible on the outer edge everywhere). */
+   preview — all three share GroupAvatar). The thread sits on canvas,
+   so the disc is invisible on the outer edge there; the list and
+   detail pane sit on `--surface` instead (see the override below),
+   so the disc must match THAT background there. */
 .conversation-row .avatar::before,
 .message-row-avatar .avatar::before,
 .typing-avatars .avatar::before,
@@ -1067,6 +1069,31 @@ button.list-banner {
   border-radius: 50%;
   background: var(--canvas);
   z-index: -1;
+}
+
+/* The list and the detail pane sit on `--surface` (light grey in
+   light mode, theme.css:226/234), NOT on `--canvas` (white) — so a
+   `--canvas` disc reads as a white halo around the avatar in light
+   mode (the disc is the "border" between overlapping group minis,
+   and the halo shows on the outer edge too). Scope the disc color
+   by LOCATION: list + detail pane use `--surface`, the thread
+   (canvas) keeps the shared `--canvas` above. Both panes use
+   `--surface` in every theme, so this matches in light AND dark.
+   The NewGroupDialog preview sits on glass, not a solid pane — it
+   keeps the shared `--canvas`. Sets only `background`; the disc's
+   `inset` scaling (below) is untouched. */
+.left-pane .avatar::before,
+.detail-wrap .avatar::before {
+  background: var(--surface);
+}
+
+/* The group avatar's disc scales with the slot (see GroupAvatar.tsx):
+   the `--group-avatar-disc` variable carries the overhang (2px at the
+   48px list size, 3px at the 80px detail-pane size), matching the old
+   ring's scaling — a fixed 2px read too thin in the detail pane.
+   This overrides the shared 2px inset above for group avatars only. */
+.group-avatar .avatar::before {
+  inset: calc(-1 * var(--group-avatar-disc, 2px));
 }
 
 /* The group avatar's mini wrappers must each be a stacking context:
@@ -1184,6 +1211,22 @@ button.list-banner {
   background: linear-gradient(to bottom, var(--glass-tint), transparent);
   -webkit-backdrop-filter: blur(14px);
   backdrop-filter: blur(14px);
+  /* Round 73 — feather the glass at the bar's content-facing
+     (bottom) edge: the scrim gradient above already fades to
+     transparent there, but the `backdrop-filter` blur does not —
+     it cuts off hard at the element edge, which reads as a sharp
+     line where the bar meets a GIF/photo. A `mask-image`
+     gradient fades the whole bar (blur + scrim) out over the
+     bottom 12px, so the glass dissolves into the scrolling
+     content instead of ending in a line — like a drop shadow's
+     falloff. The fade zone is exactly the 12px bottom padding,
+     so the avatar/title/buttons (all inside the content box)
+     stay fully opaque. Mask does not affect hit-testing, so the
+     header stays clickable. Whether the mask also feathers the
+     backdrop blur in WebKitGTK is a device check — the scrim
+     fade is the fallback if it does not. */
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 12px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 12px), transparent 100%);
 }
 
 .thread-header-text {
@@ -1944,6 +1987,34 @@ button.list-banner {
   padding: 2px 6px;
 }
 
+/* A caption on a media message: the time/status lives INSIDE the
+   caption bubble (renderMeta(false)), so it gets no overlay
+   treatment — and it needs one. The caption bubble sits at the
+   LIGHT end of the outgoing gradient (the most recent message is
+   the bottommost visible bubble), so the 75%-white meta drops
+   below AA on mid-tone colors like olive — "Read 8:01 PM" was
+   unreadable in light mode (white 75% on the light olive end is
+   ~3.4:1 at 11px). The caption bubble's background is the anchor,
+   so the meta gets the same dark-scrim pill as the captionless
+   overlay above (white on rgba(0,0,0,0.5)) — readable on ANY
+   bubble color, in either theme. In-flow, not absolute like the
+   overlay: it sits at the bottom-right of the caption bubble
+   (the bubble is a flex column; the meta is `align-self:
+   flex-end`). The status inherits the pill's white; in light mode
+   the round-41 rule still wins for the status (75% white), which
+   reads fine on the dark scrim. Incoming captions keep the dark
+   meta — their bubble is light grey, so no pill is needed. */
+.message-row.outgoing .bubble.bubble-media > .bubble-media-caption .bubble-meta {
+  background: rgba(0, 0, 0, 0.5);
+  color: #fff;
+  border-radius: 8px;
+  padding: 2px 6px;
+}
+
+.message-row.outgoing .bubble.bubble-media > .bubble-media-caption .bubble-meta .bubble-status {
+  color: inherit;
+}
+
 .reaction-chip {
   position: absolute;
   bottom: -12px;
@@ -2502,6 +2573,16 @@ button.list-banner {
   background: linear-gradient(to top, var(--glass-tint), transparent);
   -webkit-backdrop-filter: blur(14px);
   backdrop-filter: blur(14px);
+  /* Round 73 — feather the glass at the bar's content-facing
+     (top) edge, mirroring the header: the blur cuts off hard
+     at the top of the composer (the sharp line over a GIF in
+     Kristin's screenshot), so a `mask-image` gradient fades
+     the whole bar out over the top 12px. The fade zone is
+     exactly the 12px top padding, so the input pill and icon
+     buttons stay fully opaque. Same WebKitGTK device check
+     as the header. */
+  -webkit-mask-image: linear-gradient(to top, #000 calc(100% - 12px), transparent 100%);
+  mask-image: linear-gradient(to top, #000 calc(100% - 12px), transparent 100%);
 }
 
 .composer-icon-button {
@@ -3262,8 +3343,14 @@ button.list-banner {
      container flex gap (margin-top 0). On the name/sub boundary
      only: raising the container gap would also widen avatar→name.
      Applies to the group "N members" line too — it is the same
-     element. */
-  margin-top: 0;
+     element.
+     2026-12-01 (Kristin): tighten the name→number gap by ~8px.
+     The flex gap is shared with avatar→name, so this pulls the sub
+     up with a negative top margin instead — the visual gap
+     (glyph-to-glyph, ~13px with the inherited 1.45 line-height)
+     drops to ~5px. No glyph overlap: the line boxes overlap by
+     2px but the leading absorbs it. */
+  margin-top: -8px;
 }
 
 .detail-actions {
@@ -3353,6 +3440,44 @@ button.list-banner {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Gap 6 — a member row in an ENCRYPTED group is a button that
+   opens that member's safety-number dialog (the 1:1 row's
+   equivalent). The state sits right-aligned, with the chevron
+   after it as the tap affordance, like the encryption box. */
+.detail-member-safety {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.detail-member-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.detail-member-state {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--on-surface-variant);
+}
+
+.detail-member-chevron {
+  display: flex;
+  flex-shrink: 0;
+  color: var(--on-surface-variant);
 }
 
 /* ---------- Detail-pane media tabs ---------- */
@@ -5296,7 +5421,14 @@ button.list-banner {
   flex-wrap: wrap;
   align-items: center;
   gap: 10px;
-  flex-shrink: 0;
+  /* 18 swatches (13 solids + 4 gradients + custom picker) are 710px
+     on one line — wider than the settings row — so the container must
+     be allowed to shrink and wrap instead of squeezing the label to
+     nothing and overflowing the card. Capped at 400px so the swatches
+     wrap into two neat rows and the label keeps room. */
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 400px;
 }
 
 .accent-swatch {

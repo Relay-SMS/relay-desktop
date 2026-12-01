@@ -16,7 +16,7 @@
  * the background is still there).
  */
 import { BaseDirectory } from "@tauri-apps/api/path";
-import { mkdir, remove, writeFile } from "@tauri-apps/plugin-fs";
+import { exists, mkdir, remove, writeFile } from "@tauri-apps/plugin-fs";
 import {
   blobDisplayUrlFor,
   cachedDisplayUrl,
@@ -62,6 +62,27 @@ export async function deleteChatBackgroundFile(
     await remove(relativePath, { baseDir: BaseDirectory.AppData });
   } catch {
     // Already gone — nothing to do.
+  }
+}
+
+/**
+ * True when a stored background image file is present — or when the
+ * check itself fails (a denied scope, a transient disk error), so
+ * the caller NEVER clears a good background on an unknown result.
+ * False only when the file is confirmed absent: a dangling store
+ * reference (an older build that stored a path without writing the
+ * file, or a file deleted outside the app). The caller uses it to
+ * self-heal a dangling entry — distinct from a URL-probe failure,
+ * which can be transient (the asset protocol not serving the file
+ * yet) and must never clobber the store.
+ */
+export async function chatBackgroundFileExists(
+  relativePath: string,
+): Promise<boolean> {
+  try {
+    return await exists(relativePath, { baseDir: BaseDirectory.AppData });
+  } catch {
+    return true;
   }
 }
 

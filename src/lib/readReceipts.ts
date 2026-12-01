@@ -52,3 +52,25 @@ export function computeReadUpTo(
   }
   return Math.max(nowMs, newestIncoming);
 }
+
+/**
+ * Gap 13 — the leave-time receipt gate (mobile round 70b's
+ * `maybeSendLeaveReadReceipt`): true when the thread holds an
+ * incoming message newer than the last receipt sent for it. A
+ * leave receipt only goes out then — it covers a failed open
+ * receipt (sent while offline, so the watermark never landed)
+ * and messages read without a mark-read episode firing — and
+ * sends nothing when the open / live-incoming receipts already
+ * covered everything.
+ */
+export function hasNewIncomingSince(
+  messages: ReadonlyArray<Pick<Message, "isOutgoing" | "timestamp">>,
+  lastSentUpToMs: number,
+): boolean {
+  for (const message of messages) {
+    if (!message.isOutgoing && message.timestamp > lastSentUpToMs) {
+      return true;
+    }
+  }
+  return false;
+}

@@ -12,7 +12,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { MessageCategory } from "./categories";
 import type { MapsProvider } from "./smartActions";
-import type { E2eProbeMethod } from "./types";
+import type { EncryptionSettingKey, E2eProbeMethod } from "./types";
 
 export interface DeviceIdentity {
   device_id: string;
@@ -511,6 +511,26 @@ export async function sendReadReceipt(
 }
 
 /**
+ * Gap 4b — the group half of `sendReadReceipt`: ask the hub to send
+ * one group read receipt to a conversation's members: "everything
+ * dated at or before [readUpToMs] has been read" (the phone sends
+ * the 0x08 group frame, wave 1; it owns the gating — group
+ * Encrypted, its own toggle, ≥2 addresses). Fire-and-forget like
+ * `sendReadReceipt`: rejects with "not connected" when no session
+ * is live, and the caller retries on the next mark-read.
+ */
+export async function sendGroupReadReceipt(
+  conversationId: string,
+  readUpToMs: number,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("send_group_read_receipt", {
+    conversationId,
+    readUpTo: readUpToMs,
+  });
+}
+
+/**
  * Round 70 — ask the hub to send a typing indication to a
  * conversation's peer (`typing: true` starts it, `false` stops
  * it; the phone sends the 0x04/0x05 data SMS and owns the gating
@@ -528,6 +548,31 @@ export async function sendTyping(
   return invoke<void>("send_typing", {
     conversationId,
     typing,
+  });
+}
+
+/**
+ * Gap 2 — ask the hub to send a presence indication to a
+ * conversation's peer (`viewing: true` while this desktop has the
+ * thread open, `false` when it leaves; the phone forwards it as
+ * the 0x06 presence packet / group variant and owns the gating —
+ * its own toggle, encrypted peer). Fire-and-forget like
+ * `sendTyping`: rejects with "not connected" when no session is
+ * live, and the caller (the engine's `sendPresence`) swallows
+ * that — a lost VIEWING is repaired by the next heartbeat, a lost
+ * STOP by the next leave, and the peer expires a viewer on its
+ * own 45 s clock anyway. `t` is this desktop's send time
+ * (informational — the hub re-stamps receipt time).
+ */
+export async function sendPresence(
+  conversationId: string,
+  viewing: boolean,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("send_presence", {
+    conversationId,
+    viewing,
+    t: Date.now(),
   });
 }
 
@@ -615,19 +660,23 @@ export async function setMapsProvider(
  * Round 62 — ask the hub to set one conversation's per-chat accent
  * (`color` null clears it back to the default accent). The phone
  * answers with `action_result` and the applied color rides back to
- * every session on the next `conversation_updated`. Rejects with
- * "not connected" when no session is live. The arg key is
- * `conversationId` (camelCase, like `updatedAt` in
- * `setMapsProvider` — the bridge wants camelCase keys).
+ * every session on the next `conversation_updated`. A gradient pick
+ * sends `gradient` (the bare preset id) with `color` null — the
+ * two are mutually exclusive on the frame, like the phone's
+ * snapshot. Rejects with "not connected" when no session is live.
+ * The arg keys are camelCase, like `setChatColor` (`conversationId`,
+ * `color`, `gradient` — the bridge wants camelCase keys).
  */
 export async function setChatColor(
   conversationId: string,
   color: string | null,
+  gradient: string | null,
 ): Promise<void> {
   requireTauri();
   return invoke<void>("set_chat_color", {
     conversationId,
     color,
+    gradient,
   });
 }
 
@@ -703,6 +752,26 @@ export async function setE2eVerified(
   return invoke<void>("set_e2e_verified", {
     address,
     verified,
+  });
+}
+
+/**
+ * GAP 12-desktop — ask the hub to flip one Encryption-settings
+ * toggle. The phone answers with `action_result` (the setting
+ * echoed) and re-sends the full `encryption_settings` set on
+ * change. `setting` is one of the four snapshot field names
+ * (`auto_discover_relay_contacts`, `typing_indicators`,
+ * `presence_indicators`, `read_receipts`). Rejects with "not
+ * connected" when no session is live.
+ */
+export async function setEncryptionSetting(
+  setting: EncryptionSettingKey,
+  value: boolean,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("set_encryption_setting", {
+    setting,
+    value,
   });
 }
 

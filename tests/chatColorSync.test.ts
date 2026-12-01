@@ -7,15 +7,22 @@
  *   `chat_color` to uppercase `#RRGGBB`, reads an absent field as
  *   `undefined` (the desktop leaves its local override alone
  *   then), and reads a present-but-invalid value as null (no
- *   override — the same fail-soft rule as `chatColors.ts`).
+ *   override — the same fail-soft rule as `chatColors.ts`). A
+ *   `chat_gradient` (bare preset id) reads as `gradient:<id>`,
+ *   wins over `chat_color` when both are present, and an unknown
+ *   id reads as null (never a dropped conversation).
  * - Engine send: `setChatColor` invokes `set_chat_color` with the
  *   id + color (null clears), and an invoke failure fires
  *   `onActionReverted` at once (the `setFlag` immediate-revert
- *   rule), so App reverts the optimistic pick.
+ *   rule), so App reverts the optimistic pick. A gradient pick
+ *   sends `gradient` (the bare id) with `color` null; an invalid
+ *   value sends both null (clear).
  * - Engine receive: a `conversation_updated` carrying `chat_color`
- *   rides the upsert through unchanged, so App applies it.
+ *   rides the upsert through unchanged, so App applies it — and
+ *   a `chat_gradient` rides through as `gradient:<id>`.
  * - Link wrapper: `setChatColor` invokes the `set_chat_color`
- *   command with camelCase keys (`conversationId`, `color`).
+ *   command with camelCase keys (`conversationId`, `color`,
+ *   `gradient`).
  * - Item 14 (archive marks read): `setFlag("set_archived", true)`
  *   also sends `mark_read`; unarchiving and other flags do not.
  *
@@ -161,12 +168,43 @@ describe("round 62 — per-chat accent sync", () => {
     assert.equal(conv.chatColor, null);
   });
 
+  test("mapWireConversation reads a chat_gradient as gradient:<id>", () => {
+    const conv = mapWireConversation(
+      wireConversation({ chat_color: null, chat_gradient: "olive" }),
+      directory,
+    );
+    assert.equal(conv.chatColor, "gradient:olive");
+  });
+
+  test("mapWireConversation reads an unknown chat_gradient id as null", () => {
+    const conv = mapWireConversation(
+      wireConversation({ chat_color: null, chat_gradient: "nope" }),
+      directory,
+    );
+    assert.equal(conv.chatColor, null);
+  });
+
+  test("mapWireConversation prefers chat_gradient over chat_color", () => {
+    const conv = mapWireConversation(
+      wireConversation({ chat_color: "#1E4FD8", chat_gradient: "blue" }),
+      directory,
+    );
+    assert.equal(conv.chatColor, "gradient:blue");
+  });
+
+  test("a missing chat_gradient falls through to chat_color", () => {
+    const wire = wireConversation({ chat_color: null });
+    delete wire.chat_gradient;
+    const conv = mapWireConversation(wire, directory);
+    assert.equal(conv.chatColor, null);
+  });
+
   test("setChatColor sends set_chat_color with the id and color", async () => {
     const captured = { upserts: [], reads: [], reverts: [] };
     const engine = new SyncEngine(makeCallbacks(captured));
     await engine.setChatColor(CONV_ID, "#C2185B");
     assert.deepEqual(linkStub.getSetChatColorCalls(), [
-      { conversationId: CONV_ID, color: "#C2185B" },
+      { conversationId: CONV_ID, color: "#C2185B", gradient: null },
     ]);
     assert.deepEqual(captured.reverts, []);
   });
@@ -176,8 +214,28 @@ describe("round 62 — per-chat accent sync", () => {
     const engine = new SyncEngine(makeCallbacks(captured));
     await engine.setChatColor(CONV_ID, null);
     assert.deepEqual(linkStub.getSetChatColorCalls(), [
-      { conversationId: CONV_ID, color: null },
+      { conversationId: CONV_ID, color: null, gradient: null },
     ]);
+  });
+
+  test("setChatColor sends a gradient with color null", async () => {
+    const captured = { upserts: [], reads: [], reverts: [] };
+    const engine = new SyncEngine(makeCallbacks(captured));
+    await engine.setChatColor(CONV_ID, "gradient:olive");
+    assert.deepEqual(linkStub.getSetChatColorCalls(), [
+      { conversationId: CONV_ID, color: null, gradient: "olive" },
+    ]);
+    assert.deepEqual(captured.reverts, []);
+  });
+
+  test("setChatColor sends an invalid value as a clear", async () => {
+    const captured = { upserts: [], reads: [], reverts: [] };
+    const engine = new SyncEngine(makeCallbacks(captured));
+    await engine.setChatColor(CONV_ID, "gradient:nope");
+    assert.deepEqual(linkStub.getSetChatColorCalls(), [
+      { conversationId: CONV_ID, color: null, gradient: null },
+    ]);
+    assert.deepEqual(captured.reverts, []);
   });
 
   test("setChatColor failure reverts at once", async () => {
@@ -205,14 +263,50 @@ describe("round 62 — per-chat accent sync", () => {
     engine.dispose();
   });
 
+  test("conversation_updated carries chat_gradient through the upsert", async () => {
+    const captured = { upserts: [], reads: [], reverts: [] };
+    const engine = new SyncEngine(makeCallbacks(captured));
+    assert.equal(await engine.init(), true);
+    await driveToLive(engine);
+    await linkStub.emitSyncMessage({
+      type: "conversation_updated",
+      conversation: wireConversation({
+        chat_color: null,
+        chat_gradient: "violet",
+      }),
+    });
+    assert.equal(captured.upserts.length, 1);
+    assert.equal(captured.upserts[0].chatColor, "gradient:violet");
+    engine.dispose();
+  });
+
   test("link setChatColor invokes set_chat_color with camelCase keys", async () => {
     installFakeBridge();
     try {
-      await assert.rejects(setChatColor(CONV_ID, "#C2185B"));
+      await assert.rejects(setChatColor(CONV_ID, "#C2185B", null));
       assert.deepEqual(coreStub.getInvokeCalls(), [
         {
           cmd: "set_chat_color",
-          args: { conversationId: CONV_ID, color: "#C2185B" },
+          args: {
+            conversationId: CONV_ID,
+            color: "#C2185B",
+            gradient: null,
+          },
+        },
+      ]);
+    } finally {
+      removeFakeBridge();
+    }
+  });
+
+  test("link setChatColor invokes a gradient with color null", async () => {
+    installFakeBridge();
+    try {
+      await assert.rejects(setChatColor(CONV_ID, null, "olive"));
+      assert.deepEqual(coreStub.getInvokeCalls(), [
+        {
+          cmd: "set_chat_color",
+          args: { conversationId: CONV_ID, color: null, gradient: "olive" },
         },
       ]);
     } finally {

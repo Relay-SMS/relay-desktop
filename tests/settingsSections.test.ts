@@ -17,11 +17,13 @@ import {
 /** The landing order, matching the mobile Settings landing minus the
  * three sections with no genuine desktop content (Security & Privacy,
  * App language, Help — see settingsSections.ts). Backup joined the
- * list in round 50. */
+ * list in round 50. Encryption joined in GAP 12-desktop (the phone's
+ * synced Encryption toggles). */
 const EXPECTED_ORDER: SettingsSectionId[] = [
   "linked-devices",
   "appearance",
   "sending",
+  "encryption",
   "notifications",
   "backup",
   "advanced",
@@ -32,6 +34,7 @@ const EXPECTED_TITLES: Record<SettingsSectionId, string> = {
   "linked-devices": "Linked devices",
   appearance: "Appearance",
   sending: "Sending",
+  encryption: "Encryption",
   notifications: "Notifications",
   backup: "Backup",
   advanced: "Advanced",

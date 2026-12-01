@@ -16,13 +16,12 @@
  * App re-reads the store on render (bumped by the detail pane after
  * a pick).
  *
- * A gradient pick stays desktop-local for now: the phone's gradient
- * model has NOT landed (Android item 14), and the phone answers
- * `invalid_request` for a non-hex `set_chat_color` today — so the
- * popup does NOT send a gradient through the sync (see
- * ChatColorsPopup). The `gradient:<id>` shape is the
- * wire-compatible representation the phone should accept later, and
- * `sync.ts` already parses it on the `chat_color` field.
+ * A gradient pick syncs like a solid: it rides the
+ * `set_chat_color` frame's `gradient` field (with `color` null) —
+ * the phone's gradient model has landed — and a phone-sent
+ * gradient arrives on the `chat_gradient` CONVERSATION field,
+ * which `sync.ts` parses into the same `gradient:<id>` shape
+ * (see `mapWireConversation`).
  */
 import {
   accentValueString,

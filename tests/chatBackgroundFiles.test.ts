@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setFsRoot } from "./stubs/root.mjs";
 import {
+  chatBackgroundFileExists,
   chatBackgroundImageUrl,
   deleteChatBackgroundFile,
   saveChatBackgroundImage,
@@ -125,5 +126,23 @@ describe("chatBackgroundFiles", () => {
       },
     );
     assert.equal(second, first);
+  });
+
+  test("chatBackgroundFileExists: true for a saved file, false when absent", async (t) => {
+    // The self-heal check (the popup clears a dangling store entry
+    // only when the file is confirmed absent): a just-saved file
+    // reads back as present, a never-written path as absent.
+    await freshRoot(t);
+    const relativePath = await saveChatBackgroundImage(
+      "127",
+      new Uint8Array([6, 6, 6]),
+    );
+    assert.equal(await chatBackgroundFileExists(relativePath!), true);
+    assert.equal(
+      await chatBackgroundFileExists("chat_backgrounds/999.jpg"),
+      false,
+    );
+    await deleteChatBackgroundFile(relativePath!);
+    assert.equal(await chatBackgroundFileExists(relativePath!), false);
   });
 });

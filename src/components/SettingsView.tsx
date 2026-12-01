@@ -99,6 +99,8 @@ import {
 } from "../lib/link";
 import {
   TEXT_SCALE_FACTORS,
+  type EncryptionSettingKey,
+  type EncryptionSettings,
   type ListDensityOption,
   type PreviewModeOption,
   type TextScaleOption,
@@ -146,6 +148,16 @@ interface SettingsViewProps {
    * recordings at the MMS size limit instead of no limit. */
   voiceLimitLength: boolean;
   onVoiceLimitLengthChange: (value: boolean) => void;
+  /**
+   * GAP 12-desktop — the phone's Encryption toggles, synced from
+   * the hub (the phone is the source of truth; the desktop shows
+   * the phone's values). Tapping a toggle writes it back to the
+   * phone — optimistically, with a revert if the phone refuses.
+   * All four are send-only. The auto-discover toggle is the hub's
+   * own toggle; the desktop does not probe.
+   */
+  encryptionSettings: EncryptionSettings;
+  onToggleEncryptionSetting: (setting: EncryptionSettingKey) => void;
   notificationsEnabled: boolean;
   onNotificationsEnabledChange: (value: boolean) => void;
   previewMode: PreviewModeOption;
@@ -264,6 +276,8 @@ export function SettingsView({
   onVoiceCompatModeChange,
   voiceLimitLength,
   onVoiceLimitLengthChange,
+  encryptionSettings,
+  onToggleEncryptionSetting,
   notificationsEnabled,
   onNotificationsEnabledChange,
   previewMode,
@@ -646,6 +660,69 @@ export function SettingsView({
               }
             />
           </div>
+        ) : section === "encryption" ? (
+          <>
+            <p className="settings-group-note">
+              These are your phone&apos;s encryption settings, synced
+              from the hub — tapping one changes it on your phone too.
+              They only control what your phone sends; they don&apos;t
+              change what you receive.
+            </p>
+            <div className="settings-card">
+              <SettingRow
+                title="Find Relay contacts automatically"
+                subtitle="Your phone probes new contacts to see if they have Relay, so chats can encrypt automatically. This is your phone's toggle — this desktop doesn't probe."
+                control={
+                  <SwitchControl
+                    checked={encryptionSettings.autoDiscoverRelayContacts}
+                    label="Find Relay contacts automatically"
+                    onToggle={() =>
+                      onToggleEncryptionSetting("auto_discover_relay_contacts")
+                    }
+                  />
+                }
+              />
+              <SettingRow
+                title="Typing indicators"
+                subtitle="Let your contacts see when you're typing. Off stops your phone sending them."
+                control={
+                  <SwitchControl
+                    checked={encryptionSettings.typingIndicators}
+                    label="Typing indicators"
+                    onToggle={() =>
+                      onToggleEncryptionSetting("typing_indicators")
+                    }
+                  />
+                }
+              />
+              <SettingRow
+                title="Presence indicators"
+                subtitle="Let your contacts see when you're viewing a thread. Off stops your phone sending them."
+                control={
+                  <SwitchControl
+                    checked={encryptionSettings.presenceIndicators}
+                    label="Presence indicators"
+                    onToggle={() =>
+                      onToggleEncryptionSetting("presence_indicators")
+                    }
+                  />
+                }
+              />
+              <SettingRow
+                title="Read receipts"
+                subtitle="Let your contacts see when you've read their messages. Off stops your phone sending receipts — you'll still see theirs."
+                control={
+                  <SwitchControl
+                    checked={encryptionSettings.readReceipts}
+                    label="Read receipts"
+                    onToggle={() =>
+                      onToggleEncryptionSetting("read_receipts")
+                    }
+                  />
+                }
+              />
+            </div>
+          </>
         ) : section === "notifications" ? (
           <>
             <p className="settings-group-note">

@@ -21,6 +21,7 @@ export type SettingsSectionId =
   | "linked-devices"
   | "appearance"
   | "sending"
+  | "encryption"
   | "notifications"
   | "backup"
   | "advanced"
@@ -36,6 +37,10 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   { id: "linked-devices", title: "Linked devices" },
   { id: "appearance", title: "Appearance" },
   { id: "sending", title: "Sending" },
+  // GAP 12-desktop — the phone's Encryption toggles, synced from
+  // the hub and written back to it (display + write-back only; the
+  // desktop's own senders are not gated on them here).
+  { id: "encryption", title: "Encryption" },
   { id: "notifications", title: "Notifications" },
   { id: "backup", title: "Backup" },
   { id: "advanced", title: "Advanced" },

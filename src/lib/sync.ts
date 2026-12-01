@@ -33,6 +33,7 @@ import {
   parseAccentColor,
   parseAccentValue,
 } from "./accent";
+import { GRADIENT_VALUE_PREFIX } from "./chatGradients";
 import {
   AVATAR_ID_PREFIX,
   AttachmentDownloader,
@@ -90,6 +91,7 @@ import {
 import { base64Decode, base64Encode } from "./notesCrypto";
 import {
   ContactDirectory,
+  nanpSuffix,
   normalizePhone,
   samePhoneNumber,
   type ContactRow,
@@ -165,13 +167,16 @@ import {
   retryE2eProbe as invokeRetryE2eProbe,
   saveNoteMessage as invokeSaveNoteMessage,
   scheduleMessage as invokeScheduleMessage,
+  sendGroupReadReceipt as invokeSendGroupReadReceipt,
   sendMessage,
+  sendPresence as invokeSendPresence,
   sendReadReceipt as invokeSendReadReceipt,
   sendTyping as invokeSendTyping,
   setCategoryMuted as invokeSetCategoryMuted,
   setChatBackground as invokeSetChatBackground,
   setChatColor as invokeSetChatColor,
   setE2eVerified as invokeSetE2eVerified,
+  setEncryptionSetting as invokeSetEncryptionSetting,
   setMapsProvider as invokeSetMapsProvider,
   setContactPhoto as invokeSetContactPhoto,
   setPinnedMessage as invokeSetPinnedMessage,
@@ -209,6 +214,8 @@ import type {
   E2ePeerState,
   E2eProbeMethod,
   E2eProbeResultInfo,
+  EncryptionSettingKey,
+  EncryptionSettings,
   Message,
   MessageAttachment,
   MessageStatus,
@@ -232,8 +239,11 @@ import type {
   PresenceByConversation,
 } from "./presence";
 import {
+  clearGroupPresenceLastSeen,
   clearPresenceLastSeen,
+  loadGroupPresenceLastSeen,
   loadPresenceLastSeen,
+  saveGroupPresenceLastSeen,
   savePresenceLastSeen,
 } from "./presenceLastSeen";
 
@@ -341,6 +351,20 @@ export function parseCategoryMutes(
 }
 
 /**
+ * Canonicalise a sender address, the desktop port of the phone's
+ * `String.canonicalPhone()` (core StringExt): NANP numbers reduce to
+ * their 10 digits (a leading +1 / 1 is stripped); anything else keeps
+ * its normalized form. The snapshot's group senders arrive canonical
+ * from the hub already — this is the defensive half, so a sender in
+ * another form still keys the same member as the live frames and the
+ * render-side lookups.
+ */
+function canonicalSender(sender: string): string {
+  const normalized = normalizePhone(sender);
+  return nanpSuffix(normalized) ?? normalized;
+}
+
+/**
  * Parse a `presence_snapshot` frame payload (round 71, item 7 — the
  * presence backfill): the phone's full per-conversation last-seen
  * set, sent on (re)connect so a linked device that missed live
@@ -359,11 +383,27 @@ export function parseCategoryMutes(
  * data); a valid but empty snapshot yields an empty array, which
  * the caller applies as "nothing seen". Never a throw — a bad frame
  * must not kill the engine.
+ *
+ * Round 72 — a group entry carries its member as an optional
+ * `sender` (the phone's `PresenceManager.groupLastSeenMs` keys are
+ * `(conversationId, canonical member)` pairs, so the snapshot's
+ * group entries are per-member). A sender-bearing entry is a group
+ * entry; one without is 1:1 (the `last_seen` map fallback has no
+ * sender, so it is 1:1-only). The same conversation id can appear
+ * once per member, so duplicates are keyed by (conversation,
+ * sender) — a later entry for the same pair wins.
  */
 export function parsePresenceSnapshot(
   payload: Record<string, unknown>,
-): Array<{ conversationId: string; lastSeenMs: number }> | null {
-  const found = new Map<string, number>();
+): Array<{
+  conversationId: string;
+  lastSeenMs: number;
+  sender?: string;
+}> | null {
+  const found = new Map<
+    string,
+    { conversationId: string; lastSeenMs: number; sender?: string }
+  >();
   const raw = payload["entries"];
   if (Array.isArray(raw)) {
     for (const entry of raw) {
@@ -378,12 +418,15 @@ export function parsePresenceSnapshot(
       ) {
         continue;
       }
-      found.set(conversationId, lastSeenMs);
+      const sender = asString(entry["sender"], "");
+      const key = `${conversationId}\0${sender}`;
+      found.set(key, {
+        conversationId,
+        lastSeenMs,
+        ...(sender === "" ? {} : { sender }),
+      });
     }
-    return [...found.entries()].map(([conversationId, lastSeenMs]) => ({
-      conversationId,
-      lastSeenMs,
-    }));
+    return [...found.values()];
   }
   const map = payload["last_seen"];
   if (!isRecord(map)) return null;
@@ -396,12 +439,64 @@ export function parsePresenceSnapshot(
     ) {
       continue;
     }
-    found.set(conversationId, lastSeenMs);
+    found.set(conversationId, { conversationId, lastSeenMs });
   }
-  return [...found.entries()].map(([conversationId, lastSeenMs]) => ({
-    conversationId,
-    lastSeenMs,
-  }));
+  return [...found.values()];
+}
+
+/**
+ * Parse an `encryption_settings` frame payload (GAP 12-desktop):
+ * the phone's full Encryption-settings snapshot — the four
+ * send-only toggles under their wire names
+ * (`auto_discover_relay_contacts`, `typing_indicators`,
+ * `presence_indicators`, `read_receipts`). All four fields are
+ * JSON booleans and all four are REQUIRED: a missing or
+ * non-boolean flag is malformed and yields null — the caller drops
+ * it silently, keeping the last-known values (the hub skips the
+ * frame when its settings are unreadable, so a missing frame must
+ * never reset the desktop to defaults). Never a throw — a bad
+ * frame must not kill the engine.
+ */
+export function parseEncryptionSettings(
+  payload: Record<string, unknown>,
+): EncryptionSettings | null {
+  const autoDiscover = payload["auto_discover_relay_contacts"];
+  const typing = payload["typing_indicators"];
+  const presence = payload["presence_indicators"];
+  const readReceipts = payload["read_receipts"];
+  if (
+    typeof autoDiscover !== "boolean" ||
+    typeof typing !== "boolean" ||
+    typeof presence !== "boolean" ||
+    typeof readReceipts !== "boolean"
+  ) {
+    return null;
+  }
+  return {
+    autoDiscoverRelayContacts: autoDiscover,
+    typingIndicators: typing,
+    presenceIndicators: presence,
+    readReceipts,
+  };
+}
+
+/** The four snapshot field names, as the `set_encryption_setting` write-back keys them. */
+const ENCRYPTION_SETTING_KEYS: ReadonlySet<string> = new Set([
+  "auto_discover_relay_contacts",
+  "typing_indicators",
+  "presence_indicators",
+  "read_receipts",
+]);
+
+/**
+ * GAP 12-desktop — narrow a wire string to an
+ * `EncryptionSettingKey` (an `action_result` echo, or a caller
+ * value). Anything else is not a setting the phone knows.
+ */
+export function isEncryptionSettingKey(
+  value: string,
+): value is EncryptionSettingKey {
+  return ENCRYPTION_SETTING_KEYS.has(value);
 }
 
 /**
@@ -865,9 +960,9 @@ export interface SyncEngineCallbacks {
    * Round 69, item 3(b) — the live presence snapshot changed (a
    * `presence` frame refreshed a peer's last-seen time). Conversation
    * id → epoch-millis of the peer's last VIEWING signal, on this
-   * desktop's clock; only conversations with a signal appear. Hub →
-   * desktop only — the desktop never sends presence. Optional: only
-   * the app shell reads it.
+   * desktop's clock; only conversations with a signal appear. Fed by
+   * hub `presence` frames (the desktop also sends its own presence —
+   * see `sendPresence`). Optional: only the app shell reads it.
    */
   onPresenceChanged?: (presence: PresenceByConversation) => void;
   /**
@@ -875,8 +970,9 @@ export interface SyncEngineCallbacks {
    * `presence` frame refreshed a group member's last-seen time).
    * Group conversation id → member address → epoch-millis of that
    * member's last VIEWING signal, on this desktop's clock; only
-   * members with a signal appear. Hub → desktop only — the desktop
-   * never sends presence. Optional: only the app shell reads it.
+   * members with a signal appear. Fed by hub `presence` frames (the
+   * desktop also sends its own presence — see `sendPresence`).
+   * Optional: only the app shell reads it.
    */
   onGroupPresenceChanged?: (
     presence: GroupPresenceByConversation,
@@ -944,6 +1040,14 @@ export interface SyncEngineCallbacks {
    * only the app shell reads it.
    */
   onE2eProbeResult?: (info: E2eProbeResultInfo) => void;
+  /**
+   * GAP 12-desktop — the phone's Encryption-settings snapshot
+   * changed (`encryption_settings` frame, sent after every sync
+   * and on any toggle change). The phone is the source of truth —
+   * this replaces the desktop's values outright. Optional: only
+   * the app shell reads it.
+   */
+  onEncryptionSettingsChanged?: (settings: EncryptionSettings) => void;
   // ---- Phase 2: scheduled messages ----
   /**
    * The phone stored a schedule (`message_scheduled`): the local
@@ -1290,21 +1394,33 @@ export function mapWireConversation(
     // E2E (§9.1): omitted by older hubs — `asBool` defaults to false.
     encrypted: asBool(value.encrypted),
     // Round 62 — the phone's per-chat accent, as its stored accent
-    // value (a solid `#RRGGBB` or a `gradient:<id>` — round 71, item
-    // 14; the phone has not landed gradients yet, so a gradient only
-    // arrives once it does). Absent on the wire stays `undefined` —
-    // App leaves the local override alone then, so a desktop-only
-    // color survives syncs with an older hub that never sends the
-    // field. A present-but-invalid value normalizes to null, so a
-    // corrupt wire value clears the override instead of breaking
-    // the theme (same fail-soft rule as `chatColors.ts`).
-    chatColor:
-      "chat_color" in value
+    // value (a solid `#RRGGBB` or a `gradient:<id>`). The phone
+    // sends a gradient as `chat_gradient` (the bare preset id, with
+    // `chat_color` null — the two are mutually exclusive, like the
+    // phone's snapshot) and a solid as `chat_color`; a present
+    // gradient id wins over the solid. Absent on the wire stays
+    // `undefined` — App leaves the local override alone then, so a
+    // desktop-only color survives syncs with an older hub that never
+    // sends the fields. A present-but-invalid value normalizes to
+    // null, so a corrupt wire value clears the override instead of
+    // breaking the theme (same fail-soft rule as `chatColors.ts` —
+    // and the phone's own rule: an unknown gradient id parses to
+    // "no gradient", never a dropped conversation).
+    chatColor: (() => {
+      const gradientId = asStringOrNull(value.chat_gradient);
+      if (gradientId !== null && gradientId !== "") {
+        const parsed = parseAccentValue(
+          `${GRADIENT_VALUE_PREFIX}${gradientId}`,
+        );
+        return parsed === null ? null : accentValueString(parsed);
+      }
+      return "chat_color" in value
         ? (() => {
             const parsed = parseAccentValue(asStringOrNull(value.chat_color));
             return parsed === null ? null : accentValueString(parsed);
           })()
-        : undefined,
+        : undefined;
+    })(),
   };
 }
 
@@ -1607,6 +1723,119 @@ const CREATE_TIMEOUT_MS = 20_000;
  */
 export const REPAIR_RECHECK_DELAY_MS = 4000;
 
+/**
+ * Fill in reply quotes for a batch of messages: the quoted message
+ * usually sits in the same batch (checked first, free); otherwise it
+ * is looked up in the cache. A missing original gets a placeholder,
+ * never a crash. The snapshot lives on the in-memory message only —
+ * the cache keeps just the id (`replyToMessageId`), so a restart
+ * re-resolves quotes on the next load.
+ *
+ * The contact-name lookup is a parameter (not the engine's directory)
+ * so callers outside the engine — App's backup-restore reload, which
+ * loads from the cache directly — can use it with the engine's live
+ * resolver. The engine's own `resolveQuotes` delegates here.
+ *
+ * Round 72 — the quoted sender's display name: 1:1 incoming
+ * messages carry no `senderName` at map time (the thread header
+ * already says who it is), so a bare `senderName ??` number
+ * fallback showed the NUMBER in the quote. Resolve through the
+ * contact directory, then the 1:1 conversation title (the other
+ * participant's name), before falling back to the number. Group
+ * titles are group names, never sender names, so the title
+ * fallback only applies to 1:1 conversations.
+ */
+export async function resolveMessageQuotes(
+  batch: Message[],
+  lookupContactName: (address: string) => string | null | undefined,
+): Promise<void> {
+  const byId = new Map(batch.map((m) => [m.id, m]));
+  // Lazily-loaded 1:1 conversation titles, fetched once per batch
+  // and only when a quote actually needs one.
+  let oneToOneTitles: Map<string, string> | null = null;
+  const getOneToOneTitle = async (
+    conversationId: string,
+  ): Promise<string | null> => {
+    if (!oneToOneTitles) {
+      oneToOneTitles = new Map(
+        (await listConversations().catch(() => []))
+          .filter((c) => !c.isGroup)
+          .map((c) => [c.id, c.title]),
+      );
+    }
+    return oneToOneTitles.get(conversationId) ?? null;
+  };
+  for (const message of batch) {
+    const replyToId = message.replyToMessageId;
+    if (!replyToId) continue;
+    const quoted =
+      byId.get(replyToId) ?? (await getMessageById(replyToId));
+    if (quoted) {
+      let sender: string;
+      if (quoted.isOutgoing) {
+        sender = "You";
+      } else if (quoted.senderName) {
+        sender = quoted.senderName;
+      } else if (quoted.address !== undefined && quoted.address !== "") {
+        sender =
+          lookupContactName(quoted.address) ??
+          (await getOneToOneTitle(quoted.conversationId)) ??
+          formatPhoneNumberForDisplay(quoted.address);
+      } else {
+        sender = "";
+      }
+      message.replyTo = {
+        sender,
+        body:
+          quoted.body.trim().length > 0
+            ? quoted.body
+            : quoted.syncAttachments?.length
+              ? "Attachment"
+              : "",
+      };
+    } else {
+      message.replyTo = { sender: "", body: "Message unavailable" };
+    }
+  }
+}
+
+/**
+ * Fill in note reply quotes (round 71, item 18): the mirror of
+ * `resolveMessageQuotes` for note entries. The quoted entry usually
+ * sits in the same batch (checked first, free); otherwise it is
+ * looked up in the cache. Every note entry is the user's own, so the
+ * sender is always "You". A missing original gets a placeholder,
+ * never a crash. The snapshot lives on the in-memory entry only —
+ * the cache keeps just the id (`replyToMessageId`), exactly like
+ * messages, so a restart re-resolves quotes on the next load. The
+ * engine's own `resolveNoteQuotes` delegates here.
+ */
+export async function resolveNoteMessageQuotes(
+  batch: NoteMessage[],
+): Promise<void> {
+  const byId = new Map(batch.map((m) => [m.id, m]));
+  for (const message of batch) {
+    const replyToId = message.replyToMessageId;
+    if (!replyToId) continue;
+    const quoted =
+      byId.get(replyToId) ??
+      (await notesDb.getNoteMessageById(replyToId).catch(() => null));
+    if (quoted) {
+      message.replyTo = {
+        sender: "You",
+        body:
+          quoted.body.trim().length > 0
+            ? quoted.body
+            : quoted.syncAttachments?.length
+              ? "Attachment"
+              : "",
+      };
+    } else {
+      message.replyTo = { sender: "", body: "Message unavailable" };
+    }
+  }
+}
+
 export class SyncEngine {
   private readonly callbacks: SyncEngineCallbacks;
   private unlisten: (() => void) | null = null;
@@ -1690,6 +1919,18 @@ export class SyncEngine {
   /** Conversation ids seen in this run's snapshot (prune set). */
   private snapshotIds = new Set<string>();
   private isGroupById = new Map<string, boolean>();
+  /**
+   * Round 73 — whether the conversation list has been loaded at all
+   * (the launch `loadCache`, which fills `isGroupById` from the
+   * local cache). A live `presence` frame for an id the engine has
+   * never seen cannot be routed reliably — group vs 1:1 is unknowable
+   * until the list names it — so `onPresence` drops such a frame
+   * instead of misrouting a group member into the 1:1 map (the
+   * snapshot on (re)connect and the 20 s heartbeat re-send heal a
+   * dropped frame). Set in `loadCache`; cleared when the cache is
+   * wiped / the hub goes away (the list is gone with it).
+   */
+  private conversationsLoaded = false;
 
   // Round 36: notes — the parallel cursor + snapshot set (note
   // messages live in their own id space, so they need their own
@@ -1736,9 +1977,11 @@ export class SyncEngine {
   private presenceByConversation = new Map<string, number>();
   // Round 72, item 3 — live group-presence state: group conversation
   // id → member address → epoch-millis of that member's last VIEWING
-  // signal (receipt time, like the 1:1 map). In-memory only — the
-  // phone's presence snapshot carries no per-member group entries,
-  // so this fills from live `presence` frames and clears on a cache
+  // signal (receipt time, like the 1:1 map). Round 73 — the phone's
+  // presence snapshot carries per-member group entries too, so this
+  // fills from the snapshot as well as live `presence` frames, and
+  // it is persisted (see `src/lib/presenceLastSeen.ts`) so a group
+  // header keeps its last-seen after a restart. It clears on a cache
   // wipe, like the 1:1 map. Entries age naturally (the header
   // re-resolves against now), so there is no sweep.
   private groupPresenceByConversation = new Map<string, Map<string, number>>();
@@ -2058,6 +2301,16 @@ export class SyncEngine {
       }
       this.emitPresenceChanged();
     }
+    // Round 73 — the group map seeds the same way, so a group header
+    // keeps its last-seen after a restart until the phone's snapshot
+    // arrives. An empty store emits nothing, like the 1:1 seed.
+    const persistedGroupPresence = loadGroupPresenceLastSeen();
+    if (persistedGroupPresence.size > 0) {
+      for (const [id, members] of persistedGroupPresence) {
+        this.groupPresenceByConversation.set(id, new Map(members));
+      }
+      this.emitGroupPresenceChanged();
+    }
   }
 
   /**
@@ -2118,6 +2371,9 @@ export class SyncEngine {
     this.isGroupById = new Map(
       conversations.map((c) => [c.id, c.isGroup]),
     );
+    // The list is loaded now: live `presence` frames for a known id
+    // route on it from here on (see `onPresence`).
+    this.conversationsLoaded = true;
     const allMessages = await listAllMessages();
     // Round 36: the notes cache loads the same way (the db layer
     // decrypts on read). The note cursor seeds from the stored sync
@@ -2164,8 +2420,15 @@ export class SyncEngine {
         isContact: this.directory.isContact(c.addresses ?? []),
       })),
     );
+    // The cache keeps only `replyToMessageId` — re-resolve the quote
+    // snapshots before handing the lists to the UI, or no quote
+    // renders (not even "Message unavailable"). `listAllMessages`
+    // returns a per-conversation record; flattening for resolution
+    // still mutates the same message objects the record holds.
+    await this.resolveQuotes(Object.values(allMessages).flat());
     this.callbacks.onMessages(allMessages);
     this.callbacks.onNotes(notes);
+    await this.resolveNoteQuotes(Object.values(allNoteMessages).flat());
     this.callbacks.onNoteMessages(allNoteMessages);
     this.callbacks.onE2eSafetyNumbers(e2ePeers);
     this.callbacks.onE2eNotices(e2eNotices);
@@ -2277,6 +2540,9 @@ export class SyncEngine {
         await wipeCache(hubId);
         saveCacheHubId("");
         this.isGroupById = new Map();
+        // The list is gone with the cache — live `presence` frames
+        // cannot route until the new hub's list loads.
+        this.conversationsLoaded = false;
         this.callbacks.onConversations([]);
         this.callbacks.onMessages({});
         this.callbacks.onNotes([]);
@@ -2452,6 +2718,9 @@ export class SyncEngine {
     saveCacheHubId("");
     this.syncState = null;
     this.isGroupById = new Map();
+    // The list is gone with the cache — live `presence` frames
+    // cannot route until the new hub's list loads.
+    this.conversationsLoaded = false;
     this.isDefaultSms = null;
     // Contacts go with the messages: the directory + avatar URLs
     // clear now (the next sync's snapshot rebuilds them). The rows
@@ -2482,10 +2751,12 @@ export class SyncEngine {
     // — the persisted last-seen copy goes with them for the same
     // reason: stale ids from the old hub must not resurface.
     // Round 72 — the group-presence map goes with them for the
-    // same reason (its keys are the old hub's group ids).
+    // same reason (its keys are the old hub's group ids). Round 73
+    // — the persisted group copy goes with it too.
     this.presenceByConversation.clear();
     this.groupPresenceByConversation.clear();
     clearPresenceLastSeen();
+    clearGroupPresenceLastSeen();
     this.readReceiptLastSentUpTo.clear();
     // The cache is gone: fetch-on-open state goes with it, so the
     // next open re-fetches instead of trusting a wiped cache.
@@ -4195,6 +4466,48 @@ export class SyncEngine {
   }
 
   /**
+   * Gap 4b — the group half of `sendReadReceipt`: ask the hub to
+   * send one group read receipt to this conversation's members:
+   * "everything dated at or before [readUpToMs] has been read"
+   * (the phone sends the 0x08 group frame, wave 1). Same
+   * watermark dedup as the 1:1 path, on the SAME per-conversation
+   * map — a conversation is either 1:1 or a group, never both,
+   * so the two sends can never collide on one id, and
+   * `getReadReceiptLastSentUpTo` then reflects group sends too.
+   * Best-effort, like `sendReadReceipt`: a failed invoke leaves
+   * the watermark unrecorded, so the next mark-read retries with
+   * a newer one. A receipt only goes out when the watermark is
+   * higher than the last one sent — opening a thread with nothing
+   * new to report sends nothing.
+   */
+  async sendGroupReadReceipt(
+    conversationId: string,
+    readUpToMs: number,
+  ): Promise<void> {
+    const lastSent = this.readReceiptLastSentUpTo.get(conversationId) ?? 0;
+    if (readUpToMs <= lastSent) return;
+    try {
+      await invokeSendGroupReadReceipt(conversationId, readUpToMs);
+      this.readReceiptLastSentUpTo.set(conversationId, readUpToMs);
+    } catch {
+      // Best-effort: the watermark stays unrecorded, so the next
+      // mark-read retries with a newer one.
+    }
+  }
+
+  /**
+   * Gap 13 — the last read-receipt watermark sent for one
+   * conversation (0 when none was sent yet). The leave-time
+   * receipt gate (`hasNewIncomingSince` in
+   * `src/lib/readReceipts.ts`) reads this: a leave receipt only
+   * goes out when the thread holds an incoming message newer than
+   * the last receipt.
+   */
+  getReadReceiptLastSentUpTo(conversationId: string): number {
+    return this.readReceiptLastSentUpTo.get(conversationId) ?? 0;
+  }
+
+  /**
    * Round 70 — send one typing indication to the hub
    * (`typing: true` starts it, `false` stops it; the phone
    * forwards it to the peer as the 0x04/0x05 data SMS). The
@@ -4213,6 +4526,32 @@ export class SyncEngine {
       // Best-effort: a lost START is repaired by the heartbeat, a
       // lost STOP by the next idle STOP — and the peer expires a
       // sender on its own 10s clock anyway.
+    }
+  }
+
+  /**
+   * Gap 2 — send one presence indication to the hub
+   * (`viewing: true` while this desktop has the thread open,
+   * `false` when it leaves; the phone forwards it to the peer as
+   * the 0x06 presence packet / group variant). The caller is
+   * `PresenceSender` (`src/lib/presenceSend.ts`), which owns the
+   * 20 s heartbeat — this method sends exactly one frame,
+   * best-effort like `sendTyping`: a failed invoke is swallowed,
+   * and the next heartbeat (VIEWING) or leave STOP repairs it. The
+   * phone owns the gating (its own toggle, encrypted peer), so the
+   * desktop sends whenever a thread is open, for 1:1 and groups
+   * alike — the hub routes by conversation.
+   */
+  async sendPresence(
+    conversationId: string,
+    viewing: boolean,
+  ): Promise<void> {
+    try {
+      await invokeSendPresence(conversationId, viewing);
+    } catch {
+      // Best-effort: a lost VIEWING is repaired by the heartbeat,
+      // a lost STOP by the next leave STOP — and the peer expires
+      // a viewer on its own 45 s clock anyway.
     }
   }
 
@@ -4257,20 +4596,30 @@ export class SyncEngine {
 
   /**
    * Round 62 — ask the phone to set one conversation's per-chat
-   * accent (`color` null clears it back to the default accent).
+   * accent. The pick is an accent VALUE (a solid `#RRGGBB`, a
+   * `gradient:<id>`, or null to clear it back to the default
+   * accent) — it is split into the frame's mutually exclusive
+   * `color` / `gradient` fields (a gradient sends `color: null`).
    * Same immediate-revert rule as `setFlag`: when the frame never
    * leaves (invoke failure / not connected) the optimistic pick
    * reverts at once instead of waiting for an `action_result`
    * that never comes. A refusal from the phone reverts through
-   * `onActionResult`. The applied color rides back to every
+   * `onActionResult`. The applied accent rides back to every
    * session on the `conversation_updated` the row change emits.
    */
   async setChatColor(
     conversationId: string,
-    color: string | null,
+    value: string | null,
   ): Promise<void> {
+    // Split the accent value into the frame's two fields. An
+    // invalid value sends both null (clear) — the same fail-soft
+    // rule as the local store, so a corrupt pick can never wedge
+    // the sync.
+    const parsed = value === null ? null : parseAccentValue(value);
+    const color = parsed?.kind === "solid" ? parsed.hex : null;
+    const gradient = parsed?.kind === "gradient" ? parsed.id : null;
     try {
-      await invokeSetChatColor(conversationId, color);
+      await invokeSetChatColor(conversationId, color, gradient);
     } catch (err) {
       this.callbacks.onActionReverted({
         action: "set_chat_color",
@@ -4448,6 +4797,39 @@ export class SyncEngine {
       this.callbacks.onActionReverted({
         action: "set_e2e_verified",
         address,
+        code: "not_connected",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      });
+    }
+  }
+
+  /**
+   * GAP 12-desktop — ask the phone to flip one Encryption-settings
+   * toggle (`set_encryption_setting`, answered with `action_result`
+   * and confirmed by the hub re-sending the full
+   * `encryption_settings` frame). `setting` is one of the four
+   * snapshot field names; `value` is the new state. Same
+   * immediate-revert rule as `setE2eVerified`: when the frame never
+   * leaves (invoke failure / not connected) the optimistic toggle
+   * reverts at once instead of waiting for an `action_result` that
+   * never comes. A refusal from the phone (including
+   * `unknown_setting`) reverts through `onActionResult`. This gap
+   * is the surface only — it does NOT gate the desktop's own
+   * senders on these toggles.
+   */
+  async setEncryptionSetting(
+    setting: EncryptionSettingKey,
+    value: boolean,
+  ): Promise<void> {
+    try {
+      await invokeSetEncryptionSetting(setting, value);
+    } catch (err) {
+      this.callbacks.onActionReverted({
+        action: "set_encryption_setting",
+        setting,
         code: "not_connected",
         message:
           err instanceof Error
@@ -4776,6 +5158,9 @@ export class SyncEngine {
           break;
         case "presence_snapshot":
           this.onPresenceSnapshot(payload);
+          break;
+        case "encryption_settings":
+          this.onEncryptionSettings(payload);
           break;
         case "scheduled_messages":
           this.onPhoneSchedulesSnapshot(payload);
@@ -5229,11 +5614,19 @@ export class SyncEngine {
     this.callbacks.onConversations(
       await this.backfillStickyCategories(conversations, allMessages),
     );
+    // The cache keeps only `replyToMessageId` — re-resolve the quote
+    // snapshots before handing the list to the UI, or no quote
+    // renders (not even "Message unavailable"). `listAllMessages`
+    // returns a per-conversation record; flattening for resolution
+    // still mutates the same message objects the record holds.
+    await this.resolveQuotes(Object.values(allMessages).flat());
     this.callbacks.onMessages(allMessages);
     // Round 36: the notes refresh rides the same completion — the
     // snapshot + batches already landed, so the cache is the truth.
     this.callbacks.onNotes(await notesDb.listNotes());
-    this.callbacks.onNoteMessages(await notesDb.listAllNoteMessages());
+    const allNoteMessages = await notesDb.listAllNoteMessages();
+    await this.resolveNoteQuotes(Object.values(allNoteMessages).flat());
+    this.callbacks.onNoteMessages(allNoteMessages);
     // `new_only` fetches no history by choice — there is nothing to
     // gap-fill. Its snapshot rows stay incomplete, so a later FULL
     // run's gap-fill walks them then.
@@ -5707,9 +6100,9 @@ export class SyncEngine {
   /**
    * Round 69, item 3(b) — a peer's presence frame from the hub:
    * `{"type":"presence","conversation_id":"123","sender":"+14845551234",
-   * "viewing":true,"t":1732800000000}`. Hub → desktop only; the
-   * desktop never sends presence. The phone forwards it (a
-   * `PresenceSyncForwarder` on the hub, round 69) and sends the full
+   * "viewing":true,"t":1732800000000}`. Received from the hub (the
+   * desktop also sends presence — see `sendPresence`). The phone
+   * forwards it (a `PresenceSyncForwarder` on the hub, round 69) and sends the full
    * last-seen set on (re)connect (the presence snapshot, round 71).
    * The frame mirrors `typing` exactly (same fields, same
    * decimal-string conversation id, same `t` semantics), fed by the
@@ -5743,16 +6136,30 @@ export class SyncEngine {
     if (typeof payload.viewing !== "boolean") return;
     // `t` is informational only — last-seen is receipt time.
     if (!payload.viewing) return;
-    if (this.isGroupById.get(conversationId) === true) {
+    // Round 73 — the conversation list has not loaded yet and this
+    // id is unknown to it: group vs 1:1 is unknowable, so don't guess
+    // and misroute a group member into the 1:1 map. The snapshot on
+    // (re)connect and the 20 s heartbeat re-send heal a dropped
+    // frame. (An id the list DOES know routes on the flag below,
+    // loaded or not — a single conversation upsert names it.)
+    const knownGroup = this.isGroupById.get(conversationId);
+    if (knownGroup === undefined && !this.conversationsLoaded) return;
+    if (knownGroup === true) {
       // Round 72, item 3 — a group member's VIEWING: per-member,
-      // keyed by the sender. In-memory only (the snapshot carries
-      // no per-member group entries).
+      // keyed by the sender. The wire sender is canonical (the
+      // hub's forwarder canonicalises it), and it is canonicalised
+      // again here so the live map keys the same member the same
+      // way the snapshot does (see `canonicalSender` — a no-op for
+      // canonical wire data). Round 73 — the frame writes through
+      // to the persisted group store, like the 1:1 frame does to
+      // its store.
       let members = this.groupPresenceByConversation.get(conversationId);
       if (members === undefined) {
         members = new Map<string, number>();
         this.groupPresenceByConversation.set(conversationId, members);
       }
-      members.set(sender, Date.now());
+      members.set(canonicalSender(sender), Date.now());
+      this.persistPresence();
       this.emitGroupPresenceChanged();
       return;
     }
@@ -5765,7 +6172,7 @@ export class SyncEngine {
    * Round 71, item 7 — the presence backfill snapshot: the phone's
    * full per-conversation last-seen set, sent on (re)connect. The
    * phone is the source of truth, so the snapshot replaces this
-   * desktop's map wholesale (a conversation the phone no longer
+   * desktop's maps wholesale (a conversation the phone no longer
    * lists disappears, not lingers) — the same rule as the
    * safety-numbers sync. Unlike the live `presence` frame, the
    * snapshot's timestamps ARE the last-seen values (the phone's
@@ -5773,25 +6180,70 @@ export class SyncEngine {
    * never re-stamped with `Date.now()` at receipt, or the actual
    * last-seen time would be erased. A live VIEWING after the
    * snapshot still overwrites its entry with receipt time (the
-   * heartbeat keeps a currently-viewing peer fresh). Group entries
-   * are dropped — the snapshot carries no per-member sender, so
-   * group presence stays live-only (see `onPresence`): a group
-   * member's last-seen arrives on a live frame, not here. A
-   * malformed frame (null parse) is dropped silently, keeping the
-   * map; a valid empty snapshot clears it. The snapshot also writes
-   * through to the persisted store (`persistPresence`), so the
-   * values survive a desktop restart until the next snapshot.
+   * heartbeat keeps a currently-viewing peer fresh).
+   *
+   * Round 73 — group entries ride the snapshot too: an entry WITH a
+   * `sender` is a group member's last-seen and lands per-member in
+   * the group map (the sender is canonicalised, like the tablet's
+   * `collectGroupSnapshotEntry`); a sender-bearing entry for a
+   * conversation the list knows is 1:1 is a protocol surprise and
+   * drops. A sender-less entry for a known group drops as well (it
+   * names no member, so the group map has nothing to hold — the
+   * tablet's `collectSnapshotEntry` drops groups the same way). The
+   * group map is replaced wholesale too: a member the snapshot
+   * doesn't name drops out, and an empty group set clears it. One
+   * caveat, shared with the tablet: the hub's group map is
+   * in-memory only, so after a hub restart the snapshot carries no
+   * group entries and the desktop's group state clears until the
+   * members' next heartbeats refill it. A malformed frame (null
+   * parse) is dropped silently, keeping both maps; a valid empty
+   * snapshot clears them. The snapshot also writes through to the
+   * persisted stores (`persistPresence`), so the values survive a
+   * desktop restart until the next snapshot.
    */
   private onPresenceSnapshot(payload: Record<string, unknown>): void {
     const entries = parsePresenceSnapshot(payload);
     if (entries === null) return;
     this.presenceByConversation.clear();
-    for (const { conversationId, lastSeenMs } of entries) {
+    this.groupPresenceByConversation.clear();
+    for (const { conversationId, lastSeenMs, sender } of entries) {
+      if (sender !== undefined) {
+        // A sender-bearing entry for a known 1:1 conversation is a
+        // protocol surprise — drop it, like the tablet does.
+        if (this.isGroupById.get(conversationId) === false) continue;
+        let members = this.groupPresenceByConversation.get(conversationId);
+        if (members === undefined) {
+          members = new Map<string, number>();
+          this.groupPresenceByConversation.set(conversationId, members);
+        }
+        members.set(canonicalSender(sender), lastSeenMs);
+        continue;
+      }
+      // A sender-less entry for a known group names no member.
       if (this.isGroupById.get(conversationId) === true) continue;
       this.presenceByConversation.set(conversationId, lastSeenMs);
     }
     this.persistPresence();
     this.emitPresenceChanged();
+    this.emitGroupPresenceChanged();
+  }
+
+  /**
+   * GAP 12-desktop — the phone's Encryption-settings snapshot
+   * (`encryption_settings` frame, sent after every sync and on any
+   * toggle change). The phone is the source of truth, so the
+   * snapshot replaces this desktop's values wholesale. A malformed
+   * frame (null parse) is dropped silently, keeping the last-known
+   * values — the hub skips the frame when its settings are
+   * unreadable, so a missing frame must never reset the desktop to
+   * defaults. The hub re-sends the full frame as the confirmation
+   * of a `set_encryption_setting` write-back, so a success needs
+   * nothing here beyond applying it.
+   */
+  private onEncryptionSettings(payload: Record<string, unknown>): void {
+    const settings = parseEncryptionSettings(payload);
+    if (settings === null) return;
+    this.callbacks.onEncryptionSettingsChanged?.(settings);
   }
 
   /**
@@ -5903,14 +6355,18 @@ export class SyncEngine {
   }
 
   /**
-   * Round 71 — persist the presence map's durable copy (see
-   * `src/lib/presenceLastSeen.ts`): the whole map, newest 200.
-   * Called after every mutation of `presenceByConversation` (live
-   * frame, snapshot) so the store is the durable copy of the same
-   * map. Fail-soft inside the store module.
+   * Round 71 — persist the presence maps' durable copies (see
+   * `src/lib/presenceLastSeen.ts`): the whole maps, newest 200.
+   * Called after every mutation of `presenceByConversation` or
+   * `groupPresenceByConversation` (live frame, snapshot) so the
+   * stores are the durable copies of the same maps. Round 73 — the
+   * group map writes through here too (whole-map, not append: the
+   * snapshot replaces it wholesale, so the store must match).
+   * Fail-soft inside the store module.
    */
   private persistPresence(): void {
     savePresenceLastSeen(this.presenceByConversation);
+    saveGroupPresenceLastSeen(this.groupPresenceByConversation);
   }
 
   /**
@@ -7078,6 +7534,29 @@ export class SyncEngine {
       });
       return;
     }
+    // GAP 12-desktop: `set_encryption_setting` carries a setting,
+    // not a conversation — it branches here, before the
+    // `conversation_id` guard below would drop it. `ok: true`
+    // needs nothing: the phone re-sends the full
+    // `encryption_settings` set on change, which is the
+    // confirmation. A refusal (including `unknown_setting`)
+    // reverts the optimistic toggle; the reply echoes the setting
+    // when it carries one, so the revert attributes to exactly
+    // one toggle.
+    if (action === "set_encryption_setting") {
+      if (asBool(payload.ok)) return;
+      const setting = asString(payload.setting, "");
+      this.callbacks.onActionReverted({
+        action,
+        ...(isEncryptionSettingKey(setting) ? { setting } : {}),
+        code: asString(payload.code, "internal"),
+        message: asString(
+          payload.message,
+          "Your phone couldn't apply this change.",
+        ),
+      });
+      return;
+    }
     // Round 42: `set_e2e_verified` / `retry_e2e_probe` carry an
     // address, not a conversation — they branch here, before the
     // `conversation_id` guard below would drop them. `ok: true`
@@ -7325,102 +7804,26 @@ export class SyncEngine {
   }
 
   /**
-   * Fill in reply quotes: the quoted message usually sits in the same
-   * batch (checked first, free); otherwise it is looked up in the
-   * cache. A missing original gets a placeholder, never a crash.
-   *
-   * Round 72 — the quoted sender's display name: 1:1 incoming
-   * messages carry no `senderName` at map time (the thread header
-   * already says who it is), so a bare `senderName ??` number
-   * fallback showed the NUMBER in the quote. Resolve through the
-   * contact directory, then the 1:1 conversation title (the other
-   * participant's name), before falling back to the number. Group
-   * titles are group names, never sender names, so the title
-   * fallback only applies to 1:1 conversations.
+   * Fill in reply quotes — delegates to the exported
+   * `resolveMessageQuotes` with the engine's contact directory, so
+   * the live paths (`onMessagesBatch`, `onMessageNew`) and the
+   * DB-load paths (`pushThread`, `onSyncComplete`, `loadCache`) all
+   * resolve through the same logic.
    */
   private async resolveQuotes(batch: Message[]): Promise<void> {
-    const byId = new Map(batch.map((m) => [m.id, m]));
-    // Lazily-loaded 1:1 conversation titles, fetched once per batch
-    // and only when a quote actually needs one.
-    let oneToOneTitles: Map<string, string> | null = null;
-    const getOneToOneTitle = async (
-      conversationId: string,
-    ): Promise<string | null> => {
-      if (!oneToOneTitles) {
-        oneToOneTitles = new Map(
-          (await listConversations().catch(() => []))
-            .filter((c) => !c.isGroup)
-            .map((c) => [c.id, c.title]),
-        );
-      }
-      return oneToOneTitles.get(conversationId) ?? null;
-    };
-    for (const message of batch) {
-      const replyToId = message.replyToMessageId;
-      if (!replyToId) continue;
-      const quoted =
-        byId.get(replyToId) ?? (await getMessageById(replyToId));
-      if (quoted) {
-        let sender: string;
-        if (quoted.isOutgoing) {
-          sender = "You";
-        } else if (quoted.senderName) {
-          sender = quoted.senderName;
-        } else if (quoted.address !== undefined && quoted.address !== "") {
-          sender =
-            this.directory.lookup(quoted.address)?.displayName ??
-            (await getOneToOneTitle(quoted.conversationId)) ??
-            formatPhoneNumberForDisplay(quoted.address);
-        } else {
-          sender = "";
-        }
-        message.replyTo = {
-          sender,
-          body:
-            quoted.body.trim().length > 0
-              ? quoted.body
-              : quoted.syncAttachments?.length
-                ? "Attachment"
-                : "",
-        };
-      } else {
-        message.replyTo = { sender: "", body: "Message unavailable" };
-      }
-    }
+    await resolveMessageQuotes(batch, (address) =>
+      this.directory.lookup(address)?.displayName,
+    );
   }
 
   /**
-   * Fill in note reply quotes (round 71, item 18): the mirror of
-   * `resolveQuotes` for note entries. The quoted entry usually sits
-   * in the same batch (checked first, free); otherwise it is looked
-   * up in the cache. Every note entry is the user's own, so the
-   * sender is always "You". A missing original gets a placeholder,
-   * never a crash. The snapshot lives on the in-memory entry only —
-   * the cache keeps just the id (`replyToMessageId`), exactly like
-   * messages, so a restart re-resolves quotes on the next sync.
+   * Fill in note reply quotes — delegates to the exported
+   * `resolveNoteMessageQuotes`, so the live paths and the DB-load
+   * paths (`onSyncComplete`, `loadCache`) all resolve through the
+   * same logic.
    */
   private async resolveNoteQuotes(batch: NoteMessage[]): Promise<void> {
-    const byId = new Map(batch.map((m) => [m.id, m]));
-    for (const message of batch) {
-      const replyToId = message.replyToMessageId;
-      if (!replyToId) continue;
-      const quoted =
-        byId.get(replyToId) ??
-        (await notesDb.getNoteMessageById(replyToId).catch(() => null));
-      if (quoted) {
-        message.replyTo = {
-          sender: "You",
-          body:
-            quoted.body.trim().length > 0
-              ? quoted.body
-              : quoted.syncAttachments?.length
-                ? "Attachment"
-                : "",
-        };
-      } else {
-        message.replyTo = { sender: "", body: "Message unavailable" };
-      }
-    }
+    await resolveNoteMessageQuotes(batch);
   }
 
   /** Persist the cursor after a live message lands (cheap, one row). */
@@ -7500,6 +7903,10 @@ export class SyncEngine {
   /** Push one thread's freshly fetched messages into React state. */
   private async pushThread(conversationId: string): Promise<void> {
     const messages = await listMessages(conversationId).catch(() => []);
+    // The cache keeps only `replyToMessageId` — re-resolve the quote
+    // snapshots before handing the thread to the UI, or no quote
+    // renders (not even "Message unavailable").
+    await this.resolveQuotes(messages);
     this.callbacks.onThreadMessages(conversationId, messages);
   }
 

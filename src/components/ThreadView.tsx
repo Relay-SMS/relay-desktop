@@ -56,6 +56,7 @@ import {
   type PendingDelayedSend,
 } from "../lib/delayedSend";
 import { planJumpToMessage } from "../lib/messageJump";
+import { groupRunFlags } from "../lib/groupRuns";
 import { noteAttachmentId } from "../lib/attachments";
 import { micButtonClassName, voiceLabel } from "../lib/voiceRecorder";
 import { VoiceRecorder } from "./VoiceRecorder";
@@ -2782,7 +2783,7 @@ export function ThreadView({
             </p>
           </div>
         )}
-        {windowedMessages.map((message) => {
+        {windowedMessages.map((message, index) => {
           // Round 42: the day separator + E2E notice pills above
           // this bubble (separator first, then notices, then the
           // bubble). The row carries `data-timestamp` so the
@@ -2814,6 +2815,13 @@ export function ThreadView({
               </Fragment>
             );
           }
+          // Group sender runs (round 73): the name shows only on the
+          // FIRST message of a consecutive run from a sender, the
+          // avatar only on the LAST. The flags come from the rendered
+          // window, so a missing neighbour (window edge) counts as a
+          // run boundary. A decrypt-failed message already returned
+          // above as a notice row — it never reaches a bubble.
+          const run = groupRunFlags(windowedMessages, index);
           // Round 17 — a message that is only emoji (1–3) renders big
           // with no bubble background; the timestamp stays below the
           // emoji. Media messages never take the big-emoji path (mobile
@@ -2894,9 +2902,36 @@ export function ThreadView({
             message.isOutgoing &&
             message.id === lastOutgoing?.id &&
             isReadOutgoing(message);
+          // GAP 10 — live "Read" from presence (mobile round 70a,
+          // `ReadReceiptPolicy.liveReadApplies`): while the 1:1 peer
+          // is presence-active ("Active now" in the header) and the
+          // last outgoing message is encrypted + DELIVERED with no
+          // durable readAt yet, the peer is viewing the thread, so
+          // it has read the message — show "Read <now>" live. Same
+          // display-copy trick as mobile: derived at render time
+          // only, never written back; the durable readAt replaces
+          // it once it lands. Rides the same last-outgoing gate as
+          // the durable Read, and 1:1 only — `presenceStatus` is
+          // already null for groups (presence is a 1:1 signal) and
+          // the gate below says so explicitly. No read-receipts
+          // toggle is folded in — the desktop has none (gap 12).
+          // `presenceNowMs` is the clock: it ticks every 5 s while
+          // active, so the label flips off when the window expires.
+          const showLiveRead =
+            !showRead &&
+            conversation !== null &&
+            !conversation.isGroup &&
+            presenceStatus?.active === true &&
+            message.isOutgoing &&
+            message.id === lastOutgoing?.id &&
+            message.encrypted &&
+            message.status === "delivered" &&
+            (message.readAt === undefined || message.readAt === null);
           const renderMeta = (overlay: boolean) => (
             <div className={`bubble-meta${overlay ? " overlay" : ""}`}>
-              {!showRead && formatTime(new Date(message.timestamp))}
+              {!showRead &&
+                !showLiveRead &&
+                formatTime(new Date(message.timestamp))}
               {message.edited && (
                 <span className="bubble-status">
                   {" · "}
@@ -2915,15 +2950,17 @@ export function ThreadView({
                   >
                     {showRead
                       ? formatReadLabel(message.readAt as number)
-                      : (
-                        <>
-                          {" · "}
-                          {message.status === "failed" &&
-                          retryableIds.has(message.id)
-                            ? "Failed · Tap to retry"
-                            : statusLabel(message.status)}
-                        </>
-                      )}
+                      : showLiveRead
+                        ? formatReadLabel(presenceNowMs)
+                        : (
+                          <>
+                            {" · "}
+                            {message.status === "failed" &&
+                            retryableIds.has(message.id)
+                              ? "Failed · Tap to retry"
+                              : statusLabel(message.status)}
+                          </>
+                        )}
                   </span>
                 )}
               {/* E2E (§6.3): the lock on the timestamp/status
@@ -2963,9 +3000,27 @@ export function ThreadView({
                 className={`bubble${bigEmoji ? " big-emoji" : ""}${hasVisualMedia ? " bubble-media" : ""}${isStickerMessage ? " bubble-sticker" : ""}${bubblePlain ? " bubble-plain" : ""}`}
                 onClick={(e) => handleBubbleClick(message, e.currentTarget)}
               >
-                {message.senderName && (
-                  <div className="bubble-sender">{message.senderName}</div>
-                )}
+                {/* Round 73, group UI — the sender's name above the
+                    FIRST bubble of a consecutive run from that sender
+                    (mobile round 61). `senderName` is set at map time
+                    but never persisted, so DB-loaded messages have
+                    none — the name is resolved at render time, like
+                    the avatar below, which also picks up contact
+                    renames. The group + incoming gate is load-bearing:
+                    without it the fallback would put a name line on
+                    1:1 threads too (their `senderName` is undefined
+                    but the directory still resolves the peer). */}
+                {conversation?.isGroup &&
+                  !message.isOutgoing &&
+                  message.address !== undefined &&
+                  message.address !== "" &&
+                  run.firstInRun && (
+                    <div className="bubble-sender">
+                      {message.senderName ??
+                        resolveContactName?.(message.address) ??
+                        formatPhoneNumberForDisplay(message.address)}
+                    </div>
+                  )}
                 {message.replyTo && (
                   <div
                     className="bubble-quote"
@@ -3184,16 +3239,20 @@ export function ThreadView({
                   with a canvas-colored ring (the cut-out look).
                   Groups only, incoming only: outgoing bubbles are
                   the user's own (no avatar), and 1:1 threads keep
-                  their current appearance. The avatar does NOT
-                  collide with the reaction chip: on incoming
-                  messages the chip sits at the bubble's INNER edge
-                  (bottom-right), the avatar at the OUTER edge
-                  (bottom-left). Applies to SMS/MMS too — the
-                  address is the sender, whatever the message kind. */}
+                  their current appearance. Round 73 — the avatar
+                  shows only on the LAST bubble of a consecutive run
+                  from a sender (mobile round 73), not on every
+                  bubble. The avatar does NOT collide with the
+                  reaction chip: on incoming messages the chip sits
+                  at the bubble's INNER edge (bottom-right), the
+                  avatar at the OUTER edge (bottom-left). Applies to
+                  SMS/MMS too — the address is the sender, whatever
+                  the message kind. */}
               {conversation?.isGroup &&
                 !message.isOutgoing &&
                 message.address !== undefined &&
-                message.address !== "" && (
+                message.address !== "" &&
+                run.lastInRun && (
                   <span
                     className="message-row-avatar"
                     aria-hidden="true"

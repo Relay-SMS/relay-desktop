@@ -117,6 +117,8 @@ import {
   DELTA_SYNC_DIALOG_DELAY_MS,
   SyncEngine,
   resolveMapsProviderSync,
+  resolveMessageQuotes,
+  resolveNoteMessageQuotes,
   shouldShowSyncDialog,
   type SyncUiState,
 } from "./lib/sync";
@@ -166,17 +168,20 @@ import {
 } from "./lib/voiceSettings";
 import type { TypingSendersByConversation } from "./lib/typing";
 import { TypingSender } from "./lib/typingSend";
+import { PresenceSender } from "./lib/presenceSend";
 import type {
   GroupPresenceByConversation,
   PresenceByConversation,
 } from "./lib/presence";
-import { computeReadUpTo } from "./lib/readReceipts";
+import { computeReadUpTo, hasNewIncomingSince } from "./lib/readReceipts";
 import { loadJson, loadStringArray, saveJson } from "./lib/prefs";
 import type {
   Conversation,
   E2eNotice,
   E2ePeer,
   E2eProbeMethod,
+  EncryptionSettingKey,
+  EncryptionSettings,
   ListDensityOption,
   ListView,
   Message,
@@ -192,6 +197,7 @@ import type {
   TextScaleOption,
   ThemePreference,
 } from "./lib/types";
+import { DEFAULT_ENCRYPTION_SETTINGS } from "./lib/types";
 
 type View = "chat" | "settings";
 
@@ -272,6 +278,8 @@ const ACTION_ERROR_TITLES: Record<string, string> = {
   // Round 42, E2E.
   set_e2e_verified: "Couldn't change the verification",
   retry_e2e_probe: "Couldn't retry encryption",
+  // GAP 12-desktop, Encryption settings.
+  set_encryption_setting: "Couldn't change the encryption setting",
   // Round 36, notes.
   rename_note: "Couldn't rename the note",
   delete_note: "Couldn't delete the note",
@@ -627,6 +635,13 @@ function App() {
   const [mutedCategories, setMutedCategories] = useState<MessageCategory[]>(
     loadMutedCategories,
   );
+  // GAP 12-desktop — the phone's Encryption toggles, from the
+  // `encryption_settings` frame. The phone is the source of truth:
+  // the frame replaces these wholesale; until the first frame the
+  // phone's defaults show (the hub sends the frame after every
+  // sync, so the pre-sync display is brief).
+  const [encryptionSettings, setEncryptionSettings] =
+    useState<EncryptionSettings>(DEFAULT_ENCRYPTION_SETTINGS);
   // Round 42 — E2E safety numbers (by peer address) + in-thread
   // notices (by conversation id), from the phone's full sets. The
   // phone is the source of truth: both replace wholesale on every
@@ -863,6 +878,16 @@ function App() {
   // failure. Starts as the localStorage cache (the pre-sync truth).
   const lastSyncedMutedCategoriesRef =
     useRef<MessageCategory[]>(mutedCategories);
+  // Last phone-confirmed Encryption settings — updated ONLY by
+  // `encryption_settings` frames, never by the optimistic toggle: a
+  // refused toggle reverts to this, not to a blind flip-back, so a
+  // second toggle in flight can't be undone by the first one's
+  // failure. Starts as the phone's defaults (see the state above).
+  const lastSyncedEncryptionSettingsRef = useRef<EncryptionSettings>(
+    DEFAULT_ENCRYPTION_SETTINGS,
+  );
+  const encryptionSettingsRef = useRef(encryptionSettings);
+  encryptionSettingsRef.current = encryptionSettings;
   const e2ePeersRef = useRef(e2ePeers);
   e2ePeersRef.current = e2ePeers;
   // Last phone-confirmed safety numbers — updated ONLY by
@@ -1119,6 +1144,14 @@ function App() {
         // outright (the localStorage copy is only the pre-sync cache).
         lastSyncedMutedCategoriesRef.current = muted;
         setMutedCategories(muted);
+      },
+      // GAP 12-desktop — the phone's Encryption-settings snapshot:
+      // the phone wins, the frame replaces the desktop's values
+      // outright. A malformed frame never reaches here (the engine
+      // drops it, keeping the last-known values).
+      onEncryptionSettingsChanged: (settings) => {
+        lastSyncedEncryptionSettingsRef.current = settings;
+        setEncryptionSettings(settings);
       },
       // Round 67 item 14 — the phone's full custom-category state:
       // the phone wins, the synced state replaces the desktop's
@@ -1904,6 +1937,10 @@ function App() {
                 windowFocused: focused,
                 conversationSelected:
                   selectedIdRef.current === message.conversationId,
+                // A live undecryptable message renders as a
+                // placeholder in the thread but never pops a
+                // notification (mobile round 67 parity).
+                decryptFailed: message.decryptFailed ?? false,
               })
             ) {
               return;
@@ -2389,6 +2426,20 @@ function App() {
           }
           return;
         }
+        if (action === "set_encryption_setting") {
+          // Revert to the last phone-confirmed settings — not a
+          // blind flip-back, for the same reason as the category
+          // mutes: a second toggle in flight can't be undone by
+          // this one's failure. The echoed setting attributes the
+          // failure; the set itself is phone truth either way.
+          setEncryptionSettings(lastSyncedEncryptionSettingsRef.current);
+          setDialog({
+            kind: "action-error",
+            title: ACTION_ERROR_TITLES[action] ?? "Change not applied",
+            body: info.message,
+          });
+          return;
+        }
         if (action === "set_chat_color") {
           // Revert to the last phone-confirmed color — not a blind
           // flip-back, for the same reason as the category mutes:
@@ -2638,6 +2689,25 @@ function App() {
     return () => {
       sender.dispose();
       typingSenderRef.current = null;
+    };
+  }, []);
+
+  // Gap 2 — the presence SEND side (desktop → hub → peer): one
+  // `PresenceSender` for the app's lifetime, fed from the
+  // thread-open / thread-leave effect below (next to
+  // `markThreadRead`). The send function reads `engineRef`
+  // lazily, so it works even if the engine mounts after this
+  // effect. `dispose()` on unmount sends STOP if a VIEWING is
+  // live, so the peer's indicator never sticks.
+  const presenceSenderRef = useRef<PresenceSender | null>(null);
+  useEffect(() => {
+    const sender = new PresenceSender((conversationId, viewing) => {
+      void engineRef.current?.sendPresence(conversationId, viewing);
+    });
+    presenceSenderRef.current = sender;
+    return () => {
+      sender.dispose();
+      presenceSenderRef.current = null;
     };
   }, []);
 
@@ -2961,9 +3031,18 @@ function App() {
   const handleBackupRestored = () => {
     void (async () => {
       setConversations(await listConversations());
-      setMessagesById(await listAllMessages());
+      // The cache keeps only `replyToMessageId` — re-resolve the
+      // quote snapshots before handing the lists to the UI, or no
+      // quote renders (not even "Message unavailable").
+      const messages = await listAllMessages();
+      await resolveMessageQuotes(Object.values(messages).flat(), (address) =>
+        engineRef.current?.resolveContactName(address) ?? null,
+      );
+      setMessagesById(messages);
       setNotes(await listNotes());
-      setNoteMessagesById(await listAllNoteMessages());
+      const noteMessages = await listAllNoteMessages();
+      await resolveNoteMessageQuotes(Object.values(noteMessages).flat());
+      setNoteMessagesById(noteMessages);
     })();
   };
 
@@ -3699,6 +3778,33 @@ function App() {
   };
 
   /**
+   * GAP 12-desktop — flip one Encryption toggle (Settings →
+   * Encryption). Optimistic, like the category mutes: the row
+   * flips at once and the toggle writes through to the phone,
+   * which is the source of truth — a refusal reverts via
+   * `onActionReverted`, and the phone's `encryption_settings`
+   * frame confirms a success. Outside Tauri (web preview) there
+   * is no phone, so the toggle stays local-only. The toggles are
+   * send-only on the phone; this gap does not gate the desktop's
+   * own senders on them.
+   */
+  const toggleEncryptionSetting = (setting: EncryptionSettingKey) => {
+    const key: keyof EncryptionSettings =
+      setting === "auto_discover_relay_contacts"
+        ? "autoDiscoverRelayContacts"
+        : setting === "typing_indicators"
+          ? "typingIndicators"
+          : setting === "presence_indicators"
+            ? "presenceIndicators"
+            : "readReceipts";
+    const next = !encryptionSettingsRef.current[key];
+    setEncryptionSettings((prev) => ({ ...prev, [key]: next }));
+    if (isTauri()) {
+      void engineRef.current?.setEncryptionSetting(setting, next);
+    }
+  };
+
+  /**
    * Round 42 — mark a 1:1 peer's safety number verified (or clear
    * it). Optimistic, like the category mutes: the dialog flips at
    * once and the toggle writes through to the phone, which is the
@@ -3776,18 +3882,18 @@ function App() {
   selectConversationRef.current = selectConversation;
 
   /**
-   * Round 69, item 3(a) — mark one thread read on the phone AND send
-   * its read receipt: the phone marks the thread read (`mark_read`)
-   * and, for a 1:1 encrypted thread, sends the 0x07 "read up to"
-   * data SMS to the peer (`send_read_receipt`). The receipt's
+   * Round 69, item 3(a) + gap 4b — mark one thread read on the phone
+   * AND send its read receipt: the phone marks the thread read
+   * (`mark_read`) and, for an encrypted thread, sends the "read up
+   * to" data SMS to the peer(s) — 0x07 for 1:1 (`send_read_receipt`),
+   * 0x08 for groups (`send_group_read_receipt`). The receipt's
    * watermark is `max(now, newest incoming date)` (mobile's
    * `maybeSendReadReceipt`); the engine dedups by watermark, so a
-   * call with nothing new to report sends nothing. Groups and
-   * unencrypted threads send no receipt — a group "read" needs
-   * per-member tracking (round 68 doesn't build it) and a peer
-   * without a session hasn't proven it runs Relay. The phone owns
-   * the final gates (its own toggle, live session), so this only
-   * narrows to 1:1 + encrypted here.
+   * call with nothing new to report sends nothing. Unencrypted
+   * threads send no receipt — a peer without a session hasn't
+   * proven it runs Relay. The phone owns the final gates (its own
+   * toggle, live session, group membership), so this only narrows
+   * to encrypted here.
    *
    * Call sites: opening a thread (prevUnread > 0), a live incoming
    * message in the open thread, and the reconnect re-mark (open
@@ -3799,16 +3905,88 @@ function App() {
     const conversation = conversationsRef.current.find(
       (c) => c.id === conversationId,
     );
-    if (!conversation || conversation.isGroup || !conversation.encrypted) {
+    if (!conversation || !conversation.encrypted) {
       return;
     }
     const thread = messagesByIdRef.current[conversationId] ?? [];
-    void engineRef.current?.sendReadReceipt(
-      conversationId,
-      computeReadUpTo(Date.now(), thread),
-    );
+    const readUpTo = computeReadUpTo(Date.now(), thread);
+    if (conversation.isGroup) {
+      void engineRef.current?.sendGroupReadReceipt(
+        conversationId,
+        readUpTo,
+      );
+      return;
+    }
+    void engineRef.current?.sendReadReceipt(conversationId, readUpTo);
   }, []);
   markThreadReadRef.current = markThreadRead;
+
+  /**
+   * Gap 13 — the leave-time read receipt (mobile round 70b's
+   * `maybeSendLeaveReadReceipt`): when the user leaves a thread,
+   * send a receipt if the thread holds an incoming message newer
+   * than the last receipt sent for it. That covers the hole the
+   * open + live-incoming triggers miss: an open receipt that
+   * failed (sent while offline, so the watermark never landed)
+   * and messages read without a mark-read episode firing. The
+   * gate (`hasNewIncomingSince`) keeps it silent when the open /
+   * live-incoming receipts already covered everything — the
+   * engine dedups by watermark as a second guard. Same encrypted
+   * narrowing as `markThreadRead` (gap 4b added the group branch):
+   * a group read goes out as a group receipt (0x08), a 1:1 read
+   * as the 1:1 receipt (0x07); the phone owns the final gates
+   * (its own toggle, live session).
+   */
+  const maybeSendLeaveReadReceipt = useCallback((conversationId: string) => {
+    const conversation = conversationsRef.current.find(
+      (c) => c.id === conversationId,
+    );
+    if (!conversation || !conversation.encrypted) {
+      return;
+    }
+    const thread = messagesByIdRef.current[conversationId] ?? [];
+    const lastSent =
+      engineRef.current?.getReadReceiptLastSentUpTo(conversationId) ?? 0;
+    if (!hasNewIncomingSince(thread, lastSent)) return;
+    const readUpTo = computeReadUpTo(Date.now(), thread);
+    if (conversation.isGroup) {
+      void engineRef.current?.sendGroupReadReceipt(conversationId, readUpTo);
+    } else {
+      void engineRef.current?.sendReadReceipt(conversationId, readUpTo);
+    }
+  }, []);
+
+  // Gap 2 + gap 13 — thread viewing, driven by the selected
+  // thread: opening a thread sends VIEWING (once, plus the
+  // sender's 20 s heartbeat while it stays open); leaving it —
+  // switching conversations, deselecting, resync / forget —
+  // sends STOP and a leave-time read receipt when the thread
+  // holds an incoming message the open / live-incoming receipts
+  // never covered. Opening Settings with a thread selected is a
+  // detour, not a leave: VIEWING stops (the thread is no longer
+  // visible) but no leave receipt goes out, and returning to the
+  // chat re-opens the VIEWING. Notes open without the SMS
+  // machinery (like `selectConversation`), so they neither view
+  // nor receipt. The previous id is tracked in a ref because the
+  // effect only sees the new selection.
+  const prevSelectedIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const prev = prevSelectedIdRef.current;
+    prevSelectedIdRef.current = selectedId;
+    const viewing =
+      view === "chat" && selectedId !== null && !isNoteRowId(selectedId);
+    if (prev !== null && prev !== selectedId) {
+      presenceSenderRef.current?.stop();
+      maybeSendLeaveReadReceipt(prev);
+    }
+    if (viewing && selectedId !== null) {
+      presenceSenderRef.current?.open(selectedId);
+    } else if (prev === selectedId && selectedId !== null) {
+      // Same thread, but no longer visible (Settings opened, or a
+      // note took the pane): STOP without a leave receipt.
+      presenceSenderRef.current?.stop();
+    }
+  }, [selectedId, view, maybeSendLeaveReadReceipt]);
 
   /**
    * Round 70 — report composer typing to the hub (typing SEND):
@@ -5215,6 +5393,8 @@ function App() {
           onMapsProviderChange={changeMapsProvider}
           mutedCategories={mutedCategories}
           onToggleMutedCategory={toggleMutedCategory}
+          encryptionSettings={encryptionSettings}
+          onToggleEncryptionSetting={toggleEncryptionSetting}
           connection={connection}
           onConnectionChange={setConnection}
           autoConnectSuppressed={autoConnectSuppressed}
@@ -5416,13 +5596,21 @@ function App() {
               }
               onRenameNote={renameNote}
               e2ePeer={selectedE2ePeer}
+              e2ePeers={e2ePeers}
               onOpenSafetyNumber={
-                selectedE2eAddress !== undefined
-                  ? () =>
+                selected !== null && !selected.isNote
+                  ? (address?: string) => {
+                      // Gap 6 — a group member row passes its own
+                      // (peer-map) address; 1:1 passes none and the
+                      // resolved peer address is used. Without a
+                      // target there is nothing to open.
+                      const target = address ?? selectedE2eAddress;
+                      if (target === undefined) return;
                       setDialog({
                         kind: "safety-number",
-                        address: selectedE2eAddress,
-                      })
+                        address: target,
+                      });
+                    }
                   : undefined
               }
               onRetryEncryption={
@@ -5550,7 +5738,12 @@ function App() {
         <SafetyNumberDialog
           contactName={
             resolveContactName(dialog.address) ??
-            selected?.title ??
+            // Gap 6 — the selected title is the contact's name for
+            // a 1:1, but the GROUP's name for a member; a member
+            // with no contact falls through to the number below.
+            (selected !== null && !selected.isGroup
+              ? selected.title
+              : undefined) ??
             formatPhoneNumberForDisplay(dialog.address)
           }
           safetyNumber={e2ePeers[dialog.address]?.safetyNumber ?? null}

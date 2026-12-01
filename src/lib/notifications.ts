@@ -147,13 +147,21 @@ export interface NotifyDecisionInput {
   windowFocused: boolean;
   /** True when this conversation is the selected (open) one. */
   conversationSelected: boolean;
+  /**
+   * True when the message could not be decrypted (a live
+   * undecryptable placeholder — empty body). It renders in the
+   * thread but never pops a notification, matching mobile
+   * (round 67): a decrypt failure is silent.
+   */
+  decryptFailed: boolean;
 }
 
 /**
  * Notify only when ALL are true: the message is incoming, the master
  * switch is on, the conversation isn't muted, its category isn't
- * muted, and NOT (the window is focused AND this conversation is the
- * selected one — the user is already looking at it).
+ * muted, the message decrypted (a decrypt-failed placeholder never
+ * notifies), and NOT (the window is focused AND this conversation is
+ * the selected one — the user is already looking at it).
  */
 export function shouldNotify(input: NotifyDecisionInput): boolean {
   return (
@@ -161,6 +169,7 @@ export function shouldNotify(input: NotifyDecisionInput): boolean {
     input.notificationsEnabled &&
     !input.conversationMuted &&
     !input.mutedCategories.includes(input.category) &&
+    !input.decryptFailed &&
     !(input.windowFocused && input.conversationSelected)
   );
 }

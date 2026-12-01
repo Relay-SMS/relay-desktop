@@ -23,6 +23,7 @@ import {
   E2E_PROBE_RETRY_TIMEOUT_MS,
   e2eBoxContent,
   resolveE2eBoxState,
+  resolveE2ePeerAddress,
 } from "../lib/e2e";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import { pngDimensions, stickerVerdictBySize } from "../lib/stickers";
@@ -65,6 +66,21 @@ import {
   VolumeOnIcon,
 } from "./icons";
 import { formatBytes, syncAttachmentLabel } from "./SyncAttachmentView";
+
+/**
+ * Gap 6 — the safety state beside a group member's name, from the
+ * phone's `e2e_safety_numbers` row for that member. A member with
+ * no row yet reads "Not checked"; the row still opens the dialog
+ * (it says "No safety number yet"), like the 1:1 row pre-sync.
+ */
+function groupMemberE2eLabel(peer: E2ePeer | undefined): string {
+  if (peer?.state === "encrypted") {
+    return peer.verified ? "Verified ✓" : "Encrypted";
+  }
+  if (peer?.state === "probing") return "Checking…";
+  if (peer?.state === "not_relay") return "Not on Relay";
+  return "Not checked";
+}
 
 interface DetailPaneProps {
   conversation: Conversation | null;
@@ -229,12 +245,20 @@ interface DetailPaneProps {
    */
   e2ePeer?: E2ePeer | null;
   /**
+   * Gap 6: the phone's whole `e2e_safety_numbers` set, keyed by
+   * peer address — the group members' rows come from this (a
+   * group has no single `e2ePeer`). Empty / absent in previews.
+   */
+  e2ePeers?: Record<string, E2ePeer>;
+  /**
    * Round 42: open the safety-number view for the open 1:1 peer
-   * (App-owned — the dialog reads the peer from App state). Absent
+   * (App-owned — the dialog reads the peer from App state). Gap 6:
+   * in an encrypted group a member row passes that member's
+   * (peer-map) address, opening the same dialog for them. Absent
    * outside the desktop app; the encryption row stays read-only
    * then, as in v1.
    */
-  onOpenSafetyNumber?: () => void;
+  onOpenSafetyNumber?: (address?: string) => void;
   /**
    * Round 42: ask the phone to re-probe the open 1:1 peer for Relay
    * E2E (App-owned — the desktop can't send SMS). The box's popup
@@ -308,6 +332,7 @@ export function DetailPane({
   contactPhotoError,
   onRenameNote,
   e2ePeer = null,
+  e2ePeers = {},
   onOpenSafetyNumber,
   onRetryEncryption,
   e2eProbeResultKey = 0,
@@ -519,11 +544,12 @@ export function DetailPane({
   // Tappable: ENCRYPTED 1:1 opens the safety-number view (local, so
   // it works offline); a non-encrypted 1:1 opens the retry-methods
   // popup (needs the link — the probe is the phone's job). Groups
-  // are read-only (no group safety sheet in v1; the callbacks are
-  // undefined for groups), and RETRYING is not tappable (the tap
-  // already took effect — the box IS the feedback).
+  // keep the box itself read-only — the per-member rows below open
+  // each member's safety number (gap 6) — and RETRYING is not
+  // tappable (the tap already took effect — the box IS the
+  // feedback).
   const boxOpensSafetyNumber =
-    boxEncrypted && onOpenSafetyNumber !== undefined;
+    boxEncrypted && !conversation.isGroup && onOpenSafetyNumber !== undefined;
   const boxOpensRetryMenu =
     !boxEncrypted &&
     !retrying &&
@@ -681,9 +707,9 @@ export function DetailPane({
           none). ENCRYPTED opens the safety-number view, as on
           mobile; every other 1:1 state opens the retry-methods popup
           (PROBING included — the user can try the alternate method
-          while a probe is in flight). Groups are read-only: no group
-          safety sheet in v1, so the callbacks are undefined for them
-          and the box never opens anything. */}
+          while a probe is in flight). The group box itself stays
+          read-only — the per-member rows below open each member's
+          safety number (gap 6). */}
       {!isNote && (
         <section className="detail-encryption">
           {boxTappable ? (
@@ -691,7 +717,12 @@ export function DetailPane({
               type="button"
               className="detail-encrypt-box tappable"
               onClick={
-                boxOpensSafetyNumber ? onOpenSafetyNumber : openRetryMenu
+                // Gap 6 — wrapped, not passed through: the handler
+                // takes an optional member address, and the click
+                // event must NOT land in that parameter.
+                boxOpensSafetyNumber
+                  ? () => onOpenSafetyNumber?.()
+                  : openRetryMenu
               }
               aria-label={
                 boxOpensSafetyNumber ? "View safety number" : "Retry encryption"
@@ -786,8 +817,33 @@ export function DetailPane({
               const name =
                 contactName ?? formatPhoneNumberForDisplay(address);
               const memberAvatar = avatarFor?.(address) ?? null;
-              return (
-                <li key={address} className="detail-member">
+              // Gap 6 — the member's peer row from the phone's
+              // `e2e_safety_numbers` set. The +1 forms can differ,
+              // so the lookup resolves through the normalized
+              // comparison, like the 1:1 peer (the resolved key is
+              // also what the dialog opens with, so its lookup
+              // can't miss). Undefined when the phone hasn't sent
+              // one for this member yet.
+              const peerAddress = resolveE2ePeerAddress(address, e2ePeers);
+              const peer =
+                peerAddress !== null ? e2ePeers[peerAddress] : undefined;
+              // The safety state beside the name, in an ENCRYPTED
+              // group only — a non-encrypted group has no safety
+              // numbers to show. Mirrors the 1:1 dialog: an
+              // encrypted member without a row yet still opens it
+              // (it says "No safety number yet").
+              const memberState =
+                conversation.encrypted === true
+                  ? groupMemberE2eLabel(peer)
+                  : null;
+              // Tappable in an encrypted group: the row opens that
+              // member's safety-number dialog (the existing 1:1
+              // flow — `set_e2e_verified` on the phone).
+              const memberTappable =
+                conversation.encrypted === true &&
+                onOpenSafetyNumber !== undefined;
+              const memberInner = (
+                <>
                   {showAvatars && (
                     <Avatar
                       title={name}
@@ -801,7 +857,35 @@ export function DetailPane({
                       }
                     />
                   )}
-                  <span>{name}</span>
+                  <span className="detail-member-name">{name}</span>
+                  {memberState !== null && (
+                    <span className="detail-member-state">
+                      {memberState}
+                    </span>
+                  )}
+                  {memberTappable && (
+                    <span className="detail-member-chevron">
+                      <ChevronForwardIcon size={16} />
+                    </span>
+                  )}
+                </>
+              );
+              return (
+                <li key={address} className="detail-member">
+                  {memberTappable ? (
+                    <button
+                      type="button"
+                      className="detail-member-safety"
+                      onClick={() =>
+                        onOpenSafetyNumber(peerAddress ?? address)
+                      }
+                      aria-label={`Verify safety number for ${name}`}
+                    >
+                      {memberInner}
+                    </button>
+                  ) : (
+                    memberInner
+                  )}
                 </li>
               );
             })}

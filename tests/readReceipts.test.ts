@@ -13,6 +13,7 @@ import { formatTime } from "../src/lib/dateGroups.ts";
 import {
   computeReadUpTo,
   formatReadLabel,
+  hasNewIncomingSince,
   isReadOutgoing,
 } from "../src/lib/readReceipts.ts";
 
@@ -95,6 +96,60 @@ describe("computeReadUpTo (mobile maybeSendReadReceipt)", () => {
         message({ isOutgoing: true, timestamp: NOW + 120_000 }),
       ]),
       NOW,
+    );
+  });
+});
+
+describe("hasNewIncomingSince (gap 13 leave-time receipt gate)", () => {
+  test("empty thread and nothing newer than the watermark are false", () => {
+    assert.equal(hasNewIncomingSince([], NOW), false);
+    assert.equal(
+      hasNewIncomingSince(
+        [message({ isOutgoing: false, timestamp: NOW - 1_000 })],
+        NOW,
+      ),
+      false,
+    );
+    // At the watermark exactly is covered, not new.
+    assert.equal(
+      hasNewIncomingSince(
+        [message({ isOutgoing: false, timestamp: NOW })],
+        NOW,
+      ),
+      false,
+    );
+  });
+
+  test("an incoming message newer than the watermark is true", () => {
+    assert.equal(
+      hasNewIncomingSince(
+        [
+          message({ isOutgoing: false, timestamp: NOW - 60_000 }),
+          message({ isOutgoing: false, timestamp: NOW + 1_000 }),
+        ],
+        NOW,
+      ),
+      true,
+    );
+  });
+
+  test("only incoming messages count — a newer outgoing alone is false", () => {
+    assert.equal(
+      hasNewIncomingSince(
+        [message({ isOutgoing: true, timestamp: NOW + 120_000 })],
+        NOW,
+      ),
+      false,
+    );
+  });
+
+  test("a zero watermark (no receipt ever sent) makes any incoming new", () => {
+    assert.equal(
+      hasNewIncomingSince(
+        [message({ isOutgoing: false, timestamp: NOW - 60_000 })],
+        0,
+      ),
+      true,
     );
   });
 });

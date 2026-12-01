@@ -16,14 +16,17 @@ export interface GroupAvatarMember {
  * the top-start, the second at the bottom-end, overlapping by a third
  * of the slot. The separation between the minis is the backing disc
  * (see the `.group-avatar .avatar::before` rule in theme.css): a
- * canvas-colored circle 2px larger than the mini, drawn BEHIND each
- * mini. It blends into the canvas background on the outer edge — no
- * outline — and reads as a clean gap where the front mini overlaps
- * the one behind. (The old overlay `border` ring read as a stroke
- * around the whole avatar, including the outer edge where nothing
- * needs separating, so it was removed.) Logical insets keep the
- * diagonal correct in right-to-left layouts, like the phone's
- * TopStart / BottomEnd alignment.
+ * canvas-colored circle drawn BEHIND each mini. It blends into the
+ * canvas background on the outer edge — no outline — and reads as a
+ * clean gap where the front mini overlaps the one behind. (The old
+ * overlay `border` ring read as a stroke around the whole avatar,
+ * including the outer edge where nothing needs separating, so it was
+ * removed.) The disc scales with the slot, like the old ring did
+ * (`size / 24`, at least 1px): 2px at the 48px list size, 3px at the
+ * 80px detail-pane size — the fixed 2px disc read too thin in the
+ * detail pane. Logical insets keep the diagonal correct in
+ * right-to-left layouts, like the phone's TopStart / BottomEnd
+ * alignment.
  */
 export function GroupAvatar({
   members,
@@ -33,6 +36,8 @@ export function GroupAvatar({
   size?: number;
 }) {
   const mini = Math.round((size * 2) / 3);
+  // The backing disc's overhang, matching the old ring's scaling.
+  const disc = Math.max(1, Math.round(size / 24));
   const [first, second] = members;
   const miniBox = (placement: CSSProperties): CSSProperties => ({
     position: "absolute",
@@ -48,7 +53,8 @@ export function GroupAvatar({
         width: size,
         height: size,
         flexShrink: 0,
-      }}
+        "--group-avatar-disc": `${disc}px`,
+      } as CSSProperties}
       aria-hidden="true"
     >
       {first !== undefined && (

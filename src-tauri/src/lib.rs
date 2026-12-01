@@ -627,6 +627,37 @@ async fn send_read_receipt(
     manager.send_sync_message(json).await
 }
 
+/// Gap 4b — the group half of `send_read_receipt`: ask the hub to
+/// send one group read receipt to a conversation's members:
+/// "everything dated at or before `read_up_to` has been read" (the
+/// phone sends the 0x08 group frame, wave 1). Same shape as the 1:1
+/// command — same field names, same decimal-string conversation id,
+/// same ms timestamp — only the frame type differs. The phone owns
+/// the gating — conversation exists, ≥2 addresses, group Encrypted,
+/// its own read-receipts toggle — so the desktop sends whenever it
+/// marks an encrypted group thread read, and the phone drops the
+/// frame when the gates fail. Fire-and-forget, like
+/// `send_read_receipt`: no ack frame comes back, and an unknown
+/// type on an older phone is its problem to ignore, not this
+/// command's. Errors with "not connected" when no session is live.
+/// The JS side sends camelCase `readUpTo`.
+#[tauri::command]
+async fn send_group_read_receipt(
+    conversation_id: String,
+    read_up_to: i64,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "send_group_read_receipt",
+        "conversation_id": conversation_id,
+        "read_up_to": read_up_to,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode send-group-read-receipt request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
 /// Round 70 — ask the hub to send a typing indication to a
 /// conversation's peer: `typing: true` starts it, `false` stops it
 /// (the phone sends the 0x04 typing packet for 1:1 / 0x05 for
@@ -652,6 +683,40 @@ async fn send_typing(
     });
     let json = serde_json::to_string(&value)
         .map_err(|e| format!("cannot encode send-typing request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Gap 2 — ask the hub to send a presence indication to a
+/// conversation's peer: `viewing: true` means this desktop is
+/// looking at the thread right now, `false` means it left (the
+/// phone forwards it as the 0x06 presence packet for 1:1 / the
+/// group variant, mobile round 67+). The phone owns the gating —
+/// its own presence toggle, encrypted peer — so the desktop sends
+/// whenever a thread is open, and the phone drops the frame when
+/// the gates fail. Same shape as `send_typing` for 1:1 and groups
+/// alike — the hub routes by conversation. Fire-and-forget, like
+/// `send_typing`: no ack frame comes back, and an unknown type on
+/// an older phone is its problem to ignore, not this command's.
+/// Errors with "not connected" when no session is live. The JS
+/// side sends camelCase `conversationId`; `t` is the desktop's
+/// send time (informational — the hub re-stamps receipt time,
+/// like the `presence` frame).
+#[tauri::command]
+async fn send_presence(
+    conversation_id: String,
+    viewing: bool,
+    t: u64,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "send_presence",
+        "conversation_id": conversation_id,
+        "viewing": viewing,
+        "t": t,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode send-presence request: {e}"))?;
     manager.send_sync_message(json).await
 }
 
@@ -733,14 +798,18 @@ async fn set_maps_provider(
 }
 
 /// Round 62 — ask the hub to set one conversation's per-chat accent
-/// (`color` null clears it back to the default accent). The phone
-/// answers with `action_result` and the applied color rides back to
-/// every session on the next `conversation_updated`. Errors with "not
-/// connected" when no session is live.
+/// (`color` null clears it back to the default accent). A gradient
+/// pick sends `gradient` (the bare preset id, e.g. `olive`) with
+/// `color` null — the two are mutually exclusive on the frame, like
+/// the phone's snapshot. The phone answers with `action_result` and
+/// the applied accent rides back to every session on the next
+/// `conversation_updated`. Errors with "not connected" when no
+/// session is live.
 #[tauri::command]
 async fn set_chat_color(
     conversation_id: String,
     color: Option<String>,
+    gradient: Option<String>,
     manager: tauri::State<'_, Arc<ChannelManager>>,
 ) -> Result<(), String> {
     let manager = manager.inner().clone();
@@ -748,6 +817,7 @@ async fn set_chat_color(
         "type": "set_chat_color",
         "conversation_id": conversation_id,
         "color": color,
+        "gradient": gradient,
     });
     let json = serde_json::to_string(&value)
         .map_err(|e| format!("cannot encode chat color request: {e}"))?;
@@ -869,6 +939,30 @@ async fn retry_e2e_probe(
     });
     let json = serde_json::to_string(&value)
         .map_err(|e| format!("cannot encode e2e probe request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// GAP 12-desktop — ask the hub to flip one Encryption-settings
+/// toggle. The phone answers with `action_result` (the setting
+/// echoed) and re-sends the full `encryption_settings` set on
+/// change. `setting` is one of the four snapshot field names
+/// (`auto_discover_relay_contacts`, `typing_indicators`,
+/// `presence_indicators`, `read_receipts`). Errors with "not
+/// connected" when no session is live.
+#[tauri::command]
+async fn set_encryption_setting(
+    setting: String,
+    value: bool,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "set_encryption_setting",
+        "setting": setting,
+        "value": value,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode encryption setting request: {e}"))?;
     manager.send_sync_message(json).await
 }
 
@@ -1514,7 +1608,9 @@ pub fn run() {
             mark_read,
             mark_all_read,
             send_read_receipt,
+            send_group_read_receipt,
             send_typing,
+            send_presence,
             conversation_action,
             set_category_muted,
             set_maps_provider,
@@ -1527,6 +1623,8 @@ pub fn run() {
             // Round 42: E2E safety-number verification + re-probe.
             set_e2e_verified,
             retry_e2e_probe,
+            // GAP 12-desktop: Encryption-settings write-back.
+            set_encryption_setting,
             set_reaction,
             set_pinned_message,
             create_conversation,

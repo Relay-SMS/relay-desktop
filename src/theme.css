@@ -1053,17 +1053,32 @@ button.list-banner {
    — the front avatar's disc occludes the one behind it. On a canvas
    background the disc blends in (no visible border); it only shows
    as the clean gap between overlapping avatars. Scoped to the
-   conversation list, the thread's group avatars, and the typing
-   avatars. */
+   conversation list, the thread's group avatars, the typing
+   avatars, and the group avatars (list rows, detail pane, new-group
+   preview — all three share GroupAvatar, and all three sit on
+   canvas, so the disc is invisible on the outer edge everywhere). */
 .conversation-row .avatar::before,
 .message-row-avatar .avatar::before,
-.typing-avatars .avatar::before {
+.typing-avatars .avatar::before,
+.group-avatar .avatar::before {
   content: "";
   position: absolute;
   inset: -2px;
   border-radius: 50%;
   background: var(--canvas);
   z-index: -1;
+}
+
+/* The group avatar's mini wrappers must each be a stacking context:
+   without one, a mini's disc (z-index -1) escapes to the page's
+   stacking context and paints BEHIND the back mini — the overlap gap
+   never renders. With z-index 0 on the wrapper, the front mini's
+   disc stays inside the front wrapper's context, which paints above
+   the back mini (later in DOM order), so the disc's 2px overhang
+   reads as the gap. The wrapper has no background of its own, so
+   this changes nothing else. */
+.group-avatar > div {
+  z-index: 0;
 }
 
 /* An unknown number's avatar: the solid person glyph on the neutral
@@ -1105,11 +1120,47 @@ button.list-banner {
   display: flex;
   flex-direction: column;
   background: var(--canvas);
+  /* Round 72 (overlay fix) — the pane is the positioning context
+     for the top and bottom overlay bars (.thread-top-bar /
+     .thread-bottom-bar), so the bars anchor to the pane's edges
+     and the list scrolls underneath them. */
+  position: relative;
 }
 
 .thread-empty {
   align-items: center;
   justify-content: center;
+}
+
+/* Round 72 (overlay fix) — the top and bottom overlay bars. The
+   header (+ search, when open) and the whole composer block
+   (picker, staged, delayed, voice / reply / typing + the composer
+   form) float OVER the message list instead of sitting in the
+   flow above and below it: bubbles genuinely scroll underneath
+   the bars, and the bars' `backdrop-filter` blur frosts the
+   bubbles as they pass — real glass, visible even on a solid
+   background (the in-flow version could only blur the pane
+   background, which is nothing on a plain theme). The bars are
+   above the list (z-index 30 over the wrap's 0) and the list
+   pads clear of them by their measured heights (ThreadView), so
+   the first and last messages are never hidden underneath. The
+   containers themselves are transparent — the glass (blur +
+   scrim) lives on the header / composer, and the search / chips /
+   picker keep their own solid backgrounds for readability. */
+.thread-top-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 30;
+}
+
+.thread-bottom-bar {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  z-index: 30;
 }
 
 .thread-header {
@@ -1383,7 +1434,12 @@ button.list-banner {
 /* Round 72 — no box-shadow ring here any more: the inner avatar's
    backing disc (see .avatar::before) is the separation now. `left`
    moved from -8px to -4px so the avatar sits further from the
-   screen's left edge. */
+   screen's left edge. `z-index: 1` makes the avatar a stacking
+   context: without it the disc (z-index -1) escapes to the row's
+   context and paints BEHIND the bubble — which is why the cut-out
+   ring never rendered. Inside this context the disc paints above
+   the bubble but behind the avatar, so the ring shows where the
+   avatar overlaps the bubble. */
 .message-row-avatar {
   position: absolute;
   left: -4px;
@@ -1392,10 +1448,22 @@ button.list-banner {
   height: 24px;
   border-radius: 50%;
   flex-shrink: 0;
+  z-index: 1;
 }
 
 .message-row:has(.message-row-avatar) {
   margin-bottom: 14px;
+}
+
+/* A short group message's bubble is shrink-to-fit, so on a one-word
+   message the timestamp (bottom-right, "3:25 PM" + lock ≈ 55px) has
+   nowhere to go and crashes into the 24px avatar hanging at the
+   bubble's bottom-left (its right edge sits 20px into the wrap).
+   A 120px floor on group bubbles leaves the time clear: 120 −
+   14 (right padding) − 55 (time + lock) = 51px, ~31px clear of the
+   avatar. Group rows only — 1:1 bubbles keep hugging their text. */
+.message-row:has(.message-row-avatar) .message-row-bubble-wrap {
+  min-width: 120px;
 }
 
 /* A failed send carries its reason on a line of its own under the
@@ -1945,10 +2013,16 @@ button.list-banner {
   position: fixed;
   z-index: 30;
   min-width: 210px;
-  background: var(--surface-high);
-  border: 1px solid var(--outline);
-  border-radius: 14px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+  /* Frosted glass, like the call popup (CallPopup.css): translucent
+     white + blur(30px), radius 20, shadow carries the edge (no
+     border). The reaction picker and its emoji-grid picker mode
+     share this panel. */
+  background: rgba(255, 255, 255, 0.1);
+  -webkit-backdrop-filter: blur(30px);
+  backdrop-filter: blur(30px);
+  border-radius: 20px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
+  color: var(--on-surface);
   padding: 6px;
   animation: pop-in 120ms ease;
 }
@@ -3697,10 +3771,17 @@ button.list-banner {
   position: fixed;
   z-index: 40;
   min-width: 190px;
-  background: var(--surface-high);
-  border: 1px solid var(--outline);
-  border-radius: 12px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+  /* Frosted glass, like the call popup (CallPopup.css): translucent
+     white + blur(30px), radius 20, shadow carries the edge (no
+     border). Covers the sort menu, the conversation right-click
+     menu, and the encryption box's retry-methods popup — all three
+     render through this component. */
+  background: rgba(255, 255, 255, 0.1);
+  -webkit-backdrop-filter: blur(30px);
+  backdrop-filter: blur(30px);
+  border-radius: 20px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
+  color: var(--on-surface);
   padding: 6px;
   animation: menu-in 150ms ease-out;
 }
@@ -3752,10 +3833,18 @@ button.list-banner {
   position: relative;
   width: 380px;
   max-width: calc(100vw - 48px);
-  background: var(--surface-high);
-  border-radius: 16px;
+  /* Frosted glass, like the call popup (CallPopup.css): translucent
+     white + blur(30px), radius 20, shadow carries the edge (no
+     border). The dim backdrop behind it blurs too. Covers every
+     dialog that uses this card (New group / message / note, Safety
+     number, Contact picker, lightbox, generic confirms). */
+  background: rgba(255, 255, 255, 0.1);
+  -webkit-backdrop-filter: blur(30px);
+  backdrop-filter: blur(30px);
+  border-radius: 20px;
   padding: 24px;
-  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.35);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
+  color: var(--on-surface);
 }
 
 /* Round 42 — the safety-number dialog (Signal's Verify Safety
@@ -5334,10 +5423,17 @@ button.list-banner {
   position: relative;
   width: 320px;
   max-width: calc(100vw - 48px);
-  background: var(--surface-high);
+  /* Frosted glass, like the call popup (CallPopup.css): translucent
+     white + blur(30px), radius 20, shadow carries the edge. Covers
+     the sync dialog and the first-connect sync-mode prompt
+     (.sync-mode-card). */
+  background: rgba(255, 255, 255, 0.1);
+  -webkit-backdrop-filter: blur(30px);
+  backdrop-filter: blur(30px);
   border-radius: 20px;
   padding: 36px 24px 28px;
-  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.35);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
+  color: var(--on-surface);
   display: flex;
   flex-direction: column;
   align-items: center;

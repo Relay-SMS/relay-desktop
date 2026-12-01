@@ -14,11 +14,16 @@ export interface GroupAvatarMember {
  * Two overlapping member avatars for a group row, like the phone
  * (RelayGroupAvatar): two circles of two-thirds the slot, the first at
  * the top-start, the second at the bottom-end, overlapping by a third
- * of the slot. Both minis carry a ring in the surface colour, drawn on
- * top of the circle — it separates the front mini from the one behind,
- * and giving it to both keeps their tint interiors the same apparent
- * size. Logical insets keep the diagonal correct in right-to-left
- * layouts, like the phone's TopStart / BottomEnd alignment.
+ * of the slot. The separation between the minis is the backing disc
+ * (see the `.group-avatar .avatar::before` rule in theme.css): a
+ * canvas-colored circle 2px larger than the mini, drawn BEHIND each
+ * mini. It blends into the canvas background on the outer edge — no
+ * outline — and reads as a clean gap where the front mini overlaps
+ * the one behind. (The old overlay `border` ring read as a stroke
+ * around the whole avatar, including the outer edge where nothing
+ * needs separating, so it was removed.) Logical insets keep the
+ * diagonal correct in right-to-left layouts, like the phone's
+ * TopStart / BottomEnd alignment.
  */
 export function GroupAvatar({
   members,
@@ -28,7 +33,6 @@ export function GroupAvatar({
   size?: number;
 }) {
   const mini = Math.round((size * 2) / 3);
-  const ring = Math.max(1, Math.round(size / 24));
   const [first, second] = members;
   const miniBox = (placement: CSSProperties): CSSProperties => ({
     position: "absolute",
@@ -36,16 +40,6 @@ export function GroupAvatar({
     height: mini,
     ...placement,
   });
-  // The ring sits on top of the circle (a border on the wrapper would
-  // sit underneath the avatar and be hidden) — a separate overlay
-  // element, so it covers the photo as well as the tint.
-  const ringStyle: CSSProperties = {
-    position: "absolute",
-    inset: 0,
-    borderRadius: "50%",
-    border: `${ring}px solid var(--surface)`,
-    pointerEvents: "none",
-  };
   return (
     <div
       className="group-avatar"
@@ -67,7 +61,6 @@ export function GroupAvatar({
             photoVersion={first.photo?.version ?? null}
             unknown={first.unknown}
           />
-          <div style={ringStyle} />
         </div>
       )}
       {second !== undefined && (
@@ -80,7 +73,6 @@ export function GroupAvatar({
             photoVersion={second.photo?.version ?? null}
             unknown={second.unknown}
           />
-          <div style={ringStyle} />
         </div>
       )}
     </div>

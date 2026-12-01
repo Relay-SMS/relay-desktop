@@ -824,6 +824,17 @@ export function ThreadView({
   // preview text, so it is measured, not assumed).
   const bannerRef = useRef<HTMLDivElement>(null);
   const [bannerHeight, setBannerHeight] = useState(0);
+  // Round 72 (overlay fix) — the top and bottom overlay bars are
+  // absolute, so their heights are measured (not assumed) and fed
+  // to the message list as padding; see the measurement effect
+  // below the banner measurement. The top bar holds the header
+  // (+ search when open); the bottom bar holds the whole composer
+  // block (picker, staged, delayed, voice / reply / typing +
+  // the composer form), whose height varies with all of those.
+  const topBarRef = useRef<HTMLDivElement>(null);
+  const bottomBarRef = useRef<HTMLDivElement>(null);
+  const [topBarHeight, setTopBarHeight] = useState(0);
+  const [bottomBarHeight, setBottomBarHeight] = useState(0);
   // Mirror of the search state for the scroll listener (its effect
   // only re-runs on conversation change, so it must not close over
   // stale state) — while searching no separators render, so no pill
@@ -1737,6 +1748,30 @@ export function ThreadView({
     setBannerHeight(bannerRef.current?.offsetHeight ?? 0);
   }, [shownPinned]);
 
+  // Round 72 (overlay fix): measure the top and bottom overlay bars
+  // so the message list can pad clear of them. The bars are absolute
+  // overlays now, so their heights are not in the flow; the list
+  // needs their measured heights as padding or the first/last
+  // messages would hide underneath. A ResizeObserver tracks them
+  // live — the bottom bar grows when a reply chip, staged row,
+  // delayed bar or the picker drawer appears. The scroll-anchoring
+  // polyfill above already compensates scrollHeight changes, so a
+  // padding change does not move the content under the viewport.
+  // Re-observes on conversation switch (the bars re-mount then).
+  useLayoutEffect(() => {
+    const top = topBarRef.current;
+    const bottom = bottomBarRef.current;
+    const update = () => {
+      setTopBarHeight(top?.offsetHeight ?? 0);
+      setBottomBarHeight(bottom?.offsetHeight ?? 0);
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    if (top) observer.observe(top);
+    if (bottom) observer.observe(bottom);
+    return () => observer.disconnect();
+  }, [conversation?.id]);
+
   // Round 67, item 12 — the composer derivation + drag-drop
   // effect live ABOVE the `!conversation` early return (a hook
   // below it breaks the hook count — React error #310).
@@ -2491,6 +2526,10 @@ export function ThreadView({
       onDragOver={handleThreadDragOver}
       onDrop={handleThreadDrop}
     >
+      {/* Round 72 (overlay fix) — the top bar (header + search) is an
+          absolute overlay over the message list (see .thread-top-bar):
+          bubbles scroll underneath it and blur under the glass. */}
+      <div className="thread-top-bar" ref={topBarRef}>
       <header className="thread-header">
         {showAvatars && (
           <Avatar
@@ -2658,6 +2697,7 @@ export function ThreadView({
           </button>
         </div>
       )}
+      </div>
 
       <div className="message-list-wrap">
         {/* Pinned-message banner, like mobile: a rounded brand-blue bubble
@@ -2670,6 +2710,9 @@ export function ThreadView({
           <div
             ref={bannerRef}
             className={`pinned-banner${pinExiting ? " exiting" : ""}`}
+            // Round 72 (overlay fix) — the banner floats over the list
+            // below the top overlay bar, not at the pane's top edge.
+            style={{ top: topBarHeight + 4 }}
             onClick={() => jumpToPinned(shownPinned.message)}
             onKeyDown={(e) => {
               if (e.key === "Enter" || e.key === " ") {
@@ -2722,6 +2765,13 @@ export function ThreadView({
         <div
           className="message-list"
           ref={listRef}
+          // Round 72 (overlay fix) — pad clear of the overlay bars by
+          // their measured heights (+ the list's own 16px gap), so the
+          // first/last messages are never hidden underneath them.
+          style={{
+            paddingTop: topBarHeight + 16,
+            paddingBottom: bottomBarHeight + 16,
+          }}
         >
         <div className="message-list-content">
         {visibleMessages.length === 0 && searchQuery.trim() && (
@@ -3256,7 +3306,9 @@ export function ThreadView({
         {floatingLabel !== null && (
           <div
             className={`floating-date-pill${floatingVisible ? "" : " hidden"}`}
-            style={{ top: shownPinned ? 12 + bannerHeight : 8 }}
+            // Round 72 (overlay fix) — below the top overlay bar (and
+            // the banner when one shows), not the pane's top edge.
+            style={{ top: topBarHeight + (shownPinned ? 12 + bannerHeight : 8) }}
             aria-hidden="true"
           >
             <ThreadPill label={floatingLabel} />
@@ -3276,6 +3328,11 @@ export function ThreadView({
           <button
             type="button"
             className="scroll-down-arrow"
+            // Round 72 (overlay fix) — above the bottom overlay bar,
+            // not at the pane's bottom edge (and never over a bubble:
+            // the list pads clear of the bar, so the arrow's spot is
+            // empty list padding, not message text).
+            style={{ bottom: bottomBarHeight + 12 }}
             aria-label={scrollDownArrowLabel(newBelowCount)}
             onClick={scrollToLatest}
           >
@@ -3508,6 +3565,12 @@ export function ThreadView({
           document.getElementById("overlay-root") ?? document.body,
         )}
 
+      {/* Round 72 (overlay fix) — the bottom bar (picker, staged,
+          delayed, voice / reply / typing + the composer form) is an
+          absolute overlay over the message list (see
+          .thread-bottom-bar): bubbles scroll underneath it and blur
+          under the glass. */}
+      <div className="thread-bottom-bar" ref={bottomBarRef}>
       {pickerOpen && (
         <PickerDrawer
           tab={isNote ? "emoji" : pickerTab}
@@ -3867,6 +3930,7 @@ export function ThreadView({
           </form>
         </>
       )}
+      </div>
 
       {scheduleOpen && (
         <ScheduleDialog

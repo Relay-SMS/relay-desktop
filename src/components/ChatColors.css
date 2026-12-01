@@ -84,10 +84,15 @@
   position: fixed;
   z-index: 40;
   width: 224px;
-  background: var(--surface-high);
-  border: 1px solid var(--outline);
-  border-radius: 12px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+  /* Frosted glass, like the call popup (CallPopup.css): translucent
+     white + blur(30px), radius 20, shadow carries the edge (no
+     border). */
+  background: rgba(255, 255, 255, 0.1);
+  -webkit-backdrop-filter: blur(30px);
+  backdrop-filter: blur(30px);
+  border-radius: 20px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
+  color: var(--on-surface);
   padding: 12px;
   animation: menu-in 150ms ease-out;
 }

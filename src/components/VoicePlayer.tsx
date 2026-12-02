@@ -8,7 +8,7 @@ import {
   formatDurationMs,
 } from "../lib/audioWaveform";
 import type { SyncAttachment } from "../lib/types";
-import { VoicePauseIcon, VoicePlayIcon } from "./icons";
+import { MicIcon, OpenInNewIcon, VoicePauseIcon, VoicePlayIcon } from "./icons";
 
 /** Flat placeholder wave until the clip decodes (all bars at the floor). */
 const PLACEHOLDER_PEAKS = computePeaks(new Float32Array(0));
@@ -129,22 +129,29 @@ export function VoicePlayer({
 
   // Unplayable bytes (corrupt file, unknown codec): the honest
   // fallback is the file row — the system player may still open it.
+  // Same vertical layout as the thread file row (round 73, item 9):
+  // the mic icon + label, the Open pill below it. No size line —
+  // the label already carries the duration ("Voice message · 0:04").
   if (snapshot.status === "error") {
     return (
       <div
         className="sync-attachment sync-file-row"
         onClick={(e) => e.stopPropagation()}
       >
-        <span className="sync-attachment-label">{label}</span>
+        <span className="sync-file-head">
+          <MicIcon size={20} />
+          <span className="sync-attachment-label">{label}</span>
+        </span>
         <button
           type="button"
-          className="sync-file-open"
+          className="smart-action-pill"
           onClick={(e) => {
             e.stopPropagation();
             onOpenInSystemViewer();
           }}
         >
-          Open
+          <OpenInNewIcon size={14} />
+          <span>Open</span>
         </button>
       </div>
     );

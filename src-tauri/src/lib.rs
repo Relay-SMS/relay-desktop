@@ -966,6 +966,55 @@ async fn set_encryption_setting(
     manager.send_sync_message(json).await
 }
 
+/// Round 73 follow-up — ask the hub to change one Display-settings
+/// value. The phone answers with `action_result` (the setting
+/// echoed) and re-sends the full `display_settings` set on change.
+/// `setting` is one of the three snapshot field names
+/// (`show_avatars`, `show_categories`, `preview_lines`); `value`
+/// is the new state — a JSON boolean for the two toggles, `1 | 2`
+/// for `preview_lines` — so it rides as a `serde_json::Value`, not
+/// a bool. Errors with "not connected" when no session is live.
+#[tauri::command]
+async fn set_display_setting(
+    setting: String,
+    value: serde_json::Value,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "set_display_setting",
+        "setting": setting,
+        "value": value,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode display setting request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Round 74 — ask the hub to change the phone's OWN profile.
+/// The phone answers with `action_result` and re-sends the full
+/// `own_profile` frame on change. `display_name` is the new name
+/// (≤ 50 chars, null clears it); `avatar_base64` is the 96 px
+/// thumbnail as standard base64 (JPEG, ≤ 8 KB), or null to leave
+/// the avatar unchanged. Errors with "not connected" when no
+/// session is live.
+#[tauri::command]
+async fn set_profile(
+    display_name: Option<String>,
+    avatar_base64: Option<String>,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "set_profile",
+        "display_name": display_name,
+        "avatar_base64": avatar_base64,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode profile request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
 /// Ask the hub to react to a message (Slice 3, second tier). `emoji:
 /// null` removes the reaction — the field is always sent, null when
 /// removing, so the phone can tell "remove" from "no emoji given".
@@ -1625,6 +1674,10 @@ pub fn run() {
             retry_e2e_probe,
             // GAP 12-desktop: Encryption-settings write-back.
             set_encryption_setting,
+            // Round 73 follow-up: Display-settings write-back.
+            set_display_setting,
+            // Round 74: profile write-back.
+            set_profile,
             set_reaction,
             set_pinned_message,
             create_conversation,

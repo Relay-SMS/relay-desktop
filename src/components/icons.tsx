@@ -888,6 +888,68 @@ export function DocumentIcon(props: IconProps) {
   );
 }
 
+/** Document with a folded corner and "PDF" — document-pdf.svg,
+ * 31x31 viewBox (round 73, item 9). The PDF file-row icon. Path
+ * data copied verbatim; the authored #999999 strokes become
+ * `currentColor`, and the "PDF" letters take `currentColor` as
+ * their fill (they are filled, not stroked). */
+export function DocumentPdfIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 31 31" fill="none" stroke="currentColor">
+      <path
+        d="M25.1875 13.396V25.1875C25.1875 25.9583 24.8813 26.6975 24.3363 27.2425C23.7913 27.7876 23.052 28.0937 22.2812 28.0938H8.71875C7.94796 28.0937 7.20875 27.7876 6.66372 27.2425C6.11869 26.6975 5.8125 25.9583 5.8125 25.1875V5.8125C5.8125 5.04171 6.11869 4.3025 6.66372 3.75747C7.20875 3.21244 7.94796 2.90625 8.71875 2.90625H14.6978C15.2114 2.90633 15.7041 3.11039 16.0673 3.47357L24.6202 12.0264C24.9834 12.3897 25.1874 12.8823 25.1875 13.396Z"
+        strokeWidth="2.03947"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M15.5 3.39062V10.6562C15.5 11.1701 15.7041 11.6629 16.0675 12.0263C16.4308 12.3896 16.9236 12.5937 17.4375 12.5937H24.7031"
+        strokeWidth="2.28129"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M10.1034 23.9473V19.7942H11.819C12.1299 19.7942 12.3983 19.855 12.624 19.9767C12.8512 20.097 13.0262 20.2653 13.1493 20.4816C13.2723 20.6966 13.3338 20.9467 13.3338 21.2319C13.3338 21.5185 13.2709 21.7693 13.1452 21.9843C13.0208 22.1979 12.8431 22.3635 12.6119 22.4811C12.3807 22.5987 12.1063 22.6575 11.7886 22.6575H10.73V21.8667H11.602C11.7534 21.8667 11.8798 21.8403 11.9812 21.7876C12.084 21.7348 12.1617 21.6612 12.2144 21.5665C12.2671 21.4705 12.2935 21.359 12.2935 21.2319C12.2935 21.1035 12.2671 20.9926 12.2144 20.8994C12.1617 20.8047 12.084 20.7317 11.9812 20.6803C11.8785 20.629 11.7521 20.6033 11.602 20.6033H11.1072V23.9473H10.1034ZM15.69 23.9473H14.1549V19.7942H15.688C16.1112 19.7942 16.4755 19.8773 16.781 20.0436C17.0879 20.2085 17.3245 20.4465 17.4908 20.7574C17.6571 21.067 17.7402 21.4374 17.7402 21.8687C17.7402 22.3013 17.6571 22.6731 17.4908 22.984C17.3259 23.295 17.09 23.5336 16.7831 23.6999C16.4762 23.8648 16.1118 23.9473 15.69 23.9473ZM15.1587 23.0915H15.6515C15.884 23.0915 16.0807 23.0523 16.2416 22.9739C16.4039 22.8941 16.5262 22.765 16.6087 22.5866C16.6925 22.4067 16.7344 22.1675 16.7344 21.8687C16.7344 21.5699 16.6925 21.332 16.6087 21.1549C16.5248 20.9764 16.4011 20.848 16.2376 20.7696C16.0753 20.6898 15.8752 20.6499 15.6373 20.6499H15.1587V23.0915ZM18.6526 23.9473V19.7942H21.4876V20.6094H19.6564V21.4611H21.3071V22.2783H19.6564V23.9473H18.6526Z"
+        fill="currentColor"
+        stroke="none"
+      />
+    </Base>
+  );
+}
+
+/** Document with a folded corner and two text lines —
+ * document-text-outline.svg, 31x31 viewBox (round 73, item 9).
+ * The Word / text file-row icon. Path data copied verbatim; the
+ * authored #999999 strokes become `currentColor`. */
+export function DocumentTextIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 31 31" fill="none" stroke="currentColor">
+      <path
+        d="M25.1875 13.396V25.1875C25.1875 25.9583 24.8813 26.6975 24.3363 27.2425C23.7913 27.7876 23.052 28.0937 22.2812 28.0938H8.71875C7.94796 28.0937 7.20875 27.7876 6.66372 27.2425C6.11869 26.6975 5.8125 25.9583 5.8125 25.1875V5.8125C5.8125 5.04171 6.11869 4.3025 6.66372 3.75747C7.20875 3.21244 7.94796 2.90625 8.71875 2.90625H14.6978C15.2114 2.90633 15.7041 3.11039 16.0673 3.47357L24.6202 12.0264C24.9834 12.3897 25.1874 12.8823 25.1875 13.396Z"
+        strokeWidth="1.9375"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M15.5 3.39062V10.6562C15.5 11.1701 15.7041 11.6629 16.0675 12.0263C16.4308 12.3896 16.9236 12.5938 17.4375 12.5938H24.7031M10.6562 17.4375H20.3438M10.6562 22.2812H20.3438"
+        strokeWidth="1.9375"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </Base>
+  );
+}
+
+/** Box with an arrow leaving it — the Material "open in new" mark,
+ * 24x24 viewBox (round 73, item 9). The file-row Open pill's
+ * icon-left glyph. Same source convention as the Send icon: the
+ * path data is the Material icons core mark, not redrawn. */
+export function OpenInNewIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 24 24">
+      <path d="M19 19H5V5h7V3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z" />
+    </Base>
+  );
+}
+
 /** Cloud with a down arrow — cloud-download-outline.svg, 20x20
  * viewBox. The media-tile download button (Photos/Videos tabs). */
 export function CloudDownloadIcon(props: IconProps) {

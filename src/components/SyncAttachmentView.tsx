@@ -11,6 +11,7 @@ import {
 } from "../lib/attachments";
 import { decryptNoteBytes } from "../lib/notesCrypto";
 import { diag } from "../lib/diag";
+import { fileIconKind, type FileIconKind } from "../lib/fileTypeIcon";
 import { pngDimensions, stickerVerdictBySize } from "../lib/stickers";
 import type { SyncAttachment } from "../lib/types";
 import { useNearViewport } from "../lib/useNearViewport";
@@ -18,7 +19,15 @@ import {
   getVideoThumbnail,
   shouldCaptureVideoThumbnail,
 } from "../lib/videoThumbnails";
-import { PlayOverlayIcon } from "./icons";
+import {
+  DocumentIcon,
+  DocumentPdfIcon,
+  DocumentTextIcon,
+  MicIcon,
+  OpenInNewIcon,
+  PersonCircleIcon,
+  PlayOverlayIcon,
+} from "./icons";
 import { VoicePlayer } from "./VoicePlayer";
 
 /** Human size for a synced attachment placeholder ("412 KB", "3.2 MB"). */
@@ -34,26 +43,102 @@ export function formatBytes(bytes: number): string {
  * shown while its bytes are still on the phone.
  */
 export function syncAttachmentLabel(attachment: SyncAttachment): string {
+  const { name, size } = syncAttachmentFileParts(attachment);
+  return size === "" ? name : `${name} · ${size}`;
+}
+
+/**
+ * The file row's two lines, split: the name ("Photo",
+ * "Voice message · 0:12", "report.pdf") and the size ("412 KB",
+ * "" when unknown — a size of 0 in synced metadata means
+ * "unknown", not empty; see syncAttachmentLabel). The row renders
+ * the name on its own line, the size underneath in smaller,
+ * dimmer text, and the Open pill below that (round 73, item 9).
+ */
+export function syncAttachmentFileParts(attachment: SyncAttachment): {
+  name: string;
+  size: string;
+} {
   // Round 59 — a size of 0 in synced metadata means "unknown", not
   // empty (the phone's MMS import stores 0 for every imported part):
   // never render "· 0 B" — the label reads without a size then
   // ("Photo", "Audio", "report.pdf").
   const size =
-    attachment.sizeBytes > 0
-      ? ` · ${formatBytes(attachment.sizeBytes)}`
-      : "";
+    attachment.sizeBytes > 0 ? formatBytes(attachment.sizeBytes) : "";
   const kind = attachment.mimeType.split("/")[0];
-  if (kind === "image") return `Photo${size}`;
-  if (kind === "video") return `Video${size}`;
+  if (kind === "image") return { name: "Photo", size };
+  if (kind === "video") return { name: "Video", size };
   if (kind === "audio") {
     const seconds = attachment.durationMs
       ? Math.round(attachment.durationMs / 1000)
       : 0;
-    return seconds > 0
-      ? `Voice message · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`
-      : `Audio${size}`;
+    // A voice message's duration IS its label — no size line.
+    if (seconds > 0) {
+      return {
+        name: `Voice message · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`,
+        size: "",
+      };
+    }
+    return { name: "Audio", size };
   }
-  return `${attachment.fileName ?? "File"}${size}`;
+  return { name: attachment.fileName ?? "File", size };
+}
+
+/** The file row's type icon, by the shared file-type mapping. */
+function FileTypeIcon({ kind }: { kind: FileIconKind }) {
+  switch (kind) {
+    case "audio":
+      return <MicIcon size={20} />;
+    case "pdf":
+      return <DocumentPdfIcon size={20} />;
+    case "text":
+      return <DocumentTextIcon size={20} />;
+    case "contact":
+      return <PersonCircleIcon size={20} />;
+    case "document":
+      return <DocumentIcon size={20} />;
+  }
+}
+
+/**
+ * The file row (round 73, item 9): vertical — the type icon + name
+ * on one line, the size underneath in smaller, dimmer text, the
+ * Open pill below that. The pill reuses `.smart-action-pill`, so
+ * the outgoing-light-mode all-white override applies to it
+ * automatically; no new button style. Both file-row sites (the
+ * no-display-URL fallback and the every-other-file return) render
+ * through here, so they change together.
+ */
+function FileRow({
+  attachment,
+  onOpen,
+}: {
+  attachment: SyncAttachment;
+  onOpen: () => void;
+}) {
+  const { name, size } = syncAttachmentFileParts(attachment);
+  return (
+    <div className="sync-attachment sync-file-row">
+      <span className="sync-file-head">
+        <FileTypeIcon
+          kind={fileIconKind(attachment.fileName, attachment.mimeType)}
+        />
+        <span className="sync-attachment-label">{name}</span>
+      </span>
+      {size !== "" && <span className="sync-file-size">{size}</span>}
+      <button
+        type="button"
+        className="smart-action-pill"
+        onClick={(e) => {
+          e.stopPropagation();
+          onOpen();
+        }}
+      >
+        <OpenInNewIcon size={14} />
+        <span>Open</span>
+      </button>
+    </div>
+  );
 }
 
 function mediaKind(mimeType: string): "image" | "video" | "audio" | "file" {
@@ -540,19 +625,10 @@ export function SyncAttachmentView({
     // No display URL yet (resolving), or the media won't render in the
     // webview at all — the file row with Open is the honest fallback.
     return (
-      <div className="sync-attachment sync-file-row">
-        <span className="sync-attachment-label">{label}</span>
-        <button
-          type="button"
-          className="sync-file-open"
-          onClick={(e) => {
-            e.stopPropagation();
-            void openInSystemViewer();
-          }}
-        >
-          Open
-        </button>
-      </div>
+      <FileRow
+        attachment={attachment}
+        onOpen={() => void openInSystemViewer()}
+      />
     );
   }
 
@@ -577,18 +653,9 @@ export function SyncAttachmentView({
   // Every other file: a row with Open — the system app is the
   // playback story.
   return (
-    <div className="sync-attachment sync-file-row">
-      <span className="sync-attachment-label">{label}</span>
-      <button
-        type="button"
-        className="sync-file-open"
-        onClick={(e) => {
-          e.stopPropagation();
-          void openInSystemViewer();
-        }}
-      >
-        Open
-      </button>
-    </div>
+    <FileRow
+      attachment={attachment}
+      onOpen={() => void openInSystemViewer()}
+    />
   );
 }

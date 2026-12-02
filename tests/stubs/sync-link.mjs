@@ -25,6 +25,10 @@ const setE2eVerifiedCalls = [];
 const retryE2eProbeCalls = [];
 /** GAP 12-desktop: `setEncryptionSetting` calls, in order. */
 const setEncryptionSettingCalls = [];
+/** Display-settings sync: `setDisplaySetting` calls, in order. */
+const setDisplaySettingCalls = [];
+/** Round 74: `setProfile` calls, in order. */
+const setProfileCalls = [];
 let failNextE2eCommandCount = 0;
 /** `requestAttachment` calls, in order — the notes tests assert the prefixed ids. */
 const requestAttachmentCalls = [];
@@ -74,6 +78,8 @@ export function resetSyncLink() {
   setE2eVerifiedCalls.length = 0;
   retryE2eProbeCalls.length = 0;
   setEncryptionSettingCalls.length = 0;
+  setDisplaySettingCalls.length = 0;
+  setProfileCalls.length = 0;
   failNextE2eCommandCount = 0;
   requestAttachmentCalls.length = 0;
   uploadAttachmentStartCalls.length = 0;
@@ -462,6 +468,27 @@ export async function setEncryptionSetting(setting, value) {
 /** `{ setting, value }` pairs `setEncryptionSetting` was called with, in order. */
 export function getSetEncryptionSettingCalls() {
   return setEncryptionSettingCalls.map((call) => ({ ...call }));
+}
+
+export async function setDisplaySetting(setting, value) {
+  setDisplaySettingCalls.push({ setting, value });
+  maybeFailE2eCommand();
+}
+
+/** `{ setting, value }` pairs `setDisplaySetting` was called with, in order. */
+export function getSetDisplaySettingCalls() {
+  return setDisplaySettingCalls.map((call) => ({ ...call }));
+}
+
+/** Round 74 — `setProfile(displayName, avatarBase64)` calls, in order. */
+export async function setProfile(displayName, avatarBase64) {
+  setProfileCalls.push({ displayName, avatarBase64 });
+  maybeFailE2eCommand();
+}
+
+/** `{ displayName, avatarBase64 }` pairs `setProfile` was called with, in order. */
+export function getSetProfileCalls() {
+  return setProfileCalls.map((call) => ({ ...call }));
 }
 
 export async function setContactPhoto() {}

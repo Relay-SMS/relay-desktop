@@ -13,6 +13,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { MessageCategory } from "./categories";
 import type { MapsProvider } from "./smartActions";
 import type { EncryptionSettingKey, E2eProbeMethod } from "./types";
+import type { DisplaySettingKey } from "./types";
 
 export interface DeviceIdentity {
   device_id: string;
@@ -772,6 +773,48 @@ export async function setEncryptionSetting(
   return invoke<void>("set_encryption_setting", {
     setting,
     value,
+  });
+}
+
+/**
+ * Round 73 follow-up — ask the hub to change one Display-settings
+ * value. The phone answers with `action_result` (the setting
+ * echoed) and re-sends the full `display_settings` set on change.
+ * `setting` is one of the three snapshot field names
+ * (`show_avatars`, `show_categories`, `preview_lines`); `value` is
+ * the new state — a boolean for the two toggles, `1 | 2` for
+ * `preview_lines`. Rejects with "not connected" when no session is
+ * live.
+ */
+export async function setDisplaySetting(
+  setting: DisplaySettingKey,
+  value: boolean | 1 | 2,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("set_display_setting", {
+    setting,
+    value,
+  });
+}
+
+/**
+ * Round 74 — ask the hub to change the phone's OWN profile.
+ * The phone answers with `action_result` and re-sends the full
+ * `own_profile` frame on change. `displayName` is the new name
+ * (≤ 50 chars, null clears it); `avatarBase64` is the 96 px
+ * thumbnail as standard base64 (JPEG, ≤ 8 KB), or null to leave
+ * the avatar unchanged — there is no "clear avatar" in this
+ * frame (the phone's Settings clears it today). Rejects with
+ * "not connected" when no session is live.
+ */
+export async function setProfile(
+  displayName: string | null,
+  avatarBase64: string | null,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("set_profile", {
+    display_name: displayName,
+    avatar_base64: avatarBase64,
   });
 }
 

@@ -244,6 +244,32 @@ const SYNC_MESSAGE_TYPES: &[&str] = &[
     // the tabs never render. The frontend engine already handles
     // the frame.
     "custom_categories",
+    // GAP 12-desktop — the phone's Encryption-settings snapshot,
+    // sent after every sync and on any toggle change. This entry
+    // was MISSING from the round-73 parity work even though the
+    // frontend engine already handled the frame: the forwarder
+    // silently dropped it, so in production the desktop most
+    // likely NEVER received the phone's encryption toggles on
+    // (re)connect. Same one-line class of bug as the display
+    // settings below — a type the engine handles must be listed
+    // here or Rust never forwards it.
+    "encryption_settings",
+    // Round 73 follow-up — the phone's Display-settings snapshot
+    // (`display_settings`, sent after every sync and on any
+    // display change) — the hub → desktop half of display-settings
+    // sync. Without this the forwarder silently drops the frame
+    // and the desktop never learns a phone-side display change.
+    // The frontend engine already handles the frame.
+    "display_settings",
+    // Round 74 — the phone's own profile (`own_profile`, sent
+    // after every sync and on any profile change) and every peer
+    // profile it holds (`peer_profiles`, same cadence) — the
+    // hub → desktop half of profile sync. Without these the
+    // forwarder silently drops the frames and the desktop never
+    // learns the phone's profile or a peer's pushed profile.
+    // The frontend engine already handles both frames.
+    "own_profile",
+    "peer_profiles",
 ];
 
 /// The live WebSocket to the hub (TLS stream over TCP).
@@ -1455,6 +1481,19 @@ mod tests {
             // Round 67 item 14 — custom category sync: the phone's
             // full custom-category state.
             "custom_categories",
+            // GAP 12-desktop — the phone's Encryption-settings
+            // snapshot (`set_encryption_setting` is client→server,
+            // so it stays out of this server→client list).
+            "encryption_settings",
+            // Round 73 follow-up — the phone's Display-settings
+            // snapshot (`set_display_setting` is client→server, so
+            // it stays out of this server→client list).
+            "display_settings",
+            // Round 74 — the phone's own profile + peer profiles
+            // (`set_profile` is client→server, so it stays out of
+            // this server→client list).
+            "own_profile",
+            "peer_profiles",
             // Round 72 — background sync: the hub's
             // `set_chat_background` frame.
             "set_chat_background",

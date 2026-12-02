@@ -57,6 +57,8 @@ import {
 } from "../lib/delayedSend";
 import { planJumpToMessage } from "../lib/messageJump";
 import { groupRunFlags } from "../lib/groupRuns";
+import { computeAttachMenuPosition } from "../lib/attachMenuPosition";
+import { isLastOfRun } from "../lib/messageRuns";
 import { noteAttachmentId } from "../lib/attachments";
 import { micButtonClassName, voiceLabel } from "../lib/voiceRecorder";
 import { VoiceRecorder } from "./VoiceRecorder";
@@ -648,6 +650,13 @@ export function ThreadView({
     saveJson("relay.pickerTab", pickerTab);
   }, [pickerTab]);
   const [attachOpen, setAttachOpen] = useState(false);
+  // Round 73, item 6 — fixed viewport position of the portaled attach
+  // menu, measured from the + button's rect when the menu opens (and
+  // re-measured on resize while it stays open). Null while closed.
+  const [attachMenuPos, setAttachMenuPos] = useState<{
+    left: number;
+    top: number;
+  } | null>(null);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [staged, setStaged] = useState<StagedItem[]>([]);
@@ -1239,6 +1248,12 @@ export function ThreadView({
   useEffect(() => {
     if (!attachOpen) return;
     const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement;
+      // Round 73, item 6 — the menu is portaled to #overlay-root,
+      // outside `attachRef`: without this exemption a pointerdown on
+      // a menu item would unmount the menu before its click fires,
+      // so Photos/Files would never open their file picker.
+      if (target.closest(".attach-menu")) return;
       if (attachRef.current && !attachRef.current.contains(e.target as Node)) {
         setAttachOpen(false);
       }
@@ -1252,6 +1267,28 @@ export function ThreadView({
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
+  }, [attachOpen]);
+
+  // Round 73, item 6 — re-measure the portaled attach menu on window
+  // resize while it is open: the + button moves with the window, and
+  // the fixed menu position measured at open time would go stale.
+  // (Scrolling cannot move it: the composer is a fixed overlay bar,
+  // not part of the scrolling message list.)
+  useEffect(() => {
+    if (!attachOpen) return;
+    const onResize = () => {
+      const rect = attachRef.current?.getBoundingClientRect();
+      if (rect) {
+        setAttachMenuPos(
+          computeAttachMenuPosition(rect, {
+            width: window.innerWidth,
+            height: window.innerHeight,
+          }),
+        );
+      }
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
   }, [attachOpen]);
 
   // Close the bubble popup on Escape, an outside click, or a scroll —
@@ -2822,6 +2859,12 @@ export function ThreadView({
           // run boundary. A decrypt-failed message already returned
           // above as a notice row — it never reaches a bubble.
           const run = groupRunFlags(windowedMessages, index);
+          // Round 73, item 3 — the timestamp run rule (mobile's
+          // rule, ported): the time shows only on the LAST bubble
+          // of a run from one sender. Computed over the rendered
+          // window, like `groupRuns` above: a missing next
+          // neighbour (window edge) counts as a run boundary.
+          const lastOfRun = isLastOfRun(message, windowedMessages[index + 1]);
           // Round 17 — a message that is only emoji (1–3) renders big
           // with no bubble background; the timestamp stays below the
           // emoji. Media messages never take the big-emoji path (mobile
@@ -2927,66 +2970,95 @@ export function ThreadView({
             message.encrypted &&
             message.status === "delivered" &&
             (message.readAt === undefined || message.readAt === null);
-          const renderMeta = (overlay: boolean) => (
-            <div className={`bubble-meta${overlay ? " overlay" : ""}`}>
-              {!showRead &&
-                !showLiveRead &&
-                formatTime(new Date(message.timestamp))}
-              {message.edited && (
-                <span className="bubble-status">
-                  {" · "}
-                  Edited
-                </span>
-              )}
-              {message.isOutgoing &&
+          const renderMeta = (overlay: boolean) => {
+            // Round 73, item 3 — the timestamp run rule (mobile's
+            // rule, ported): the time shows only on the LAST bubble
+            // of a run from one sender — direction, sender, day,
+            // and a 60 s gap all break a run (`lastOfRun`, computed
+            // at map time over the rendered window). Read /
+            // live-Read replaces the time on the last outgoing
+            // message, which is always the last of its run, so the
+            // replacement logic is untouched.
+            const showTime = !showRead && !showLiveRead && lastOfRun;
+            // A time or Read label precedes the " · " separators
+            // below; a non-last bubble shows neither, so the
+            // separators go with the time.
+            const metaHasPrefix = showTime || showRead || showLiveRead;
+            // A non-last bubble with no lock, no edit marker, and
+            // no status renders NO meta line at all — return null
+            // rather than an empty div: the bubble is a column
+            // flex with a 2px gap, and the overlay variant carries
+            // a dark pill background, so an empty div would leave
+            // a gap on text bubbles and a blank chip on media
+            // bubbles.
+            const hasMeta =
+              showTime ||
+              message.edited ||
+              message.encrypted ||
+              isNote ||
+              (message.isOutgoing &&
                 (message.id === lastOutgoing?.id ||
-                  message.status === "failed") && (
-                  <span
-                    className={
-                      message.status === "failed"
-                        ? "bubble-status bubble-status-failed"
-                        : "bubble-status"
-                    }
-                  >
-                    {showRead
-                      ? formatReadLabel(message.readAt as number)
-                      : showLiveRead
-                        ? formatReadLabel(presenceNowMs)
-                        : (
-                          <>
-                            {" · "}
-                            {message.status === "failed" &&
-                            retryableIds.has(message.id)
-                              ? "Failed · Tap to retry"
-                              : statusLabel(message.status)}
-                          </>
-                        )}
+                  message.status === "failed"));
+            if (!hasMeta) return null;
+            return (
+              <div className={`bubble-meta${overlay ? " overlay" : ""}`}>
+                {showTime && formatTime(new Date(message.timestamp))}
+                {message.edited && (
+                  <span className="bubble-status">
+                    {metaHasPrefix && " · "}
+                    Edited
                   </span>
                 )}
-              {/* E2E (§6.3): the lock on the timestamp/status
-                  line of an encrypted message — sent and
-                  received alike ("8:10 PM · Delivered 🔒").
-                  Plain messages (MMS, attachments, the first
-                  plain message) carry no lock. Notes are
-                  encrypted by definition, but their entries
-                  never carry the flag — `isNote` excludes them
-                  (round 48) — so the gate renders the lock for
-                  notes too (`message.encrypted || isNote`).
-                  Text, media, and voice note entries all share
-                  this meta line, so all three get the lock. On
-                  the overlay variant the glyph inherits the
-                  white scrim text color. */}
-              {(message.encrypted || isNote) && (
-                <span
-                  className="bubble-meta-lock"
-                  title="End-to-end encrypted"
-                  aria-label="End-to-end encrypted"
-                >
-                  <EncryptedLockIcon size={7} />
-                </span>
-              )}
-            </div>
-          );
+                {message.isOutgoing &&
+                  (message.id === lastOutgoing?.id ||
+                    message.status === "failed") && (
+                    <span
+                      className={
+                        message.status === "failed"
+                          ? "bubble-status bubble-status-failed"
+                          : "bubble-status"
+                      }
+                    >
+                      {showRead
+                        ? formatReadLabel(message.readAt as number)
+                        : showLiveRead
+                          ? formatReadLabel(presenceNowMs)
+                          : (
+                            <>
+                              {metaHasPrefix && " · "}
+                              {message.status === "failed" &&
+                              retryableIds.has(message.id)
+                                ? "Failed · Tap to retry"
+                                : statusLabel(message.status)}
+                            </>
+                          )}
+                    </span>
+                  )}
+                {/* E2E (§6.3): the lock on the timestamp/status
+                    line of an encrypted message — sent and
+                    received alike ("8:10 PM · Delivered 🔒").
+                    Plain messages (MMS, attachments, the first
+                    plain message) carry no lock. Notes are
+                    encrypted by definition, but their entries
+                    never carry the flag — `isNote` excludes them
+                    (round 48) — so the gate renders the lock for
+                    notes too (`message.encrypted || isNote`).
+                    Text, media, and voice note entries all share
+                    this meta line, so all three get the lock. On
+                    the overlay variant the glyph inherits the
+                    white scrim text color. */}
+                {(message.encrypted || isNote) && (
+                  <span
+                    className="bubble-meta-lock"
+                    title="End-to-end encrypted"
+                    aria-label="End-to-end encrypted"
+                  >
+                    <EncryptedLockIcon size={7} />
+                  </span>
+                )}
+                </div>
+            );
+          };
           return (
           <Fragment key={message.id}>
             {prefixRows}
@@ -3835,7 +3907,26 @@ export function ThreadView({
               <button
                 type="button"
                 className="composer-icon-button"
-                onClick={() => setAttachOpen((v) => !v)}
+                onClick={() => {
+                  // Round 73, item 6 — measure the menu's fixed
+                  // position from the + button's rect on open: the
+                  // menu portals to #overlay-root, so it needs
+                  // viewport coordinates (see the portal below).
+                  if (attachOpen) {
+                    setAttachOpen(false);
+                    return;
+                  }
+                  const rect = attachRef.current?.getBoundingClientRect();
+                  if (rect) {
+                    setAttachMenuPos(
+                      computeAttachMenuPosition(rect, {
+                        width: window.innerWidth,
+                        height: window.innerHeight,
+                      }),
+                    );
+                  }
+                  setAttachOpen(true);
+                }}
                 disabled={composerDisabled}
                 aria-label="Attach photos or files"
                 aria-haspopup="menu"
@@ -3844,32 +3935,6 @@ export function ThreadView({
               >
                 <AddCircleIcon size={26} />
               </button>
-              {attachOpen && (
-                <div className="attach-menu" role="menu">
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="attach-menu-item"
-                    onClick={() => {
-                      setAttachOpen(false);
-                      photoInputRef.current?.click();
-                    }}
-                  >
-                    Photos
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="attach-menu-item"
-                    onClick={() => {
-                      setAttachOpen(false);
-                      fileInputRef.current?.click();
-                    }}
-                  >
-                    Files
-                  </button>
-                </div>
-              )}
             </div>
             <input
               ref={photoInputRef}
@@ -3990,6 +4055,53 @@ export function ThreadView({
         </>
       )}
       </div>
+
+      {/* Round 73, item 6 — the attach menu, portaled to #overlay-root
+          (a direct child of .app): it CANNOT live inside the composer
+          form — `.composer` carries the round-73 `mask-image` feather
+          and a mask on an ancestor applies to the whole rendered
+          subtree, so the menu (entirely above the composer's border
+          box) was masked out. The portal escapes the mask entirely,
+          like the bubble menu above. Same portal-target rule as the
+          bubble popup: #overlay-root, NOT document.body — the theme
+          colors are custom properties scoped to .app[data-theme].
+          Fixed positioning + the measured `attachMenuPos` (from the +
+          button's rect at open time) reproduces the old in-flow spot
+          (`bottom: calc(100% + 8px)` above the button); see
+          `.attach-menu.portaled` in theme.css and
+          `computeAttachMenuPosition` in lib/attachMenuPosition.ts. */}
+      {attachOpen && attachMenuPos &&
+        createPortal(
+          <div
+            className="attach-menu portaled"
+            role="menu"
+            style={{ left: attachMenuPos.left, top: attachMenuPos.top }}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              className="attach-menu-item"
+              onClick={() => {
+                setAttachOpen(false);
+                photoInputRef.current?.click();
+              }}
+            >
+              Photos
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="attach-menu-item"
+              onClick={() => {
+                setAttachOpen(false);
+                fileInputRef.current?.click();
+              }}
+            >
+              Files
+            </button>
+          </div>,
+          document.getElementById("overlay-root") ?? document.body,
+        )}
 
       {scheduleOpen && (
         <ScheduleDialog

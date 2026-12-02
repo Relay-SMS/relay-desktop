@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { readFile } from "@tauri-apps/plugin-fs";
 import { toDataURL } from "qrcode";
+import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import { openExternalUrl } from "../lib/externalOpen";
 import {
   ACCENT_PRESETS,
@@ -99,14 +101,23 @@ import {
 } from "../lib/link";
 import {
   TEXT_SCALE_FACTORS,
+  peerAvatarSrc,
   type EncryptionSettingKey,
   type EncryptionSettings,
   type ListDensityOption,
+  type OwnProfile,
   type PreviewModeOption,
   type TextScaleOption,
   type ThemePreference,
 } from "../lib/types";
-import { ArrowBackIcon, ChevronRightIcon, LockIcon, TrashIcon } from "./icons";
+import {
+  ArrowBackIcon,
+  CameraIcon,
+  ChevronRightIcon,
+  LockIcon,
+  TrashIcon,
+} from "./icons";
+import { Avatar } from "./Avatar";
 import { Dialog } from "./Dialog";
 import {
   SETTINGS_SECTIONS,
@@ -135,6 +146,22 @@ interface SettingsViewProps {
   onShowCategoriesChange: (value: boolean) => void;
   previewLines: 1 | 2;
   onPreviewLinesChange: (value: 1 | 2) => void;
+  /**
+   * Round 74 — the phone's OWN profile, synced from the hub
+   * (the phone is the source of truth; the frame replaces it
+   * wholesale). The profile section at the top of Settings
+   * renders it; an edit writes back through
+   * [onOwnProfileChange] — optimistically, with a revert if
+   * the phone refuses. `avatarBase64` is the 96 px thumbnail
+   * (or null to leave the avatar unchanged — there is no
+   * "clear avatar" in this frame, so the section has no remove
+   * button today).
+   */
+  ownProfile: OwnProfile;
+  onOwnProfileChange: (
+    displayName: string | null,
+    avatarBase64: string | null,
+  ) => void;
   signature: string;
   onSignatureChange: (value: string) => void;
   /** Round 62, item 10 — the delayed-sending hold, in seconds. */
@@ -242,6 +269,185 @@ const PREVIEW_MODE_OPTIONS: {
 ];
 
 /**
+ * Round 74 — the own-profile section at the top of Settings
+ * (the desktop half of mobile's `ProfileSection`): the 96 px
+ * avatar with a camera badge to change it, the editable display
+ * name under it, the phone number below — the same layout as
+ * the mobile Details screen, adapted to desktop CSS.
+ *
+ * The avatar pick resizes on the desktop: the picked file is
+ * read, decoded, center-cropped square and downscaled to the
+ * 96 px thumbnail (JPEG, quality 0.7) before it ever leaves —
+ * the full-size image never goes to the phone (the phone stores
+ * the thumbnail as both its files). A file that does not decode
+ * as an image fails soft with an inline error, never a crash.
+ * The name saves on blur / Enter, capped at 50 chars (the
+ * phone's cap — longer input is cut, not rejected). Typing never
+ * writes: each write would push the profile to every encrypted
+ * peer. There is no remove-avatar button: `set_profile` carries
+ * no "clear avatar" (see `OwnProfile` in `types.ts`) — clearing
+ * rides the phone's Settings today.
+ */
+function OwnProfileSection({
+  profile,
+  onChange,
+}: {
+  profile: OwnProfile;
+  onChange: (displayName: string | null, avatarBase64: string | null) => void;
+}) {
+  const [name, setName] = useState(profile.displayName ?? "");
+  const [avatarError, setAvatarError] = useState<string | null>(null);
+  const [picking, setPicking] = useState(false);
+  // The phone's frame is the source of truth: when it lands (a
+  // change made on the phone, or the revert after a refusal) the
+  // field follows it — except while the user is mid-edit, where
+  // clobbering the text would eat keystrokes.
+  const editingRef = useRef(false);
+  useEffect(() => {
+    if (editingRef.current) return;
+    setName(profile.displayName ?? "");
+  }, [profile.displayName]);
+
+  const saveName = () => {
+    editingRef.current = false;
+    const trimmed = name.trim().slice(0, 50);
+    if (trimmed !== (profile.displayName ?? "")) {
+      onChange(trimmed === "" ? null : trimmed, null);
+    } else {
+      // No change — still resync the field (a refused edit's
+      // revert lands through the prop, but a no-op blur after a
+      // mid-edit keeps the trimmed text).
+      setName(profile.displayName ?? "");
+    }
+  };
+
+  const pickAvatar = async () => {
+    if (picking) return;
+    setPicking(true);
+    setAvatarError(null);
+    try {
+      const path = await open({
+        multiple: false,
+        filters: [
+          {
+            name: "Images",
+            extensions: ["png", "jpg", "jpeg", "webp", "gif"],
+          },
+        ],
+      });
+      if (typeof path !== "string" || path === "") return;
+      const bytes = await readFile(path);
+      const blob = new Blob([bytes as BlobPart]);
+      const url = URL.createObjectURL(blob);
+      try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const image = new Image();
+          image.onload = () => resolve(image);
+          image.onerror = () =>
+            reject(new Error("That image couldn't be used — try another one."));
+          image.src = url;
+        });
+        const side = Math.min(img.naturalWidth, img.naturalHeight);
+        if (side === 0) throw new Error("That image couldn't be used — try another one.");
+        const canvas = document.createElement("canvas");
+        canvas.width = 96;
+        canvas.height = 96;
+        const ctx = canvas.getContext("2d");
+        if (ctx === null) throw new Error("That image couldn't be used — try another one.");
+        const sx = (img.naturalWidth - side) / 2;
+        const sy = (img.naturalHeight - side) / 2;
+        ctx.drawImage(img, sx, sy, side, side, 0, 0, 96, 96);
+        const thumbBlob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob(resolve, "image/jpeg", 0.7),
+        );
+        if (thumbBlob === null) {
+          throw new Error("That image couldn't be used — try another one.");
+        }
+        const base64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const dataUrl = reader.result as string;
+            resolve(dataUrl.slice(dataUrl.indexOf(",") + 1));
+          };
+          reader.onerror = () =>
+            reject(new Error("That image couldn't be used — try another one."));
+          reader.readAsDataURL(thumbBlob);
+        });
+        if (base64.length > 12000) {
+          throw new Error("That image couldn't be used — try another one.");
+        }
+        onChange(profile.displayName, base64);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch (err) {
+      // A cancelled picker resolves null (handled above, no
+      // error); anything else is a bad file or a failed read —
+      // fail soft with the inline message, never a crash.
+      if (err instanceof Error) {
+        setAvatarError(err.message);
+      } else {
+        setAvatarError("That image couldn't be used — try another one.");
+      }
+    } finally {
+      setPicking(false);
+    }
+  };
+
+  const title = profile.displayName?.trim()
+    ? profile.displayName
+    : (profile.phoneNumber ?? "Your profile");
+  return (
+    <div className="settings-profile">
+      <div className="settings-profile-avatar-wrap">
+        <Avatar
+          title={title}
+          size={96}
+          photoSrc={peerAvatarSrc(profile)}
+          photoVersion={profile.updatedAtMs || null}
+        />
+        <button
+          type="button"
+          className="settings-profile-camera"
+          onClick={() => void pickAvatar()}
+          disabled={picking}
+          aria-label="Change profile photo"
+          title="Change profile photo"
+        >
+          <CameraIcon size={16} />
+        </button>
+      </div>
+      <input
+        type="text"
+        className="settings-text-input settings-profile-name"
+        value={name}
+        placeholder="Your display name"
+        maxLength={50}
+        aria-label="Your display name"
+        onFocus={() => {
+          editingRef.current = true;
+        }}
+        onChange={(e) => setName(e.target.value)}
+        onBlur={saveName}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+        }}
+      />
+      {profile.phoneNumber !== null && profile.phoneNumber !== "" && (
+        <span className="settings-profile-number">
+          {formatPhoneNumberForDisplay(profile.phoneNumber)}
+        </span>
+      )}
+      {avatarError !== null && (
+        <span className="settings-error-note settings-profile-error">
+          {avatarError}
+        </span>
+      )}
+    </div>
+  );
+}
+
+/**
  * Settings in the grouped style of the mobile app, carrying over the
  * mobile settings that work on desktop. A landing screen lists the
  * sections (see `src/lib/settingsSections.ts`); tapping one opens a
@@ -268,6 +474,8 @@ export function SettingsView({
   onShowCategoriesChange,
   previewLines,
   onPreviewLinesChange,
+  ownProfile,
+  onOwnProfileChange,
   signature,
   onSignatureChange,
   delayedSendSeconds,
@@ -371,7 +579,11 @@ export function SettingsView({
             centred layout. */}
         <div className="settings-body-inner">
         {section === null ? (
-          <div className="settings-card">
+          <>
+            {/* Round 74 — the own profile, above the section list:
+                the phone's profile, synced from the hub. */}
+            <OwnProfileSection profile={ownProfile} onChange={onOwnProfileChange} />
+            <div className="settings-card">
             {SETTINGS_SECTIONS.map((item) => (
               <button
                 key={item.id}
@@ -405,6 +617,7 @@ export function SettingsView({
               </span>
             </button>
           </div>
+          </>
         ) : section === "linked-devices" ? (
           <LinkedDevicesSection
             connection={connection}

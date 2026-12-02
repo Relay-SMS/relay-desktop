@@ -175,6 +175,8 @@ import {
   setCategoryMuted as invokeSetCategoryMuted,
   setChatBackground as invokeSetChatBackground,
   setChatColor as invokeSetChatColor,
+  setDisplaySetting as invokeSetDisplaySetting,
+  setProfile as invokeSetProfile,
   setE2eVerified as invokeSetE2eVerified,
   setEncryptionSetting as invokeSetEncryptionSetting,
   setMapsProvider as invokeSetMapsProvider,
@@ -216,6 +218,10 @@ import type {
   E2eProbeResultInfo,
   EncryptionSettingKey,
   EncryptionSettings,
+  DisplaySettingKey,
+  DisplaySettings,
+  OwnProfile,
+  PeerProfile,
   Message,
   MessageAttachment,
   MessageStatus,
@@ -497,6 +503,153 @@ export function isEncryptionSettingKey(
   value: string,
 ): value is EncryptionSettingKey {
   return ENCRYPTION_SETTING_KEYS.has(value);
+}
+
+/**
+ * Parse a `display_settings` frame payload (round 73 follow-up):
+ * the phone's full Display-settings snapshot — the three display
+ * values under their wire names (`show_avatars`,
+ * `show_categories`, `preview_lines`). The two toggles are JSON
+ * booleans and `preview_lines` is `1 | 2`; all three fields are
+ * REQUIRED: a missing or wrong-typed field is malformed and yields
+ * null — the caller drops it silently, keeping the last-known
+ * values (the hub skips the frame when its settings are unreadable,
+ * so a missing frame must never reset the desktop to defaults).
+ * Never a throw — a bad frame must not kill the engine.
+ */
+export function parseDisplaySettings(
+  payload: Record<string, unknown>,
+): DisplaySettings | null {
+  const showAvatars = payload["show_avatars"];
+  const showCategories = payload["show_categories"];
+  const previewLines = payload["preview_lines"];
+  if (
+    typeof showAvatars !== "boolean" ||
+    typeof showCategories !== "boolean" ||
+    (previewLines !== 1 && previewLines !== 2)
+  ) {
+    return null;
+  }
+  return {
+    showAvatars,
+    showCategories,
+    previewLines,
+  };
+}
+
+/** The three snapshot field names, as the `set_display_setting` write-back keys them. */
+const DISPLAY_SETTING_KEYS: ReadonlySet<string> = new Set([
+  "show_avatars",
+  "show_categories",
+  "preview_lines",
+]);
+
+/**
+ * Round 74 — parse an `own_profile` frame payload: the phone's
+ * own profile under its wire names (`display_name`,
+ * `phone_number`, `avatar_base64`, `avatar_hash`,
+ * `updated_at`). The name is a string or null, the number a
+ * string or null, the avatar base64 a string or null, the hash a
+ * 16-hex-char string or null, and `updated_at` a number — all
+ * REQUIRED as fields (a missing or wrong-typed field is
+ * malformed and yields null). The name is capped at 50 chars
+ * and the avatar at 12,000 base64 chars (≈ 8 KB decoded) —
+ * longer is malformed, never truncated (the hub only ever
+ * sends a valid profile, so a longer value means a corrupt
+ * frame). Never a throw.
+ */
+/**
+ * Round 74 — the profile fields shared by an own profile and
+ * a peer entry (`display_name`, `avatar_base64`, `avatar_hash`,
+ * `updated_at`). The phone number belongs to the own profile
+ * only: a peer entry never carries one (its `address` IS its
+ * number — the phone's `PeerProfile` has no `phone_number`
+ * field), so it must not be required here. A missing or
+ * wrong-typed field, an over-long name/avatar, or a malformed
+ * hash yields null. Never a throw.
+ */
+function parseSharedProfileFields(
+  record: Record<string, unknown>,
+): Omit<OwnProfile, "phoneNumber"> | null {
+  const displayName = record["display_name"];
+  const avatarBase64 = record["avatar_base64"];
+  const avatarHash = record["avatar_hash"];
+  const updatedAtMs = record["updated_at"];
+  if (
+    !(displayName === null || typeof displayName === "string") ||
+    !(avatarBase64 === null || typeof avatarBase64 === "string") ||
+    !(avatarHash === null || typeof avatarHash === "string") ||
+    typeof updatedAtMs !== "number"
+  ) {
+    return null;
+  }
+  if (
+    (displayName !== null && displayName.length > 50) ||
+    (avatarBase64 !== null && avatarBase64.length > 12000) ||
+    (avatarHash !== null && !/^[0-9a-f]{16}$/.test(avatarHash))
+  ) {
+    return null;
+  }
+  return {
+    displayName,
+    avatarBase64,
+    avatarHash,
+    updatedAtMs,
+  };
+}
+
+export function parseOwnProfile(
+  payload: Record<string, unknown>,
+): OwnProfile | null {
+  const phoneNumber = payload["phone_number"];
+  if (!(phoneNumber === null || typeof phoneNumber === "string")) {
+    return null;
+  }
+  const shared = parseSharedProfileFields(payload);
+  if (shared === null) return null;
+  return {
+    ...shared,
+    phoneNumber,
+  };
+}
+
+/**
+ * Round 74 — parse a `peer_profiles` frame payload: the list of
+ * peer profiles under `profiles` — each entry the same wire
+ * shape as `own_profile` plus the canonical `address`. An entry
+ * that fails its own validation is dropped (not fatal — one bad
+ * peer must not lose the rest); a missing or non-array
+ * `profiles` field is malformed and yields null. Never a throw.
+ */
+export function parsePeerProfiles(
+  payload: Record<string, unknown>,
+): PeerProfile[] | null {
+  const profiles = payload["profiles"];
+  if (!Array.isArray(profiles)) return null;
+  const out: PeerProfile[] = [];
+  for (const entry of profiles) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const record = entry as Record<string, unknown>;
+    const address = record["address"];
+    if (typeof address !== "string" || address.length === 0) continue;
+    // A peer entry carries no phone_number (its address IS
+    // its number) — validate the shared fields only.
+    const shared = parseSharedProfileFields(record);
+    if (shared === null) continue;
+    out.push({ address, ...shared });
+  }
+  return out;
+}
+
+/**
+ * Round 73 follow-up — narrow a wire string to a
+ * `DisplaySettingKey` (an `action_result` echo, or a caller
+ * value). Anything else is not a setting the phone knows.
+ */
+export function isDisplaySettingKey(
+  value: string,
+): value is DisplaySettingKey {
+  return DISPLAY_SETTING_KEYS.has(value);
 }
 
 /**
@@ -1048,6 +1201,30 @@ export interface SyncEngineCallbacks {
    * the app shell reads it.
    */
   onEncryptionSettingsChanged?: (settings: EncryptionSettings) => void;
+  /**
+   * Round 73 follow-up — the phone's Display-settings snapshot
+   * changed (`display_settings` frame, sent after every sync and
+   * on any display change). The phone is the source of truth —
+   * this replaces the desktop's values outright. Optional: only
+   * the app shell reads it.
+   */
+  onDisplaySettingsChanged?: (settings: DisplaySettings) => void;
+  /**
+   * Round 74 — the phone's OWN profile changed (`own_profile`
+   * frame, sent after every sync and on any profile change).
+   * The phone is the source of truth — this replaces the
+   * desktop's profile outright. Optional: only the app shell
+   * reads it.
+   */
+  onOwnProfileChanged?: (profile: OwnProfile) => void;
+  /**
+   * Round 74 — the peer profiles changed (`peer_profiles`
+   * frame, sent after every sync and on any peer profile
+   * change). The phone is the source of truth — this replaces
+   * the desktop's peer profiles outright (a genuinely empty
+   * list clears them). Optional: only the app shell reads it.
+   */
+  onPeerProfilesChanged?: (profiles: PeerProfile[]) => void;
   // ---- Phase 2: scheduled messages ----
   /**
    * The phone stored a schedule (`message_scheduled`): the local
@@ -1284,6 +1461,12 @@ const WRITE_BACK_ACTIONS: ReadonlySet<string> = new Set([
   // same, so the set mirrors the `WriteBackAction` type.
   "set_e2e_verified",
   "retry_e2e_probe",
+  // Round 73 follow-up: the Display-settings write — it branches
+  // before the `conversation_id` guard in `onActionResult` (it
+  // carries a setting, not a conversation), like
+  // `set_encryption_setting`, so the set mirrors the
+  // `WriteBackAction` type.
+  "set_display_setting",
 ]);
 
 function isWriteBackAction(value: string): value is WriteBackAction {
@@ -4840,6 +5023,71 @@ export class SyncEngine {
   }
 
   /**
+   * Round 73 follow-up — ask the phone to change one
+   * Display-settings value (`set_display_setting`, answered with
+   * `action_result` and confirmed by the hub re-sending the full
+   * `display_settings` frame). `setting` is one of the three
+   * snapshot field names; `value` is the new state — a boolean for
+   * the two toggles, `1 | 2` for `preview_lines`. Same
+   * immediate-revert rule as `setEncryptionSetting`: when the frame
+   * never leaves (invoke failure / not connected) the optimistic
+   * change reverts at once instead of waiting for an
+   * `action_result` that never comes. A refusal from the phone
+   * (including `unknown_setting`) reverts through `onActionResult`.
+   * One setting, one in-flight write at most.
+   */
+  async setDisplaySetting(
+    setting: DisplaySettingKey,
+    value: boolean | 1 | 2,
+  ): Promise<void> {
+    try {
+      await invokeSetDisplaySetting(setting, value);
+    } catch (err) {
+      this.callbacks.onActionReverted({
+        action: "set_display_setting",
+        setting,
+        code: "not_connected",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      });
+    }
+  }
+
+  /**
+   * Round 74 — profile sync: ask the hub to change the phone's
+   * OWN profile (the desktop Settings screen's display-name
+   * edit or avatar pick): the display name (≤ 50 chars, null
+   * clears it) + the 96 px thumbnail as base64, or null to
+   * leave the avatar unchanged. Same immediate-revert rule as
+   * `setDisplaySetting`: when the frame never leaves (invoke
+   * failure / not connected) the optimistic change reverts at
+   * once instead of waiting for an `action_result` that never
+   * comes. A refusal from the phone reverts through
+   * `onActionResult`. There is no "clear avatar" in this frame
+   * — the desktop's remove-avatar writes through the phone's
+   * Settings today.
+   */
+  async setProfile(
+    displayName: string | null,
+    avatarBase64: string | null,
+  ): Promise<void> {
+    try {
+      await invokeSetProfile(displayName, avatarBase64);
+    } catch (err) {
+      this.callbacks.onActionReverted({
+        action: "set_profile",
+        code: "not_connected",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      });
+    }
+  }
+
+  /**
    * Ask the phone to re-probe a 1:1 peer for Relay E2E (the desktop
    * can't send SMS — the probe is the phone's job). No optimistic
    * change to revert, but a frame that never leaves still reports
@@ -5161,6 +5409,15 @@ export class SyncEngine {
           break;
         case "encryption_settings":
           this.onEncryptionSettings(payload);
+          break;
+        case "display_settings":
+          this.onDisplaySettings(payload);
+          break;
+        case "own_profile":
+          this.onOwnProfile(payload);
+          break;
+        case "peer_profiles":
+          this.onPeerProfiles(payload);
           break;
         case "scheduled_messages":
           this.onPhoneSchedulesSnapshot(payload);
@@ -6244,6 +6501,57 @@ export class SyncEngine {
     const settings = parseEncryptionSettings(payload);
     if (settings === null) return;
     this.callbacks.onEncryptionSettingsChanged?.(settings);
+  }
+
+  /**
+   * Round 73 follow-up — the phone's Display-settings snapshot
+   * (`display_settings` frame, sent after every sync and on any
+   * display change). The phone is the source of truth, so the
+   * snapshot replaces this desktop's values wholesale. A malformed
+   * frame (null parse) is dropped silently, keeping the last-known
+   * values — the hub skips the frame when its settings are
+   * unreadable, so a missing frame must never reset the desktop to
+   * defaults. The hub re-sends the full frame as the confirmation
+   * of a `set_display_setting` write-back, so a success needs
+   * nothing here beyond applying it.
+   */
+  private onDisplaySettings(payload: Record<string, unknown>): void {
+    const settings = parseDisplaySettings(payload);
+    if (settings === null) return;
+    this.callbacks.onDisplaySettingsChanged?.(settings);
+  }
+
+  /**
+   * Round 74 — profile sync: the hub's own profile (after every
+   * snapshot, right after `display_settings`, and live whenever
+   * the name or avatar changes on the phone). The phone is the
+   * source of truth, so the snapshot replaces this desktop's
+   * profile wholesale. A malformed frame (null parse) is dropped
+   * silently, keeping the last-known profile. The hub re-sends
+   * the full frame as the confirmation of a `set_profile`
+   * write-back, so a success needs nothing here beyond
+   * applying it.
+   */
+  private onOwnProfile(payload: Record<string, unknown>): void {
+    const profile = parseOwnProfile(payload);
+    if (profile === null) return;
+    this.callbacks.onOwnProfileChanged?.(profile);
+  }
+
+  /**
+   * Round 74 — profile sync: every peer profile the hub holds
+   * (after every snapshot, right after `own_profile`, and live
+   * whenever any peer profile changes on the phone). The phone
+   * is the source of truth, so the snapshot replaces this
+   * desktop's peer profiles wholesale — an empty list clears
+   * them (no peer has pushed a profile yet). A malformed frame
+   * (null parse) is dropped silently, keeping the last-known
+   * set.
+   */
+  private onPeerProfiles(payload: Record<string, unknown>): void {
+    const profiles = parsePeerProfiles(payload);
+    if (profiles === null) return;
+    this.callbacks.onPeerProfilesChanged?.(profiles);
   }
 
   /**
@@ -7549,6 +7857,47 @@ export class SyncEngine {
       this.callbacks.onActionReverted({
         action,
         ...(isEncryptionSettingKey(setting) ? { setting } : {}),
+        code: asString(payload.code, "internal"),
+        message: asString(
+          payload.message,
+          "Your phone couldn't apply this change.",
+        ),
+      });
+      return;
+    }
+    // Round 73 follow-up: `set_display_setting` carries a setting,
+    // not a conversation — it branches here, before the
+    // `conversation_id` guard below would drop it. `ok: true`
+    // needs nothing: the phone re-sends the full
+    // `display_settings` set on change, which is the
+    // confirmation. A refusal (including `unknown_setting`)
+    // reverts the optimistic change; the reply echoes the setting
+    // when it carries one, so the revert attributes to exactly
+    // one value.
+    if (action === "set_display_setting") {
+      if (asBool(payload.ok)) return;
+      const setting = asString(payload.setting, "");
+      this.callbacks.onActionReverted({
+        action,
+        ...(isDisplaySettingKey(setting) ? { setting } : {}),
+        code: asString(payload.code, "internal"),
+        message: asString(
+          payload.message,
+          "Your phone couldn't apply this change.",
+        ),
+      });
+      return;
+    }
+    // Round 74 — profile sync: `set_profile` carries a display
+    // name + avatar, not a conversation — it branches here,
+    // before the `conversation_id` guard below would drop it.
+    // `ok: true` needs nothing: the phone re-sends the full
+    // `own_profile` frame on change, which is the confirmation.
+    // A refusal reverts the optimistic profile edit.
+    if (action === "set_profile") {
+      if (asBool(payload.ok)) return;
+      this.callbacks.onActionReverted({
+        action,
         code: asString(payload.code, "internal"),
         message: asString(
           payload.message,

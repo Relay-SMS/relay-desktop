@@ -55,7 +55,7 @@ import { getChatColor, setChatColor } from "./lib/chatColors";
 import { prepareContactPhoto } from "./lib/contactPhoto";
 import { DIALOG_EXIT_MS, prefersReducedMotion } from "./lib/dialogExit";
 import { isDownloadedSticker, isStickerAttachment } from "./lib/stickers";
-import { samePhoneNumber } from "./lib/contacts";
+import { nanpSuffix, normalizePhone, samePhoneNumber } from "./lib/contacts";
 import { resolveE2ePeerAddress } from "./lib/e2e";
 import {
   findDirectConversation,
@@ -182,11 +182,15 @@ import type {
   E2eProbeMethod,
   EncryptionSettingKey,
   EncryptionSettings,
+  DisplaySettingKey,
+  DisplaySettings,
   ListDensityOption,
   ListView,
   Message,
   Note,
   NoteMessage,
+  OwnProfile,
+  PeerProfile,
   PinnedEntry,
   PreviewModeOption,
   ScheduledMessage,
@@ -198,6 +202,10 @@ import type {
   ThemePreference,
 } from "./lib/types";
 import { DEFAULT_ENCRYPTION_SETTINGS } from "./lib/types";
+import {
+  DEFAULT_OWN_PROFILE,
+  peerAvatarSrc,
+} from "./lib/types";
 
 type View = "chat" | "settings";
 
@@ -262,6 +270,19 @@ const HUB_NOT_DEFAULT_SCHEDULE_ERROR =
   "Relay on your phone isn't your default messaging app. " +
   "Set Relay as the default on your phone to schedule messages.";
 
+/**
+ * Round 74 — the peer-profile lookup key: the 10-digit NANP
+ * suffix when the number is NANP-shaped, else the normalized
+ * number. The phone keys peer profiles by its canonical form
+ * (digits, +1 stripped); the desktop's threads carry whatever
+ * form the carrier delivered, so both sides reduce to the same
+ * key — a +1 / no-+1 difference never splits a peer.
+ */
+function peerProfileKey(address: string): string {
+  const normalized = normalizePhone(address);
+  return nanpSuffix(normalized) ?? normalized;
+}
+
 /** Titles for the action-error dialog, per write-back action. */
 const ACTION_ERROR_TITLES: Record<string, string> = {
   set_pin: "Couldn't change the pin",
@@ -280,6 +301,10 @@ const ACTION_ERROR_TITLES: Record<string, string> = {
   retry_e2e_probe: "Couldn't retry encryption",
   // GAP 12-desktop, Encryption settings.
   set_encryption_setting: "Couldn't change the encryption setting",
+  // Round 73 follow-up, Display settings.
+  set_display_setting: "Couldn't change the display setting",
+  // Round 74, profile.
+  set_profile: "Couldn't change your profile",
   // Round 36, notes.
   rename_note: "Couldn't rename the note",
   delete_note: "Couldn't delete the note",
@@ -642,6 +667,27 @@ function App() {
   // sync, so the pre-sync display is brief).
   const [encryptionSettings, setEncryptionSettings] =
     useState<EncryptionSettings>(DEFAULT_ENCRYPTION_SETTINGS);
+  // Round 74 — the phone's OWN profile + every peer profile it
+  // holds, from the `own_profile` / `peer_profiles` frames. The
+  // phone is the source of truth: both replace wholesale on every
+  // frame. Until the first frame the empty profile shows (the hub
+  // sends both frames after every sync, so the pre-sync display
+  // is brief). No localStorage cache — the profile only renders
+  // in Settings and in the peer-resolved names/avatars below,
+  // and a stale cached name must never outlive the phone's.
+  const [ownProfile, setOwnProfile] =
+    useState<OwnProfile>(DEFAULT_OWN_PROFILE);
+  const [peerProfiles, setPeerProfiles] = useState<
+    Record<string, PeerProfile>
+  >({});
+  // Last phone-confirmed own profile — updated ONLY by
+  // `own_profile` frames, never by the optimistic edit: a refused
+  // `set_profile` reverts to this, not to a blind flip-back, so a
+  // second change in flight can't be undone by the first one's
+  // failure.
+  const lastSyncedOwnProfileRef = useRef<OwnProfile>(DEFAULT_OWN_PROFILE);
+  const peerProfilesRef = useRef<Record<string, PeerProfile>>({});
+  peerProfilesRef.current = peerProfiles;
   // Round 42 — E2E safety numbers (by peer address) + in-thread
   // notices (by conversation id), from the phone's full sets. The
   // phone is the source of truth: both replace wholesale on every
@@ -886,6 +932,19 @@ function App() {
   const lastSyncedEncryptionSettingsRef = useRef<EncryptionSettings>(
     DEFAULT_ENCRYPTION_SETTINGS,
   );
+  // Last phone-confirmed Display settings — updated ONLY by
+  // `display_settings` frames, never by the optimistic change: a
+  // refused change reverts to this, not to a blind flip-back, so a
+  // second change in flight can't be undone by the first one's
+  // failure. Starts as the localStorage cache (the pre-sync truth)
+  // — unlike the Encryption toggles, these three drive the main
+  // list rendering, so the cache (not the phone defaults) is what
+  // shows before the first snapshot.
+  const lastSyncedDisplaySettingsRef = useRef<DisplaySettings>({
+    showAvatars,
+    showCategories,
+    previewLines,
+  });
   const encryptionSettingsRef = useRef(encryptionSettings);
   encryptionSettingsRef.current = encryptionSettings;
   const e2ePeersRef = useRef(e2ePeers);
@@ -1034,8 +1093,10 @@ function App() {
   // Slice 5: bumped whenever the contact directory changes (snapshot,
   // live delta, avatar ready) — the bump itself re-renders the app so
   // the name/avatar surfaces resolve fresh from the engine's live
-  // directory. The value is never read.
-  const [, setContactsVersion] = useState(0);
+  // directory. Read by `displayConversations` (the peer-title
+  // override must re-run when a contact is added — a new contact
+  // name wins over a pushed name).
+  const [contactsVersion, setContactsVersion] = useState(0);
   // Round 66 — live typing snapshot from the engine (hub → desktop
   // only): conversation id → sender addresses currently typing
   // there. Only the app shell reads the callback; ThreadView and
@@ -1152,6 +1213,39 @@ function App() {
       onEncryptionSettingsChanged: (settings) => {
         lastSyncedEncryptionSettingsRef.current = settings;
         setEncryptionSettings(settings);
+      },
+      // Round 73 follow-up — the phone's Display-settings snapshot:
+      // the phone wins, the frame replaces the desktop's values
+      // outright (and the localStorage cache with them — the save
+      // effects persist every state change). A malformed frame
+      // never reaches here (the engine drops it, keeping the
+      // last-known values).
+      onDisplaySettingsChanged: (settings) => {
+        lastSyncedDisplaySettingsRef.current = settings;
+        setShowAvatars(settings.showAvatars);
+        setShowCategories(settings.showCategories);
+        setPreviewLines(settings.previewLines);
+      },
+      // Round 74 — the phone's OWN profile: the phone wins, the
+      // frame replaces the desktop's profile outright. A malformed
+      // frame never reaches here (the engine drops it, keeping the
+      // last-known profile).
+      onOwnProfileChanged: (profile) => {
+        lastSyncedOwnProfileRef.current = profile;
+        setOwnProfile(profile);
+      },
+      // Round 74 — the peer profiles: the phone wins, the frame
+      // replaces the desktop's peer profiles outright. Keyed by
+      // the 10-digit NANP suffix (or the normalized number) so a
+      // +1 / no-+1 form resolves to the same peer — the phone
+      // keys by its canonical form, the desktop by whatever form
+      // the thread carries.
+      onPeerProfilesChanged: (profiles) => {
+        const next: Record<string, PeerProfile> = {};
+        for (const peer of profiles) {
+          next[peerProfileKey(peer.address)] = peer;
+        }
+        setPeerProfiles(next);
       },
       // Round 67 item 14 — the phone's full custom-category state:
       // the phone wins, the synced state replaces the desktop's
@@ -2440,6 +2534,37 @@ function App() {
           });
           return;
         }
+        if (action === "set_display_setting") {
+          // Revert to the last phone-confirmed settings — not a
+          // blind flip-back, for the same reason as the category
+          // mutes: a second change in flight can't be undone by
+          // this one's failure. The echoed setting attributes the
+          // failure; the set itself is phone truth either way.
+          const last = lastSyncedDisplaySettingsRef.current;
+          setShowAvatars(last.showAvatars);
+          setShowCategories(last.showCategories);
+          setPreviewLines(last.previewLines);
+          setDialog({
+            kind: "action-error",
+            title: ACTION_ERROR_TITLES[action] ?? "Change not applied",
+            body: info.message,
+          });
+          return;
+        }
+        if (action === "set_profile") {
+          // Revert to the last phone-confirmed profile — not a
+          // blind flip-back, for the same reason as the display
+          // settings: a second change in flight can't be undone
+          // by this one's failure. The Settings view reads the
+          // same state, so it reverts with the app.
+          setOwnProfile(lastSyncedOwnProfileRef.current);
+          setDialog({
+            kind: "action-error",
+            title: ACTION_ERROR_TITLES[action] ?? "Change not applied",
+            body: info.message,
+          });
+          return;
+        }
         if (action === "set_chat_color") {
           // Revert to the last phone-confirmed color — not a blind
           // flip-back, for the same reason as the category mutes:
@@ -3233,12 +3358,30 @@ function App() {
 
   // The list rows: conversations + notes interleaved by recency (the
   // note rows are mapped fresh every render — see `noteToConversation`).
+  // The display-layer copy of the conversations (list + thread +
+  // details render from this, never from the raw frame state).
+  // Round 74 — the peer-title override (the mirror of the
+  // phone's list override): a 1:1 with NO contact entry shows
+  // the peer's pushed display name as its title. A contact name
+  // always wins (the raw engine resolver — contact-only — is
+  // the test, not the peer-falling-back wrapper below); groups
+  // keep the phone's title. Re-runs when the peer profiles land
+  // or the contact directory changes (a new contact name wins
+  // over a pushed name).
   const displayConversations = useMemo(
     () => [
-      ...conversations,
+      ...conversations.map((c) => {
+        if (c.isGroup) return c;
+        const address = c.phoneNumber ?? c.addresses?.[0] ?? null;
+        if (address === null) return c;
+        if (engineRef.current?.resolveContactName(address) !== null) return c;
+        const pushed = peerProfilesRef.current[peerProfileKey(address)]?.displayName;
+        if (!pushed?.trim()) return c;
+        return { ...c, title: pushed };
+      }),
       ...notes.map((note) => noteToConversation(note)),
     ],
-    [conversations, notes],
+    [conversations, notes, peerProfiles, contactsVersion],
   );
 
   // Total unread across everything except archived conversations —
@@ -3645,14 +3788,39 @@ function App() {
   // directory lives in the engine; these read it live on each render
   // — the `contactsVersion` bump above is what re-renders the app
   // when it changes, so the callbacks themselves never go stale).
-  const resolveContactName = useCallback(
-    (address: string) =>
-      engineRef.current?.resolveContactName(address) ?? null,
+  // Round 74 — both resolvers fall back to the peer's PUSHED
+  // profile when there is no contact entry (the override rule,
+  // desktop half — mirrors the phone's `PeerProfileResolver`):
+  // contact photo > pushed avatar > null (initial disc);
+  // contact name > pushed display name > null (the number).
+  // Each half resolves independently: a contact with a name but
+  // no photo shows the contact name + the pushed avatar. The
+  // pushed avatar rides as a data URL (`src`, no `path` — there
+  // is no downloaded file for it, and the notification icon
+  // path stays contact-only).
+  const peerProfileFor = useCallback(
+    (address: string) => peerProfilesRef.current[peerProfileKey(address)] ?? null,
     [],
   );
+  const resolveContactName = useCallback(
+    (address: string) => {
+      const contact = engineRef.current?.resolveContactName(address) ?? null;
+      if (contact !== null) return contact;
+      const pushed = peerProfileFor(address)?.displayName;
+      return pushed?.trim() ? pushed : null;
+    },
+    [peerProfileFor],
+  );
   const avatarFor = useCallback(
-    (address: string) => engineRef.current?.avatarFor(address) ?? null,
-    [],
+    (address: string) => {
+      const contact = engineRef.current?.avatarFor(address) ?? null;
+      if (contact !== null) return contact;
+      const peer = peerProfileFor(address);
+      const src = peerAvatarSrc(peer);
+      if (src === null) return null;
+      return { src, path: null, version: peer?.updatedAtMs ?? null };
+    },
+    [peerProfileFor],
   );
   const requestAvatar = useCallback((address: string) => {
     void engineRef.current?.requestAvatar(address);
@@ -3801,6 +3969,61 @@ function App() {
     setEncryptionSettings((prev) => ({ ...prev, [key]: next }));
     if (isTauri()) {
       void engineRef.current?.setEncryptionSetting(setting, next);
+    }
+  };
+
+  /**
+   * Round 73 follow-up — change one Display setting (Settings →
+   * Conversation list). Optimistic, like the Encryption toggles:
+   * the row flips at once and the change writes through to the
+   * phone, which is the source of truth — a refusal reverts via
+   * `onActionReverted`, and the phone's `display_settings` frame
+   * confirms a success. The localStorage keys stay as a last-known
+   * cache (the save effects persist every state change), so the
+   * list never flickers to defaults on launch before the snapshot
+   * arrives. Outside Tauri (web preview) there is no phone, so the
+   * change stays local-only.
+   */
+  const changeDisplaySetting = (
+    setting: DisplaySettingKey,
+    value: boolean | 1 | 2,
+  ) => {
+    if (setting === "show_avatars") {
+      setShowAvatars(value as boolean);
+    } else if (setting === "show_categories") {
+      setShowCategories(value as boolean);
+    } else {
+      setPreviewLines(value as 1 | 2);
+    }
+    if (isTauri()) {
+      void engineRef.current?.setDisplaySetting(setting, value);
+    }
+  };
+
+  /**
+   * Round 74 — edit the phone's OWN profile (Settings → profile
+   * section). Optimistic, like the display settings: the name /
+   * avatar applies at once and the edit writes through to the
+   * phone with `set_profile`, which is the source of truth — a
+   * refusal reverts via `onActionReverted`, and the phone's
+   * `own_profile` frame confirms a success. The avatar is the
+   * 96 px thumbnail as base64 (or null to leave it unchanged —
+   * there is no "clear avatar" in this frame). Outside Tauri
+   * (web preview) there is no phone, so the edit stays local-only.
+   */
+  const changeOwnProfile = (
+    displayName: string | null,
+    avatarBase64: string | null,
+  ) => {
+    setOwnProfile((current) => ({
+      ...current,
+      displayName,
+      ...(avatarBase64 !== null
+        ? { avatarBase64, avatarHash: current.avatarHash }
+        : {}),
+    }));
+    if (isTauri()) {
+      void engineRef.current?.setProfile(displayName, avatarBase64);
     }
   };
 
@@ -5372,11 +5595,19 @@ function App() {
           density={density}
           onDensityChange={setDensity}
           showAvatars={showAvatars}
-          onShowAvatarsChange={setShowAvatars}
+          onShowAvatarsChange={(value) =>
+            changeDisplaySetting("show_avatars", value)
+          }
           showCategories={showCategories}
-          onShowCategoriesChange={setShowCategories}
+          onShowCategoriesChange={(value) =>
+            changeDisplaySetting("show_categories", value)
+          }
           previewLines={previewLines}
-          onPreviewLinesChange={setPreviewLines}
+          onPreviewLinesChange={(value) =>
+            changeDisplaySetting("preview_lines", value)
+          }
+          ownProfile={ownProfile}
+          onOwnProfileChange={changeOwnProfile}
           signature={signature}
           onSignatureChange={setSignature}
           delayedSendSeconds={delayedSendSeconds}

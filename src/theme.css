@@ -2812,6 +2812,22 @@ button.list-banner {
   z-index: 10;
 }
 
+/* Round 73, item 6 — the portaled attach menu (ThreadView renders it
+   into #overlay-root): fixed positioning with the measured viewport
+   coordinates from the + button's rect, instead of the in-flow
+   absolute placement above. `bottom: auto` cancels the in-flow
+   `bottom: calc(100% + 8px)` — with `top` set and height auto, a
+   leftover `bottom` would stretch the menu to satisfy both. z-index
+   30 matches the bubble menu, so the menu paints above the bottom
+   bar. Everything else (background, border, radius, shadow) is the
+   unchanged `.attach-menu` styling — only its mask context was
+   wrong, not its look. */
+.attach-menu.portaled {
+  position: fixed;
+  bottom: auto;
+  z-index: 30;
+}
+
 .attach-menu-item {
   display: block;
   width: 100%;
@@ -5383,6 +5399,67 @@ button.list-banner {
   color: var(--danger);
 }
 
+/* Round 74 — the own-profile section at the top of Settings: the
+   96px avatar (the mobile Details screen's size) with its camera
+   badge, the editable display name under it, the phone number
+   below — the same stacked layout as mobile's ProfileSection. */
+.settings-profile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0 20px;
+}
+
+.settings-profile-avatar-wrap {
+  position: relative;
+}
+
+/* The camera badge: 28px, bottom-end of the avatar, the same size
+   as the mobile badge — a filled circle on the brand color so it
+   reads as a button, not a decoration. */
+.settings-profile-camera {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--brand);
+  color: var(--on-brand);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.3);
+}
+
+.settings-profile-camera:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.settings-profile-camera:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--brand);
+}
+
+/* The name field: the settings text input, centred, narrower than
+   full width so it reads as a name, not a form row. */
+.settings-profile-name {
+  max-width: 320px;
+  text-align: center;
+}
+
+.settings-profile-number {
+  font-size: 13px;
+  color: var(--on-surface-variant);
+}
+
+.settings-profile-error {
+  text-align: center;
+}
+
 .switch {
   width: 52px;
   height: 32px;
@@ -5876,27 +5953,38 @@ button.sync-attachment.failed:hover {
   height: 40px;
 }
 
-/* File row: the name + an Open button on one line. */
+/* File row (round 73, item 9): vertical — the type icon + name on
+   one line, the size underneath in smaller, dimmer text, the Open
+   pill below that. The bordered `.sync-attachment` box stays; the
+   Open button is the smart-action pill, so the outgoing-light-mode
+   all-white override applies to it automatically. The old
+   `.sync-file-open` text button is retired (no remaining users). */
 .sync-attachment.sync-file-row {
-  flex-direction: row;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+/* Icon + name on the file row's first line. */
+.sync-file-head {
+  display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
 }
 
-.sync-file-open {
-  background: transparent;
-  border: none;
-  color: var(--primary);
-  font-size: 13px;
-  font-weight: 600;
-  padding: 4px 0;
-  cursor: pointer;
-  flex-shrink: 0;
+/* Smaller, not-as-bright text under the name (opacity on the
+   inherited bubble color: dimmer white on outgoing, dimmer grey
+   on incoming). Indented under the name text, past the icon. */
+.sync-file-size {
+  font-size: 12px;
+  opacity: 0.7;
+  padding-left: 28px;
 }
 
-.sync-file-open:hover {
-  text-decoration: underline;
+/* Breathing room between the size line (or the name, when the size
+   is unknown) and the Open pill. */
+.sync-attachment.sync-file-row .smart-action-pill {
+  margin-top: 6px;
 }
 
 /* Voice messages: mobile's AudioMessageBubble as a mini-player inside

@@ -706,7 +706,19 @@ export type WriteBackAction =
   // `setting` (not a conversation), so it branches before the
   // `conversation_id` guard in `onActionResult` like
   // `set_category_muted`.
-  | "set_encryption_setting";
+  | "set_encryption_setting"
+  // Display-settings write (round 73 follow-up) — it carries a
+  // `setting` (not a conversation), so it branches before the
+  // `conversation_id` guard in `onActionResult` like
+  // `set_encryption_setting`.
+  | "set_display_setting"
+  // Round 74 — the profile write: it carries a display name +
+  // avatar (not a conversation), so it branches before the
+  // `conversation_id` guard in `onActionResult` like
+  // `set_display_setting`. A refusal reverts the optimistic
+  // profile edit; `ok: true` needs nothing (the phone re-sends
+  // the full `own_profile` frame on change).
+  | "set_profile";
 
 /**
  * One of the phone's Encryption-settings toggles, keyed by the
@@ -751,6 +763,130 @@ export const DEFAULT_ENCRYPTION_SETTINGS: EncryptionSettings = {
 };
 
 /**
+ * One of the phone's Display-settings values, keyed by the snapshot
+ * field name (round 73 follow-up — the phone's display-settings wire
+ * shape, verbatim): `show_avatars` (the conversation-list avatars),
+ * `show_categories` (the category tabs / filtering), `preview_lines`
+ * (the conversation-list preview line count, 1 or 2 — NOT
+ * notification previews, NOT link previews).
+ */
+export type DisplaySettingKey =
+  | "show_avatars"
+  | "show_categories"
+  | "preview_lines";
+
+/**
+ * The phone's Display-settings snapshot (round 73 follow-up): the
+ * three display values, as carried by the `display_settings` frame
+ * (sent after every `sync_request` and on any change). The phone is
+ * the source of truth — the snapshot replaces the desktop's values
+ * wholesale. `previewLines` is `1 | 2`.
+ */
+export interface DisplaySettings {
+  showAvatars: boolean;
+  showCategories: boolean;
+  previewLines: 1 | 2;
+}
+
+/**
+ * The phone's defaults for the three display values (round 73
+ * follow-up): avatars on, categories on, 2 preview lines. The
+ * desktop shows its localStorage cache until the first
+ * `display_settings` frame arrives — the hub sends the frame after
+ * every sync, so the pre-sync display is brief, and the cache
+ * matches what the phone last held.
+ */
+export const DEFAULT_DISPLAY_SETTINGS: DisplaySettings = {
+  showAvatars: true,
+  showCategories: true,
+  previewLines: 2,
+};
+
+/**
+ * The phone's OWN profile (round 74): the display name the user
+ * chose + the phone number + the 96 px avatar thumbnail, as
+ * carried by the `own_profile` frame (sent after every sync and
+ * on any profile change). The phone is the source of truth — the
+ * snapshot replaces the desktop's profile wholesale.
+ * `avatarBase64` is the thumbnail as standard base64 (JPEG,
+ * ≤ 8 KB), or null when no avatar is set; `avatarHash` is the
+ * first 8 bytes of its SHA-256 as 16 lowercase hex chars, or
+ * null with no avatar. `updatedAtMs` is the phone's write time
+ * (the LWW key — the desktop never compares it, the phone
+ * already resolved conflicts).
+ */
+export interface OwnProfile {
+  displayName: string | null;
+  phoneNumber: string | null;
+  avatarBase64: string | null;
+  avatarHash: string | null;
+  updatedAtMs: number;
+}
+
+/** The empty own profile, shown before the first `own_profile` frame arrives. */
+export const DEFAULT_OWN_PROFILE: OwnProfile = {
+  displayName: null,
+  phoneNumber: null,
+  avatarBase64: null,
+  avatarHash: null,
+  updatedAtMs: 0,
+};
+
+/**
+ * One peer's pushed profile (round 74): the display name + the
+ * 96 px avatar thumbnail that peer chose, as carried by the
+ * `peer_profiles` frame (sent after every sync and on any peer
+ * profile change). `address` is the canonical phone number (the
+ * key the desktop resolves against). Same avatar shape as
+ * [OwnProfile].
+ */
+export interface PeerProfile {
+  address: string;
+  displayName: string | null;
+  avatarBase64: string | null;
+  avatarHash: string | null;
+  updatedAtMs: number;
+}
+
+/**
+ * Round 74 — the peer avatar as a data URL, for `<img>` / the
+ * Avatar component: `data:image/jpeg;base64,…` when the profile
+ * carries a thumbnail, null otherwise. The thumbnail is always
+ * JPEG (the phone re-encodes on send), so the MIME is fixed.
+ * Takes the thumbnail shape, not the whole profile, so the own
+ * profile (which has no address) uses it too.
+ */
+export function peerAvatarSrc(
+  profile: { avatarBase64: string | null } | null | undefined,
+): string | null {
+  if (!profile || !profile.avatarBase64) return null;
+  return `data:image/jpeg;base64,${profile.avatarBase64}`;
+}
+
+/**
+ * Round 74 — the override rule, desktop half (mirrors the
+ * phone's `PeerProfileResolver`): a contact entry wins when
+ * present — the contact name overrides the pushed display name,
+ * the contact photo overrides the pushed avatar. With no
+ * contact entry the pushed profile is used; with neither, the
+ * number (as the name) and no avatar (the initial disc).
+ * Each half resolves independently: a contact with a name but
+ * no photo shows the contact name + the pushed avatar.
+ */
+export function resolvePeerProfile(
+  contactName: string | null | undefined,
+  contactPhotoSrc: string | null | undefined,
+  peer: PeerProfile | null | undefined,
+  number: string,
+): { displayName: string; avatarSrc: string | null } {
+  const displayName =
+    contactName?.trim() ? contactName : (peer?.displayName?.trim() ? peer.displayName : number);
+  const avatarSrc =
+    contactPhotoSrc?.trim() ? contactPhotoSrc : peerAvatarSrc(peer);
+  return { displayName, avatarSrc };
+}
+
+/**
  * A send the phone refused (`message_failed`) or that never reached the
  * phone (invoke failure / disconnect). `messageId` is the optimistic
  * row id (`local-<key>`) or the real id after reconcile;
@@ -789,9 +925,9 @@ export interface CallDialFailureInfo {
  * the flag actions). `address` is present for the round-42 E2E
  * actions (`set_e2e_verified` / `retry_e2e_probe`) — the phone
  * echoes the peer address the same way. `setting` is present for
- * the GAP 12-desktop encryption write (`set_encryption_setting`) —
- * the phone echoes the toggled setting the same way, when it sends
- * one.
+ * the GAP 12-desktop encryption write (`set_encryption_setting`) and
+ * the display write (`set_display_setting`) — the phone echoes the
+ * toggled setting the same way, when it sends one.
  */
 export interface ActionRevertInfo {
   action: WriteBackAction;
@@ -799,7 +935,7 @@ export interface ActionRevertInfo {
   messageId?: string;
   category?: MessageCategory;
   address?: string;
-  setting?: EncryptionSettingKey;
+  setting?: EncryptionSettingKey | DisplaySettingKey;
   code: string;
   message: string;
 }

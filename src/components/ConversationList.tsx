@@ -24,7 +24,7 @@ import { TypingDots } from "./TypingDots";
 import type { TypingSendersByConversation } from "../lib/typing";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { Dialog } from "./Dialog";
-import { AlertCircleOutlineIcon, ArchiveIcon, CloseCircleIcon, CloseDrawerIcon, ConnectionLostIcon, FilterIcon, ScheduleIcon, SearchIcon, VolumeMuteIcon } from "./icons";
+import { AlertCircleOutlineIcon, ArchiveIcon, CloseCircleIcon, CloseDrawerIcon, ConnectionLostIcon, FilterIcon, LockIcon, ScheduleIcon, SearchIcon, VolumeMuteIcon } from "./icons";
 
 export interface ConversationListActions {
   onTogglePin: (id: string) => void;
@@ -455,7 +455,9 @@ export function ConversationList({
               ? "Search scheduled"
               : listView === "archived"
                 ? "Search archived"
-                : "Search conversations"
+                : listView === "vault"
+                  ? "Search vault"
+                  : "Search conversations"
           }
           value={query}
           onChange={(e) => onQueryChange(e.currentTarget.value)}
@@ -646,6 +648,18 @@ export function ConversationList({
             <p className="empty-title">Nothing archived</p>
             <p className="empty-body">
               Conversations you archive will show up here.
+            </p>
+          </div>
+        )}
+
+        {listView === "vault" && filtered.length === 0 && (
+          <div className="empty-state">
+            <span className="empty-state-icon">
+              <LockIcon size={48} />
+            </span>
+            <p className="empty-title">Vault is empty</p>
+            <p className="empty-body">
+              Notes you move to the Vault will show up here.
             </p>
           </div>
         )}

@@ -8,7 +8,7 @@ import {
   formatDurationMs,
 } from "../lib/audioWaveform";
 import type { SyncAttachment } from "../lib/types";
-import { MicIcon, OpenInNewIcon, VoicePauseIcon, VoicePlayIcon } from "./icons";
+import { DownloadIcon, MicIcon, VoicePauseIcon, VoicePlayIcon } from "./icons";
 
 /** Flat placeholder wave until the clip decodes (all bars at the floor). */
 const PLACEHOLDER_PEAKS = computePeaks(new Float32Array(0));
@@ -21,6 +21,8 @@ interface VoicePlayerProps {
   isOutgoing: boolean;
   /** Open the cached file in the system player (unplayable fallback). */
   onOpenInSystemViewer: () => void;
+  /** Save a copy (App's `requestSave`); absent = no download icon. */
+  onSave?: (attachment: SyncAttachment) => void;
 }
 
 /**
@@ -38,7 +40,7 @@ interface VoicePlayerProps {
  * Mounts only once the bytes are downloaded (the parent gates on
  * `localPath`); the decode runs in the background on mount so the
  * wave is drawn before the first tap. A clip that decodes no way
- * falls back to the file row with Open (system player). Unmounting
+ * falls back to the file row (row tap opens the system player). Unmounting
  * (windowing, conversation switch) stops playback via `release`.
  */
 export function VoicePlayer({
@@ -46,6 +48,7 @@ export function VoicePlayer({
   label,
   isOutgoing,
   onOpenInSystemViewer,
+  onSave,
 }: VoicePlayerProps) {
   // Round 36: a note clip's playback id is namespaced (`note:<id>`)
   // — the MMS and note id spaces collide, and the shared controller
@@ -128,31 +131,51 @@ export function VoicePlayer({
   };
 
   // Unplayable bytes (corrupt file, unknown codec): the honest
-  // fallback is the file row — the system player may still open it.
-  // Same vertical layout as the thread file row (round 73, item 9):
-  // the mic icon + label, the Open pill below it. No size line —
-  // the label already carries the duration ("Voice message · 0:04").
+  // fallback is the file row — the system player may still open
+  // it. Same layout as the thread file row: mic icon + label,
+  // download icon at the right; the row tap opens, no "Open"
+  // pill. No size line — the label already carries the duration
+  // ("Voice message · 0:04").
   if (snapshot.status === "error") {
     return (
       <div
         className="sync-attachment sync-file-row"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <span className="sync-file-head">
-          <MicIcon size={20} />
-          <span className="sync-attachment-label">{label}</span>
-        </span>
-        <button
-          type="button"
-          className="smart-action-pill"
-          onClick={(e) => {
+        role="button"
+        tabIndex={0}
+        title={`Open ${label}`}
+        aria-label={`Open ${label}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          onOpenInSystemViewer();
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
             e.stopPropagation();
             onOpenInSystemViewer();
-          }}
-        >
-          <OpenInNewIcon size={14} />
-          <span>Open</span>
-        </button>
+          }
+        }}
+      >
+        <span className="sync-file-main">
+          <span className="sync-file-head">
+            <MicIcon size={20} />
+            <span className="sync-attachment-label">{label}</span>
+          </span>
+        </span>
+        {onSave && (
+          <button
+            type="button"
+            className="sync-file-download"
+            aria-label={`Download ${label}`}
+            title="Download"
+            onClick={(e) => {
+              e.stopPropagation();
+              onSave(attachment);
+            }}
+          >
+            <DownloadIcon size={20} />
+          </button>
+        )}
       </div>
     );
   }

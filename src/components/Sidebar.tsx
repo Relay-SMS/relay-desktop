@@ -9,6 +9,7 @@ import {
   CheckmarkIcon,
   CreateIcon,
   FolderOpenOutlineIcon,
+  LockIcon,
   MoreVertIcon,
   NewGroupIcon,
   NoteIcon,
@@ -77,10 +78,13 @@ interface SidebarProps {
   onNewNote: () => void;
   onOpenScheduled: () => void;
   onOpenArchived: () => void;
+  /** The Vault view (notes the hub filed there). Optional until wired. */
+  onOpenVault?: () => void;
   /** Tallies on the Scheduled / Archived rows (shown only when > 0, like
    * the category unread tallies). Optional until App wires them. */
   scheduledCount?: number;
   archivedCount?: number;
+  vaultCount?: number;
   onOpenSettings: () => void;
 }
 
@@ -125,8 +129,10 @@ export function Sidebar({
   onNewNote,
   onOpenScheduled,
   onOpenArchived,
+  onOpenVault = () => {},
   scheduledCount,
   archivedCount,
+  vaultCount,
   onOpenSettings,
 }: SidebarProps) {
   return (
@@ -257,6 +263,13 @@ export function Sidebar({
             count={archivedCount}
             active={listView === "archived"}
             onClick={onOpenArchived}
+          />
+          <SidebarAction
+            icon={<LockIcon size={20} />}
+            label="Vault"
+            count={vaultCount}
+            active={listView === "vault"}
+            onClick={onOpenVault}
           />
         </div>
         </div>
@@ -403,6 +416,13 @@ export function Sidebar({
             onClick={onOpenArchived}
             active={listView === "archived"}
             icon={<ArchiveIcon size={20} />}
+          />
+          <RailButton
+            label="Vault"
+            onClick={onOpenVault}
+            active={listView === "vault"}
+            icon={<LockIcon size={20} />}
+            badge={vaultCount}
           />
         </div>
         <div className="sidebar-bottom">

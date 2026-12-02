@@ -312,6 +312,21 @@ export async function requestAvatar(address: string): Promise<void> {
 }
 
 /**
+ * Ask the hub for one sticker-pack file's bytes (Round B pack
+ * sync). The phone answers with `sticker_pack_file_chunk` frames
+ * or one `sticker_pack_file_error` on the `sync-message` event.
+ * Rejects with "not connected" when no session is live. CamelCase
+ * keys: `packId` / `file`.
+ */
+export async function requestStickerPackFile(
+  packId: string,
+  file: string,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("request_sticker_pack_file", { packId, file });
+}
+
+/**
  * One entry of a media send's `attachments` array (Slice 4 wire shape,
  * snake_case — Rust passes the value through verbatim). Each entry is
  * exactly one of: an upload reference (`upload_index` + `mime_type` +
@@ -321,6 +336,16 @@ export async function requestAvatar(address: string): Promise<void> {
 export interface SendAttachmentWire {
   upload_index?: number;
   sticker_emoji?: string;
+  /**
+   * Round B — a custom-pack sticker upload: the pack + file the
+   * uploaded bytes came from, alongside `sticker_emoji` (the
+   * sticker's mapped emoji). Additive: an older phone ignores the
+   * unknown keys and sends the upload as a plain MMS image; a
+   * current phone applies its sticker send plan (plain MMS gets a
+   * first-frame PNG, E2E keeps the original animated file).
+   */
+  sticker_pack_id?: string;
+  sticker_file?: string;
   mime_type?: string;
   file_name?: string;
   width?: number;

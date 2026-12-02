@@ -239,3 +239,52 @@ describe("collectDetailMediaItems — undecryptable relay-media rows (round 60)"
     );
   });
 });
+
+describe("collectDetailMediaItems — note attachments, every type", () => {
+  // A note entry's attachments (isNote) follow the same tab rules
+  // as a conversation's, whatever device added them: files and
+  // audio in Files, images in Photos, videos in Videos. The
+  // mobile-added .vcf that never reached the desktop Files tab
+  // was lost before this collection (the live push predated the
+  // attachment row) — membership itself must never filter it out.
+  const noteMessages = [
+    message(
+      "n1",
+      [
+        attachment("v1", "text/x-vcard", {
+          fileName: "ada.vcf",
+          isNote: true,
+        }),
+        attachment("a1", "audio/ogg", { isNote: true, durationMs: 3000 }),
+        attachment("f1", "application/pdf", { isNote: true }),
+        attachment("p1", "image/png", { isNote: true, width: 512, height: 512 }),
+        attachment("m1", "video/mp4", { isNote: true }),
+      ],
+      5000,
+    ),
+  ];
+
+  test("vcf, audio, and files list in the note Files tab", () => {
+    assert.deepEqual(
+      collectDetailMediaItems(noteMessages, "files", EMPTY_STICKERS).map(
+        (i) => i.attachment.id,
+      ),
+      ["v1", "a1", "f1"],
+    );
+  });
+
+  test("a note photo lists in Photos even at sticker dimensions; a note video in Videos", () => {
+    assert.deepEqual(
+      collectDetailMediaItems(noteMessages, "photos", new Set(["p1"])).map(
+        (i) => i.attachment.id,
+      ),
+      ["p1"],
+    );
+    assert.deepEqual(
+      collectDetailMediaItems(noteMessages, "videos", EMPTY_STICKERS).map(
+        (i) => i.attachment.id,
+      ),
+      ["m1"],
+    );
+  });
+});

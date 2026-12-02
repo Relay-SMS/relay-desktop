@@ -14,7 +14,7 @@ import { register } from "node:module";
 
 register("./sync-notes-hooks.mjs", import.meta.url);
 
-import { beforeEach, describe, test } from "node:test";
+import { beforeEach, describe, mock, test } from "node:test";
 import assert from "node:assert/strict";
 
 // The downloader uses `window.setTimeout` for its stall timer —
@@ -22,7 +22,11 @@ import assert from "node:assert/strict";
 // `tests/attachments.test.ts`).
 (globalThis as unknown as { window: unknown }).window = globalThis;
 
-const { SyncEngine } = await import("../src/lib/sync.ts");
+const {
+  SyncEngine,
+  NOTE_ATTACHMENT_REFRESH_DELAY_MS,
+  NOTE_ATTACHMENT_REFRESH_RETRY_DELAY_MS,
+} = await import("../src/lib/sync.ts");
 const dbStub = await import("./stubs/sync-notes-db.mjs");
 const linkStub = await import("./stubs/sync-link.mjs");
 const cacheHubStub = await import("./stubs/sync-cache-hub.mjs");
@@ -539,6 +543,42 @@ describe("live note pushes", () => {
     assert.deepEqual(
       dbStub.getStoredNoteMessages().map((m) => m.id),
       ["8"],
+    );
+    engine.dispose();
+  });
+
+  test("note_message_ids prunes entries deleted while away", async () => {
+    const events = freshEvents();
+    const engine = await makeEngine(events);
+    await driveToLive(engine);
+    dbStub.setStoredNoteMessages([
+      { id: "7", noteId: "1", body: "deleted away", timestamp: 3000 },
+      { id: "8", noteId: "1", body: "stays", timestamp: 3001 },
+      { id: "local-abc", noteId: "1", body: "optimistic", timestamp: 3002 },
+    ]);
+
+    // First chunk: no prune until the set is whole.
+    await linkStub.emitSyncMessage({
+      type: "note_message_ids",
+      note_id: "1",
+      message_ids: [],
+      has_more: true,
+    });
+    assert.deepEqual(events.noteMessageDeleted, []);
+
+    await linkStub.emitSyncMessage({
+      type: "note_message_ids",
+      note_id: "1",
+      message_ids: ["8"],
+      has_more: false,
+    });
+
+    assert.deepEqual(events.noteMessageDeleted, [
+      { noteId: "1", messageId: "7" },
+    ]);
+    assert.deepEqual(
+      dbStub.getStoredNoteMessages().map((m) => m.id),
+      ["8", "local-abc"],
     );
     engine.dispose();
   });
@@ -1108,13 +1148,23 @@ describe("note gap-fill and fetch-on-open", () => {
     });
 
     assert.deepEqual(events.noteThread, [{ noteId: "1", ids: ["10"] }]);
-    // A second open is a no-op: the walk completed.
+    // A second open does not re-walk: the note is complete now, so
+    // it re-pulls only the newest page (the attachment refresh).
     await engine.fetchNoteMessages("1");
-    assert.equal(linkStub.getRequestNoteMessagesCalls().length, 1);
+    assert.deepEqual(linkStub.getRequestNoteMessagesCalls(), [
+      { noteId: "1", beforeId: "0", limit: 200 },
+      { noteId: "1", beforeId: "0", limit: 200 },
+    ]);
     engine.dispose();
   });
 
-  test("fetchNoteMessages is a no-op for a complete note with entries", async () => {
+  test("fetchNoteMessages re-pulls the newest page of a complete note and heals a missing .vcf", async () => {
+    // Kristin's report: a .vcf added to a note on mobile showed on
+    // desktop as an empty bubble with a timestamp, and was missing
+    // from the note's Files tab. The live push predated the
+    // attachment row on the phone and nothing re-sent it, so the
+    // cache holds the entry attachment-less — opening the note
+    // must re-pull the newest page, whatever the file type.
     const events = freshEvents();
     const engine = await makeEngine(events);
     await driveToLive(engine);
@@ -1124,8 +1174,8 @@ describe("note gap-fill and fetch-on-open", () => {
         title: "Note 1",
         createdAt: 1,
         updatedAt: 1,
-        lastMessageAt: null,
-        lastMessagePreview: null,
+        lastMessageAt: 3000,
+        lastMessagePreview: "👤 ada.vcf",
         pinned: false,
         archived: false,
         messageCount: 1,
@@ -1135,12 +1185,160 @@ describe("note gap-fill and fetch-on-open", () => {
       },
     ]);
     dbStub.setStoredNoteMessages([
-      { id: "10", noteId: "1", body: "cached", timestamp: 3000 },
+      { id: "10", noteId: "1", body: "", timestamp: 3000 },
     ]);
 
     await engine.fetchNoteMessages("1");
-    assert.equal(linkStub.getRequestNoteMessagesCalls().length, 0);
+    assert.deepEqual(linkStub.getRequestNoteMessagesCalls(), [
+      { noteId: "1", beforeId: "0", limit: 200 },
+    ]);
+
+    await linkStub.emitSyncMessage({
+      type: "note_messages_batch",
+      note_id: "1",
+      has_more: true,
+      next_before_id: "10",
+      messages: [
+        wireNoteMessage("10", "1", {
+          body: "",
+          attachments: [
+            {
+              id: "3",
+              mime_type: "text/x-vcard",
+              file_name: "ada.vcf",
+              size_bytes: 212,
+              width: null,
+              height: null,
+              duration_ms: null,
+            },
+          ],
+        }),
+      ],
+    });
+
+    const stored = await dbStub.getNoteMessageById("10");
+    assert.deepEqual(
+      (stored?.syncAttachments ?? []).map((a) => ({
+        id: a.id,
+        mimeType: a.mimeType,
+        fileName: a.fileName,
+        isNote: a.isNote,
+      })),
+      [
+        {
+          id: "3",
+          mimeType: "text/x-vcard",
+          fileName: "ada.vcf",
+          isNote: true,
+        },
+      ],
+    );
+    // The healed thread reaches React state (thread + Files tab
+    // read the same entries), and the walk frontier never moved
+    // for a newest-page refresh.
+    assert.deepEqual(events.noteThread, [{ noteId: "1", ids: ["10"] }]);
+    const note = await dbStub.getNote("1");
+    assert.equal(note.historyComplete, true);
+    assert.equal(note.minSyncedId, "10");
     engine.dispose();
+  });
+});
+
+describe("note attachment refresh after a live entry", () => {
+  beforeEach(() => {
+    dbStub.resetSyncNotesDb();
+    linkStub.resetSyncLink();
+    cacheHubStub.resetCacheHub();
+  });
+
+  /** Drain queued microtasks (the engine's frame dispatch). */
+  async function flush() {
+    for (let i = 0; i < 5; i++) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  }
+
+  test("a push that predates its attachments re-pulls the newest page, then once more", async () => {
+    // The phone inserts the entry, pushes it, and only then writes
+    // the attachment rows — so this push carries no attachments
+    // for a captioned entry (any type, any origin device). The
+    // engine must re-pull after a delay, land the attachments in
+    // the cache + React state, and pull once more for a file
+    // still being written at the first pull.
+    const events = freshEvents();
+    seedSyncedState();
+    const engine = await makeEngine(events);
+    await driveToLive(engine);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const push = linkStub.emitSyncMessage({
+        type: "note_message_new",
+        message: wireNoteMessage("10", "1", {
+          body: "caption",
+          attachments: [],
+        }),
+      });
+      mock.timers.tick(10);
+      await push;
+      await flush();
+      assert.deepEqual(events.noteMessageNew, ["10"]);
+      assert.deepEqual(linkStub.getRequestNoteMessagesCalls(), []);
+
+      mock.timers.tick(NOTE_ATTACHMENT_REFRESH_DELAY_MS);
+      await flush();
+      assert.deepEqual(linkStub.getRequestNoteMessagesCalls(), [
+        { noteId: "1", beforeId: "0", limit: 200 },
+      ]);
+
+      const batch = linkStub.emitSyncMessage({
+        type: "note_messages_batch",
+        note_id: "1",
+        has_more: false,
+        messages: [
+          wireNoteMessage("10", "1", {
+            body: "caption",
+            attachments: [
+              {
+                id: "3",
+                mime_type: "audio/ogg",
+                file_name: "voice.ogg",
+                size_bytes: 4096,
+                width: null,
+                height: null,
+                duration_ms: 3000,
+              },
+              {
+                id: "4",
+                mime_type: "application/pdf",
+                file_name: "report.pdf",
+                size_bytes: 84000,
+                width: null,
+                height: null,
+                duration_ms: null,
+              },
+            ],
+          }),
+        ],
+      });
+      mock.timers.tick(10);
+      await batch;
+      await flush();
+
+      const stored = await dbStub.getNoteMessageById("10");
+      assert.deepEqual(
+        (stored?.syncAttachments ?? []).map((a) => a.mimeType),
+        ["audio/ogg", "application/pdf"],
+      );
+      assert.deepEqual(events.noteThread, [{ noteId: "1", ids: ["10"] }]);
+
+      // The one follow-up pull, for attachments still landing.
+      mock.timers.tick(NOTE_ATTACHMENT_REFRESH_RETRY_DELAY_MS);
+      await flush();
+      assert.equal(linkStub.getRequestNoteMessagesCalls().length, 2);
+    } finally {
+      mock.timers.reset();
+      engine.dispose();
+    }
   });
 });
 

@@ -157,7 +157,15 @@ import {
   initHfp,
   useHfpStatus,
 } from "./lib/hfp";
-import { mergeNoteMessageNew } from "./lib/noteMessages";
+import {
+  mergeNoteMessageNew,
+  mergeNoteThreadMessages,
+  reconcileNoteMessage,
+} from "./lib/noteMessages";
+import {
+  applyNotePlacements,
+  noteCategoryKeys,
+} from "./lib/notePlacement";
 import { formatPhoneNumberForDisplay } from "./lib/phoneFormat";
 import { toggleReaction } from "./lib/reactions";
 import { voiceLabel } from "./lib/voiceRecorder";
@@ -362,6 +370,7 @@ function noteToConversation(note: Note): Conversation {
     historyComplete: note.historyComplete,
     minSyncedId: note.minSyncedId,
     isNote: true,
+    inVault: note.inVault === true,
   };
 }
 
@@ -387,6 +396,7 @@ function noteMessageToMessage(noteId: string, entry: NoteMessage): Message {
           : "sent",
     sendError: entry.saveError,
     syncAttachments: entry.syncAttachments,
+    ...(entry.attachment ? { attachment: entry.attachment } : {}),
     ...(entry.edited ? { edited: true } : {}),
     // Round 71, item 18 — a reply quote rides the bubble, like a
     // message's (`replyTo` resolved at sync time; the id is what the
@@ -1476,6 +1486,16 @@ function App() {
       // ---- Round 36, notes ----
       onNotes: (list) => {
         setNotes(list);
+        // Delete reconcile: a note deleted while away is pruned
+        // from the snapshot — if it was open, close the thread
+        // instead of stranding it on a vanished note.
+        setSelectedId((prev) =>
+          prev !== null &&
+          isNoteRowId(prev) &&
+          !list.some((n) => noteRowId(n.id) === prev)
+            ? null
+            : prev,
+        );
         // Phone wins for the note flags too, like the conversation
         // flags above — the note rows (`note:<id>`) in the
         // pin/archive lists are replaced from the notes, the
@@ -1509,12 +1529,15 @@ function App() {
         });
       },
       onNoteThreadMessages: (noteId, messages) => {
-        setNoteMessagesById((prev) => {
-          const optimistic = (prev[noteId] ?? []).filter((m) =>
-            m.id.startsWith("local-"),
-          );
-          return { ...prev, [noteId]: [...messages, ...optimistic] };
-        });
+        setNoteMessagesById((prev) => ({
+          ...prev,
+          // Merge, never wholesale-replace: the re-pulled thread
+          // (fetch-on-open / attachment refresh) must keep
+          // optimistic rows and a reconciled row's staged preview
+          // until its synced attachments land. See
+          // `mergeNoteThreadMessages`.
+          [noteId]: mergeNoteThreadMessages(prev[noteId] ?? [], messages),
+        }));
       },
       onNoteUpsert: (note) => {
         setNotes((prev) => {
@@ -1620,8 +1643,12 @@ function App() {
           if (!list.some((m) => m.id === localId)) return prev;
           return {
             ...prev,
+            // Merge, never wholesale-replace: the ack row is
+            // text-only for a media save, and replacing dropped
+            // the staged preview (the pasted image vanished
+            // post-send). See `reconcileNoteMessage`.
             [message.noteId]: list.map((m) =>
-              m.id === localId ? message : m,
+              m.id === localId ? reconcileNoteMessage(m, message) : m,
             ),
           };
         });
@@ -3173,7 +3200,7 @@ function App() {
         engineRef.current?.resolveContactName(address) ?? null,
       );
       setMessagesById(messages);
-      setNotes(await listNotes());
+      setNotes(applyNotePlacements(await listNotes()));
       const noteMessages = await listAllNoteMessages();
       await resolveNoteMessageQuotes(Object.values(noteMessages).flat());
       setNoteMessagesById(noteMessages);
@@ -3327,17 +3354,25 @@ function App() {
 
   const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
 
-  // Category per conversation, from its latest message (like the mobile app).
-  // Round 36: notes are always Personal — a note is the user's own
-  // writing, never a stranger's message. The row ids are namespaced
-  // (`note:<id>`), so they can't collide with conversation ids here.
+  // Category per conversation, from its latest message (like the
+  // mobile app). A note files under its assigned category (the
+  // first builtin key), defaulting to Personal — a note is the
+  // user's own writing, never a stranger's message. The row ids
+  // are namespaced (`note:<id>`), so they can't collide with
+  // conversation ids here.
   const categoryById = useMemo(() => {
     const map = new Map<string, MessageCategory>();
     for (const conversation of conversations) {
       map.set(conversation.id, classifyConversation(conversation));
     }
     for (const note of notes) {
-      map.set(noteRowId(note.id), "personal");
+      const builtin = noteCategoryKeys(note).find((k) =>
+        k.startsWith("builtin:"),
+      );
+      map.set(
+        noteRowId(note.id),
+        (builtin?.slice("builtin:".length) as MessageCategory) ?? "personal",
+      );
     }
     return map;
   }, [conversations, notes]);
@@ -3346,7 +3381,9 @@ function App() {
   // keys: the hub's assignment when it has one, otherwise the
   // single classifier category (the phone's rule — a conversation
   // with no explicit assignment shows in its classifier tab).
-  // Notes are always Personal, like in `categoryById` above.
+  // Notes carry their assigned keys (default Personal); a custom
+  // key naming a category the phone no longer lists drops, so the
+  // note never files under a vanished tab.
   const effectiveCategoryKeysById = useMemo(() => {
     const map = new Map<string, Set<string>>();
     for (const conversation of conversations) {
@@ -3359,11 +3396,20 @@ function App() {
         ),
       );
     }
+    const knownCustom = new Set(
+      customCategories.map((c) => customCategoryKey(c.id)),
+    );
     for (const note of notes) {
-      map.set(noteRowId(note.id), new Set([builtinCategoryKey("personal")]));
+      const keys = noteCategoryKeys(note).filter(
+        (k) => k.startsWith("builtin:") || knownCustom.has(k),
+      );
+      map.set(
+        noteRowId(note.id),
+        new Set(keys.length > 0 ? keys : [builtinCategoryKey("personal")]),
+      );
     }
     return map;
-  }, [conversations, notes, customAssignments]);
+  }, [conversations, notes, customAssignments, customCategories]);
 
   // The list rows: conversations + notes interleaved by recency (the
   // note rows are mapped fresh every render — see `noteToConversation`).
@@ -3413,14 +3459,16 @@ function App() {
 
   // Sidebar rows: All plus every category with at least one visible
   // conversation, each with its unread tally (shown only when > 0).
-  // Notes count toward Personal (they're unread 0, so they add the
-  // tab, never a tally). A conversation the hub assigned to two
+  // Notes count toward their assigned category (they're unread 0,
+  // so they add the tab, never a tally); Vault notes count
+  // nowhere here. A conversation the hub assigned to two
   // built-ins counts in both; one assigned only to a custom
   // category counts in none.
   const tabs = useMemo<CategoryTabData[]>(() => {
     const unreadByKey = new Map<string, number>();
     for (const conversation of displayConversations) {
       if (archivedSet.has(conversation.id)) continue;
+      if (conversation.inVault) continue;
       const keys = effectiveCategoryKeysById.get(conversation.id);
       if (keys) {
         for (const key of keys) {
@@ -3471,9 +3519,15 @@ function App() {
 
   const sortedConversations = useMemo(() => {
     const visible =
-      listView === "archived"
-        ? displayConversations.filter((c) => archivedSet.has(c.id))
-        : displayConversations.filter((c) => !archivedSet.has(c.id));
+      listView === "vault"
+        ? displayConversations.filter((c) => c.inVault === true)
+        : listView === "archived"
+          ? displayConversations.filter(
+              (c) => archivedSet.has(c.id) && !c.inVault,
+            )
+          : displayConversations.filter(
+              (c) => !archivedSet.has(c.id) && !c.inVault,
+            );
     const byTime = (a: Conversation, b: Conversation) => b.lastMessageAt - a.lastMessageAt;
     if (sort === "unread") {
       return [...visible].sort((a, b) => {
@@ -3775,8 +3829,12 @@ function App() {
   // Stable wrappers for the thread's request-on-render effect (an
   // inline closure would re-fire it on every render).
   const requestAttachment = useCallback(
-    (attachmentId: string, messageId: string) => {
-      void engineRef.current?.requestAttachment(attachmentId, messageId);
+    (attachmentId: string, messageId: string, isNote?: boolean) => {
+      void engineRef.current?.requestAttachment(
+        attachmentId,
+        messageId,
+        isNote,
+      );
     },
     [],
   );
@@ -4078,8 +4136,9 @@ function App() {
     // Round 36: a note opens without the SMS machinery — no
     // mark-read (notes are never unread), no thread fetch. An
     // empty or incomplete note pulls its history from the phone
-    // instead of sitting empty (the engine no-ops when the note is
-    // complete, and refuses quietly when offline).
+    // instead of sitting empty; a complete note re-pulls its
+    // newest page so attachments the live push predated still
+    // land (the engine refuses quietly when offline).
     if (isNoteRowId(id)) {
       if (isTauri()) {
         void engineRef.current?.fetchNoteMessages(rawNoteId(id));
@@ -5550,8 +5609,15 @@ function App() {
           onStartCall={() => setDialog({ kind: "call-picker" })}
           onOpenScheduled={() => setListView("scheduled")}
           onOpenArchived={() => setListView("archived")}
+          onOpenVault={() => setListView("vault")}
           scheduledCount={scheduled.length}
-          archivedCount={archivedIds.length}
+          archivedCount={
+            archivedIds.filter(
+              (id) =>
+                !notes.some((n) => n.inVault && noteRowId(n.id) === id),
+            ).length
+          }
+          vaultCount={notes.filter((n) => n.inVault).length}
           onOpenSettings={() => openSettings(null)}
         />
       </div>
@@ -5701,6 +5767,7 @@ function App() {
             emptyAttachments={emptyAttachmentSet}
             onRequestAttachment={requestAttachment}
             onRetryAttachment={retryAttachment}
+            onSaveAttachment={requestSave}
             onReact={reactToMessage}
             onDeleteMessage={deleteMessage}
             onForward={forwardMessage}

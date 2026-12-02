@@ -9,7 +9,11 @@
  */
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { mergeNoteMessageNew } from "../src/lib/noteMessages.ts";
+import {
+  mergeNoteMessageNew,
+  mergeNoteThreadMessages,
+  reconcileNoteMessage,
+} from "../src/lib/noteMessages.ts";
 import type { NoteMessage, SyncAttachment } from "../src/lib/types.ts";
 
 function attachment(overrides: Partial<SyncAttachment> = {}): SyncAttachment {
@@ -96,5 +100,115 @@ describe("mergeNoteMessageNew", () => {
     assert.equal(next[0].replyToMessageId, "54");
     assert.deepEqual(next[0].replyTo, { sender: "You", body: "original" });
     assert.equal(next[0].saveError, undefined);
+  });
+});
+
+describe("reconcileNoteMessage (paste post-send)", () => {
+  const preview = {
+    kind: "photo" as const,
+    url: "blob:preview",
+    width: 800,
+    height: 600,
+    title: "shot.png",
+  };
+
+  test("the text-only ack keeps the staged preview", () => {
+    const optimistic = entry({
+      id: "local-key-1",
+      clientMessageId: "key-1",
+      attachment: preview,
+    });
+    const ack = entry({ clientMessageId: "key-1" });
+    const next = reconcileNoteMessage(optimistic, ack);
+    assert.equal(next.id, "55");
+    assert.deepEqual(next.attachment, preview);
+    assert.equal(next.syncAttachments, undefined);
+  });
+
+  test("synced attachments replace the preview (no double image)", () => {
+    const optimistic = entry({
+      id: "local-key-1",
+      clientMessageId: "key-1",
+      attachment: preview,
+    });
+    const pushed = entry({
+      clientMessageId: "key-1",
+      syncAttachments: [attachment()],
+    });
+    const next = reconcileNoteMessage(optimistic, pushed);
+    assert.equal(next.attachment, undefined);
+    assert.equal(next.syncAttachments?.length, 1);
+  });
+
+  test("the push after the ack drops the preview it kept", () => {
+    const ackRow = entry({ clientMessageId: "key-1", attachment: preview });
+    const pushed = entry({
+      clientMessageId: "key-1",
+      syncAttachments: [attachment()],
+    });
+    const next = mergeNoteMessageNew([ackRow], pushed);
+    assert.equal(next[0].attachment, undefined);
+    assert.equal(next[0].syncAttachments?.length, 1);
+  });
+});
+
+describe("mergeNoteThreadMessages (attachment refresh re-pull)", () => {
+  const preview = {
+    kind: "photo" as const,
+    url: "blob:preview",
+    width: 800,
+    height: 600,
+    title: "shot.png",
+  };
+
+  test("a re-pull that still predates the attachments keeps the preview and optimistic rows", () => {
+    const shown = [
+      entry({ attachment: preview }),
+      entry({ id: "local-key-2", body: "saving" }),
+    ];
+    const next = mergeNoteThreadMessages(shown, [entry()]);
+    assert.deepEqual(
+      next.map((m) => m.id),
+      ["55", "local-key-2"],
+    );
+    assert.deepEqual(next[0].attachment, preview);
+  });
+
+  test("a re-pull carrying the attachments replaces the preview with the synced rows", () => {
+    const shown = [entry({ attachment: preview })];
+    const incoming = [
+      entry({
+        body: "",
+        syncAttachments: [
+          attachment({
+            mimeType: "text/x-vcard",
+            fileName: "ada.vcf",
+            width: null,
+            height: null,
+          }),
+        ],
+      }),
+    ];
+    const next = mergeNoteThreadMessages(shown, incoming);
+    assert.equal(next[0].attachment, undefined);
+    assert.equal(next[0].syncAttachments?.[0].fileName, "ada.vcf");
+    assert.equal(next[0].syncAttachments?.[0].isNote, true);
+  });
+
+  test("a downloaded attachment keeps its cached path over a metadata re-pull", () => {
+    const shown = [
+      entry({
+        syncAttachments: [
+          attachment({ localPath: "attachments/hub/note-3.png" }),
+        ],
+      }),
+    ];
+    const next = mergeNoteThreadMessages(shown, [
+      entry({ syncAttachments: [attachment()] }),
+    ]);
+    assert.equal(
+      next[0].syncAttachments?.[0].localPath,
+      "attachments/hub/note-3.png",
+    );
   });
 });

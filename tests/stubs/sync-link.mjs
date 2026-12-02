@@ -271,6 +271,8 @@ export async function noteHubTunnelIp(hubId, tunnelIp) {
 
 export async function requestContacts() {}
 
+export async function requestStickerPackFile() {}
+
 export async function scheduleMessage() {}
 
 export async function cancelScheduled() {}

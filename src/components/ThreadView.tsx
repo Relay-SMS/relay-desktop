@@ -7,6 +7,7 @@ import type {
   E2eNotice,
   Message,
   MessageAttachment,
+  PackStickerRef,
   PinnedEntry,
   ScheduledMessage,
   SendDisabledReason,
@@ -108,6 +109,7 @@ import { LinkPreviewCard } from "./LinkPreviewCard";
 import { ScheduleDialog } from "./ScheduleDialog";
 import { SyncAttachmentView, syncAttachmentLabel } from "./SyncAttachmentView";
 import { PickerDrawer, type PickerTab } from "./PickerDrawer";
+import { StickerArt } from "./StickerArt";
 import { hoverActionsFor } from "../lib/bubbleHover";
 import {
   threadEmptyState,
@@ -225,9 +227,20 @@ interface ThreadViewProps {
   /** Attachment ids a download attempt confirmed empty (no retry). */
   emptyAttachments: Set<string>;
   /** Request one attachment's bytes (the thread's request-on-render). */
-  onRequestAttachment: (attachmentId: string, messageId: string) => void;
+  onRequestAttachment: (
+    attachmentId: string,
+    messageId: string,
+    isNote?: boolean,
+  ) => void;
   /** Tap-to-retry a failed download. */
   onRetryAttachment: (attachmentId: string, messageId: string) => void;
+  /**
+   * Save a copy of a synced attachment (App-owned `requestSave` —
+   * the same plumbing the detail pane and lightbox use). The thread
+   * file rows' download icon calls it. Absent outside the desktop
+   * app — the icon then does not render.
+   */
+  onSaveAttachment?: (attachment: SyncAttachment) => void;
   /**
    * React to a message. Returns whether the tap applied — a tap on
    * someone else's same emoji is a no-op (round 54) and the caller
@@ -466,6 +479,16 @@ export function stagedAttachment(item: StagedItem): MessageAttachment | undefine
     };
   }
   if (item.kind === "sticker") {
+    if (item.pack) {
+      return {
+        kind: "sticker",
+        url: "",
+        width: 1,
+        height: 1,
+        title: item.emoji,
+        packSticker: { packId: item.pack.packId, file: item.pack.file },
+      };
+    }
     return {
       kind: "sticker",
       url: stickerSvgUrl(item.emoji),
@@ -600,6 +623,7 @@ export function ThreadView({
   emptyAttachments,
   onRequestAttachment,
   onRetryAttachment,
+  onSaveAttachment,
   onReact,
   onOpenLightbox,
   onReportSticker,
@@ -736,10 +760,10 @@ export function ThreadView({
   // custom background (undefined = the theme background). It lives
   // on the whole pane, not the message list, so the background
   // image shows behind the header and composer too instead of
-  // being cut off at the list's edges (floating composer + glass
-  // fade). The dimming overlay sits over the image but under the
-  // bubbles (they are children of the pane, painted above its own
-  // background).
+  // being cut off at the list's edges (floating composer +
+  // gradient scrim feather). The dimming overlay sits over the
+  // image but under the bubbles (they are children of the pane,
+  // painted above its own background).
   const paneBackgroundStyle = chatBackgroundStyle(
     chatBackground,
     backgroundImageUrl,
@@ -1411,8 +1435,14 @@ export function ThreadView({
   // while "Active now" (the 45 s window flips off on the ticker),
   // every 60 s for a last-seen status (the buckets only move on
   // minute boundaries, mobile's PRESENCE_TICK_MS).
+  // Presence / last-seen only exists on an ENCRYPTED thread (the
+  // signal rides the encrypted channel): a plain 1:1 or group
+  // keeps its number / member-list subtitle even when a stale
+  // last-seen value is stored for it.
   const presenceLastSeenMs =
-    conversation !== null && !conversation.isGroup
+    conversation !== null &&
+    !conversation.isGroup &&
+    conversation.encrypted === true
       ? (presenceByConversation?.[conversation.id] ?? 0)
       : 0;
   const [presenceNowMs, setPresenceNowMs] = useState(() => Date.now());
@@ -1429,7 +1459,9 @@ export function ThreadView({
   // the other, never both: `headerPresenceStatus` is the group's
   // status for a group, the 1:1 status otherwise.
   const groupPresenceMembers =
-    conversation !== null && conversation.isGroup
+    conversation !== null &&
+    conversation.isGroup &&
+    conversation.encrypted === true
       ? Object.entries(
           groupPresenceByConversation?.[conversation.id] ?? {},
         ).map(([sender, lastSeenMs]) => ({ sender, lastSeenMs }))
@@ -2129,8 +2161,11 @@ export function ThreadView({
     setPickerOpen(false);
   };
 
-  const stageSticker = (emoji: string) => {
-    setStaged((prev) => [...prev, { kind: "sticker", emoji }]);
+  const stageSticker = (emoji: string, pack?: PackStickerRef) => {
+    setStaged((prev) => [
+      ...prev,
+      pack ? { kind: "sticker", emoji, pack } : { kind: "sticker", emoji },
+    ]);
     setPickerOpen(false);
   };
 
@@ -2615,14 +2650,15 @@ export function ThreadView({
 
   return (
     <div
-      className="thread-pane"
+      className={`thread-pane${chatBackground?.kind === "image" ? " has-bg-image" : ""}`}
       style={paneBackgroundStyle as React.CSSProperties | undefined}
       onDragOver={handleThreadDragOver}
       onDrop={handleThreadDrop}
     >
       {/* Round 72 (overlay fix) — the top bar (header + search) is an
           absolute overlay over the message list (see .thread-top-bar):
-          bubbles scroll underneath it and blur under the glass. */}
+          bubbles scroll underneath it and dissolve into its
+          gradient scrim feather (no blur/glass). */}
       <div className="thread-top-bar" ref={topBarRef}>
       <header className="thread-header">
         {showAvatars && (
@@ -2703,12 +2739,10 @@ export function ThreadView({
             <SearchIcon size={22} />
           </button>
           {/* Start an outgoing call for the open 1:1 (the large
-              popup). Groups have no call design this round and a
-              thread with no address has nothing to call, so the
-              button is disabled there — `threadAddress` is null
-              for both. Notes have no call button at all — there is
-              nobody to call. */}
-          {!isNote && (
+              popup). Groups and notes have no call button at all
+              — there is no single party to call; a 1:1 thread
+              with no address keeps the button disabled. */}
+          {!isNote && !conversation.isGroup && (
           <button
             type="button"
             className="icon-button"
@@ -2738,9 +2772,7 @@ export function ThreadView({
               conversation !== null &&
               threadAddress !== null
                 ? "Show call"
-                : conversation?.isGroup
-                  ? "Calling a group isn't supported yet"
-                  : threadAddress === null
+                : threadAddress === null
                     ? "No phone number to call"
                     : "Call"
             }
@@ -2949,7 +2981,9 @@ export function ThreadView({
           const hasSyncedVisualMedia = (message.syncAttachments ?? []).some(
             (a) =>
               a.mimeType.startsWith("image/") ||
-              a.mimeType.startsWith("video/"),
+              a.mimeType.startsWith("video/") ||
+              a.mimeType === "application/x-tgsticker" ||
+              (a.fileName ?? "").toLowerCase().endsWith(".tgs"),
           );
           const hasVisualMedia =
             (message.attachment !== undefined &&
@@ -3047,14 +3081,14 @@ export function ThreadView({
             // a dark pill background, so an empty div would leave
             // a gap on text bubbles and a blank chip on media
             // bubbles.
-            const hasMeta =
-              showTime ||
-              message.edited ||
-              message.encrypted ||
-              isNote ||
-              (message.isOutgoing &&
-                (message.id === lastOutgoing?.id ||
-                  message.status === "failed"));
+            // The lock rides the timestamp/meta line only — it
+            // never creates a line of its own. A non-last bubble
+            // of a run (no time, no status) shows no lone lock.
+            const showStatus =
+              message.isOutgoing &&
+              (message.id === lastOutgoing?.id ||
+                message.status === "failed");
+            const hasMeta = showTime || message.edited || showStatus;
             if (!hasMeta) return null;
             return (
               <div className={`bubble-meta${overlay ? " overlay" : ""}`}>
@@ -3065,9 +3099,7 @@ export function ThreadView({
                     Edited
                   </span>
                 )}
-                {message.isOutgoing &&
-                  (message.id === lastOutgoing?.id ||
-                    message.status === "failed") && (
+                {showStatus && (
                     <span
                       className={
                         message.status === "failed"
@@ -3183,7 +3215,17 @@ export function ThreadView({
                     starts a drag on mousedown + a pixel of movement — which
                     swallows the click, so tapping a GIF/sticker never
                     opened the bubble popup and it could not be reacted to. */}
-                {message.attachment && message.attachment.kind !== "file" && (
+                {message.attachment?.packSticker && (
+                  <StickerArt
+                    packId={message.attachment.packSticker.packId}
+                    file={message.attachment.packSticker.file}
+                    emoji={message.attachment.title ?? "😀"}
+                    className="bubble-image sticker"
+                  />
+                )}
+                {message.attachment &&
+                  message.attachment.kind !== "file" &&
+                  !message.attachment.packSticker && (
                   <img
                     className={`bubble-image${message.attachment.kind === "sticker" ? " sticker" : ""}`}
                     src={message.attachment.url}
@@ -3239,6 +3281,7 @@ export function ThreadView({
                     isOutgoing={message.isOutgoing}
                     onRequest={onRequestAttachment}
                     onRetry={onRetryAttachment}
+                    onSave={onSaveAttachment}
                     onOpenLightbox={onOpenLightbox}
                     noText={
                       message.body.trim() === "" ||
@@ -3755,8 +3798,8 @@ export function ThreadView({
       {/* Round 72 (overlay fix) — the bottom bar (picker, staged,
           delayed, voice / reply / typing + the composer form) is an
           absolute overlay over the message list (see
-          .thread-bottom-bar): bubbles scroll underneath it and blur
-          under the glass. */}
+          .thread-bottom-bar): bubbles scroll underneath it and
+          dissolve into its gradient scrim feather (no blur/glass). */}
       <div className="thread-bottom-bar" ref={bottomBarRef}>
       {pickerOpen && (
         <PickerDrawer
@@ -3785,13 +3828,21 @@ export function ThreadView({
                   alt={item.gif.title || "GIF"}
                 />
               )}
-              {item.kind === "sticker" && (
-                <img
-                  className="staged-chip-thumb"
-                  src={stickerSvgUrl(item.emoji)}
-                  alt={item.emoji}
-                />
-              )}
+              {item.kind === "sticker" &&
+                (item.pack ? (
+                  <StickerArt
+                    packId={item.pack.packId}
+                    file={item.pack.file}
+                    emoji={item.emoji}
+                    className="staged-chip-thumb"
+                  />
+                ) : (
+                  <img
+                    className="staged-chip-thumb"
+                    src={stickerSvgUrl(item.emoji)}
+                    alt={item.emoji}
+                  />
+                ))}
               <span className="staged-chip-name">{stagedLabel(item)}</span>
               <button
                 type="button"
@@ -4114,9 +4165,9 @@ export function ThreadView({
 
       {/* Round 73, item 6 — the attach menu, portaled to #overlay-root
           (a direct child of .app): it CANNOT live inside the composer
-          form — the composer's glass feather masked the menu out
+          form — the composer's scrim feather masked the menu out
           entirely (it sits above the composer's border box). The
-          feather now lives on the composer's ::before glass layer,
+          feather now lives on the composer's ::before scrim layer,
           but the portal stays: it escapes the composer's stacking
           context entirely, like the bubble menu above. Same
           portal-target rule as the

@@ -121,6 +121,7 @@ import {
   decryptNoteBytes,
   encryptNoteBytes,
 } from "./notesCrypto";
+import { recordNotePlacements } from "./notePlacement";
 import type {
   Conversation,
   Message,
@@ -244,6 +245,11 @@ export interface MobileNoteEntry {
   pinned: boolean;
   archived: boolean;
   bubbleColorArgb: number | null;
+  /** Vault/category placement (absent in older backups = defaults).
+   * `category` is the phone's enum name (e.g. "TRANSACTIONS"). */
+  inVault?: boolean;
+  category?: string | null;
+  customCategoryId?: number | null;
 }
 
 export interface MobileNoteMessageEntry {
@@ -650,6 +656,12 @@ export async function buildNotesBackupPayload(
   const attachmentEntries: MobileNoteAttachmentEntry[] = [];
   for (const note of notes) {
     const noteUuid = await backupUuidFor("note", note.id);
+    const customKey = (note.categoryKeys ?? []).find((k) =>
+      k.startsWith("custom:"),
+    );
+    const builtinKey = (note.categoryKeys ?? []).find((k) =>
+      k.startsWith("builtin:"),
+    );
     noteEntries.push({
       uuid: noteUuid,
       title: note.title,
@@ -658,6 +670,15 @@ export async function buildNotesBackupPayload(
       pinned: note.pinned,
       archived: note.archived,
       bubbleColorArgb: note.bubbleColorArgb ?? null,
+      inVault: note.inVault === true,
+      category:
+        customKey === undefined && builtinKey !== undefined
+          ? builtinKey.slice("builtin:".length).toUpperCase()
+          : null,
+      customCategoryId:
+        customKey === undefined
+          ? null
+          : Number(customKey.slice("custom:".length)) || null,
     });
     for (const message of messagesByNote[note.id] ?? []) {
       const messageUuid = await backupUuidFor("note-message", message.id);
@@ -998,7 +1019,7 @@ function parseMobileNoteEntry(value: unknown): MobileNoteEntry {
     value,
     "note",
     ["uuid", "title", "createdAt", "updatedAt", "pinned", "archived", "bubbleColorArgb"],
-    [],
+    ["inVault", "category", "customCategoryId"],
   );
   const uuid = asString(value.uuid, "note.uuid");
   const title = asString(value.title, "note.title");
@@ -1013,6 +1034,18 @@ function parseMobileNoteEntry(value: unknown): MobileNoteEntry {
     pinned: asBool(value.pinned, "note.pinned"),
     archived: asBool(value.archived, "note.archived"),
     bubbleColorArgb: asNullableInt(value.bubbleColorArgb, "note.bubbleColorArgb"),
+    inVault:
+      value.inVault === undefined ? false : asBool(value.inVault, "note.inVault"),
+    category:
+      value.category === undefined || value.category === null
+        ? null
+        : typeof value.category === "string"
+          ? value.category
+          : fail("invalid JSON payload: note.category must be a string or null"),
+    customCategoryId:
+      value.customCategoryId === undefined
+        ? null
+        : asNullableInt(value.customCategoryId, "note.customCategoryId"),
   };
 }
 
@@ -1430,6 +1463,32 @@ export async function importNotesBackupPayload(
   }
   await insertNotesIgnore(toCreate);
   await markNotesRestored(createdIds);
+  // Vault/category placement rides the sidecar (no DB columns):
+  // record it for the notes this restore created.
+  const createdIdSetForPlacement = new Set(createdIds);
+  recordNotePlacements(
+    payload.notes
+      .filter((entry) => createdIdSetForPlacement.has(entry.uuid))
+      .map((entry) => ({
+        id: entry.uuid,
+        title: entry.title,
+        createdAt: entry.createdAt,
+        updatedAt: entry.updatedAt,
+        lastMessageAt: null,
+        lastMessagePreview: null,
+        pinned: entry.pinned,
+        archived: entry.archived,
+        messageCount: 0,
+        categoryKeys:
+          entry.customCategoryId !== null &&
+          entry.customCategoryId !== undefined
+            ? [`custom:${entry.customCategoryId}`]
+            : entry.category
+              ? [`builtin:${entry.category.toLowerCase()}`]
+              : [],
+        inVault: entry.inVault === true,
+      })),
+  );
   for (const id of createdIds) {
     // A restored note's history IS the backup — complete by
     // definition, and the phone can never walk a UUID id.

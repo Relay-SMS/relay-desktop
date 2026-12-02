@@ -26,7 +26,7 @@ import {
   resolveE2ePeerAddress,
 } from "../lib/e2e";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
-import { pngDimensions, stickerVerdictBySize } from "../lib/stickers";
+import { imageHasAlpha, stickerVerdictBySize } from "../lib/stickers";
 import type {
   AvatarSource,
   Conversation,
@@ -172,7 +172,11 @@ interface DetailPaneProps {
   isConnected: boolean;
   attachmentProgress: Record<string, { received: number; total: number }>;
   failedAttachments: Set<string>;
-  onRequestAttachment: (attachmentId: string, messageId: string) => void;
+  onRequestAttachment: (
+    attachmentId: string,
+    messageId: string,
+    isNote?: boolean,
+  ) => void;
   onRetryAttachment: (attachmentId: string) => void;
   /** Open a photo/video tile in the in-app lightbox (App-owned). */
   onOpenLightbox?: (attachmentId: string) => void;
@@ -1050,7 +1054,11 @@ function DetailMediaContent({
   isConnected: boolean;
   attachmentProgress: Record<string, { received: number; total: number }>;
   failedAttachments: Set<string>;
-  onRequestAttachment: (attachmentId: string, messageId: string) => void;
+  onRequestAttachment: (
+    attachmentId: string,
+    messageId: string,
+    isNote?: boolean,
+  ) => void;
   onRetryAttachment: (attachmentId: string) => void;
   onOpenLightbox?: (attachmentId: string) => void;
   stickerIds: ReadonlySet<string>;
@@ -1232,7 +1240,11 @@ function MediaTile({
   isConnected: boolean;
   progress: { received: number; total: number } | undefined;
   failed: boolean;
-  onRequestAttachment: (attachmentId: string, messageId: string) => void;
+  onRequestAttachment: (
+    attachmentId: string,
+    messageId: string,
+    isNote?: boolean,
+  ) => void;
   onRetryAttachment: (attachmentId: string) => void;
   /** A photo classified as a sticker by its real dimensions. */
   onStickerFound: (attachmentId: string) => void;
@@ -1295,7 +1307,7 @@ function MediaTile({
     ) {
       return;
     }
-    onRequestAttachment(attachment.id, attachment.messageId);
+    onRequestAttachment(attachment.id, attachment.messageId, attachment.isNote);
   }, [nearViewport, isVideo, downloaded, failed, downloading, isConnected, attachment.id, attachment.messageId, onRequestAttachment]);
 
   // A download request the first attempt dropped (the invoke failed
@@ -1323,7 +1335,7 @@ function MediaTile({
     if (photoRetries >= 2) return;
     const delay = photoRetries === 0 ? 5000 : 15000;
     const timer = window.setTimeout(() => {
-      onRequestAttachment(attachment.id, attachment.messageId);
+      onRequestAttachment(attachment.id, attachment.messageId, attachment.isNote);
       setPhotoRetries((n) => n + 1);
     }, delay);
     return () => window.clearTimeout(timer);
@@ -1515,7 +1527,7 @@ function MediaTile({
       return;
     }
     if (isVideo && !downloading) {
-      onRequestAttachment(attachment.id, attachment.messageId);
+      onRequestAttachment(attachment.id, attachment.messageId, attachment.isNote);
     }
   };
 
@@ -1612,7 +1624,7 @@ function MediaTile({
       // a sticker never flashes in the grid.
       void readCachedFile(localPath)
         .then((bytes) => {
-          if (pngDimensions(bytes)?.hasAlpha) {
+          if (imageHasAlpha(bytes)) {
             onStickerFound(attachment.id);
           } else {
             setPhotoVisible(true);
@@ -1698,8 +1710,8 @@ function MediaTile({
 }
 
 /**
- * One file row: type icon, name + human size, and "Open" on the
- * right once the file is on disk. The whole row is the tap target —
+ * One file row: type icon, name + human size. The whole row is
+ * the tap target —
  * download, retry, or open.
  *
  * The row is a wrapper div (row button + save-as icon-button) —
@@ -1721,7 +1733,11 @@ function FileRow({
   attachment: SyncAttachment;
   progress: { received: number; total: number } | undefined;
   failed: boolean;
-  onRequestAttachment: (attachmentId: string, messageId: string) => void;
+  onRequestAttachment: (
+    attachmentId: string,
+    messageId: string,
+    isNote?: boolean,
+  ) => void;
   onRetryAttachment: (attachmentId: string) => void;
   onSave: (attachment: SyncAttachment) => void;
   savePending: boolean;
@@ -1816,7 +1832,7 @@ function FileRow({
       return;
     }
     if (!downloading) {
-      onRequestAttachment(attachment.id, attachment.messageId);
+      onRequestAttachment(attachment.id, attachment.messageId, attachment.isNote);
     }
   };
 
@@ -1880,8 +1896,6 @@ function FileRow({
         <span className="detail-file-action">
           {downloading ? (
             <span className="sync-spinner" aria-label="Downloading…" />
-          ) : downloaded && !isAudio ? (
-            <span className="detail-file-open">Open</span>
           ) : null}
         </span>
       </button>

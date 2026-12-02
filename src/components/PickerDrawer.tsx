@@ -4,9 +4,10 @@ import {
   EMOJI_SECTIONS,
   emojiMatchesQuery,
 } from "../lib/emojiData";
-import { STICKER_EMOJIS, stickerSvgUrl } from "../lib/twemoji";
 import { fetchTrending, hasKlipyKey, searchGifs, type KlipyGif } from "../lib/klipy";
 import { loadJson, saveJson } from "../lib/prefs";
+import type { PackStickerRef } from "../lib/types";
+import { StickerPackTab } from "./StickerPackTab";
 import {
   ChevronDownIcon,
   ChevronUpIcon,
@@ -29,8 +30,9 @@ import {
  * baked in (local builds), the tab keeps its honest stub note instead of
  * calling the network.
  *
- * Stickers are mobile's expressive subset (STICKER_EMOJIS, 38 Twemoji
- * graphics from `public/twemoji/`); tapping one stages it like a GIF.
+ * Stickers (Round B): the built-in Relay pack (mobile's expressive
+ * subset, 38 Twemoji graphics from `public/twemoji/`) plus every
+ * installed pack — see StickerPackTab. Tapping one stages it like a GIF.
  */
 export type PickerTab = "emoji" | "gif" | "sticker";
 
@@ -40,7 +42,7 @@ interface PickerDrawerProps {
   onTabChange: (tab: PickerTab) => void;
   onInsertEmoji: (emoji: string) => void;
   onSelectGif: (gif: KlipyGif) => void;
-  onSelectSticker: (emoji: string) => void;
+  onSelectSticker: (emoji: string, pack?: PackStickerRef) => void;
   onClose: () => void;
   /**
    * Round 36: emoji only — the GIF and sticker tabs hide (the note
@@ -170,62 +172,8 @@ export function PickerDrawer({ tab, onTabChange, onInsertEmoji, onSelectGif, onS
 
       {tab === "gif" && <GifTab onSelectGif={onSelectGif} />}
 
-      {tab === "sticker" && <StickerTab onSelectSticker={onSelectSticker} />}
+      {tab === "sticker" && <StickerPackTab onSelectSticker={onSelectSticker} />}
     </div>
-  );
-}
-
-/**
- * Sticker tab (mobile's StickerGrid, round 13): the expressive subset
- * (STICKER_EMOJIS) rendered sticker-sized from the bundled Twemoji SVGs.
- * Live search filters by keyword, same as the emoji tab.
- */
-function StickerTab({
-  onSelectSticker,
-}: {
-  onSelectSticker: (emoji: string) => void;
-}) {
-  const [query, setQuery] = useState("");
-
-  const stickers = useMemo(() => {
-    const q = query.trim();
-    if (!q) return STICKER_EMOJIS;
-    return STICKER_EMOJIS.filter((e) => emojiMatchesQuery(e, q));
-  }, [query]);
-
-  return (
-    <>
-      <div className="picker-search-wrap">
-        <input
-          className="picker-search"
-          type="search"
-          placeholder="Search stickers"
-          value={query}
-          onChange={(e) => setQuery(e.currentTarget.value)}
-          aria-label="Search stickers"
-        />
-      </div>
-      {stickers.length === 0 ? (
-        <div className="picker-stub">
-          <p className="picker-stub-text">No stickers match that search.</p>
-        </div>
-      ) : (
-        <div className="sticker-grid">
-          {stickers.map((emoji) => (
-            <button
-              key={emoji}
-              type="button"
-              className="sticker-button"
-              onClick={() => onSelectSticker(emoji)}
-              aria-label={`Send sticker ${emoji}`}
-              title={emoji}
-            >
-              <img src={stickerSvgUrl(emoji)} alt={emoji} loading="lazy" />
-            </button>
-          ))}
-        </div>
-      )}
-    </>
   );
 }
 

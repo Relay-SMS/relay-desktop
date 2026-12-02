@@ -1752,6 +1752,16 @@ export async function deleteNote(id: string): Promise<void> {
   await db.execute("DELETE FROM notes WHERE id = $1", [id]);
 }
 
+/** Every cached entry id of one note (the `note_message_ids` reconcile). */
+export async function listNoteMessageIds(noteId: string): Promise<string[]> {
+  const db = await getDb();
+  const rows = await db.select<{ id: string }[]>(
+    "SELECT id FROM note_messages WHERE note_id = $1",
+    [noteId],
+  );
+  return rows.map((row) => row.id);
+}
+
 /** Delete one note message and its attachments. */
 export async function deleteNoteMessage(
   noteId: string,

@@ -27,7 +27,7 @@ function rule(selector: string): string {
   // Anchor on `selector + " {"` — prose comments mention these
   // selectors too (e.g. "`.bubble-image.sticker` below"), and a bare
   // indexOf would land in a comment and return the wrong block.
-  const start = css.indexOf(`${selector} {`);
+  const start = css.indexOf(`\n${selector} {`);
   assert.ok(start >= 0, `missing rule ${selector}`);
   const open = css.indexOf("{", start);
   const close = css.indexOf("}", open);

@@ -10,6 +10,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  bumpLastSeenForward,
   PRESENCE_ACTIVE_WINDOW_MS,
   isPresenceActive,
   lastSeenBucket,
@@ -201,5 +202,25 @@ describe("resolveGroupPresenceStatus (round 72, item 3)", () => {
       ),
       { text: "Carol last seen yesterday", active: false },
     );
+  });
+});
+
+describe("bumpLastSeenForward (incoming message bump)", () => {
+  test("advances to the message timestamp, never backwards", () => {
+    const map = new Map<string, number>([["c1", NOW - HOUR]]);
+    assert.equal(bumpLastSeenForward(map, "c1", NOW), true);
+    assert.equal(map.get("c1"), NOW);
+    assert.equal(bumpLastSeenForward(map, "c1", NOW - MINUTE), false);
+    assert.equal(map.get("c1"), NOW);
+    assert.equal(bumpLastSeenForward(map, "c1", NOW), false);
+  });
+
+  test("a first signal writes; invalid candidates never do", () => {
+    const map = new Map<string, number>();
+    assert.equal(bumpLastSeenForward(map, "c1", NOW), true);
+    assert.equal(bumpLastSeenForward(map, "", NOW), false);
+    assert.equal(bumpLastSeenForward(map, "c2", 0), false);
+    assert.equal(bumpLastSeenForward(map, "c2", Number.NaN), false);
+    assert.equal(map.has("c2"), false);
   });
 });

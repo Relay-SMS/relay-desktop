@@ -163,6 +163,7 @@ import {
   requestAvatar as invokeRequestAvatar,
   requestContacts as invokeRequestContacts,
   requestMessages,
+  requestStickerPackFile as invokeRequestStickerPackFile,
   requestNoteMessages as invokeRequestNoteMessages,
   retryE2eProbe as invokeRetryE2eProbe,
   saveNoteMessage as invokeSaveNoteMessage,
@@ -203,6 +204,15 @@ import {
 import { formatPhoneNumberForDisplay } from "./phoneFormat";
 import { voiceLabel } from "./voiceRecorder";
 import { stickerSvgUrl } from "./twemoji";
+import {
+  parseStickerPackFileChunk,
+  parseStickerPacksFrame,
+} from "./stickerPacks";
+import {
+  applyStickerPackFileChunk,
+  applySyncedStickerPacks,
+} from "./stickerPackStore";
+import { preparePackSticker } from "./stickerSendPrep";
 import type {
   ActionRevertInfo,
   AvatarSource,
@@ -240,9 +250,10 @@ import type {
 } from "./types";
 import type { MapsProvider } from "./smartActions";
 import type { TypingSendersByConversation } from "./typing";
-import type {
-  GroupPresenceByConversation,
-  PresenceByConversation,
+import {
+  bumpLastSeenForward,
+  type GroupPresenceByConversation,
+  type PresenceByConversation,
 } from "./presence";
 import {
   clearGroupPresenceLastSeen,
@@ -252,6 +263,14 @@ import {
   saveGroupPresenceLastSeen,
   savePresenceLastSeen,
 } from "./presenceLastSeen";
+import {
+  applyNotePlacements,
+  clearNotePlacements,
+  forgetNotePlacement,
+  parseNotePlacement,
+  pruneNotePlacements,
+  recordNotePlacements,
+} from "./notePlacement";
 
 /**
  * Round 66 — how long a typing sender stays live after its last
@@ -1710,6 +1729,10 @@ function mapWireNoteAttachment(
 function mapWireNote(value: Record<string, unknown>): Note | null {
   const id = asString(value.id, "");
   if (id === "") return null;
+  // Category / Vault placement (wire `in_vault` / `category` /
+  // `custom_category_id` — see notePlacement.ts). Absent fields
+  // stay undefined so a stored placement is never clobbered.
+  const placement = parseNotePlacement(value);
   return {
     id,
     title: asString(value.title, ""),
@@ -1721,6 +1744,12 @@ function mapWireNote(value: Record<string, unknown>): Note | null {
     archived: asBool(value.archived),
     messageCount: asNumber(value.message_count, 0),
     bubbleColorArgb: asNumberOrNull(value.bubble_color_argb),
+    ...(placement !== null
+      ? {
+          categoryKeys: placement.categoryKeys,
+          inVault: placement.inVault,
+        }
+      : {}),
   };
 }
 
@@ -1828,6 +1857,8 @@ interface PreparedStaged {
   previewUrl?: string;
   previewKind: "photo" | "gif" | "sticker" | "file";
   previewTitle?: string;
+  /** Round B — the pack file behind a pack sticker's optimistic row. */
+  previewPackSticker?: { packId: string; file: string };
 }
 
 /** A media send awaiting its ack: the wire array + the prepared bytes. */
@@ -1864,10 +1895,15 @@ function optimisticAttachment(item: PreparedStaged): MessageAttachment {
     case "sticker":
       return {
         kind: "sticker",
-        url: stickerSvgUrl(item.previewTitle ?? ""),
+        url: item.previewPackSticker
+          ? ""
+          : stickerSvgUrl(item.previewTitle ?? ""),
         width: 1,
         height: 1,
         title: item.previewTitle,
+        ...(item.previewPackSticker
+          ? { packSticker: item.previewPackSticker }
+          : {}),
       };
     case "file":
       return {
@@ -1905,6 +1941,30 @@ const CREATE_TIMEOUT_MS = 20_000;
  * Exported for the node tests (`tests/syncRepairRewalk.test.ts`).
  */
 export const REPAIR_RECHECK_DELAY_MS = 4000;
+
+/**
+ * Note-attachment refresh: how long after a live note entry lands
+ * the engine re-pulls the note's newest page, and how long after
+ * that first re-pull it pulls once more. The phone inserts a note
+ * entry and its attachments in separate steps (entry first, then
+ * one encrypted file + row per attachment — every origin: the
+ * phone's own save, a linked tablet's, and this desktop's
+ * `save_note_message` all go through that order), and its live
+ * push fires off the entry insert, so `note_message_new` can
+ * carry no attachments — or only the first of several — for an
+ * entry whose files are still being written. Nothing re-pushes
+ * the entry when the attachments land (the note row's preview
+ * change does not re-send entries, and a captioned entry changes
+ * no preview at all), and the desktop cursor has already advanced
+ * past the entry, so no delta or gap-fill ever carries it again:
+ * without this re-pull a mobile-added .vcf (or photo, voice clip,
+ * any file) shows as an empty bubble with a timestamp and never
+ * reaches the Files tab. The first delay lets the attachment
+ * writes land; the second covers a large file (or several) still
+ * encrypting at the first pull. Exported for the node tests.
+ */
+export const NOTE_ATTACHMENT_REFRESH_DELAY_MS = 2000;
+export const NOTE_ATTACHMENT_REFRESH_RETRY_DELAY_MS = 8000;
 
 /**
  * Fill in reply quotes for a batch of messages: the quoted message
@@ -2192,6 +2252,19 @@ export class SyncEngine {
   // Round 36: the same two sets for note fetch-on-open.
   private fetchNoteInFlight = new Set<string>();
   private fetchedNotesThisSession = new Set<string>();
+  // Note-attachment refresh (see NOTE_ATTACHMENT_REFRESH_DELAY_MS):
+  // notes with a newest-page re-pull in flight, mapped to whether
+  // its reply schedules the one follow-up pull, and the pending
+  // delayed-pull timers (one per note, debounced — a burst of
+  // entries coalesces into one pull after the last). The timers
+  // clear on dispose / disconnect / hub change / cache wipe, like
+  // the repair-recheck timers; the in-flight map clears wherever
+  // the fetch in-flight set does (its reply dies with the socket).
+  private refreshNoteInFlight = new Map<string, boolean>();
+  private noteAttachmentRefreshTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
 
   // Slice 3 — pending outbox (in-memory only, never in relay.db).
   /**
@@ -2283,6 +2356,8 @@ export class SyncEngine {
    * and the phone's dedup re-dispatches instead of double-saving.
    */
   private pendingNoteSaves = new Map<string, NoteMessage>();
+  /** `note_message_ids` chunks accumulated per note until the final one. */
+  private pendingNoteMessageIds = new Map<string, Set<string>>();
   /**
    * Media saves awaiting their ack, by client key (round 69): the
    * wire array a `saveNoteMedia` retry re-sends with the same key —
@@ -2525,6 +2600,8 @@ export class SyncEngine {
       clearTimeout(timer);
     }
     this.repairRecheckTimers.clear();
+    this.clearNoteAttachmentRefreshTimers();
+    this.refreshNoteInFlight.clear();
     this.stopTypingSweep();
     this.typingByConversation.clear();
     this.presenceByConversation.clear();
@@ -2610,7 +2687,7 @@ export class SyncEngine {
     // still mutates the same message objects the record holds.
     await this.resolveQuotes(Object.values(allMessages).flat());
     this.callbacks.onMessages(allMessages);
-    this.callbacks.onNotes(notes);
+    this.callbacks.onNotes(applyNotePlacements(notes));
     await this.resolveNoteQuotes(Object.values(allNoteMessages).flat());
     this.callbacks.onNoteMessages(allNoteMessages);
     this.callbacks.onE2eSafetyNumbers(e2ePeers);
@@ -2656,6 +2733,8 @@ export class SyncEngine {
       // are lost — the entries stay for retry, same key), and a
       // note create (fail the dialog now, not at the timeout).
       this.fetchNoteInFlight.clear();
+      this.refreshNoteInFlight.clear();
+      this.clearNoteAttachmentRefreshTimers();
       this.failPendingNoteSaves();
       this.failPendingNoteCreate(
         "disconnected",
@@ -2781,6 +2860,8 @@ export class SyncEngine {
       // duplicate.
       this.fetchNoteInFlight.clear();
       this.fetchedNotesThisSession.clear();
+      this.refreshNoteInFlight.clear();
+      this.clearNoteAttachmentRefreshTimers();
       this.noteAttachmentIds.clear();
       this.failTrackedNoteSaves();
       this.failPendingNoteCreate(
@@ -2940,6 +3021,7 @@ export class SyncEngine {
     this.groupPresenceByConversation.clear();
     clearPresenceLastSeen();
     clearGroupPresenceLastSeen();
+    clearNotePlacements();
     this.readReceiptLastSentUpTo.clear();
     // The cache is gone: fetch-on-open state goes with it, so the
     // next open re-fetches instead of trusting a wiped cache.
@@ -2950,6 +3032,8 @@ export class SyncEngine {
     // note-attachment id set.
     this.fetchNoteInFlight.clear();
     this.fetchedNotesThisSession.clear();
+    this.refreshNoteInFlight.clear();
+    this.clearNoteAttachmentRefreshTimers();
     this.noteAttachmentIds.clear();
     this.pendingNoteSaves.clear();
     this.pendingNoteMediaSends.clear();
@@ -3269,9 +3353,10 @@ export class SyncEngine {
    * (`save_note_message` accepts `attachments` — the phone stores
    * them as note attachments, encrypted with the note key like a
    * phone-saved entry, and the live push brings them back down).
-   * The optimistic row is text-only (a `NoteMessage` carries no
-   * local `attachment` — the real row, with its attachments,
-   * replaces it on the ack / live push). A voice-only entry has an
+   * The optimistic row carries the first staged item as its
+   * preview `attachment` (like `sendMedia`), so a pasted image
+   * shows at once and survives the ack until the synced
+   * attachment lands. A voice-only entry has an
    * empty body, so the blank-body refusal does not apply when
    * anything is staged. An upload failure fails the row at once
    * (the retry reuses the same key and the same wire — the uploads
@@ -3292,7 +3377,9 @@ export class SyncEngine {
       return { ok: false, message: "Nothing to send." };
     }
     const trimmed = body.trim();
-    const prepared = await this.prepareStaged(staged, trimmed);
+    // Notes keep a pack sticker's original bytes (encrypted at
+    // rest, no MMS conversion) — prepare as encrypted.
+    const prepared = await this.prepareStaged(staged, trimmed, true);
     if (!prepared.ok) return prepared;
     const key = uuidV4();
     const optimistic: NoteMessage = {
@@ -3301,6 +3388,7 @@ export class SyncEngine {
       body: trimmed,
       timestamp: Date.now(),
       clientMessageId: key,
+      attachment: optimisticAttachment(prepared.items[0]),
       ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
       ...(replyTo !== undefined ? { replyTo } : {}),
     };
@@ -3841,7 +3929,7 @@ export class SyncEngine {
       return { ok: false, message: "Nothing to send." };
     }
     const trimmed = body.trim();
-    const prepared = await this.prepareStaged(staged, trimmed);
+    const prepared = await this.prepareStaged(staged, trimmed, encrypted);
     if (!prepared.ok) return prepared;
     const key = uuidV4();
     // The optimistic row renders the FIRST staged item only (a Message
@@ -3924,6 +4012,7 @@ export class SyncEngine {
   private async prepareStaged(
     staged: StagedItem[],
     body: string,
+    encrypted = false,
   ): Promise<
     | { ok: true; items: PreparedStaged[]; wire: SendAttachmentWire[] }
     | { ok: false; message: string }
@@ -3931,13 +4020,31 @@ export class SyncEngine {
     const textBytes = utf8ByteLength(body);
     let otherBytes = 0;
     let imageCount = 0;
+    // Round B — pack stickers prepare up front: the plain-MMS
+    // first-frame conversion decides their send size, and they are
+    // non-compressible (never JPEG — transparency), so they take
+    // budget like files, not a photo share.
+    const preparedPackStickers = new Map<
+      number,
+      Awaited<ReturnType<typeof preparePackSticker>>
+    >();
+    for (let i = 0; i < staged.length; i++) {
+      const item = staged[i];
+      if (item.kind === "sticker" && item.pack) {
+        const prepared = await preparePackSticker(item.pack, encrypted);
+        if (!prepared.ok) return prepared;
+        preparedPackStickers.set(i, prepared);
+        otherBytes += prepared.bytes.length;
+      }
+    }
     for (const item of staged) {
       if (item.kind === "file" || item.kind === "voice") {
         // Non-compressible: served first, never recompressed — a
         // voice clip is AMR in 3GP, already far under the cap.
         otherBytes += item.file.size;
       } else if (item.kind === "sticker") {
-        // Stickers carry no bytes and take no budget share.
+        // Built-in stickers carry no bytes and take no budget
+        // share; pack stickers were counted above.
       } else imageCount += 1;
     }
     const share =
@@ -3953,6 +4060,42 @@ export class SyncEngine {
     for (let i = 0; i < staged.length; i++) {
       const item = staged[i];
       if (item.kind === "sticker") {
+        if (item.pack) {
+          // Round B — a pack sticker uploads its prepared bytes
+          // like a photo, plus the pack markers so the phone can
+          // apply its sticker send plan (see link.ts). The upload
+          // index is the staged position, like every other upload.
+          const prepared = preparedPackStickers.get(i);
+          if (!prepared || !prepared.ok) {
+            return { ok: false, message: MMS_CAP_MESSAGE };
+          }
+          items.push({
+            uploadIndex: i,
+            bytes: prepared.bytes,
+            sizeBytes: prepared.bytes.length,
+            mimeType: prepared.mimeType,
+            fileName: prepared.fileName,
+            width: prepared.width,
+            height: prepared.height,
+            previewKind: "sticker",
+            previewTitle: item.emoji,
+            previewPackSticker: {
+              packId: item.pack.packId,
+              file: item.pack.file,
+            },
+          });
+          wire.push({
+            upload_index: i,
+            mime_type: prepared.mimeType,
+            file_name: prepared.fileName,
+            width: prepared.width,
+            height: prepared.height,
+            sticker_emoji: item.emoji,
+            sticker_pack_id: item.pack.packId,
+            sticker_file: item.pack.file,
+          });
+          continue;
+        }
         items.push({
           uploadIndex: -1,
           bytes: null,
@@ -4086,8 +4229,31 @@ export class SyncEngine {
   async requestAttachment(
     attachmentId: string,
     messageId: string,
+    isNote = false,
   ): Promise<void> {
     if (!this.hubId) return;
+    // Note attachments resolve from the note cache FIRST when the
+    // caller knows it is a note: the MMS and note id spaces
+    // collide, so an MMS-first lookup can download the wrong
+    // file (or nothing) for a note entry whose ids match an MMS
+    // row. The download runs under the namespaced id with
+    // encryption at rest (see `noteAttachmentId`).
+    if (isNote) {
+      const noteMessage = await notesDb
+        .getNoteMessageById(messageId)
+        .catch(() => null);
+      const noteAttachment = noteMessage?.syncAttachments?.find(
+        (a) => a.id === attachmentId,
+      );
+      if (!noteAttachment) return;
+      this.noteAttachmentIds.add(attachmentId);
+      await this.downloader.request(
+        this.hubId,
+        { ...noteAttachment, id: noteAttachmentId(attachmentId) },
+        { note: true },
+      );
+      return;
+    }
     const message = await getMessageById(messageId).catch(() => null);
     const attachment = message?.syncAttachments?.find(
       (a) => a.id === attachmentId,
@@ -4096,7 +4262,8 @@ export class SyncEngine {
       await this.downloader.request(this.hubId, attachment);
       return;
     }
-    // Round 36: not an MMS attachment — try the note cache.
+    // Not an MMS attachment — try the note cache (callers that
+    // cannot tell, e.g. a stale tap, still resolve).
     const noteMessage = await notesDb
       .getNoteMessageById(messageId)
       .catch(() => null);
@@ -4122,23 +4289,109 @@ export class SyncEngine {
    * entries, or an unfinished history, walk its history from the
    * phone (`note_messages_request`) instead of showing an empty
    * thread forever. The fetched entries reach React state through
-   * `onNoteThreadMessages` when the walk finishes. Same rules as
-   * `fetchThread`: a complete note with cached entries is a no-op,
-   * a complete-but-empty note fetches once per session, a second
-   * open mid-walk is a no-op, and offline the request rejects and
-   * the fetch stops quietly — the next open retries.
+   * `onNoteThreadMessages` when the walk finishes. A
+   * complete-but-empty note walks once per session, a second open
+   * mid-walk is a no-op, and offline the request rejects and the
+   * fetch stops quietly — the next open retries.
+   *
+   * A complete note WITH cached entries re-pulls its newest page
+   * instead of no-oping (the note-attachment refresh — see
+   * `NOTE_ATTACHMENT_REFRESH_DELAY_MS`): the live push can land
+   * before an entry's attachments exist on the phone and nothing
+   * ever re-sends them, so the cached copy of a recent entry can
+   * be missing its files for good — an empty bubble in the thread
+   * and nothing in the Files tab. The re-pull heals that on open,
+   * whatever device added the attachment and whatever its type;
+   * the delayed refresh after a live entry covers the same gap
+   * without waiting for a re-open.
    */
   async fetchNoteMessages(noteId: string): Promise<void> {
     if (this.fetchNoteInFlight.has(noteId)) return;
-    if (this.fetchedNotesThisSession.has(noteId)) return;
+    if (this.refreshNoteInFlight.has(noteId)) return;
     const note = await notesDb.getNote(noteId).catch(() => null);
     if (!note) return;
     if (note.historyComplete) {
       const cached = await notesDb.countNoteMessages(noteId).catch(() => 0);
-      if (cached > 0) return;
+      if (cached > 0) {
+        await this.refreshNoteAttachments(noteId, false);
+        return;
+      }
     }
+    if (this.fetchedNotesThisSession.has(noteId)) return;
     this.fetchNoteInFlight.add(noteId);
     await this.requestFetchNotePage(noteId, note.minSyncedId ?? "0");
+  }
+
+  /**
+   * Schedule the delayed newest-page re-pull after a live note
+   * entry (see `NOTE_ATTACHMENT_REFRESH_DELAY_MS`): the entry's
+   * attachments may not exist on the phone yet when its push
+   * lands, and the push is the only frame that ever names the
+   * entry — the re-pull is how their metadata (every type, every
+   * origin device) reaches the thread and the Files tab.
+   * Debounced per note: a burst of entries coalesces into one
+   * pull after the last, and its reply schedules the one
+   * follow-up pull for attachments still being written then.
+   */
+  private scheduleNoteAttachmentRefresh(noteId: string): void {
+    this.clearNoteAttachmentRefreshTimer(noteId);
+    const timer = setTimeout(() => {
+      this.noteAttachmentRefreshTimers.delete(noteId);
+      void this.refreshNoteAttachments(noteId, true);
+    }, NOTE_ATTACHMENT_REFRESH_DELAY_MS);
+    this.noteAttachmentRefreshTimers.set(noteId, timer);
+  }
+
+  /** The follow-up pull, once, for attachments still landing. */
+  private scheduleNoteAttachmentRefreshRetry(noteId: string): void {
+    this.clearNoteAttachmentRefreshTimer(noteId);
+    const timer = setTimeout(() => {
+      this.noteAttachmentRefreshTimers.delete(noteId);
+      void this.refreshNoteAttachments(noteId, false);
+    }, NOTE_ATTACHMENT_REFRESH_RETRY_DELAY_MS);
+    this.noteAttachmentRefreshTimers.set(noteId, timer);
+  }
+
+  private clearNoteAttachmentRefreshTimer(noteId: string): void {
+    const timer = this.noteAttachmentRefreshTimers.get(noteId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.noteAttachmentRefreshTimers.delete(noteId);
+    }
+  }
+
+  private clearNoteAttachmentRefreshTimers(): void {
+    for (const timer of this.noteAttachmentRefreshTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.noteAttachmentRefreshTimers.clear();
+  }
+
+  /**
+   * Re-pull one note's newest page (`note_messages_request` from
+   * the top): the reply batch upserts over the cache — attachment
+   * rows included — and pushes the thread into React state (see
+   * `onNoteMessagesBatch`). The walk frontier never moves for a
+   * refresh: the page is the NEWEST entries, so its minimum says
+   * nothing about how far the history walk got. Offline (or
+   * mid-sync, when the stream batches own the note) the pull is
+   * skipped quietly — the next open re-pulls. `followUp` asks the
+   * reply to schedule the one retry pull.
+   */
+  private async refreshNoteAttachments(
+    noteId: string,
+    followUp: boolean,
+  ): Promise<void> {
+    if (this.disposed || !this.connected || this.phase !== "live") return;
+    if (this.refreshNoteInFlight.has(noteId)) return;
+    this.refreshNoteInFlight.set(noteId, followUp);
+    try {
+      await invokeRequestNoteMessages(noteId, "0", GAP_FILL_LIMIT);
+    } catch {
+      // The session dropped before the frame left — the next open
+      // re-pulls, so nothing is stranded.
+      this.refreshNoteInFlight.delete(noteId);
+    }
   }
 
   /**
@@ -5302,6 +5555,9 @@ export class SyncEngine {
         case "note_messages_batch":
           await this.onNoteMessagesBatch(payload);
           break;
+        case "note_message_ids":
+          await this.onNoteMessageIds(payload);
+          break;
         case "note_new":
           await this.onNoteNew(payload);
           break;
@@ -5418,6 +5674,17 @@ export class SyncEngine {
           break;
         case "peer_profiles":
           this.onPeerProfiles(payload);
+          break;
+        case "sticker_packs":
+          await this.onStickerPacks(payload);
+          break;
+        case "sticker_pack_file_chunk":
+          await this.onStickerPackFileChunk(payload);
+          break;
+        case "sticker_pack_file_error":
+          // A pack file the phone could not serve: the sticker
+          // keeps its emoji placeholder; the next snapshot
+          // re-requests it. Nothing user-facing to do.
           break;
         case "scheduled_messages":
           this.onPhoneSchedulesSnapshot(payload);
@@ -5569,6 +5836,7 @@ export class SyncEngine {
       .filter((n): n is Note => n !== null);
     if (batch.length > 0) {
       await notesDb.upsertNotes(batch);
+      recordNotePlacements(batch);
       for (const n of batch) this.snapshotNoteIds.add(n.id);
     }
     if (!asBool(payload.has_more)) {
@@ -5578,12 +5846,15 @@ export class SyncEngine {
       // conversations: a `new_only` run streams no note messages, so
       // gap-fill on the next FULL run is what walks them.
       await notesDb.pruneNotes([...this.snapshotNoteIds]);
+      pruneNotePlacements(this.snapshotNoteIds);
       // Round 50 backups: a synced note claims its restored twin
       // (same title + created-at) — the phone is the source of
       // truth, so the restored copy goes (rows + files) and the
       // phone's row + gap-fill supply the content.
       await this.mergeRestoredNoteTwins();
-      this.callbacks.onNotes(await notesDb.listNotes());
+      this.callbacks.onNotes(
+        applyNotePlacements(await notesDb.listNotes()),
+      );
     }
   }
 
@@ -5634,6 +5905,16 @@ export class SyncEngine {
     const isGapFillReply =
       this.noteGapFillActive && this.noteGapFillQueue[0] === noteId;
     const isFetchReply = this.fetchNoteInFlight.has(noteId);
+    // A newest-page attachment refresh (see
+    // `refreshNoteAttachments`): its batch upserts like any other
+    // — attachments included — then pushes the thread into React
+    // state so the healed entries render (and reach the Files
+    // tab) without a re-open. It never moves the walk frontier
+    // (the newest page says nothing about the history walk), and
+    // the first delayed pull's reply schedules the one follow-up.
+    const refreshFollowUp = this.refreshNoteInFlight.get(noteId);
+    const isRefreshReply = refreshFollowUp !== undefined;
+    if (isRefreshReply) this.refreshNoteInFlight.delete(noteId);
     if (batch.length > 0) {
       // Round 71, item 18 — resolve reply quotes before the durable
       // write, like `resolveQuotes` in `onMessagesBatch`: the snapshot
@@ -5652,8 +5933,14 @@ export class SyncEngine {
       // reply, a fetch-on-open reply, or the run is a fresh full sync
       // — same rule as `onMessagesBatch`: in a delta run the phone
       // sends only new entries with `has_more: false`, and neither
-      // the frontier nor the complete flag may move.
-      if (isGapFillReply || isFetchReply || !this.runIsDelta) {
+      // the frontier nor the complete flag may move. A refresh
+      // reply never advances it either (see above) — unless a walk
+      // for the same note is genuinely in flight alongside it, in
+      // which case the walk's own rules below still run.
+      if (
+        (isGapFillReply || isFetchReply || !this.runIsDelta) &&
+        !(isRefreshReply && !isGapFillReply && !isFetchReply)
+      ) {
         await notesDb.setNoteFrontier(noteId, minId, !hasMore);
       }
       if (isGapFillReply) {
@@ -5677,6 +5964,12 @@ export class SyncEngine {
           await this.pushNoteThread(noteId);
         }
       }
+      if (isRefreshReply) {
+        await this.pushNoteThread(noteId);
+        if (refreshFollowUp) {
+          this.scheduleNoteAttachmentRefreshRetry(noteId);
+        }
+      }
     } else {
       // An empty page means there is nothing more to walk for this
       // note — treat it as complete even if `has_more` is set. Except
@@ -5684,7 +5977,12 @@ export class SyncEngine {
       // about the unfinished walk — leave the frontier alone and let
       // gap-fill finish it. An empty fetch-on-open reply IS the end
       // of the walk, so it completes the note even in a delta run.
-      if (isGapFillReply || isFetchReply || !this.runIsDelta) {
+      // An empty refresh reply says nothing about the walk either
+      // (the note may simply have no entries yet) — frontier alone.
+      if (
+        (isGapFillReply || isFetchReply || !this.runIsDelta) &&
+        !(isRefreshReply && !isGapFillReply && !isFetchReply)
+      ) {
         await notesDb.setNoteFrontier(noteId, null, true);
       }
       if (isGapFillReply) {
@@ -5880,7 +6178,9 @@ export class SyncEngine {
     this.callbacks.onMessages(allMessages);
     // Round 36: the notes refresh rides the same completion — the
     // snapshot + batches already landed, so the cache is the truth.
-    this.callbacks.onNotes(await notesDb.listNotes());
+    this.callbacks.onNotes(
+      applyNotePlacements(await notesDb.listNotes()),
+    );
     const allNoteMessages = await notesDb.listAllNoteMessages();
     await this.resolveNoteQuotes(Object.values(allNoteMessages).flat());
     this.callbacks.onNoteMessages(allNoteMessages);
@@ -6074,7 +6374,55 @@ export class SyncEngine {
     // whose ack already reconciled: link its staged files before React
     // renders it, so the row shows the local media at once.
     await this.linkStagedFiles(message);
+    this.bumpLastSeenFromMessage(message, isGroup);
     this.callbacks.onMessageNew(message);
+  }
+
+  /**
+   * An incoming live message bumps the sender's last-seen to the
+   * message timestamp, forward-only (`bumpLastSeenForward`): the
+   * sender was plainly active then, even if no VIEWING heartbeat
+   * reached this desktop. 1:1 keys on the conversation, a group
+   * on the member (canonical sender, like the presence frames).
+   * Outgoing messages never bump — our own send says nothing
+   * about the peer. Display stays gated on the conversation
+   * being encrypted (ThreadView header); the stored value is
+   * kept either way so it is there if the thread encrypts.
+   */
+  private bumpLastSeenFromMessage(message: Message, isGroup: boolean): void {
+    if (message.isOutgoing) return;
+    if (isGroup) {
+      const sender = message.address ?? "";
+      if (sender === "") return;
+      let members = this.groupPresenceByConversation.get(
+        message.conversationId,
+      );
+      if (members === undefined) {
+        members = new Map<string, number>();
+        this.groupPresenceByConversation.set(message.conversationId, members);
+      }
+      if (
+        bumpLastSeenForward(
+          members,
+          canonicalSender(sender),
+          message.timestamp,
+        )
+      ) {
+        this.persistPresence();
+        this.emitGroupPresenceChanged();
+      }
+      return;
+    }
+    if (
+      bumpLastSeenForward(
+        this.presenceByConversation,
+        message.conversationId,
+        message.timestamp,
+      )
+    ) {
+      this.persistPresence();
+      this.emitPresenceChanged();
+    }
   }
 
   private async onMessageUpdated(payload: Record<string, unknown>): Promise<void> {
@@ -6555,6 +6903,41 @@ export class SyncEngine {
   }
 
   /**
+   * Round B — sticker pack sync: the phone's full pack set
+   * (`sticker_packs`, after every sync and on any phone-side pack
+   * change). Metadata merges into the local pack store; files the
+   * desktop is missing are requested one by one and land through
+   * `sticker_pack_file_chunk`. The phone does not send this frame
+   * yet (mobile packs are per-device) — the contract is in
+   * `stickerPackStore.ts`. A malformed frame is dropped silently.
+   */
+  private async onStickerPacks(
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const snapshot = parseStickerPacksFrame(payload);
+    if (snapshot === null) return;
+    const missing = await applySyncedStickerPacks(snapshot);
+    for (const { packId, file } of missing) {
+      try {
+        await invokeRequestStickerPackFile(packId, file);
+      } catch {
+        // Session dropped mid-request — the next snapshot
+        // re-requests whatever is still missing.
+        return;
+      }
+    }
+  }
+
+  /** Round B — one chunk of a synced pack file (see above). */
+  private async onStickerPackFileChunk(
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const chunk = parseStickerPackFileChunk(payload);
+    if (chunk === null) return;
+    await applyStickerPackFileChunk(chunk);
+  }
+
+  /**
    * The phone's full set of pending schedules (`scheduled_messages`
    * snapshot, round 71, item 19): the phone is the source of truth
    * for the schedules it created, so the app replaces its view of
@@ -6778,13 +7161,50 @@ export class SyncEngine {
   // Round 36: notes — live pushes + request answers
   // -------------------------------------------------------------------------
 
+  /**
+   * Note-entry delete reconcile: on every (re)connect the hub
+   * streams each note's full entry-id set as `note_message_ids`
+   * chunks (500 ids each, `has_more` on all but the last; an
+   * empty note sends one empty final chunk). Accumulate per note
+   * and, on the final chunk, delete cached entries whose id is
+   * absent — deletions made while this device was away converge.
+   * Optimistic local entries (`local-...`) are never pruned.
+   */
+  private async onNoteMessageIds(
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const noteId = asString(payload.note_id, "");
+    if (noteId === "") return;
+    const ids = Array.isArray(payload.message_ids)
+      ? payload.message_ids.filter(
+          (id): id is string => typeof id === "string" && id !== "",
+        )
+      : [];
+    const accumulated =
+      this.pendingNoteMessageIds.get(noteId) ?? new Set<string>();
+    for (const id of ids) accumulated.add(id);
+    if (payload.has_more === true) {
+      this.pendingNoteMessageIds.set(noteId, accumulated);
+      return;
+    }
+    this.pendingNoteMessageIds.delete(noteId);
+    const cached = await notesDb.listNoteMessageIds(noteId).catch(() => []);
+    for (const messageId of cached) {
+      if (messageId.startsWith("local-")) continue;
+      if (accumulated.has(messageId)) continue;
+      await notesDb.deleteNoteMessage(noteId, messageId);
+      this.callbacks.onNoteMessageDeleted(noteId, messageId);
+    }
+  }
+
   /** A note was created on another session (live push to other sessions). */
   private async onNoteNew(payload: Record<string, unknown>): Promise<void> {
     if (!isRecord(payload.note)) return;
     const note = mapWireNote(payload.note);
     if (!note) return;
     await notesDb.upsertNotes([note]);
-    this.callbacks.onNoteUpsert(note);
+    recordNotePlacements([note]);
+    this.callbacks.onNoteUpsert(applyNotePlacements([note])[0]);
   }
 
   /** A note changed on the phone (title / pin / archive / preview). */
@@ -6793,7 +7213,8 @@ export class SyncEngine {
     const note = mapWireNote(payload.note);
     if (!note) return;
     await notesDb.upsertNotes([note]);
-    this.callbacks.onNoteUpsert(note);
+    recordNotePlacements([note]);
+    this.callbacks.onNoteUpsert(applyNotePlacements([note])[0]);
   }
 
   /** A note was deleted on the phone. */
@@ -6801,6 +7222,7 @@ export class SyncEngine {
     const id = asString(payload.note_id, "");
     if (id === "") return;
     await notesDb.deleteNote(id);
+    forgetNotePlacement(id);
     this.callbacks.onNoteDeleted(id);
   }
 
@@ -6833,6 +7255,12 @@ export class SyncEngine {
     this.maxStoredNoteId = maxId(this.maxStoredNoteId, message.id);
     await this.persistCursor();
     this.callbacks.onNoteMessageNew(message);
+    // The push can predate the entry's attachments on the phone
+    // (entry insert first, attachment rows after — any origin
+    // device, any file type) and nothing re-sends them: re-pull
+    // the newest page shortly so they land in the thread and the
+    // Files tab (see NOTE_ATTACHMENT_REFRESH_DELAY_MS).
+    this.scheduleNoteAttachmentRefresh(message.noteId);
   }
 
   /** A note entry was deleted on the phone. */
@@ -6870,7 +7298,10 @@ export class SyncEngine {
     this.clearCreateNoteTimeout();
     diag("info", `note create answered (${note.id})`);
     await notesDb.upsertNotes([note]);
-    this.callbacks.onNotes(await notesDb.listNotes());
+    recordNotePlacements([note]);
+    this.callbacks.onNotes(
+      applyNotePlacements(await notesDb.listNotes()),
+    );
     this.callbacks.onNoteCreated(note.id);
   }
 
@@ -6879,10 +7310,11 @@ export class SyncEngine {
    * the phone stored the entry. The pending entry reconciles to the
    * real row (the ack carries the real id; the body + timestamp come
    * from the optimistic row — the live `note_message_new` push that
-   * follows carries the authoritative row, attachments included,
-   * and the app merges it over this row: for a media save the ack
-   * row is text-only, so that merge is what makes the image
-   * appear). An
+   * follows carries the authoritative row and the app merges it
+   * over this row: for a media save the ack row is text-only, so
+   * that merge (plus the attachment refresh's re-pull, for a push
+   * that predates the attachment rows) is what makes the image
+   * appear as a synced attachment, not just the preview). An
    * ack for an unknown key (a re-send's duplicate ack, or a save
    * from another device) is a no-op.
    */
@@ -6956,6 +7388,12 @@ export class SyncEngine {
     await notesDb.upsertNoteMessages([realMessage]);
     this.maxStoredNoteId = maxId(this.maxStoredNoteId, realMessage.id);
     await this.persistCursor();
+    // Same attachment race as a phone-saved entry: the ack row is
+    // text-only and the push that follows can still predate (or
+    // only partly carry) the attachment rows, so the synced files
+    // — not just the optimistic preview — need the re-pull to
+    // reach the thread and the Files tab.
+    this.scheduleNoteAttachmentRefresh(realMessage.noteId);
   }
 
   private onSyncError(payload: Record<string, unknown>): void {
@@ -8342,6 +8780,11 @@ export class SyncEngine {
     const messages = await notesDb
       .listNoteMessages(noteId)
       .catch(() => []);
+    // The cache keeps only `replyToMessageId` — re-resolve the
+    // quote snapshots before handing the thread to the UI, like
+    // the sync-complete refresh does, or a re-pulled thread loses
+    // its reply quotes.
+    await this.resolveNoteQuotes(messages);
     this.callbacks.onNoteThreadMessages(noteId, messages);
   }
 }

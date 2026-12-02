@@ -96,6 +96,8 @@ export interface Conversation {
    * note never reaches an SMS path (mark-read, send, block).
    */
   isNote?: boolean;
+  /** Desktop-only row flag: this note lives in the Vault. */
+  inVault?: boolean;
 }
 
 // ---- Round 42: E2E safety numbers + in-thread notices ----
@@ -234,6 +236,15 @@ export interface Note {
    * never by id.
    */
   restored?: boolean;
+  /**
+   * Category membership keys (`builtin:<name>` / `custom:<id>`,
+   * the custom-categories key space) derived from the wire
+   * `category` / `custom_category_id` fields. Absent/empty = the
+   * default Personal filing — see `src/lib/notePlacement.ts`.
+   */
+  categoryKeys?: string[];
+  /** True when the note lives in the Vault (wire `in_vault`). */
+  inVault?: boolean;
 }
 
 /**
@@ -270,6 +281,14 @@ export interface NoteMessage {
   /** Synced note attachments (downloaded lazily, like MMS ones —
    * `localPath` is set once the ENCRYPTED bytes are cached). */
   syncAttachments?: SyncAttachment[];
+  /**
+   * Desktop-only optimistic preview (a pasted/staged image or
+   * file) on an in-flight save, like `Message.attachment`: the
+   * row renders it at once and keeps it through the ack until the
+   * synced attachment lands, then it drops. Never on the wire,
+   * never stored in relay.db.
+   */
+  attachment?: MessageAttachment;
   /**
    * The desktop's UUID v4 key for this save, present only on
    * entries this desktop saved (the phone stamps it on the row at
@@ -363,7 +382,7 @@ export type PreviewModeOption = "always" | "when-unlocked" | "never";
 export type SortOrder = "recent" | "unread";
 
 /** What the middle column shows: the conversation list, or a side view. */
-export type ListView = "conversations" | "scheduled" | "archived";
+export type ListView = "conversations" | "scheduled" | "archived" | "vault";
 
 /** A message scheduled to send at `sendAt` — the hub phone sends it at
  * the chosen time, and the item waits in the Scheduled view until it
@@ -422,6 +441,25 @@ export interface MessageAttachment {
   height: number;
   /** Alt text / title (the GIF title, the sticker emoji, or the file name). */
   title?: string;
+  /**
+   * Round B — a custom-pack sticker on the optimistic row: the pack
+   * file to render from the local pack store (a `.tgs` has no image
+   * URL; it renders through lottie-web). `url` stays empty then.
+   */
+  packSticker?: { packId: string; file: string };
+}
+
+/**
+ * Round B — one sticker from an installed pack, as staged in the
+ * composer. The bytes stay in the pack store until send time (the
+ * engine reads + uploads them like a photo, never recompressed).
+ */
+export interface PackStickerRef {
+  packId: string;
+  /** File name inside the pack dir, e.g. `0.webp`. */
+  file: string;
+  emoji: string;
+  mimeType: string;
 }
 
 /**
@@ -440,8 +478,10 @@ export interface PreparedPhoto {
 /**
  * One staged attachment in the composer. Photos and files carry the
  * real `File` (the send prepares + uploads its bytes); a GIF carries
- * the Klipy entry (its bytes download at send time); a sticker is
- * just its emoji (the phone renders it — no bytes cross at all).
+ * the Klipy entry (its bytes download at send time); a built-in
+ * sticker is just its emoji (the phone renders it — no bytes cross
+ * at all); a pack sticker (Round B) carries its pack reference and
+ * the send uploads the stored bytes.
  * `prepared` is the send-time prepared photo, when one was built.
  * A voice clip (round 69) is a recorded 3GP `File` (`audio/3gpp`,
  * "Voice message") with its duration — it uploads like a file, but
@@ -453,7 +493,7 @@ export type StagedItem =
   | { kind: "file"; file: File }
   | { kind: "voice"; file: File; durationMs: number }
   | { kind: "gif"; gif: KlipyGif }
-  | { kind: "sticker"; emoji: string };
+  | { kind: "sticker"; emoji: string; pack?: PackStickerRef };
 
 export interface Message {
   id: string;

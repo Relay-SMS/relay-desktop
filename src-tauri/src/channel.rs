@@ -270,6 +270,15 @@ const SYNC_MESSAGE_TYPES: &[&str] = &[
     // The frontend engine already handles both frames.
     "own_profile",
     "peer_profiles",
+    // Round B — sticker pack sync: the phone's pack snapshot plus
+    // the pack-file chunk/error answers. Without these the
+    // forwarder silently drops the frames and synced packs never
+    // reach the picker. The client→server
+    // `sticker_pack_file_request` travels through the lib.rs
+    // command, not this list.
+    "sticker_packs",
+    "sticker_pack_file_chunk",
+    "sticker_pack_file_error",
 ];
 
 /// The live WebSocket to the hub (TLS stream over TCP).
@@ -1506,6 +1515,9 @@ mod tests {
             // of this server→client list).
             "e2e_safety_numbers",
             "e2e_notices",
+            "sticker_packs",
+            "sticker_pack_file_chunk",
+            "sticker_pack_file_error",
         ] {
             assert!(SYNC_MESSAGE_TYPES.contains(&t), "{t} is not forwarded");
         }

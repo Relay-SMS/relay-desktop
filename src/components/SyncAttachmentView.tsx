@@ -12,7 +12,7 @@ import {
 import { decryptNoteBytes } from "../lib/notesCrypto";
 import { diag } from "../lib/diag";
 import { fileIconKind, type FileIconKind } from "../lib/fileTypeIcon";
-import { pngDimensions, stickerVerdictBySize } from "../lib/stickers";
+import { imageHasAlpha, stickerVerdictBySize } from "../lib/stickers";
 import type { SyncAttachment } from "../lib/types";
 import { useNearViewport } from "../lib/useNearViewport";
 import {
@@ -23,12 +23,13 @@ import {
   DocumentIcon,
   DocumentPdfIcon,
   DocumentTextIcon,
+  DownloadIcon,
   MicIcon,
-  OpenInNewIcon,
   PersonCircleIcon,
   PlayOverlayIcon,
 } from "./icons";
 import { VoicePlayer } from "./VoicePlayer";
+import { TgsArt } from "./StickerArt";
 
 /** Human size for a synced attachment placeholder ("412 KB", "3.2 MB"). */
 export function formatBytes(bytes: number): string {
@@ -53,7 +54,8 @@ export function syncAttachmentLabel(attachment: SyncAttachment): string {
  * "" when unknown — a size of 0 in synced metadata means
  * "unknown", not empty; see syncAttachmentLabel). The row renders
  * the name on its own line, the size underneath in smaller,
- * dimmer text, and the Open pill below that (round 73, item 9).
+ * dimmer text. The row tap opens the file; a download icon
+ * saves a copy.
  */
 export function syncAttachmentFileParts(attachment: SyncAttachment): {
   name: string;
@@ -101,42 +103,67 @@ function FileTypeIcon({ kind }: { kind: FileIconKind }) {
 }
 
 /**
- * The file row (round 73, item 9): vertical — the type icon + name
- * on one line, the size underneath in smaller, dimmer text, the
- * Open pill below that. The pill reuses `.smart-action-pill`, so
- * the outgoing-light-mode all-white override applies to it
- * automatically; no new button style. Both file-row sites (the
- * no-display-URL fallback and the every-other-file return) render
- * through here, so they change together.
+ * The file row: the type icon + name on one line, the size
+ * underneath in smaller, dimmer text, and a download icon at the
+ * right edge. The whole row is the open target (tap opens in the
+ * system viewer, stopPropagation so the bubble menu stays shut);
+ * the download icon saves a copy through App's `requestSave`
+ * plumbing and never opens. No "Open" pill — the row itself is
+ * the affordance. Both file-row sites (the no-display-URL
+ * fallback and the every-other-file return) render through here.
  */
 function FileRow({
   attachment,
   onOpen,
+  onSave,
 }: {
   attachment: SyncAttachment;
   onOpen: () => void;
+  onSave?: (attachment: SyncAttachment) => void;
 }) {
   const { name, size } = syncAttachmentFileParts(attachment);
   return (
-    <div className="sync-attachment sync-file-row">
-      <span className="sync-file-head">
-        <FileTypeIcon
-          kind={fileIconKind(attachment.fileName, attachment.mimeType)}
-        />
-        <span className="sync-attachment-label">{name}</span>
-      </span>
-      {size !== "" && <span className="sync-file-size">{size}</span>}
-      <button
-        type="button"
-        className="smart-action-pill"
-        onClick={(e) => {
+    <div
+      className="sync-attachment sync-file-row"
+      role="button"
+      tabIndex={0}
+      title={`Open ${name}`}
+      aria-label={`Open ${name}`}
+      onClick={(e) => {
+        e.stopPropagation();
+        onOpen();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
           e.stopPropagation();
           onOpen();
-        }}
-      >
-        <OpenInNewIcon size={14} />
-        <span>Open</span>
-      </button>
+        }
+      }}
+    >
+      <span className="sync-file-main">
+        <span className="sync-file-head">
+          <FileTypeIcon
+            kind={fileIconKind(attachment.fileName, attachment.mimeType)}
+          />
+          <span className="sync-attachment-label">{name}</span>
+        </span>
+        {size !== "" && <span className="sync-file-size">{size}</span>}
+      </span>
+      {onSave && (
+        <button
+          type="button"
+          className="sync-file-download"
+          aria-label={`Download ${name}`}
+          title="Download"
+          onClick={(e) => {
+            e.stopPropagation();
+            onSave(attachment);
+          }}
+        >
+          <DownloadIcon size={20} />
+        </button>
+      )}
     </div>
   );
 }
@@ -165,8 +192,14 @@ interface SyncAttachmentViewProps {
   isConnected: boolean;
   /** Outgoing = the voice player renders white on blue. */
   isOutgoing: boolean;
-  onRequest: (attachmentId: string, messageId: string) => void;
+  onRequest: (
+    attachmentId: string,
+    messageId: string,
+    isNote?: boolean,
+  ) => void;
   onRetry: (attachmentId: string, messageId: string) => void;
+  /** Save a copy (App's `requestSave`); absent = no download icon. */
+  onSave?: (attachment: SyncAttachment) => void;
   /**
    * Open an image/video in the in-app lightbox. Absent outside the
    * desktop app (the preview has no lightbox) — images/videos fall
@@ -226,6 +259,7 @@ export function SyncAttachmentView({
   isOutgoing,
   onRequest,
   onRetry,
+  onSave,
   onOpenLightbox,
   noText = false,
   onReportSticker,
@@ -271,15 +305,33 @@ export function SyncAttachmentView({
     attachment.id,
   );
 
-  const label = syncAttachmentLabel(attachment);
+  const isTgs =
+    attachment.mimeType === "application/x-tgsticker" ||
+    (attachment.fileName ?? "").toLowerCase().endsWith(".tgs");
+  const label = isTgs ? "Sticker" : syncAttachmentLabel(attachment);
   const kind = mediaKind(attachment.mimeType);
+  // Round B — a .tgs sticker's bytes, read once cached for the
+  // lottie-web render (it has no image URL to hand an <img>).
+  const [tgsBytes, setTgsBytes] = useState<Uint8Array | null>(null);
+  useEffect(() => {
+    if (!isTgs || localPath === null || attachment.isNote) return;
+    let cancelled = false;
+    void readCachedFile(localPath)
+      .then((bytes) => {
+        if (!cancelled) setTgsBytes(bytes);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isTgs, localPath, attachment.isNote]);
 
   // Request-on-render: missing bytes + connected + not failed and
   // not confirmed-empty (an empty file won't grow on re-request).
   useEffect(() => {
     if (localPath !== null || failed || empty || !isConnected) return;
-    onRequest(attachment.id, messageId);
-  }, [attachment.id, localPath, failed, empty, isConnected, messageId, onRequest]);
+    onRequest(attachment.id, messageId, attachment.isNote);
+  }, [attachment.id, attachment.isNote, localPath, failed, empty, isConnected, messageId, onRequest]);
 
   // Resolve the display URL when the cached path lands (or changes).
   // Images only: video is a click-to-play tile (no <video> element,
@@ -422,7 +474,7 @@ export function SyncAttachmentView({
     if (verdict === "maybe" && localPath !== null) {
       void readCachedFile(localPath)
         .then((bytes) => {
-          if (pngDimensions(bytes)?.hasAlpha) {
+          if (imageHasAlpha(bytes)) {
             onReportSticker(attachment.id);
           }
         })
@@ -475,7 +527,7 @@ export function SyncAttachmentView({
   // older messages. The synced metadata carries the real dimensions;
   // without them a 4:3 box is closer than nothing (a square sticker
   // still grows 60px, not 240px).
-  const isVisualMedia = kind === "image" || kind === "video";
+  const isVisualMedia = kind === "image" || kind === "video" || isTgs;
   const mediaAspect =
     attachment.width &&
     attachment.height &&
@@ -548,11 +600,34 @@ export function SyncAttachmentView({
     );
   }
 
+  // Round B — a .tgs sticker renders through lottie-web at the
+  // sticker size, like a local pack sticker. Until its bytes land
+  // it holds the sticker box with the honest label.
+  if (isTgs) {
+    if (tgsBytes === null) {
+      return (
+        <div
+          className={`sync-attachment ${mediaPlaceholderClass}`.trimEnd()}
+          style={{ aspectRatio: mediaAspect }}
+        >
+          <span className="sync-attachment-label">{label}</span>
+        </div>
+      );
+    }
+    return (
+      <TgsArt
+        bytes={tgsBytes}
+        label={attachment.fileName ?? "Sticker"}
+        className="bubble-image sync-media sticker"
+      />
+    );
+  }
+
   // Audio plays in the thread's own mini-player (mobile's
   // AudioMessageBubble): the player reads the cached bytes itself,
   // so it needs no display URL and mounts as soon as the download
-  // lands. Unplayable bytes fall back to the file row with Open
-  // (system player) inside the player.
+  // lands. Unplayable bytes fall back to the file row (row tap
+  // opens the system player) inside the player.
   if (kind === "audio") {
     return (
       <VoicePlayer
@@ -560,6 +635,7 @@ export function SyncAttachmentView({
         label={label}
         isOutgoing={isOutgoing}
         onOpenInSystemViewer={openInSystemViewer}
+        onSave={onSave}
       />
     );
   }
@@ -623,11 +699,12 @@ export function SyncAttachmentView({
       );
     }
     // No display URL yet (resolving), or the media won't render in the
-    // webview at all — the file row with Open is the honest fallback.
+    // webview at all — the file row is the honest fallback.
     return (
       <FileRow
         attachment={attachment}
         onOpen={() => void openInSystemViewer()}
+        onSave={onSave}
       />
     );
   }
@@ -650,12 +727,13 @@ export function SyncAttachmentView({
       />
     );
   }
-  // Every other file: a row with Open — the system app is the
+  // Every other file: a tappable row — the system app is the
   // playback story.
   return (
     <FileRow
       attachment={attachment}
       onOpen={() => void openInSystemViewer()}
+      onSave={onSave}
     />
   );
 }

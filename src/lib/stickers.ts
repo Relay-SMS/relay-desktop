@@ -22,12 +22,81 @@ export function isStickerAttachment(
   body: string,
 ): boolean {
   if ((attachment.fileName ?? "").startsWith("sticker-")) return true;
+  // Round B — a .tgs attachment is only ever a sticker.
+  if (
+    attachment.mimeType === "application/x-tgsticker" ||
+    (attachment.fileName ?? "").toLowerCase().endsWith(".tgs")
+  ) {
+    return true;
+  }
   const noText = body.trim() === "" || isEmojiOnlyMessage(body);
   return (
-    attachment.mimeType === "image/png" &&
+    (attachment.mimeType === "image/png" ||
+      attachment.mimeType === "image/webp") &&
     attachment.width === 512 &&
     attachment.height === 512 &&
     noText
+  );
+}
+
+/**
+ * A WebP's header facts (canvas size, alpha + animation flags) —
+ * the VP8X/VP8L/VP8 arms `stickerPacks.ts` validates packs with,
+ * shared here for the download/tile sticker classification.
+ * Animated WebP carries the VP8X animation flag; the thread's
+ * plain `<img>` animates it natively (a device check).
+ */
+export function webpDimensions(bytes: Uint8Array): {
+  width: number;
+  height: number;
+  hasAlpha: boolean;
+  animated: boolean;
+} | null {
+  const ascii = (offset: number, text: string) =>
+    bytes.length >= offset + text.length &&
+    [...text].every((ch, i) => bytes[offset + i] === ch.charCodeAt(0));
+  if (bytes.length < 21 || !ascii(0, "RIFF") || !ascii(8, "WEBP")) {
+    return null;
+  }
+  const chunk = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+  if (chunk === "VP8X") {
+    if (bytes.length < 30) return null;
+    const flags = bytes[20];
+    return {
+      width: 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16)),
+      height: 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16)),
+      hasAlpha: (flags & 0x10) !== 0,
+      animated: (flags & 0x02) !== 0,
+    };
+  }
+  if (chunk === "VP8L") {
+    if (bytes.length < 25 || bytes[20] !== 0x2f) return null;
+    const packed =
+      bytes[21] | (bytes[22] << 8) | (bytes[23] << 16) | (bytes[24] << 24);
+    return {
+      width: (packed & 0x3fff) + 1,
+      height: ((packed >> 14) & 0x3fff) + 1,
+      hasAlpha: ((packed >> 28) & 0x01) === 1,
+      animated: false,
+    };
+  }
+  if (chunk === "VP8 ") {
+    if (bytes.length < 30) return null;
+    return {
+      width: (bytes[26] | (bytes[27] << 8)) & 0x3fff,
+      height: (bytes[28] | (bytes[29] << 8)) & 0x3fff,
+      hasAlpha: false,
+      animated: false,
+    };
+  }
+  return null;
+}
+
+/** Header alpha for a PNG or WebP download (the tile "maybe" arm). */
+export function imageHasAlpha(bytes: Uint8Array): boolean {
+  return (
+    pngDimensions(bytes)?.hasAlpha === true ||
+    webpDimensions(bytes)?.hasAlpha === true
   );
 }
 
@@ -186,7 +255,9 @@ export function stickerVerdictBySize(
   height: number,
   noText: boolean,
 ): "sticker" | "maybe" | "no" {
-  if (mimeType !== "image/png" || !noText) return "no";
+  if ((mimeType !== "image/png" && mimeType !== "image/webp") || !noText) {
+    return "no";
+  }
   if (width <= 0 || width !== height) return "no";
   return width === 512 ? "sticker" : "maybe";
 }
@@ -202,10 +273,11 @@ export function isDownloadedSticker(
   mimeType: string,
   body: string,
 ): boolean {
-  if (mimeType !== "image/png") return false;
+  if (mimeType !== "image/png" && mimeType !== "image/webp") return false;
   const noText = body.trim() === "" || isEmojiOnlyMessage(body);
   if (!noText) return false;
-  const dims = pngDimensions(bytes);
+  const dims =
+    mimeType === "image/webp" ? webpDimensions(bytes) : pngDimensions(bytes);
   if (dims === null) return false;
   if (dims.width === 512 && dims.height === 512) return true;
   // A square transparent PNG with no caption: a sticker rendered at

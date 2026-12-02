@@ -168,6 +168,12 @@ export async function getNoteAttachmentPaths(noteId) {
   return paths;
 }
 
+export async function listNoteMessageIds(noteId) {
+  return [...storedNoteMessages.values()]
+    .filter((row) => row.noteId === noteId)
+    .map((row) => row.id);
+}
+
 export async function deleteNoteMessage(noteId, messageId) {
   const row = storedNoteMessages.get(messageId);
   if (row !== undefined && row.noteId === noteId) {

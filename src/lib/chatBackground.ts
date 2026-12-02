@@ -281,7 +281,7 @@ export function dimOpacity(brightness: number): number {
  * for a solid color. `brightness` is the stored override (null =
  * per-theme default). Returns undefined when there is no background
  * (the theme background stands). The style is applied to the whole
- * thread pane (round 72, floating composer + glass fade), so the
+ * thread pane (round 72, floating composer + scrim feather), so the
  * background shows behind the header and composer too.
  *
  * - Image: the image (cover, centered) with the dimming overlay

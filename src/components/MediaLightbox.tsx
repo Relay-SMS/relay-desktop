@@ -35,7 +35,7 @@ import {
   type MediaProbeResult,
   type RuntimePlayerState,
 } from "../lib/runtimePlayer";
-import { pngDimensions, stickerVerdictBySize } from "../lib/stickers";
+import { imageHasAlpha, stickerVerdictBySize } from "../lib/stickers";
 import { formatPhoneNumberForDisplay } from "../lib/phoneFormat";
 import type {
   AvatarSource,
@@ -161,7 +161,11 @@ interface MediaLightboxProps {
    * and shows loading until the attempt confirms it.
    */
   emptyAttachments: Set<string>;
-  onRequestAttachment: (attachmentId: string, messageId: string) => void;
+  onRequestAttachment: (
+    attachmentId: string,
+    messageId: string,
+    isNote?: boolean,
+  ) => void;
   onRetryAttachment: (attachmentId: string, messageId: string) => void;
   /**
    * Report an attachment as a sticker (classified by its rendered
@@ -402,7 +406,7 @@ export function MediaLightbox({
     ) {
       return;
     }
-    onRequestAttachment(attachmentId, messageId);
+    onRequestAttachment(attachmentId, messageId, attachment?.isNote);
   }, [
     attachmentId,
     messageId,
@@ -410,6 +414,7 @@ export function MediaLightbox({
     failed,
     isConnected,
     onRequestAttachment,
+    attachment?.isNote,
   ]);
 
   // Resolve the image URL when the cached path lands (or changes) —
@@ -850,7 +855,7 @@ export function MediaLightbox({
       ) {
         onRetryAttachment(attachment.id, attachment.messageId);
       } else {
-        onRequestAttachment(attachment.id, attachment.messageId);
+        onRequestAttachment(attachment.id, attachment.messageId, attachment.isNote);
       }
       return;
     }
@@ -1559,7 +1564,7 @@ export function MediaLightbox({
                         } else if (verdict === "maybe" && localPath !== null) {
                           void readCachedFile(localPath)
                             .then((bytes) => {
-                              if (pngDimensions(bytes)?.hasAlpha) {
+                              if (imageHasAlpha(bytes)) {
                                 onReportSticker(attachment.id);
                               }
                             })

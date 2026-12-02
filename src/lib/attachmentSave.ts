@@ -47,7 +47,11 @@ export function useAttachmentSave({
   /** The open conversation's messages (the watcher finds the attachment here). */
   messages: Message[];
   failedAttachments: Set<string>;
-  onRequestAttachment: (attachmentId: string, messageId: string) => void;
+  onRequestAttachment: (
+    attachmentId: string,
+    messageId: string,
+    isNote?: boolean,
+  ) => void;
   onRetryAttachment: (attachmentId: string) => void;
 }): AttachmentSave {
   const [pendingSaveId, setPendingSaveId] = useState<string | null>(null);
@@ -105,7 +109,7 @@ export function useAttachmentSave({
       if (failedAttachments.has(key)) {
         onRetryAttachment(attachment.id);
       } else {
-        onRequestAttachment(attachment.id, attachment.messageId);
+        onRequestAttachment(attachment.id, attachment.messageId, attachment.isNote);
       }
     },
     [failedAttachments, onRequestAttachment, onRetryAttachment, runSaveCopy],

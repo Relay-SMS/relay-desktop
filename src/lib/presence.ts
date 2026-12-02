@@ -66,6 +66,28 @@ export type GroupPresenceByConversation = Record<
   Record<string, number>
 >;
 
+/**
+ * Bump one last-seen entry FORWARD only: an incoming message is
+ * proof the sender was active at its timestamp, so the stored
+ * last-seen advances to it — but never backwards (an out-of-order
+ * or old message must not rewind a fresher VIEWING signal).
+ * Returns true when the map changed. Invalid candidates (blank
+ * key, non-finite / non-positive timestamp) never write.
+ */
+export function bumpLastSeenForward(
+  map: Map<string, number>,
+  key: string,
+  timestampMs: number,
+): boolean {
+  if (key === "" || !Number.isFinite(timestampMs) || timestampMs <= 0) {
+    return false;
+  }
+  const current = map.get(key) ?? 0;
+  if (timestampMs <= current) return false;
+  map.set(key, timestampMs);
+  return true;
+}
+
 /** Whether the peer counts as active from a signal last seen at [lastSeenMs]. */
 export function isPresenceActive(lastSeenMs: number, nowMs: number): boolean {
   return nowMs - lastSeenMs <= PRESENCE_ACTIVE_WINDOW_MS;

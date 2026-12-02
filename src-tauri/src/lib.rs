@@ -314,6 +314,28 @@ async fn request_avatar(
     manager.send_sync_message(json).await
 }
 
+/// Ask the hub for one sticker-pack file's bytes (Round B pack
+/// sync). The phone answers with `sticker_pack_file_chunk` frames
+/// or one `sticker_pack_file_error`. Errors with "not connected"
+/// when no session is live. The JS side sends camelCase `packId`
+/// / `file`.
+#[tauri::command]
+async fn request_sticker_pack_file(
+    pack_id: String,
+    file: String,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "sticker_pack_file_request",
+        "pack_id": pack_id,
+        "file": file,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode sticker pack file request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
 /// Ask the hub to send a text message in an existing conversation
 /// (Slice 3). `client_message_id` is the desktop's UUID v4 key for this
 /// send — a retry reuses the same key, and the phone's dedup makes the
@@ -1642,6 +1664,7 @@ pub fn run() {
             request_messages,
             request_contacts,
             request_avatar,
+            request_sticker_pack_file,
             send_message,
             schedule_message,
             cancel_scheduled,

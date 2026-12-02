@@ -80,3 +80,11 @@ https://www.apache.org/licenses/LICENSE-2.0
 The remaining icons in this app (including the Relay bubble logo, the
 send, search, phone, camera, and emoji icons, and the export-to-PDF icon)
 were made for Relay and need no third-party attribution.
+
+## lottie-web (animated stickers)
+
+Telegram-format `.tgs` stickers are rendered with `lottie-web`
+(version 5.13.0, MIT License, Copyright (c) 2015 Bodymovin),
+bundled locally — it makes no network calls and carries no
+tracking. Source: https://github.com/airbnb/lottie-web — licence
+text: https://opensource.org/licenses/MIT

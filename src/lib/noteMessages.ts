@@ -65,6 +65,14 @@ export function mergeNoteMessageNew(
       existing.syncAttachments,
       message.syncAttachments,
     ),
+    // The optimistic preview drops once real synced attachments
+    // land (rendering both would double the image); until then
+    // it stays, so a pasted image never vanishes post-send.
+    attachment:
+      message.syncAttachments !== undefined &&
+      message.syncAttachments.length > 0
+        ? undefined
+        : (message.attachment ?? existing.attachment),
     ...(message.replyTo === undefined && existing.replyTo !== undefined
       ? { replyTo: existing.replyTo }
       : {}),
@@ -79,4 +87,75 @@ export function mergeNoteMessageNew(
     saveError: undefined,
   };
   return list.map((m, i) => (i === index ? merged : m));
+}
+
+/**
+ * Merge a re-pulled note thread (fetch-on-open, or the
+ * attachment refresh's newest-page re-pull) over the entries
+ * already shown. The incoming list is the cache's full thread,
+ * in order — but a wholesale replace would drop two things the
+ * cache does not carry: optimistic (`local-`) rows still saving,
+ * and a reconciled row's staged preview attachment (kept until
+ * its synced attachments land — a refresh that still predates
+ * them must not blank the image). Each incoming entry therefore
+ * merges over its shown twin (`reconcileNoteMessage`: preview
+ * survives until synced attachments arrive, a downloaded
+ * attachment keeps its cached path), and optimistic rows ride
+ * along at the end, as before.
+ */
+export function mergeNoteThreadMessages(
+  shown: readonly NoteMessage[],
+  incoming: readonly NoteMessage[],
+): NoteMessage[] {
+  const shownById = new Map(shown.map((m) => [m.id, m]));
+  const merged = incoming.map((message) => {
+    const existing = shownById.get(message.id);
+    return existing === undefined
+      ? message
+      : reconcileNoteMessage(existing, message);
+  });
+  const optimistic = shown.filter((m) => m.id.startsWith("local-"));
+  return [...merged, ...optimistic];
+}
+
+/**
+ * Reconcile an optimistic note row with the phone's row (the
+ * `note_message_saved` ack, or the live push winning the race):
+ * merge attachments instead of replacing the row wholesale. The
+ * ack row is text-only for a media save, so a wholesale replace
+ * dropped the staged preview and the pasted image vanished until
+ * the push landed (or for good, when the push was deduped). The
+ * preview survives until synced attachments arrive; synced
+ * attachments merge with the same localPath-keeping rule as
+ * `mergeNoteMessageNew`.
+ */
+export function reconcileNoteMessage(
+  existing: NoteMessage,
+  incoming: NoteMessage,
+): NoteMessage {
+  const syncAttachments = mergeAttachments(
+    existing.syncAttachments,
+    incoming.syncAttachments,
+  );
+  return {
+    ...existing,
+    ...incoming,
+    syncAttachments,
+    attachment:
+      syncAttachments !== undefined && syncAttachments.length > 0
+        ? undefined
+        : (incoming.attachment ?? existing.attachment),
+    ...(incoming.replyTo === undefined && existing.replyTo !== undefined
+      ? { replyTo: existing.replyTo }
+      : {}),
+    ...(incoming.replyToMessageId === undefined &&
+    existing.replyToMessageId !== undefined
+      ? { replyToMessageId: existing.replyToMessageId }
+      : {}),
+    ...(incoming.clientMessageId === undefined &&
+    existing.clientMessageId !== undefined
+      ? { clientMessageId: existing.clientMessageId }
+      : {}),
+    saveError: undefined,
+  };
 }

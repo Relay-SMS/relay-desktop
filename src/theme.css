@@ -11,12 +11,13 @@
 
 .app[data-theme="light"] {
   --canvas: #ffffff;
-  /* Round 72 — floating composer + glass fade: the tint of the
-     frosted scrim behind the thread header and composer, strongest
-     at the very top/bottom and fading to transparent into the
-     thread (see `.thread-header` / `.composer`). Per theme so the
-     frost matches the canvas it sits over. */
-  --glass-tint: rgba(255, 255, 255, 0.72);
+  /* Header/composer bar scrim (see `.thread-header` /
+     `.composer`): the canvas tint, near-opaque at its plateau,
+     feathering to transparent past the bar — the same gradient
+     over flat and image backgrounds alike (no blur/glass).
+     Half = the feather's mid stop. */
+  --bar-scrim-peak: rgba(255, 255, 255, 0.92);
+  --bar-scrim-half: rgba(255, 255, 255, 0.46);
   --surface: #f5f5f5;
   --surface-high: #e9e9e9;
   --surface-raised: #e9e9e9;
@@ -89,7 +90,8 @@
 
 .app[data-theme="dark"] {
   --canvas: #1b1b1b;
-  --glass-tint: rgba(27, 27, 27, 0.72);
+  --bar-scrim-peak: rgba(27, 27, 27, 0.92);
+  --bar-scrim-half: rgba(27, 27, 27, 0.46);
   --surface: #1f1f1f;
   --surface-high: #292929;
   --surface-raised: #333333;
@@ -144,7 +146,8 @@
    with it, exactly as on mobile; the text stays fully readable. */
 .app[data-theme="dark"].amoled {
   --canvas: #000000;
-  --glass-tint: rgba(0, 0, 0, 0.72);
+  --bar-scrim-peak: rgba(0, 0, 0, 0.92);
+  --bar-scrim-half: rgba(0, 0, 0, 0.46);
   --surface: #000000;
   --surface-high: #000000;
   --surface-raised: #000000;
@@ -1164,15 +1167,16 @@ button.list-banner {
    (picker, staged, delayed, voice / reply / typing + the composer
    form) float OVER the message list instead of sitting in the
    flow above and below it: bubbles genuinely scroll underneath
-   the bars, and the bars' `backdrop-filter` blur frosts the
-   bubbles as they pass — real glass, visible even on a solid
-   background (the in-flow version could only blur the pane
-   background, which is nothing on a plain theme). The bars are
-   above the list (z-index 30 over the wrap's 0) and the list
-   pads clear of them by their measured heights (ThreadView), so
-   the first and last messages are never hidden underneath. The
-   containers themselves are transparent — the glass (blur +
-   scrim) lives on the header / composer, and the search / chips /
+   the bars, dissolving into the bars' gradient scrim feather as
+   they pass (no blur/glass — Kristin 2026-12-02, matching
+   mobile: the canvas-tint gradient darkens/lightens the top and
+   bottom, content shows through the feather, and the header
+   stays readable, over flat and image backgrounds alike). The
+   bars are above the list (z-index 30 over the wrap's 0) and
+   the list pads clear of them by their measured heights
+   (ThreadView), so the first and last messages are never hidden
+   underneath. The containers themselves are transparent — the
+   scrim lives on the header / composer, and the search / chips /
    picker keep their own solid backgrounds for readability. */
 .thread-top-bar {
   position: absolute;
@@ -1196,8 +1200,8 @@ button.list-banner {
   gap: 12px;
   padding: 12px 20px;
   flex-shrink: 0;
-  /* The glass lives on the ::before layer below, NOT on this
-     element: the feather mask must fade the glass only, never
+  /* The scrim lives on the ::before layer below, NOT on this
+     element: the feather mask must fade the scrim only, never
      the avatar/title/buttons floating above it. `isolation`
      keeps the layer's negative z-index inside the header (above
      the message list the top bar overlays, below the content). */
@@ -1205,56 +1209,52 @@ button.list-banner {
   isolation: isolate;
 }
 
-/* Round 72 — floating composer + glass fade: no solid panel
-   behind the header — it floats over the thread background
-   (the pane carries the background now, see ThreadView). The
-   frost is the `backdrop-filter` blur of the background image
-   behind the bar, plus a tint scrim strongest at the very top
-   and fading to transparent at the bar's bottom edge, so the
-   glass fades into the thread. The scrim carries the fade on
-   its own if a WebKitGTK build ever drops the blur
-   (backdrop-filter is supported since WebKitGTK 2.30; the
-   2.54.0 layer/memory issue was fixed in 2.54.2, and only two
-   bars use it here).
-   Round 73 — feather the glass at the bar's content-facing
-   (bottom) edge: the scrim gradient already fades to
-   transparent there, but the `backdrop-filter` blur does not —
-   it cuts off hard at the element edge, which reads as a sharp
-   line where the bar meets a GIF/photo. A `mask-image` gradient
-   fades the glass layer out instead, so it dissolves into the
-   scrolling content like a drop shadow's falloff.
-   The feather is now long and soft — 44px (was the 12px bottom
-   padding, back when the mask sat on the header itself and had
-   to stop at the content box) with a mid stop, so the falloff
-   eases rather than ramping linearly to a visible end. The
-   mask touches this layer only: the avatar, title and buttons
-   stay fully opaque above it, and no popup lives inside the
-   header to pop below it into the feather zone (the header
-   buttons open the search row / call popup / Details, all
-   outside this element). Whether the mask also feathers the
-   backdrop blur in WebKitGTK is a device check — the scrim
-   fade is the fallback if it does not. */
+/* Header scrim, matching mobile: the layer extends ~96px BELOW
+   the bar. The canvas-tint scrim holds its plateau through the
+   bar, then feathers plateau → half → transparent across the
+   extension (multi-stop, eased — no hard line where the bar
+   ends), with the mask carrying the same falloff. The same
+   gradient runs over flat and image backgrounds alike — no
+   backdrop blur/glass (Kristin 2026-12-02): content shows
+   through the feather and the header stays readable on the
+   plateau. The mask touches this layer only: avatar, title and
+   buttons float fully opaque above it. */
 .thread-header::before {
   content: "";
   position: absolute;
-  inset: 0;
+  inset: 0 0 -96px 0;
   z-index: -1;
   pointer-events: none;
-  background: linear-gradient(to bottom, var(--glass-tint), transparent);
-  -webkit-backdrop-filter: blur(14px);
-  backdrop-filter: blur(14px);
+  background: linear-gradient(
+    to bottom,
+    var(--bar-scrim-peak) 0,
+    var(--bar-scrim-peak) calc(100% - 96px),
+    var(--bar-scrim-half) calc(100% - 48px),
+    transparent 100%
+  );
   -webkit-mask-image: linear-gradient(
     to bottom,
-    #000 calc(100% - 44px),
-    rgba(0, 0, 0, 0.55) calc(100% - 18px),
+    #000 calc(100% - 96px),
+    rgba(0, 0, 0, 0.55) calc(100% - 48px),
+    rgba(0, 0, 0, 0.22) calc(100% - 18px),
     transparent 100%
   );
   mask-image: linear-gradient(
     to bottom,
-    #000 calc(100% - 44px),
-    rgba(0, 0, 0, 0.55) calc(100% - 18px),
+    #000 calc(100% - 96px),
+    rgba(0, 0, 0, 0.55) calc(100% - 48px),
+    rgba(0, 0, 0, 0.22) calc(100% - 18px),
     transparent 100%
   );
+}
+
+/* Kill the avatar glow over an image background: the canvas
+   backing disc behind group/typing avatars reads as a halo on a
+   photo. Flat backgrounds keep the disc (it is the cut-out
+   separation over the bubble). */
+.thread-pane.has-bg-image .message-row-avatar .avatar::before,
+.thread-pane.has-bg-image .typing-avatars .avatar::before {
+  content: none;
 }
 
 .thread-header-text {
@@ -1345,10 +1345,13 @@ button.list-banner {
   top: calc(100% + 8px);
   right: 0;
   width: 240px;
-  background: var(--surface-high);
-  border: 1px solid var(--outline);
-  border-radius: 12px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+  /* Frosted glass, unified with every other mini-menu/popup:
+     translucent white + blur(30px), radius 20, no border. */
+  background: rgba(255, 255, 255, 0.1);
+  -webkit-backdrop-filter: blur(30px);
+  backdrop-filter: blur(30px);
+  border-radius: 20px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
   padding: 12px;
   font-size: 13px;
   line-height: 1.45;
@@ -1400,35 +1403,14 @@ button.list-banner {
   background: var(--surface-raised);
 }
 
+/* No mask fade on the list itself: the header/composer scrim
+   layers carry the whole feather now (their gradients dissolve
+   the bubbles as they pass under the bars), so the list content
+   stays full-strength to the pane edges. */
 .message-list {
   flex: 1;
   overflow-y: auto;
   padding: 16px 20px;
-  /* Round 72 — floating composer + glass fade: the list's top and
-     bottom edges fade out (48px each end), so message bubbles
-     softly fade as they scroll toward the frosted header above
-     and the frosted composer below, instead of being cut by a
-     hard edge — the glass fading into the thread. The mask only
-     touches the list's content: the pane's background image
-     behind it stays full-strength, and the pinned banner,
-     floating date pill and scroll-down arrow live in
-     `.message-list-wrap` (outside this element), so they are not
-     faded. The blur itself lives on the bars; the mask is the
-     fade that carries the bubbles out. */
-  -webkit-mask-image: linear-gradient(
-    to bottom,
-    transparent 0,
-    black 48px,
-    black calc(100% - 48px),
-    transparent 100%
-  );
-  mask-image: linear-gradient(
-    to bottom,
-    transparent 0,
-    black 48px,
-    black calc(100% - 48px),
-    transparent 100%
-  );
 }
 
 /* The list's content box: the column flex + gap the list itself used
@@ -1835,6 +1817,22 @@ button.list-banner {
   object-fit: contain;
 }
 
+/* Round B — a .tgs sticker's lottie-web SVG fills the sticker box
+   (the host is a span, not an img). */
+span.bubble-image.sticker {
+  display: block;
+}
+
+span.bubble-image.sticker svg {
+  width: 240px;
+  height: 240px;
+}
+
+span.staged-chip-thumb svg {
+  width: 32px;
+  height: 32px;
+}
+
 /* Stickers float on the thread background, like mobile: a transparent
    SVG over the blue outgoing bubble reads as a blue sticker. A caption
    (when there is one), the sender, and the quote read in the surface
@@ -1884,31 +1882,53 @@ button.list-banner {
   padding: 2px 14px 10px;
 }
 
-/* Round 61 — the caption under a non-sticker image is its own normal
-   bubble below the image (Kristin's screenshots: the round-60 paint put
-   the bubble color on the caption block, but as a full-width flat strip
-   with square top corners where it meets the image — color without
-   bubble shape). `.bubble-media-caption` IS a `.bubble`, so it gets the
-   normal bubble's background, 18px radius (6px tail corner), padding
-   and meta colors for free — outgoing blue (green when plain), incoming
-   grey — and the round-41 light-mode status rule covers it too, since
-   it is not `.bubble-media` itself. Content-sized (`fit-content`, up
-   to the image width) and aligned to the image edge on the row side,
-   with a 6px gap under the image (4px margin + the media bubble's 2px
-   column gap). The image area itself stays transparent (round 49: a
-   whole-bubble color showed through transparent stickers and around
-   narrow GIFs). Stickers keep the round-49 surface-coloured caption —
-   their caption floats under a transparent glyph, never in a bubble.
-   This replaces the round-60 paint rules (deleted). */
+/* Image + caption as ONE joined bubble: the image spans the
+   full bubble width with rounded top / square bottom corners,
+   and the caption is a bar directly under it — square top,
+   rounded bottom (6px tail corner kept), no gap. Caption text
+   sits left, the time/status right on the same baseline row.
+   `.bubble-media-caption` IS a `.bubble`, so it keeps the normal
+   bubble background (outgoing blue / green when plain, incoming
+   grey) and meta colours; only its shape and layout change.
+   Stickers keep the surface-coloured caption, never joined. */
+.bubble.bubble-media:has(> .bubble-media-caption) {
+  gap: 0;
+}
+
+.bubble.bubble-media:has(> .bubble-media-caption)
+  .bubble-image:not(.sticker),
+.bubble.bubble-media:has(> .bubble-media-caption) .sync-video-tile {
+  border-radius: 24px 24px 0 0;
+  clip-path: inset(0 round 24px 24px 0 0);
+}
+
 .bubble.bubble-media > .bubble-media-caption {
-  align-self: flex-end;
-  width: fit-content;
+  align-self: stretch;
+  width: 100%;
   max-width: 100%;
-  margin-top: 4px;
+  margin-top: 0;
+  border-radius: 0 0 18px 18px;
+  flex-direction: row;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.message-row.outgoing .bubble.bubble-media > .bubble-media-caption {
+  border-bottom-right-radius: 6px;
 }
 
 .message-row.incoming .bubble.bubble-media > .bubble-media-caption {
-  align-self: flex-start;
+  border-bottom-left-radius: 6px;
+}
+
+.bubble.bubble-media > .bubble-media-caption .bubble-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.bubble.bubble-media > .bubble-media-caption .bubble-meta {
+  flex-shrink: 0;
 }
 
 /* Link preview card (mobile round 17): the Open Graph image on top
@@ -2016,8 +2036,8 @@ button.list-banner {
 }
 
 /* A caption on a media message: the time/status lives INSIDE the
-   caption bubble (renderMeta(false)), so it gets no overlay
-   treatment — and it needs one. The caption bubble sits at the
+   caption bar (renderMeta(false)), so it gets no overlay
+   treatment — and it needs one. The caption bar sits at the
    LIGHT end of the outgoing gradient (the most recent message is
    the bottommost visible bubble), so the 75%-white meta drops
    below AA on mid-tone colors like olive — "Read 8:01 PM" was
@@ -2139,7 +2159,7 @@ button.list-banner {
   width: 100%;
   text-align: left;
   padding: 10px 12px;
-  border-radius: 8px;
+  border-radius: 14px;
   font-size: 14px;
 }
 
@@ -2523,7 +2543,7 @@ button.list-banner {
   gap: 12px;
   width: 100%;
   padding: 8px;
-  border-radius: 10px;
+  border-radius: 14px;
   text-align: left;
 }
 
@@ -2590,9 +2610,9 @@ button.list-banner {
   gap: 4px;
   padding: 12px 20px 14px;
   flex-shrink: 0;
-  /* The glass lives on the ::before layer below, NOT on this
+  /* The scrim lives on the ::before layer below, NOT on this
      element — mirroring the header: the feather mask fades the
-     glass only, never the input pill / icon buttons floating
+     scrim only, never the input pill / icon buttons floating
      above it. `isolation` keeps the layer's negative z-index
      inside the composer. The attach menu still portals to
      #overlay-root (round 73, item 6) — untouched by this. */
@@ -2600,39 +2620,38 @@ button.list-banner {
   isolation: isolate;
 }
 
-/* Round 72 — floating composer + glass fade: no solid panel
-   behind the input bar — only the input pill (its own solid
-   `--surface-high`) and the blue send/mic circle (its own solid
-   brand/green) float over the thread background. The frost
-   mirrors the header's: blur + tint scrim, strongest at the
-   very bottom and fading to transparent at the bar's top edge.
-   Round 73 — feather the glass at the bar's content-facing
-   (top) edge, mirroring the header: the blur cuts off hard at
-   the top of the composer (the sharp line over a GIF in
-   Kristin's screenshot), so a `mask-image` gradient fades the
-   glass layer out instead. The feather is now the header's
-   long, soft 44px with the same mid stop (was the 12px top
-   padding, back when the mask sat on the composer itself).
-   Same WebKitGTK device check as the header. */
+/* Composer scrim, matching mobile and mirroring the header:
+   the layer reaches 20px ABOVE the bar, the canvas-tint scrim
+   plateaus from the bottom edge through the bar, then feathers
+   plateau → half → transparent across that 20px (the feather
+   sits low, shifted down toward the bar, so the input pill
+   floats on the plateau and only the top edge dissolves), with
+   the mask carrying the same falloff. The same gradient runs
+   over flat and image backgrounds alike — no backdrop
+   blur/glass (Kristin 2026-12-02). */
 .composer::before {
   content: "";
   position: absolute;
-  inset: 0;
+  inset: -20px 0 0 0;
   z-index: -1;
   pointer-events: none;
-  background: linear-gradient(to top, var(--glass-tint), transparent);
-  -webkit-backdrop-filter: blur(14px);
-  backdrop-filter: blur(14px);
+  background: linear-gradient(
+    to top,
+    var(--bar-scrim-peak) 0,
+    var(--bar-scrim-peak) calc(100% - 20px),
+    var(--bar-scrim-half) calc(100% - 10px),
+    transparent 100%
+  );
   -webkit-mask-image: linear-gradient(
     to top,
-    #000 calc(100% - 44px),
-    rgba(0, 0, 0, 0.55) calc(100% - 18px),
+    #000 calc(100% - 20px),
+    rgba(0, 0, 0, 0.55) calc(100% - 10px),
     transparent 100%
   );
   mask-image: linear-gradient(
     to top,
-    #000 calc(100% - 44px),
-    rgba(0, 0, 0, 0.55) calc(100% - 18px),
+    #000 calc(100% - 20px),
+    rgba(0, 0, 0, 0.55) calc(100% - 10px),
     transparent 100%
   );
 }
@@ -2856,10 +2875,13 @@ button.list-banner {
   bottom: calc(100% + 8px);
   left: 0;
   min-width: 150px;
-  background: var(--surface-high);
-  border: 1px solid var(--outline);
-  border-radius: 12px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+  /* Frosted glass, unified with every other mini-menu/popup:
+     translucent white + blur(30px), radius 20, no border. */
+  background: rgba(255, 255, 255, 0.1);
+  -webkit-backdrop-filter: blur(30px);
+  backdrop-filter: blur(30px);
+  border-radius: 20px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
   padding: 6px;
   z-index: 10;
 }
@@ -2871,9 +2893,7 @@ button.list-banner {
    `bottom: calc(100% + 8px)` — with `top` set and height auto, a
    leftover `bottom` would stretch the menu to satisfy both. z-index
    30 matches the bubble menu, so the menu paints above the bottom
-   bar. Everything else (background, border, radius, shadow) is the
-   unchanged `.attach-menu` styling — only its mask context was
-   wrong, not its look. */
+   bar. Everything else is the shared `.attach-menu` glass. */
 .attach-menu.portaled {
   position: fixed;
   bottom: auto;
@@ -2885,7 +2905,7 @@ button.list-banner {
   width: 100%;
   text-align: left;
   padding: 10px 12px;
-  border-radius: 8px;
+  border-radius: 14px;
   font-size: 14px;
 }
 
@@ -3174,6 +3194,191 @@ button.list-banner {
 .sticker-button img {
   width: 80px;
   height: 80px;
+}
+
+/* Round B — sticker packs in the picker: one scroll column of pack
+   sections (all alphabetical by title, built-in Relay included),
+   each with a cover/title/count header and its own grid. The grids
+   no longer scroll themselves — the section column does. */
+.sticker-scroll {
+  flex: 1;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.sticker-pack-grid {
+  flex: none;
+  overflow: visible;
+  padding-bottom: 8px;
+}
+
+.sticker-search-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sticker-search-wrap .picker-search {
+  flex: 1;
+  min-width: 0;
+}
+
+.sticker-add-button {
+  width: 40px;
+  height: 40px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--surface-high);
+  color: var(--on-surface);
+  font-size: 22px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sticker-add-button:hover {
+  background: var(--surface-raised);
+}
+
+.sticker-pack-notice {
+  margin: 0;
+  padding: 4px 16px 0;
+  font-size: 13px;
+  color: var(--on-surface-variant);
+}
+
+.sticker-pack-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 12px 16px 2px 20px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--on-surface-variant);
+}
+
+.sticker-pack-cover {
+  width: 24px;
+  height: 24px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.sticker-pack-title {
+  color: var(--on-surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sticker-pack-count {
+  font-weight: 400;
+  flex-shrink: 0;
+}
+
+.sticker-pack-menu-button {
+  flex-shrink: 0;
+}
+
+.sticker-pack-art {
+  width: 80px;
+  height: 80px;
+  object-fit: contain;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 40px;
+}
+
+.sticker-pack-art svg {
+  width: 80px;
+  height: 80px;
+}
+
+.sticker-no-results {
+  max-width: none;
+  padding: 24px 16px;
+  text-align: center;
+}
+
+/* Pack view dialog (3-dot → View pack): cover + count/author head,
+   the grid capped and scrolling inside the glass card. */
+.sticker-pack-view-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.sticker-pack-view-cover {
+  width: 56px;
+  height: 56px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.sticker-pack-view-grid {
+  flex: none;
+  overflow-y: auto;
+  max-height: 320px;
+  padding: 4px 0 8px;
+  grid-template-columns: repeat(auto-fill, minmax(72px, 1fr));
+}
+
+.sticker-pack-view-grid .sticker-pack-art,
+.sticker-pack-view-grid .sticker-pack-art svg {
+  width: 56px;
+  height: 56px;
+}
+
+/* Install dialog (the + button): link row, pick buttons, sources. */
+.sticker-install {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sticker-install-label {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--on-surface-variant);
+}
+
+.sticker-install-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sticker-install-row .picker-search {
+  flex: 1;
+  min-width: 0;
+}
+
+.sticker-install-error {
+  color: var(--danger);
+}
+
+.sticker-install-sources {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sticker-install-source {
+  font-size: 13px;
+  color: var(--brand);
+  text-align: left;
+  padding: 2px 0;
+}
+
+.sticker-install-source:hover {
+  text-decoration: underline;
 }
 
 .picker-stub {
@@ -3758,12 +3963,6 @@ button.list-banner {
   color: var(--on-surface-variant);
 }
 
-.detail-file-open {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--sidebar-link-hover);
-}
-
 /* The row's wrapper: the row button fills it and the save-as button
    sits to its right. Nested buttons are invalid HTML, so the save
    action can't live inside the row button. The WRAPPER is the
@@ -3998,7 +4197,7 @@ button.list-banner {
   width: 100%;
   text-align: left;
   padding: 10px 12px;
-  border-radius: 8px;
+  border-radius: 14px;
   font-size: 14px;
 }
 
@@ -6005,15 +6204,21 @@ button.sync-attachment.failed:hover {
   height: 40px;
 }
 
-/* File row (round 73, item 9): vertical — the type icon + name on
-   one line, the size underneath in smaller, dimmer text, the Open
-   pill below that. The bordered `.sync-attachment` box stays; the
-   Open button is the smart-action pill, so the outgoing-light-mode
-   all-white override applies to it automatically. The old
-   `.sync-file-open` text button is retired (no remaining users). */
+/* File row: icon + name (size underneath), download icon at the
+   right edge. The whole row opens the file on tap; there is no
+   "Open" pill. The bordered `.sync-attachment` box stays. */
 .sync-attachment.sync-file-row {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.sync-file-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
   flex-direction: column;
-  align-items: flex-start;
   gap: 2px;
 }
 
@@ -6033,10 +6238,22 @@ button.sync-attachment.failed:hover {
   padding-left: 28px;
 }
 
-/* Breathing room between the size line (or the name, when the size
-   is unknown) and the Open pill. */
-.sync-attachment.sync-file-row .smart-action-pill {
-  margin-top: 6px;
+/* The save-a-copy icon button at the row's right edge. */
+.sync-file-download {
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: inherit;
+  opacity: 0.85;
+}
+
+.sync-file-download:hover {
+  background: rgba(127, 127, 127, 0.18);
+  opacity: 1;
 }
 
 /* Voice messages: mobile's AudioMessageBubble as a mini-player inside

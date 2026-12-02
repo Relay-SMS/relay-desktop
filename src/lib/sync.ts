@@ -6879,7 +6879,10 @@ export class SyncEngine {
    * the phone stored the entry. The pending entry reconciles to the
    * real row (the ack carries the real id; the body + timestamp come
    * from the optimistic row — the live `note_message_new` push that
-   * follows carries the authoritative row and upserts over it). An
+   * follows carries the authoritative row, attachments included,
+   * and the app merges it over this row: for a media save the ack
+   * row is text-only, so that merge is what makes the image
+   * appear). An
    * ack for an unknown key (a re-send's duplicate ack, or a save
    * from another device) is a no-op.
    */
@@ -6932,8 +6935,11 @@ export class SyncEngine {
   /**
    * One reconcile, two callers: the `note_message_saved` ack and the
    * live push carrying a matching `client_message_id`. Whichever
-   * arrives first wins; the second is a no-op (the key is gone) and
-   * an idempotent cache upsert. The callback fires BEFORE the cache
+   * arrives first reconciles; when the ack wins, the push that
+   * follows takes `onNoteMessageNew`'s plain path (the key is
+   * gone) and the app merges its authoritative row — attachments
+   * included — over the ack's text-only row. The callback fires
+   * BEFORE the cache
    * write: if the write throws, the dispatch error path reports it,
    * but the row is already reconciled in React state — never
    * stranded as "sending".

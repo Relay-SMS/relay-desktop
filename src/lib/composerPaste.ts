@@ -81,3 +81,32 @@ export function splitPastedFiles(files: readonly File[]): SplitPastedFiles {
 export function dragCarriesFiles(types: readonly string[]): boolean {
   return types.includes("Files");
 }
+
+/**
+ * Insert pasted text into the composer draft at the caret,
+ * replacing the selection — what the native paste would have
+ * done, for the Tauri path where the handler intercepts the
+ * paste to check the clipboard for an image first (see
+ * `clipboardPaste.ts`) and then inserts the text itself. The
+ * composer is a single-line input, so line breaks are stripped
+ * exactly as the input's own value sanitization strips them on
+ * a native paste. A missing selection (the input never reported
+ * one) appends at the end; out-of-range positions clamp.
+ * Returns the new draft and where the caret lands.
+ */
+export function insertPastedText(
+  value: string,
+  selectionStart: number | null,
+  selectionEnd: number | null,
+  text: string,
+): { value: string; caret: number } {
+  const clean = text.replace(/[\r\n]/g, "");
+  const clamp = (n: number | null) =>
+    n === null ? value.length : Math.min(Math.max(n, 0), value.length);
+  const start = Math.min(clamp(selectionStart), clamp(selectionEnd));
+  const end = Math.max(clamp(selectionStart), clamp(selectionEnd));
+  return {
+    value: value.slice(0, start) + clean + value.slice(end),
+    caret: start + clean.length,
+  };
+}

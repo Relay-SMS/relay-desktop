@@ -36,7 +36,12 @@ import {
   type ThreadPrefixRow,
 } from "../lib/threadRows";
 import { detectOtpCode } from "../lib/categories";
-import { dragCarriesFiles, splitPastedFiles } from "../lib/composerPaste";
+import {
+  dragCarriesFiles,
+  insertPastedText,
+  splitPastedFiles,
+} from "../lib/composerPaste";
+import { readClipboardPaste } from "../lib/clipboardPaste";
 import { droppedPathsToFiles } from "../lib/fileDrop";
 import { isTauri } from "../lib/link";
 import { type MapsProvider } from "../lib/smartActions";
@@ -2148,29 +2153,80 @@ export function ThreadView({
    * Round 53 — paste into the composer: images (and files) stage
    * through the existing attachment pipeline, exactly like picking
    * them from the attach menu — the staged chip, the MMS cap
-   * refusal, and the send path are all shared. Text and links
-   * paste natively into the input (a plain text field — no handler
-   * needed), so this only intercepts when the clipboard holds
-   * files. When it holds BOTH an image and text (a copied web
-   * image usually carries its URL as text too), the image wins:
-   * the text is not pasted, or the draft would gain a bare URL
-   * next to the staged image. A pasted screenshot has no file
-   * name — the staged chip would render blank — so unnamed files
-   * get one in `splitPastedFiles`. Round 69: notes take pastes
-   * too (the note composer sends attachments through
-   * `saveNoteMedia`); a disabled composer stages nothing.
+   * refusal, and the send path are all shared. When the clipboard
+   * holds BOTH an image and text (a copied web image usually
+   * carries its URL as text too), the image wins: the text is not
+   * pasted, or the draft would gain a bare URL next to the staged
+   * image. A pasted screenshot has no file name — the staged chip
+   * would render blank — so unnamed files get one in
+   * `splitPastedFiles`. Round 69: notes take pastes too (the note
+   * composer sends attachments through `saveNoteMedia`); a
+   * disabled composer stages nothing.
+   *
+   * The DOM event is only the first arm: on Linux/Wayland
+   * WebKitGTK hands the page an EMPTY `clipboardData.files` for a
+   * clipboard image, so a GNOME screenshot pasted nothing. In the
+   * Tauri app an empty file list therefore intercepts the paste
+   * and reads the clipboard through Rust instead
+   * (`readClipboardPaste` — arboard; see `clipboardPaste.ts`):
+   * an image stages like any picked photo, and with no image the
+   * text (the DOM event's, or Rust's when the event carried
+   * none) is inserted at the caret by hand, so text paste keeps
+   * working exactly as the native paste did. Outside Tauri (web
+   * preview) the native text paste is untouched.
    */
   const handleComposerPaste = (
     e: React.ClipboardEvent<HTMLInputElement>,
   ) => {
     if (composerDisabled) return;
     const files = e.clipboardData?.files;
-    if (!files || files.length === 0) return;
-    const { images, others } = splitPastedFiles(Array.from(files));
-    if (images.length === 0 && others.length === 0) return;
+    if (files && files.length > 0) {
+      const { images, others } = splitPastedFiles(Array.from(files));
+      if (images.length === 0 && others.length === 0) return;
+      e.preventDefault();
+      if (images.length > 0) stageFiles(images, "photo");
+      if (others.length > 0) stageFiles(others, "file");
+      return;
+    }
+    if (!isTauri()) return;
     e.preventDefault();
-    if (images.length > 0) stageFiles(images, "photo");
-    if (others.length > 0) stageFiles(others, "file");
+    const domText = e.clipboardData?.getData("text/plain") ?? "";
+    const selectionStart = e.currentTarget.selectionStart;
+    const selectionEnd = e.currentTarget.selectionEnd;
+    void (async () => {
+      try {
+        const paste = await readClipboardPaste();
+        if (paste.image !== null) {
+          stageFiles([paste.image], "photo");
+          return;
+        }
+        const text = domText !== "" ? domText : (paste.text ?? "");
+        if (text === "") return;
+        let caret = 0;
+        setDraft((prev) => {
+          const inserted = insertPastedText(
+            prev,
+            selectionStart,
+            selectionEnd,
+            text,
+          );
+          caret = inserted.caret;
+          return inserted.value;
+        });
+        window.requestAnimationFrame(() => {
+          inputRef.current?.setSelectionRange(caret, caret);
+        });
+      } catch (err) {
+        // An image is on the clipboard but cannot be served
+        // (undecodable, over the cap): show the words, paste
+        // nothing — the accompanying text must not land instead.
+        setStageError(
+          err instanceof Error
+            ? err.message
+            : "Couldn't paste that image — try the attach menu instead.",
+        );
+      }
+    })();
   };
 
   /**
@@ -4058,11 +4114,12 @@ export function ThreadView({
 
       {/* Round 73, item 6 — the attach menu, portaled to #overlay-root
           (a direct child of .app): it CANNOT live inside the composer
-          form — `.composer` carries the round-73 `mask-image` feather
-          and a mask on an ancestor applies to the whole rendered
-          subtree, so the menu (entirely above the composer's border
-          box) was masked out. The portal escapes the mask entirely,
-          like the bubble menu above. Same portal-target rule as the
+          form — the composer's glass feather masked the menu out
+          entirely (it sits above the composer's border box). The
+          feather now lives on the composer's ::before glass layer,
+          but the portal stays: it escapes the composer's stacking
+          context entirely, like the bubble menu above. Same
+          portal-target rule as the
           bubble popup: #overlay-root, NOT document.body — the theme
           colors are custom properties scoped to .app[data-theme].
           Fixed positioning + the measured `attachMenuPos` (from the +

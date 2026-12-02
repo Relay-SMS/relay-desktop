@@ -157,6 +157,7 @@ import {
   initHfp,
   useHfpStatus,
 } from "./lib/hfp";
+import { mergeNoteMessageNew } from "./lib/noteMessages";
 import { formatPhoneNumberForDisplay } from "./lib/phoneFormat";
 import { toggleReaction } from "./lib/reactions";
 import { voiceLabel } from "./lib/voiceRecorder";
@@ -1576,12 +1577,20 @@ function App() {
         }
       },
       onNoteMessageNew: (message) => {
-        setNoteMessagesById((prev) => {
-          const list = prev[message.noteId] ?? [];
-          // The live push can race a full refresh — dedupe by id.
-          if (list.some((m) => m.id === message.id)) return prev;
-          return { ...prev, [message.noteId]: [...list, message] };
-        });
+        setNoteMessagesById((prev) => ({
+          ...prev,
+          // Append a genuinely new entry; update in place when the
+          // id is already shown. The update arm is the desktop-
+          // saved media entry: its ack reconciled the text-only
+          // optimistic row to the real id first, so this push —
+          // the first frame carrying the attachments — must merge
+          // over that row, not be deduped away (see
+          // `mergeNoteMessageNew`).
+          [message.noteId]: mergeNoteMessageNew(
+            prev[message.noteId] ?? [],
+            message,
+          ),
+        }));
       },
       onNoteMessageUpdated: (noteId, message) => {
         noteEditBackupRef.current.delete(message.id);

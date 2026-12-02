@@ -6,6 +6,7 @@ mod badge;
 #[cfg(target_os = "windows")]
 mod badge_icons_data;
 mod channel;
+mod clipboard;
 mod db;
 #[cfg(target_os = "linux")]
 mod desktop_integration;
@@ -1702,6 +1703,10 @@ pub fn run() {
             read_picked_photo,
             // Round 62, item 15 — dropped-file reads.
             read_dropped_file,
+            // Composer paste — the clipboard read the DOM paste
+            // event cannot serve on Linux/Wayland (see
+            // `clipboard.rs`).
+            clipboard::read_clipboard_paste,
             // Round 50, part 5 — desktop backups (`.smsbk` / `.notebk`).
             backup_write_file,
             backup_read_file,

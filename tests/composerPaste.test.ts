@@ -6,7 +6,11 @@
  */
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { dragCarriesFiles, splitPastedFiles } from "../src/lib/composerPaste.ts";
+import {
+  dragCarriesFiles,
+  insertPastedText,
+  splitPastedFiles,
+} from "../src/lib/composerPaste.ts";
 
 function file(name: string, type: string): File {
   return new File(["x"], name, { type });
@@ -59,5 +63,43 @@ describe("dragCarriesFiles", () => {
   test("a text drag carries no files", () => {
     assert.equal(dragCarriesFiles(["text/plain"]), false);
     assert.equal(dragCarriesFiles([]), false);
+  });
+});
+
+describe("insertPastedText", () => {
+  test("inserts at the caret and lands the caret after the text", () => {
+    assert.deepEqual(insertPastedText("helo", 3, 3, "l"), {
+      value: "hello",
+      caret: 4,
+    });
+  });
+
+  test("replaces the selection, either direction", () => {
+    assert.deepEqual(insertPastedText("hello world", 6, 11, "there"), {
+      value: "hello there",
+      caret: 11,
+    });
+    assert.deepEqual(insertPastedText("hello world", 11, 6, "there"), {
+      value: "hello there",
+      caret: 11,
+    });
+  });
+
+  test("strips line breaks like the single-line input does natively", () => {
+    assert.deepEqual(insertPastedText("", 0, 0, "one\r\ntwo\nthree"), {
+      value: "onetwothree",
+      caret: 11,
+    });
+  });
+
+  test("a missing selection appends; out-of-range clamps", () => {
+    assert.deepEqual(insertPastedText("hi", null, null, "!"), {
+      value: "hi!",
+      caret: 3,
+    });
+    assert.deepEqual(insertPastedText("hi", 99, 99, "!"), {
+      value: "hi!",
+      caret: 3,
+    });
   });
 });

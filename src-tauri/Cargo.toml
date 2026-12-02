@@ -116,6 +116,14 @@ notify-rust = "4"
 # to X11 when the compositor lacks it. Linux-only: the notify-rust
 # popup path is Linux-only, so no other platform links it.
 arboard = { version = "3", features = ["wayland-data-control"] }
+# Composer paste (see `src/clipboard.rs`): PNG-encode the RGBA
+# pixels arboard reads from the clipboard, so the frontend stages
+# a plain PNG file. Already in the tree via arboard's own image
+# support (same 0.25 line, PNG codec — arboard enables exactly
+# that on Linux), so this direct dependency adds no new crate or
+# version — only the dependency edge. Local encode only, no
+# network, no telemetry.
+image = { version = "0.25", default-features = false, features = ["png"] }
 # Bluetooth HFP hands-free calling (Linux only — see `src/hfp.rs`):
 # the D-Bus client for PipeWire's telephony API (primary) and oFono
 # (fallback). Pure Rust — no system libraries, so no CI workflow

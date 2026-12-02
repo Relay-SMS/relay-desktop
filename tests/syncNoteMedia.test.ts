@@ -370,6 +370,77 @@ describe("saveNoteMedia", () => {
     engine.dispose();
   });
 
+  test("ack first, then the push: the attachment row still reaches the app", async () => {
+    // The note-image display bug, engine half: the ack reconciles
+    // the text-only optimistic row to the real id, and the live
+    // push that follows is the first frame carrying the image.
+    // The engine must deliver that push (onNoteMessageNew — the
+    // app merges it over the ack row, see tests/noteMessages.test.ts)
+    // and store the attachment, not swallow it as a duplicate.
+    const events = freshEvents();
+    const engine = await makeEngine(events);
+    await driveToLive(engine);
+
+    const file = new File(["hello"], "note.txt", { type: "text/plain" });
+    const promise = engine.saveNoteMedia("1", "caption", [
+      { kind: "file", file },
+    ]);
+    const localId = await waitFor(
+      () => events.optimistic[0],
+      "optimistic note row",
+    );
+    const key = localId.slice("local-".length);
+    await driveUpload(key);
+    await promise;
+
+    await linkStub.emitSyncMessage({
+      type: "note_message_saved",
+      client_message_id: key,
+      note_id: "1",
+      message_id: "55",
+    });
+    assert.deepEqual(events.reconciled, [{ localId, id: "55" }]);
+    // The ack row is text-only — no attachments yet.
+    assert.equal(
+      (await dbStub.getNoteMessageById("55"))?.syncAttachments,
+      undefined,
+    );
+
+    await linkStub.emitSyncMessage({
+      type: "note_message_new",
+      message: {
+        id: "55",
+        note_id: "1",
+        body: "caption",
+        date: 3000,
+        client_message_id: key,
+        attachments: [
+          {
+            id: "3",
+            mime_type: "image/png",
+            file_name: "shot.png",
+            size_bytes: 1234,
+            width: 800,
+            height: 600,
+            duration_ms: null,
+          },
+        ],
+      },
+    });
+
+    assert.deepEqual(events.noteMessageNew, ["55"]);
+    const stored = await dbStub.getNoteMessageById("55");
+    assert.deepEqual(
+      (stored?.syncAttachments ?? []).map((a) => ({
+        id: a.id,
+        mimeType: a.mimeType,
+        isNote: a.isNote,
+      })),
+      [{ id: "3", mimeType: "image/png", isNote: true }],
+    );
+    engine.dispose();
+  });
+
   test("a failed media save retries with the same key AND the wire array", async () => {
     const events = freshEvents();
     const engine = await makeEngine(events);

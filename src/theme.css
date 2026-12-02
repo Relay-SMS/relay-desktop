@@ -1196,37 +1196,65 @@ button.list-banner {
   gap: 12px;
   padding: 12px 20px;
   flex-shrink: 0;
-  /* Round 72 — floating composer + glass fade: no solid panel
-     behind the header — it floats over the thread background
-     (the pane carries the background now, see ThreadView). The
-     frost is the `backdrop-filter` blur of the background image
-     behind the bar, plus a tint scrim strongest at the very top
-     and fading to transparent at the bar's bottom edge, so the
-     glass fades into the thread. The avatar, title and action
-     buttons are in-flow content, untouched by the blur. The scrim
-     carries the fade on its own if a WebKitGTK build ever drops
-     the blur (backdrop-filter is supported since WebKitGTK 2.30;
-     the 2.54.0 layer/memory issue was fixed in 2.54.2, and only
-     two bars use it here). */
+  /* The glass lives on the ::before layer below, NOT on this
+     element: the feather mask must fade the glass only, never
+     the avatar/title/buttons floating above it. `isolation`
+     keeps the layer's negative z-index inside the header (above
+     the message list the top bar overlays, below the content). */
+  position: relative;
+  isolation: isolate;
+}
+
+/* Round 72 — floating composer + glass fade: no solid panel
+   behind the header — it floats over the thread background
+   (the pane carries the background now, see ThreadView). The
+   frost is the `backdrop-filter` blur of the background image
+   behind the bar, plus a tint scrim strongest at the very top
+   and fading to transparent at the bar's bottom edge, so the
+   glass fades into the thread. The scrim carries the fade on
+   its own if a WebKitGTK build ever drops the blur
+   (backdrop-filter is supported since WebKitGTK 2.30; the
+   2.54.0 layer/memory issue was fixed in 2.54.2, and only two
+   bars use it here).
+   Round 73 — feather the glass at the bar's content-facing
+   (bottom) edge: the scrim gradient already fades to
+   transparent there, but the `backdrop-filter` blur does not —
+   it cuts off hard at the element edge, which reads as a sharp
+   line where the bar meets a GIF/photo. A `mask-image` gradient
+   fades the glass layer out instead, so it dissolves into the
+   scrolling content like a drop shadow's falloff.
+   The feather is now long and soft — 44px (was the 12px bottom
+   padding, back when the mask sat on the header itself and had
+   to stop at the content box) with a mid stop, so the falloff
+   eases rather than ramping linearly to a visible end. The
+   mask touches this layer only: the avatar, title and buttons
+   stay fully opaque above it, and no popup lives inside the
+   header to pop below it into the feather zone (the header
+   buttons open the search row / call popup / Details, all
+   outside this element). Whether the mask also feathers the
+   backdrop blur in WebKitGTK is a device check — the scrim
+   fade is the fallback if it does not. */
+.thread-header::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
   background: linear-gradient(to bottom, var(--glass-tint), transparent);
   -webkit-backdrop-filter: blur(14px);
   backdrop-filter: blur(14px);
-  /* Round 73 — feather the glass at the bar's content-facing
-     (bottom) edge: the scrim gradient above already fades to
-     transparent there, but the `backdrop-filter` blur does not —
-     it cuts off hard at the element edge, which reads as a sharp
-     line where the bar meets a GIF/photo. A `mask-image`
-     gradient fades the whole bar (blur + scrim) out over the
-     bottom 12px, so the glass dissolves into the scrolling
-     content instead of ending in a line — like a drop shadow's
-     falloff. The fade zone is exactly the 12px bottom padding,
-     so the avatar/title/buttons (all inside the content box)
-     stay fully opaque. Mask does not affect hit-testing, so the
-     header stays clickable. Whether the mask also feathers the
-     backdrop blur in WebKitGTK is a device check — the scrim
-     fade is the fallback if it does not. */
-  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 12px), transparent 100%);
-  mask-image: linear-gradient(to bottom, #000 calc(100% - 12px), transparent 100%);
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    #000 calc(100% - 44px),
+    rgba(0, 0, 0, 0.55) calc(100% - 18px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    #000 calc(100% - 44px),
+    rgba(0, 0, 0, 0.55) calc(100% - 18px),
+    transparent 100%
+  );
 }
 
 .thread-header-text {
@@ -2562,27 +2590,51 @@ button.list-banner {
   gap: 4px;
   padding: 12px 20px 14px;
   flex-shrink: 0;
-  /* Round 72 — floating composer + glass fade: no solid panel
-     behind the input bar — only the input pill (its own solid
-     `--surface-high`) and the blue send/mic circle (its own solid
-     brand/green) float over the thread background. The frost
-     mirrors the header's: blur + tint scrim, strongest at the
-     very bottom and fading to transparent at the bar's top edge.
-     The in-flow icon buttons and input keep their own
-     backgrounds, so they stay readable over any background. */
+  /* The glass lives on the ::before layer below, NOT on this
+     element — mirroring the header: the feather mask fades the
+     glass only, never the input pill / icon buttons floating
+     above it. `isolation` keeps the layer's negative z-index
+     inside the composer. The attach menu still portals to
+     #overlay-root (round 73, item 6) — untouched by this. */
+  position: relative;
+  isolation: isolate;
+}
+
+/* Round 72 — floating composer + glass fade: no solid panel
+   behind the input bar — only the input pill (its own solid
+   `--surface-high`) and the blue send/mic circle (its own solid
+   brand/green) float over the thread background. The frost
+   mirrors the header's: blur + tint scrim, strongest at the
+   very bottom and fading to transparent at the bar's top edge.
+   Round 73 — feather the glass at the bar's content-facing
+   (top) edge, mirroring the header: the blur cuts off hard at
+   the top of the composer (the sharp line over a GIF in
+   Kristin's screenshot), so a `mask-image` gradient fades the
+   glass layer out instead. The feather is now the header's
+   long, soft 44px with the same mid stop (was the 12px top
+   padding, back when the mask sat on the composer itself).
+   Same WebKitGTK device check as the header. */
+.composer::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
   background: linear-gradient(to top, var(--glass-tint), transparent);
   -webkit-backdrop-filter: blur(14px);
   backdrop-filter: blur(14px);
-  /* Round 73 — feather the glass at the bar's content-facing
-     (top) edge, mirroring the header: the blur cuts off hard
-     at the top of the composer (the sharp line over a GIF in
-     Kristin's screenshot), so a `mask-image` gradient fades
-     the whole bar out over the top 12px. The fade zone is
-     exactly the 12px top padding, so the input pill and icon
-     buttons stay fully opaque. Same WebKitGTK device check
-     as the header. */
-  -webkit-mask-image: linear-gradient(to top, #000 calc(100% - 12px), transparent 100%);
-  mask-image: linear-gradient(to top, #000 calc(100% - 12px), transparent 100%);
+  -webkit-mask-image: linear-gradient(
+    to top,
+    #000 calc(100% - 44px),
+    rgba(0, 0, 0, 0.55) calc(100% - 18px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to top,
+    #000 calc(100% - 44px),
+    rgba(0, 0, 0, 0.55) calc(100% - 18px),
+    transparent 100%
+  );
 }
 
 .composer-icon-button {

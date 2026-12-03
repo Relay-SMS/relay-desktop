@@ -2139,6 +2139,16 @@ span.staged-chip-thumb svg {
   padding: 2px 6px;
 }
 
+/* The incoming/outgoing meta colour rules above are 3-class
+   selectors, so they outrank `.bubble-meta.overlay`'s white:
+   outgoing landed on its 75%-white (reads fine on the scrim),
+   but incoming landed on the dark incoming meta colour — dark
+   text on the dark pill (light mode especially). Match the
+   outgoing overlay colour exactly. */
+.message-row.incoming .bubble-meta.overlay {
+  color: var(--bubble-meta-outgoing);
+}
+
 /* A caption on a media message: the time/status lives INSIDE the
    caption bar (renderMeta(false)), so it gets no overlay
    treatment — and it needs one. The caption bar sits at the
@@ -7504,6 +7514,27 @@ button.detail-encrypt-box:hover {
 .image-save-button svg {
   display: block;
   margin: auto;
+}
+
+/* Captioned single image (Kristin 2026-12-03): the hover strip
+   centres on the whole bubble (image + caption), but the save
+   button's containing block was the image-only attachment wrap,
+   so it sat half a caption-height above the emoji/dots icons.
+   Dropping the intermediate wraps to static makes the bubble
+   itself the containing block, so `top: 50%` centres the disc
+   on image + caption, level with the hover strip. Single
+   attachment only — with several images each save disc must
+   stay centred on its own image — and never on a collapsed
+   stack, whose layers/pill anchor to the media wrap. */
+.bubble.bubble-media:not(.image-stack-bubble):has(
+    > .bubble-media-caption
+  ):not(:has(.sync-attachment-wrap ~ .sync-attachment-wrap))
+  .bubble-media-wrap,
+.bubble.bubble-media:not(.image-stack-bubble):has(
+    > .bubble-media-caption
+  ):not(:has(.sync-attachment-wrap ~ .sync-attachment-wrap))
+  .sync-attachment-wrap {
+  position: static;
 }
 
 /* On a collapsed stack the peek layers extend ~14px past the

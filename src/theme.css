@@ -1882,8 +1882,11 @@ span.staged-chip-thumb svg {
 }
 
 .bubble-media .bubble-sender {
-  padding: 10px 14px 0;
+  /* Bottom padding + the bubble's 2px flex gap = 6px of air
+     between the name and the media below it (mobile parity). */
+  padding: 10px 14px 4px;
 }
+
 
 .bubble-media .bubble-quote {
   margin: 10px 14px 0;
@@ -7493,20 +7496,26 @@ button.detail-encrypt-box:hover {
 }
 
 /* Stack layers peek out toward the thread centre (right on
-   incoming, left on outgoing), each a step further and a touch
-   more rotated, behind the front image. */
+   incoming, left on outgoing) — SIDE only, never above the
+   front image's top edge (mobile parity): each layer scales
+   down 2% per depth, which insets its top more than the
+   1.1deg-per-depth tilt raises its top corner. The 9.4px
+   sideways step compensates the scale so the visible sliver
+   still reaches 7px per depth past the front edge. */
 .image-stack-layer {
   position: absolute;
   inset: 0;
   pointer-events: none;
-  transform: translateX(calc(var(--stack-i) * 7px))
-    rotate(calc(var(--stack-i) * 1.1deg));
-  transform-origin: 50% 90%;
+  transform: translateX(calc(var(--stack-i) * 9.4px))
+    rotate(calc(var(--stack-i) * 1.1deg))
+    scale(calc(1 - var(--stack-i) * 0.02));
+  transform-origin: 50% 50%;
 }
 
 .message-row.outgoing .image-stack-layer {
-  transform: translateX(calc(var(--stack-i) * -7px))
-    rotate(calc(var(--stack-i) * -1.1deg));
+  transform: translateX(calc(var(--stack-i) * -9.4px))
+    rotate(calc(var(--stack-i) * -1.1deg))
+    scale(calc(1 - var(--stack-i) * 0.02));
 }
 
 .image-stack-layer .bubble-image,
@@ -7588,7 +7597,7 @@ button.detail-encrypt-box:hover {
 }
 
 .message-row.image-group-expanded {
-  animation: image-group-expand 380ms cubic-bezier(0.22, 1.2, 0.36, 1) both;
+  animation: image-group-expand 650ms cubic-bezier(0.22, 1.2, 0.36, 1) both;
   transform-origin: 50% 0;
 }
 

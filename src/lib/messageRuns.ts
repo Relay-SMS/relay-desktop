@@ -74,3 +74,18 @@ export function isLastOfRun(
   if (next.timestamp - message.timestamp > BURST_GAP_MS) return true;
   return false;
 }
+
+/**
+ * Whether a collapsed photo stack carries the run timestamp: the
+ * stack stands for its LAST photo, so the run rule is judged from
+ * that photo against the first message AFTER the whole group — a
+ * same-sender text/emoji right after the stack takes the time,
+ * and the stack pill shows none (Kristin 2026-12-02, mobile
+ * parity).
+ */
+export function isImageGroupLastOfRun(
+  groupLast: RunMessage,
+  nextAfterGroup: RunMessage | undefined,
+): boolean {
+  return isLastOfRun(groupLast, nextAfterGroup);
+}

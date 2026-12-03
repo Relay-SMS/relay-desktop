@@ -64,7 +64,7 @@ import {
 import { planJumpToMessage } from "../lib/messageJump";
 import { groupRunFlags } from "../lib/groupRuns";
 import { computeAttachMenuPosition } from "../lib/attachMenuPosition";
-import { isLastOfRun } from "../lib/messageRuns";
+import { isImageGroupLastOfRun, isLastOfRun } from "../lib/messageRuns";
 import { noteAttachmentId } from "../lib/attachments";
 import { micButtonClassName, voiceLabel } from "../lib/voiceRecorder";
 import { VoiceRecorder } from "./VoiceRecorder";
@@ -1756,25 +1756,48 @@ export function ThreadView({
     return acting;
   }, [windowedMessages, stickerPackTransfers]);
 
-  // Expand a stack downward: capture scrollTop at the tap and
-  // hold it across the expansion commits (800ms covers the deck
-  // animation + stagger and the expanded images resolving), and
-  // release the pin (the user is reading the expanded images, not
-  // the thread tail). The tapped image stays exactly in place;
-  // the rest slide out below it.
-  const expandImageGroup = useCallback((group: ImageGroup) => {
-    expandHoldRef.current = {
-      scrollTop: listRef.current?.scrollTop ?? 0,
-      expiresAt: Date.now() + 800,
-    };
-    pinnedToBottomRef.current = false;
-    setScrolledUp(true);
-    setExpandedImageGroups((prev) => {
-      const next = new Set(prev);
-      next.add(group.key);
-      return next;
-    });
-  }, []);
+  // Expand a stack (Kristin 2026-12-02, mobile parity): first
+  // scroll the top photo quickly to the top of the list, THEN
+  // expand so the rest flow out below it in the staggered deck
+  // animation — she ends at the top photo and scrolls down
+  // through the rest. The hold keeps scrollTop at the landed
+  // position across the expansion commits; the pin releases
+  // (she is reading the expanded images, not the thread tail).
+  const expandImageGroup = useCallback(
+    (group: ImageGroup) => {
+      pinnedToBottomRef.current = false;
+      setScrolledUp(true);
+      const el = listRef.current;
+      const leader = document.getElementById(`message-${group.key}`);
+      const expand = () => {
+        if (el) {
+          expandHoldRef.current = {
+            scrollTop: el.scrollTop,
+            expiresAt: Date.now() + 1400,
+          };
+        }
+        setExpandedImageGroups((prev) => {
+          const next = new Set(prev);
+          next.add(group.key);
+          return next;
+        });
+      };
+      if (el && leader) {
+        const target =
+          el.scrollTop +
+          (leader.getBoundingClientRect().top -
+            el.getBoundingClientRect().top) -
+          (topBarHeight + 16);
+        if (Math.abs(target - el.scrollTop) > 4) {
+          el.scrollTo({ top: target, behavior: "smooth" });
+          window.setTimeout(expand, 320);
+          return;
+        }
+      }
+      expand();
+    },
+    [topBarHeight],
+  );
 
   // Save one received image / a whole stack, with the toast
   // confirmation. Cancel resolves 0/false — no toast then.
@@ -3300,10 +3323,18 @@ export function ThreadView({
           // of a run from one sender. Computed over the rendered
           // window, like `groupRuns` above: a missing next
           // neighbour (window edge) counts as a run boundary.
+          // A collapsed stack is judged from its LAST photo
+          // against the message after the whole group: a
+          // same-sender text/emoji right after it takes the
+          // time, the stack pill shows none.
           const lastOfRun =
-            (groupCollapsed && isGroupLeader) ||
-            isPackLeader ||
-            isLastOfRun(rawMessage, windowedMessages[index + 1]);
+            groupCollapsed && isGroupLeader && imageGroup
+              ? isImageGroupLastOfRun(
+                  groupLastMessage ?? rawMessage,
+                  windowedMessages[index + imageGroup.messageIds.length],
+                )
+              : isPackLeader ||
+                isLastOfRun(rawMessage, windowedMessages[index + 1]);
           // Round 17 — a message that is only emoji (1–3) renders big
           // with no bubble background; the timestamp stays below the
           // emoji. Media messages never take the big-emoji path (mobile
@@ -3542,7 +3573,7 @@ export function ThreadView({
             style={
               groupExpanded
                 ? {
-                    animationDelay: `${Math.min(groupPosition, 5) * 45}ms`,
+                    animationDelay: `${Math.min(groupPosition, 5) * 90}ms`,
                   }
                 : undefined
             }

@@ -12,7 +12,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
-const { BURST_GAP_MS, isLastOfRun } = await import(
+const { BURST_GAP_MS, isImageGroupLastOfRun, isLastOfRun } = await import(
   "../src/lib/messageRuns.ts"
 );
 
@@ -106,5 +106,26 @@ describe("isLastOfRun", () => {
   test("consecutive outgoing bubbles form one run", () => {
     assert.equal(isLastOfRun(out(BASE), out(BASE + 5_000)), false);
     assert.equal(isLastOfRun(out(BASE + 5_000), undefined), true);
+  });
+});
+
+describe("isImageGroupLastOfRun", () => {
+  test("stack followed by same-sender emoji leaves the time to the emoji", () => {
+    // Kristin 2026-12-02: grouped photos right before an emoji
+    // from the same sender — no time on the stack pill, the
+    // emoji bubble (last of the run) carries it.
+    const lastPhoto = m("A", BASE + 30_000);
+    const emoji = m("A", BASE + 60_000);
+    assert.equal(isImageGroupLastOfRun(lastPhoto, emoji), false);
+    assert.equal(isLastOfRun(emoji, undefined), true);
+  });
+
+  test("stack at the end of a run keeps its time", () => {
+    const lastPhoto = m("A", BASE + 30_000);
+    assert.equal(isImageGroupLastOfRun(lastPhoto, undefined), true);
+    assert.equal(
+      isImageGroupLastOfRun(lastPhoto, m("B", BASE + 60_000)),
+      true,
+    );
   });
 });

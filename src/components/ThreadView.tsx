@@ -3425,7 +3425,10 @@ export function ThreadView({
           const joinedCaption =
             captionedMediaBubble &&
             imageGroup === undefined &&
-            visualMediaCount === 1;
+            visualMediaCount === 1 &&
+            // An emoji-only caption never joins: big, no fill,
+            // below the fully rounded image (mobile mirror).
+            !isEmojiOnlyMessage(message.body);
           const captionRendered =
             captionedMediaBubble || groupCaptions.length > 0;
           // The hover strip (copy / react / 3-dots): hidden while the
@@ -3563,6 +3566,26 @@ export function ThreadView({
                 </div>
             );
           };
+          // Caption-path fix (mobile mirror): a regular
+          // (non-joined) caption is narrower than the media, so
+          // the reaction chip anchors inside the caption bubble
+          // instead of the wrap — wrap anchoring floated it far
+          // right of a short caption.
+          const captionAnchorsReaction = captionRendered && !joinedCaption;
+          const reactionChip = message.reaction ? (
+            <button
+              type="button"
+              className="reaction-chip"
+              onClick={(e) => {
+                e.stopPropagation();
+                openReactionsPopup(message, e.currentTarget);
+              }}
+              aria-label="React to message"
+              title="React"
+            >
+              {message.reaction}
+            </button>
+          ) : null;
           return (
           <Fragment key={message.id}>
             {prefixRows}
@@ -3872,7 +3895,7 @@ export function ThreadView({
                   groupCaptions.map((caption, captionIndex) => (
                     <div
                       key={caption.messageId}
-                      className={`bubble bubble-media-caption bubble-media-caption-regular${bubblePlain ? " bubble-plain" : ""}`}
+                      className={`bubble bubble-media-caption bubble-media-caption-regular${bubblePlain ? " bubble-plain" : ""}${isEmojiOnlyMessage(caption.body) ? " big-emoji-caption" : ""}${captionIndex === groupCaptions.length - 1 ? " reaction-anchor" : ""}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         handleBubbleClick(
@@ -3892,6 +3915,8 @@ export function ThreadView({
                       />
                       {captionIndex === groupCaptions.length - 1 &&
                         renderMeta(false)}
+                      {captionIndex === groupCaptions.length - 1 &&
+                        reactionChip}
                     </div>
                   ))
                 ) : captionedMediaBubble ? (
@@ -3907,7 +3932,7 @@ export function ThreadView({
                   // caption, never in a bubble; captionless media
                   // keeps the overlay time.
                   <div
-                    className={`bubble bubble-media-caption${joinedCaption ? "" : " bubble-media-caption-regular"}${bubblePlain ? " bubble-plain" : ""}`}
+                    className={`bubble bubble-media-caption${joinedCaption ? "" : " bubble-media-caption-regular"}${bubblePlain ? " bubble-plain" : ""}${!joinedCaption && isEmojiOnlyMessage(message.body) ? " big-emoji-caption" : ""}${captionAnchorsReaction ? " reaction-anchor" : ""}`}
                     onClick={(e) => {
                       e.stopPropagation();
                       handleBubbleClick(message, e.currentTarget);
@@ -3921,6 +3946,7 @@ export function ThreadView({
                       resolveContactName={resolveContactName}
                     />
                     {renderMeta(false)}
+                    {captionAnchorsReaction && reactionChip}
                   </div>
                 ) : (
                   showCaption && (
@@ -3982,20 +4008,7 @@ export function ThreadView({
                   tapped bubble's emoji over the menu's reaction row;
                   that is accepted — the menu's own row highlights the
                   applied reaction.) */}
-              {message.reaction && (
-                <button
-                  type="button"
-                  className="reaction-chip"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    openReactionsPopup(message, e.currentTarget);
-                  }}
-                  aria-label="React to message"
-                  title="React"
-                >
-                  {message.reaction}
-                </button>
-              )}
+              {!captionAnchorsReaction && reactionChip}
               {/* Round 71, group UI — the sender's avatar at the
                   bottom-left corner of the bubble, overlapping it
                   with a canvas-colored ring (the cut-out look).

@@ -47,7 +47,7 @@ export interface ImageGroup {
   messageIds: string[];
   /** Every image in the group, in thread order. */
   images: GroupedImage[];
-  /** Total image count (the pill reads this, even past 5). */
+  /** Total image count (the pill reads this, even past 3). */
   count: number;
   /**
    * Member captions in thread order (empty when none). Rendered as
@@ -58,7 +58,7 @@ export interface ImageGroup {
 }
 
 /** The stack shows at most this many layers; the rest hide. */
-export const MAX_STACK_LAYERS = 5;
+export const MAX_STACK_LAYERS = 3;
 
 /** The count pill's label: "2 Photos", "5 Photos". */
 export function imageGroupLabel(count: number): string {

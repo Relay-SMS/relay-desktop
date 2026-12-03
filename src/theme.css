@@ -2003,6 +2003,10 @@ span.staged-chip-thumb svg {
 .bubble.bubble-media > .bubble-media-caption-regular {
   align-self: flex-start;
   width: auto;
+  /* Cap at the image width (350px), never image + save disc
+     (Kristin 2026-12-03: the wide caption floated the heart
+     reaction far right until expansion narrowed it). */
+  max-width: 350px;
   border-radius: 18px;
   flex-direction: column;
   align-items: stretch;
@@ -2161,6 +2165,30 @@ span.staged-chip-thumb svg {
 
 .message-row.outgoing .bubble.bubble-media > .bubble-media-caption .bubble-meta .bubble-status {
   color: inherit;
+}
+
+/* Caption-path fix: the chip anchors inside a regular caption
+   bubble (narrower than the media) instead of the wrap. */
+.bubble-media-caption.reaction-anchor {
+  position: relative;
+}
+
+/* Emoji-only caption: big, no bubble fill — the standalone
+   big-emoji treatment (mobile mirror). */
+.message-row .bubble.bubble-media > .bubble-media-caption.big-emoji-caption {
+  background: transparent;
+}
+
+.bubble.bubble-media > .bubble-media-caption.big-emoji-caption .bubble-body {
+  font-size: 64px;
+  line-height: 1.15;
+}
+
+.message-row.outgoing
+  .bubble.bubble-media
+  > .bubble-media-caption.big-emoji-caption
+  .bubble-meta {
+  color: var(--bubble-meta-incoming);
 }
 
 .reaction-chip {
@@ -7478,11 +7506,12 @@ button.detail-encrypt-box:hover {
   margin: auto;
 }
 
-/* On a collapsed stack the peek layers extend ~28px past the
-   front image (4 layers x 7px); the save disc clears them by
-   the same 30px, like the mobile grouped mockup. */
+/* On a collapsed stack the peek layers extend ~14px past the
+   front image (fan-out max 3 images: front + 2 peeks x 7px,
+   Kristin 2026-12-03); the save disc clears them by the same
+   30px + 5px, like mobile. */
 .bubble.image-stack-bubble .image-save-button {
-  left: calc(100% + 58px);
+  left: calc(100% + 49px);
 }
 
 .image-save-button:hover {

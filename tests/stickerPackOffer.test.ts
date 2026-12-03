@@ -109,3 +109,35 @@ describe("stickerPackTransfersByMessageId", () => {
     assert.equal(byId.size, 0);
   });
 });
+
+describe("chunked sticker and HD media", () => {
+  test("single sticker and media chunks group with kind and caption", () => {
+    const sticker = [1, 2].map((i) => ({
+      id: `s${i}`,
+      body: "",
+      isOutgoing: false,
+      syncAttachments: [{
+        id: `sa${i}`,
+        fileName: `relay-sticker-${transfer}-${i}-of-2.webp.part`,
+        localPath: "/cache/x",
+        sizeBytes: 1000,
+      }],
+    }));
+    const media = [1, 2].map((i) => ({
+      id: `v${i}`,
+      body: i === 1 ? "caption" : "",
+      isOutgoing: true,
+      syncAttachments: [{
+        id: `va${i}`,
+        fileName: `relay-media-${transfer}-${i}-of-2.mp4.part`,
+        localPath: "/cache/x",
+        sizeBytes: 1000,
+      }],
+    }));
+    const byId = stickerPackTransfersByMessageId([...sticker, ...media]);
+    assert.equal(byId.get("s1")?.transfer.kind, "sticker");
+    assert.equal(byId.get("s1")?.transfer.complete, true);
+    assert.equal(byId.get("v1")?.transfer.kind, "media");
+    assert.equal(byId.get("v1")?.transfer.caption, "caption");
+  });
+});

@@ -24,7 +24,7 @@
  * (gzipped Lottie JSON, rendered with lottie-web). `.webm` stickers
  * are NOT accepted (paused on both sides).
  */
-import { pngDimensions, webpDimensions } from "./stickers";
+import { pngDimensions, webpDimensions } from "./stickers.ts";
 
 export const STICKER_PACK_FORMAT = "relay-sticker-pack";
 export const STICKER_PACK_VERSION = 1;
@@ -155,6 +155,27 @@ export function sortStickerPacks<T extends { title: string }>(
   return [...packs].sort((a, b) => compareStickerPackTitles(a.title, b.title));
 }
 
+/**
+ * Packs in display order: a manual drag order (pack ids, mobile's
+ * reorder) wins for the packs it names; packs it doesn't name
+ * (newly installed) follow alphabetically until reordered.
+ */
+export function orderStickerPacks<T extends { id: string; title: string }>(
+  packs: readonly T[],
+  orderIds: readonly string[],
+): T[] {
+  if (orderIds.length === 0) return sortStickerPacks(packs);
+  const rank = new Map(orderIds.map((id, i) => [id, i]));
+  return [...packs].sort((a, b) => {
+    const ra = rank.get(a.id);
+    const rb = rank.get(b.id);
+    if (ra !== undefined && rb !== undefined) return ra - rb;
+    if (ra !== undefined) return -1;
+    if (rb !== undefined) return 1;
+    return compareStickerPackTitles(a.title, b.title);
+  });
+}
+
 /** One picker section: the built-in Relay pack, or an installed pack. */
 export type StickerPackSection<T> =
   | { kind: "built-in"; title: string }
@@ -170,18 +191,33 @@ export type StickerPackSection<T> =
 export function stickerPackSections<T extends { title: string }>(
   packs: readonly T[],
   includeBuiltIn = true,
+  manualOrder = false,
 ): StickerPackSection<T>[] {
-  const sections: StickerPackSection<T>[] = [
-    ...(includeBuiltIn
-      ? [{ kind: "built-in" as const, title: BUILT_IN_RELAY_PACK_TITLE }]
-      : []),
-    ...packs.map((pack) => ({
-      kind: "pack" as const,
-      title: pack.title,
-      pack,
-    })),
-  ];
-  return sections.sort((a, b) => compareStickerPackTitles(a.title, b.title));
+  const packSections = packs.map((pack) => ({
+    kind: "pack" as const,
+    title: pack.title,
+    pack,
+  }));
+  if (!manualOrder) {
+    const sections: StickerPackSection<T>[] = [
+      ...(includeBuiltIn
+        ? [{ kind: "built-in" as const, title: BUILT_IN_RELAY_PACK_TITLE }]
+        : []),
+      ...packSections,
+    ];
+    return sections.sort((a, b) => compareStickerPackTitles(a.title, b.title));
+  }
+  // Manual order overrides alphabetical for installed packs; the
+  // built-in Relay section still slots in by title (mobile).
+  if (!includeBuiltIn) return packSections;
+  const at = packSections.findIndex(
+    (section) =>
+      compareStickerPackTitles(BUILT_IN_RELAY_PACK_TITLE, section.title) < 0,
+  );
+  const builtIn = { kind: "built-in" as const, title: BUILT_IN_RELAY_PACK_TITLE };
+  return at === -1
+    ? [...packSections, builtIn]
+    : [...packSections.slice(0, at), builtIn, ...packSections.slice(at)];
 }
 
 /** The MIME type a sticker file sends/renders as. */

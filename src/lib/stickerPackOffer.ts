@@ -63,6 +63,12 @@ export interface StickerPackTransfer {
   lastMessageId: string;
   /** Every chunk has arrived — the zip can be reassembled. */
   complete: boolean;
+  /** pack = sticker pack zip; sticker = one chunked sticker; media = HD photo/video. */
+  kind: "pack" | "sticker" | "media";
+  /** Sticker/media extension (webp/png/tgs/jpg/mp4/…), null for packs. */
+  extension: string | null;
+  /** Caption from the leader chunk (HD media), else "". */
+  caption: string;
 }
 
 /** One chunk message's place in its transfer. */
@@ -76,6 +82,60 @@ export const STICKER_PACK_MAX_CHUNKS = 64;
 
 const CHUNK_NAME =
   /^relay-sticker-pack-([0-9a-fA-F]{16,64})-(\d{1,3})-of-(\d{1,3})\.zippart$/;
+const SINGLE_CHUNK_NAME =
+  /^relay-sticker-([0-9a-fA-F]{16,64})-(\d{1,3})-of-(\d{1,3})\.(webp|png|tgs)\.part$/;
+const MEDIA_CHUNK_NAME =
+  /^relay-media-([0-9a-fA-F]{16,64})-(\d{1,3})-of-(\d{1,3})\.([a-z0-9]{3,4})\.part$/;
+const PHOTO_EXTENSIONS = new Set(["jpg", "jpeg", "png", "webp", "gif", "heic", "heif"]);
+const VIDEO_EXTENSIONS = new Set(["mp4", "mov", "webm", "3gp", "mkv"]);
+
+export function parseChunkName(fileName: string | null): {
+  transferId: string;
+  index: number;
+  total: number;
+  kind: "pack" | "sticker" | "media";
+  extension: string | null;
+} | null {
+  if (fileName === null) return null;
+  const name = fileName.trim();
+  const pack = parseStickerPackChunk(name);
+  if (pack !== null) return { ...pack, kind: "pack", extension: null };
+  const single = SINGLE_CHUNK_NAME.exec(name);
+  if (single !== null) {
+    const index = Number(single[2]);
+    const total = Number(single[3]);
+    if (total < 2 || total > 16 || index < 1 || index > total) return null;
+    return {
+      transferId: single[1].toLowerCase(),
+      index,
+      total,
+      kind: "sticker",
+      extension: single[4],
+    };
+  }
+  const media = MEDIA_CHUNK_NAME.exec(name);
+  if (media !== null) {
+    const index = Number(media[2]);
+    const total = Number(media[3]);
+    const ext = media[4];
+    const cap = VIDEO_EXTENSIONS.has(ext)
+      ? 64
+      : PHOTO_EXTENSIONS.has(ext)
+        ? 32
+        : 0;
+    if (cap === 0 || total < 2 || total > cap || index < 1 || index > total) {
+      return null;
+    }
+    return {
+      transferId: media[1].toLowerCase(),
+      index,
+      total,
+      kind: "media",
+      extension: ext,
+    };
+  }
+  return null;
+}
 
 /** Parses a chunk file name, or null when it is not a pack chunk. */
 export function parseStickerPackChunk(
@@ -118,6 +178,9 @@ export function stickerPackTransfersByMessageId(
     leaderMessageId: string;
     lastMessageId: string;
     messageIds: string[];
+    kind: "pack" | "sticker" | "media";
+    extension: string | null;
+    caption: string;
   }
   const byKey = new Map<string, Accumulator>();
   for (const message of messages) {
@@ -129,17 +192,18 @@ export function stickerPackTransfersByMessageId(
     if (
       sole === null ||
       sole.isNote === true ||
-      message.body.trim() !== "" ||
       message.attachment !== undefined ||
       (message.replyToMessageId !== undefined &&
         message.replyToMessageId !== null)
     ) {
       continue;
     }
-    const chunk = parseStickerPackChunk(sole.fileName);
+    const chunk = parseChunkName(sole.fileName);
     if (chunk === null) continue;
+    // Only HD media carries a caption body; pack/sticker chunks are blank.
+    if (chunk.kind !== "media" && message.body.trim() !== "") continue;
     const incoming = !message.isOutgoing;
-    const key = `${chunk.transferId}|${incoming ? "in" : "out"}|${message.address ?? ""}`;
+    const key = `${chunk.transferId}:${chunk.kind}:${chunk.extension ?? ""}|${incoming ? "in" : "out"}|${message.address ?? ""}`;
     let acc = byKey.get(key);
     if (acc === undefined) {
       acc = {
@@ -150,6 +214,9 @@ export function stickerPackTransfersByMessageId(
         leaderMessageId: message.id,
         lastMessageId: message.id,
         messageIds: [],
+        kind: chunk.kind,
+        extension: chunk.extension,
+        caption: chunk.kind === "media" ? message.body : "",
       };
       byKey.set(key, acc);
     }
@@ -176,6 +243,9 @@ export function stickerPackTransfersByMessageId(
       complete:
         parts.length === acc.total &&
         parts.every((part, i) => part.index === i + 1),
+      kind: acc.kind,
+      extension: acc.extension,
+      caption: acc.caption,
     };
     for (const messageId of acc.messageIds) {
       byMessageId.set(messageId, {

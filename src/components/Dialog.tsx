@@ -14,6 +14,8 @@ interface DialogProps {
   destructive?: boolean;
   /** Disables the primary button (e.g. until a form in `children` is valid). */
   confirmDisabled?: boolean;
+  /** Extra class on the card (e.g. a wider manage dialog). */
+  className?: string;
   onConfirm?: () => void;
   onClose: () => void;
 }
@@ -31,6 +33,7 @@ export function Dialog({
   cancelLabel,
   destructive,
   confirmDisabled,
+  className,
   onConfirm,
   onClose,
 }: DialogProps) {
@@ -49,7 +52,7 @@ export function Dialog({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="dialog-card" role="dialog" aria-modal="true" aria-label={title}>
+      <div className={`dialog-card${className ? ` ${className}` : ""}`} role="dialog" aria-modal="true" aria-label={title}>
         {/* The shared top-right X (`.dialog-close`, like New group /
             New message) — only where a Cancel button exists (i.e. a
             confirm action): the X is the second way to cancel.

@@ -8,19 +8,13 @@
  *
  * Signal CDN note: `cdn.signal.org` serves a self-signed
  * certificate issued by Signal itself, in no public trust store —
- * the phone pins Signal's root CA to fetch packs. The desktop's
- * HTTP plugin validates against the system store, so this fetch
- * is expected to fail TLS validation until the Rust side gains
- * the same pin (a CI-only change, deliberately not made here).
- * The full pipeline (link parse → HKDF → decrypt → proto →
- * assemble → install) is implemented and unit-tested; the fetch
- * failure surfaces as the honest "couldn't be downloaded" message.
- * ZIP / image import work today, and packs installed on the phone
- * arrive through pack sync once the phone sends them.
+ * like the phone, the Rust side pins Signal's root CA for this
+ * fetch only (`signal_stickers.rs`: that CA is the client's only
+ * trust root, hostname verification kept). The frontend passes
+ * just the pack/sticker ids; Rust builds the one CDN URL itself.
  */
 import { invoke } from "@tauri-apps/api/core";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
-import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
 import { base64urlDecode } from "./attachments";
 import {
   assembleFromImages,
@@ -201,20 +195,52 @@ export async function pickStickerImages(): Promise<
   return paths.length === 0 ? { cancelled: true } : { paths };
 }
 
+/** One picked image staged in the add-images rows (mobile's flow). */
+export interface PickedStickerImage {
+  name: string;
+  bytes: Uint8Array;
+  emoji: string;
+}
+
+/** Read picked image paths into staged rows for rename/emoji editing. */
+export async function readPickedStickerImages(
+  paths: string[],
+): Promise<PickedStickerImage[]> {
+  const picked: PickedStickerImage[] = [];
+  for (const path of paths) {
+    const bytes = await readPickedFile(path);
+    if (bytes !== null) {
+      picked.push({ name: baseName(path), bytes, emoji: "😀" });
+    }
+  }
+  return picked;
+}
+
+export async function installPackFromImageEntries(
+  entries: PickedStickerImage[],
+  title: string,
+): Promise<PackInstallOutcome> {
+  if (entries.length === 0) {
+    return { ok: false, message: packImportErrorMessage("no_valid") };
+  }
+  return finishInstall(
+    await assembleFromImages(
+      new Map(entries.map((e) => [e.name, e.bytes])),
+      title,
+      null,
+      normalizeStickerImage,
+      new Map(entries.map((e) => [e.name, e.emoji])),
+    ),
+  );
+}
+
 export async function installPackFromImages(
   paths: string[],
   title: string,
 ): Promise<PackInstallOutcome> {
-  const images = new Map<string, Uint8Array>();
-  for (const path of paths) {
-    const bytes = await readPickedFile(path);
-    if (bytes !== null) images.set(baseName(path), bytes);
-  }
-  if (images.size === 0) {
-    return { ok: false, message: packImportErrorMessage("no_valid") };
-  }
-  return finishInstall(
-    await assembleFromImages(images, title, null, normalizeStickerImage),
+  return installPackFromImageEntries(
+    await readPickedStickerImages(paths),
+    title,
   );
 }
 
@@ -242,8 +268,7 @@ export async function installPackFromLink(
   if (keys === null) {
     return { ok: false, message: packImportErrorMessage("decrypt_failed") };
   }
-  const base = `https://cdn.signal.org/stickers/${link.packId}`;
-  const manifestBlob = await fetchCapped(`${base}/manifest.proto`);
+  const manifestBlob = await fetchCapped(link.packId, null);
   if (manifestBlob === null) {
     return { ok: false, message: packImportErrorMessage("download_failed") };
   }
@@ -256,7 +281,7 @@ export async function installPackFromLink(
   const stickerBytesById = new Map<number, Uint8Array>();
   let downloaded = 0;
   for (const stickerId of manifest.stickerIds) {
-    const blob = await fetchCapped(`${base}/full/${stickerId}`);
+    const blob = await fetchCapped(link.packId, stickerId);
     if (blob === null) {
       return { ok: false, message: packImportErrorMessage("download_failed") };
     }
@@ -280,22 +305,25 @@ export async function installPackFromLink(
   );
 }
 
-async function fetchCapped(url: string): Promise<Uint8Array | null> {
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 30_000);
+/**
+ * One encrypted pack blob from Signal's CDN, through the Rust
+ * command that pins Signal's root CA (see the header note).
+ * `stickerId: null` is the manifest. Rust caps the blob and
+ * times out at 30 s; the pack-total cap stays here.
+ */
+async function fetchCapped(
+  packId: string,
+  stickerId: number | null,
+): Promise<Uint8Array | null> {
   try {
-    const response = await tauriFetch(url, {
-      method: "GET",
-      signal: controller.signal,
-      headers: { "User-Agent": "Relay/1.0 (Desktop)" },
+    const base64url = await invoke<string>("fetch_signal_sticker_blob", {
+      packId,
+      stickerId,
     });
-    if (response.status !== 200) return null;
-    const bytes = new Uint8Array(await response.arrayBuffer());
+    const bytes = base64urlDecode(base64url);
     return bytes.length > MAX_PACK_DOWNLOAD_BYTES ? null : bytes;
   } catch {
     return null;
-  } finally {
-    window.clearTimeout(timer);
   }
 }
 

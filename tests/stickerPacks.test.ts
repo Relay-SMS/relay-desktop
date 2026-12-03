@@ -20,6 +20,7 @@ import {
   manifestForPack,
   MAX_STICKERS_PER_PACK,
   mergeSyncedPacks,
+  orderStickerPacks,
   packImportErrorMessage,
   parseRelayManifest,
   parseSignalManifestProto,
@@ -817,5 +818,34 @@ describe("thread sticker classification (animated)", () => {
     assert.equal(stickerSendFileName("0.webp"), "sticker-0.webp");
     assert.equal(stickerSendFileName("sticker-0.webp", true), "sticker-0.png");
     assert.equal(stickerSendFileName("a/b/2.tgs", true), "sticker-2.png");
+  });
+});
+
+describe("manual pack order", () => {
+  const packs = [
+    { id: "a", title: "Alpha" },
+    { id: "b", title: "Beta" },
+    { id: "c", title: "Cats" },
+  ];
+  test("manual order overrides alphabetical, new packs follow", () => {
+    assert.deepEqual(
+      orderStickerPacks(packs, ["c", "a"]).map((p) => p.id),
+      ["c", "a", "b"],
+    );
+    assert.deepEqual(
+      orderStickerPacks(packs, []).map((p) => p.id),
+      ["a", "b", "c"],
+    );
+  });
+  test("sections keep manual order, Relay slots by title", () => {
+    const ordered = orderStickerPacks(packs, ["c", "a", "b"]);
+    assert.deepEqual(
+      stickerPackSections(ordered, true, true).map((s) => s.title),
+      ["Cats", "Alpha", "Beta", "Relay"],
+    );
+    assert.deepEqual(
+      stickerPackSections(packs, true).map((s) => s.title),
+      ["Alpha", "Beta", "Cats", "Relay"],
+    );
   });
 });

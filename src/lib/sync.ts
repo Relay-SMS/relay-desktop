@@ -6480,6 +6480,26 @@ export class SyncEngine {
     if (typeof payload.read_at === "number") {
       patch.readAt = payload.read_at;
       patch.status = "read";
+    } else if (
+      patch.status === "sending" ||
+      patch.status === "sent" ||
+      patch.status === "delivered"
+    ) {
+      // Read is monotonic: a late carrier "delivered" frame can
+      // land after the read receipt (peer already reacted, mobile
+      // shows Read) and must not demote the stored status back.
+      const existing = await getMessageById(messageId).catch(() => null);
+      if (
+        existing !== null &&
+        existing.isOutgoing &&
+        (existing.status === "read" ||
+          (existing.readAt !== undefined && existing.readAt !== null))
+      ) {
+        patch.status = "read";
+        if (existing.readAt !== undefined && existing.readAt !== null) {
+          patch.readAt = existing.readAt;
+        }
+      }
     }
     if (typeof payload.read === "boolean") patch.read = payload.read;
     if (typeof payload.starred === "boolean") patch.starred = payload.starred;

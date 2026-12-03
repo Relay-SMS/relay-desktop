@@ -9,7 +9,7 @@
 /** The invite message copied to the clipboard from Settings →
  * "Invite your friends" (mobile shares this same text). */
 export const INVITE_TEXT =
-  "Join me on Relay for private SMS messaging across your devices. https://getrelaysms.com";
+  "Join me on Relay for private SMS messaging across your devices. https://getrelaysms.com/download/";
 
 /** The Relay support address, shown on Settings → About → Support. */
 export const SUPPORT_EMAIL = "support@getrelaysms.com";

@@ -649,7 +649,22 @@ export async function upsertMessages(messages: Message[]): Promise<void> {
   if (messages.length === 0) return;
   const db = await getDb();
   const update = MESSAGE_COLUMNS.slice(1)
-    .map((c) => `${c} = excluded.${c}`)
+    .map((c) => {
+      // Read is monotonic across re-syncs too: a batch row whose
+      // wire status is still "delivered" (or which omits read_at)
+      // must not erase a first-read stamp already stored.
+      if (c === "read_at") {
+        return "read_at = COALESCE(excluded.read_at, messages.read_at)";
+      }
+      if (c === "status") {
+        return (
+          "status = CASE WHEN messages.read_at IS NOT NULL " +
+          "AND excluded.status IN ('sending', 'sent', 'delivered') " +
+          "THEN 'read' ELSE excluded.status END"
+        );
+      }
+      return `${c} = excluded.${c}`;
+    })
     .join(", ");
   for (let i = 0; i < messages.length; i += 100) {
     const chunk = messages.slice(i, i + 100);

@@ -26,6 +26,12 @@ tauri-plugin-opener = "2"
 # adds no new crate or version — only the dependency edge).
 open = "5"
 tauri-plugin-http = "2"
+# Signal sticker CDN fetch (see `src/signal_stickers.rs`): reqwest is
+# already in the tree via tauri-plugin-http (same 0.12 line), so this
+# direct dependency adds no new crate or version — only the edge.
+# `rustls-tls-manual-roots` + default-features off: the sticker client
+# trusts ONLY Signal's pinned root CA, no built-in roots.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots"] }
 tauri-plugin-sql = { version = "2", features = ["sqlite"] }
 # Slice 4 — attachment bytes cache on disk (local file IO only, no
 # network, no telemetry). Scoped to $APPDATA/attachments/** in

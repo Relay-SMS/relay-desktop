@@ -1494,7 +1494,7 @@ button.list-banner {
 }
 
 .message-row:has(.reaction-chip) {
-  margin-bottom: 14px;
+  margin-bottom: 19px;
 }
 
 /* Round 71, group UI — the sender's avatar on an incoming group
@@ -2203,7 +2203,12 @@ span.staged-chip-thumb svg {
 
 .reaction-chip {
   position: absolute;
-  bottom: -12px;
+  /* Hang lower than the old -12px: at that offset the chip's top
+     half covered the bubble's last text/meta line. -17px leaves
+     only a slight overlap with the bubble edge (mobile look);
+     the reaction row's 19px bottom margin keeps the next
+     message clear. */
+  bottom: -17px;
   padding: 2px 6px;
   border-radius: 12px;
   background: var(--surface-high);
@@ -7594,6 +7599,31 @@ button.detail-encrypt-box:hover {
   z-index: 6;
 }
 
+/* Uniform gallery tile (Kristin 2026-12-03): every collapsed
+   stack member cover-crops to the same 350×474 tile (mobile's
+   240×325 ratio at desktop width), whatever its real height —
+   a taller peek photo never pokes out below the front card.
+   Expanded members keep their actual aspect (the base
+   .bubble-image rule). The inline aspect-ratio synced images
+   carry must not win inside the stack. */
+.bubble.image-stack-bubble .bubble-image,
+.bubble.image-stack-bubble .sync-attachment.sync-media-placeholder {
+  width: 350px;
+  height: 474px;
+  max-width: 100%;
+  max-height: none;
+  aspect-ratio: auto;
+  object-fit: cover;
+}
+
+.bubble.image-stack-bubble .image-stack-layer .bubble-image,
+.bubble.image-stack-bubble
+  .image-stack-layer
+  .sync-attachment.sync-media-placeholder {
+  width: 100%;
+  height: 100%;
+}
+
 /* Count pill, top-left inside the front image ("5 Photos"). */
 .image-group-pill {
   position: absolute;
@@ -7808,4 +7838,247 @@ button.detail-encrypt-box:hover {
 .vault-pin-unlock:disabled {
   opacity: 0.5;
   cursor: default;
+}
+
+/* Manage sticker packs popup (mobile's packs screen, Kristin
+   2026-12-03): URL pill + blue +, Add pack / Add images cards,
+   staged image rows, installed packs with drag reorder. */
+.dialog-card.sticker-manage-card {
+  width: 520px;
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+}
+
+.sticker-manage {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.sticker-manage-url-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.sticker-manage-url-pill {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  height: 44px;
+  border-radius: 22px;
+  background: var(--surface-high);
+  padding: 0 6px 0 16px;
+}
+
+.sticker-manage-url {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  font-size: 14px;
+  color: var(--on-surface);
+}
+
+.sticker-manage-url::placeholder {
+  color: var(--on-surface-variant);
+}
+
+.sticker-manage-help {
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 1.5px solid var(--on-surface-variant);
+  color: var(--on-surface-variant);
+  font-size: 15px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sticker-manage-help:hover {
+  color: var(--on-surface);
+  border-color: var(--on-surface);
+}
+
+.sticker-manage-plus {
+  flex-shrink: 0;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: var(--brand);
+  color: #fff;
+  font-size: 24px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sticker-manage-plus:disabled {
+  opacity: 0.45;
+}
+
+.sticker-manage-cards {
+  display: flex;
+  gap: 12px;
+}
+
+.sticker-manage-card-button {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 18px 12px;
+  border-radius: 24px;
+  background: var(--surface-high);
+  color: var(--on-surface-variant);
+  font-size: 14px;
+}
+
+.sticker-manage-card-button:hover:not(:disabled) {
+  color: var(--on-surface);
+}
+
+/* Selected card: blue highlight, white icon, white text at 50%. */
+.sticker-manage-card-button.selected {
+  background: var(--brand);
+  color: #fff;
+}
+
+.sticker-manage-card-button.selected span {
+  color: rgba(255, 255, 255, 0.5);
+}
+
+.sticker-manage-heading {
+  margin: 4px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--on-surface-variant);
+}
+
+.sticker-manage-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sticker-manage-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: 24px;
+  background: var(--surface-high);
+}
+
+.sticker-manage-row.dragging {
+  opacity: 0.6;
+}
+
+.sticker-manage-drag {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 2px;
+  cursor: grab;
+  color: var(--on-surface-variant);
+}
+
+.sticker-manage-drag span {
+  display: block;
+  width: 16px;
+  height: 2px;
+  border-radius: 1px;
+  background: currentColor;
+}
+
+.sticker-manage-cover,
+.sticker-manage-thumb {
+  flex-shrink: 0;
+  width: 44px;
+  height: 44px;
+  object-fit: contain;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 28px;
+}
+
+.sticker-manage-pack-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.sticker-manage-pack-title {
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sticker-manage-pack-count {
+  font-size: 12px;
+  color: var(--on-surface-variant);
+}
+
+.sticker-manage-trash {
+  flex-shrink: 0;
+  color: var(--danger);
+  display: flex;
+  padding: 4px;
+}
+
+.sticker-manage-filename {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--on-surface);
+  min-width: 0;
+}
+
+.sticker-manage-filename span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sticker-manage-emoji {
+  flex-shrink: 0;
+  font-size: 24px;
+  padding: 2px 6px;
+  border-radius: 12px;
+}
+
+.sticker-manage-emoji:hover {
+  background: var(--surface-raised);
+}
+
+.sticker-manage-add {
+  height: 48px;
+  border-radius: 24px;
+  background: var(--brand);
+  color: #fff;
+  font-size: 15px;
+}
+
+.sticker-manage-add:disabled {
+  opacity: 0.45;
+}
+
+.sticker-manage-emoji-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(44px, 1fr));
+  gap: 2px;
+  max-height: 280px;
+  overflow-y: auto;
 }

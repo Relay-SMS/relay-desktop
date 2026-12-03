@@ -23,6 +23,7 @@ mod mic_test;
 mod notes_crypto;
 mod notifications;
 mod ringtone;
+mod signal_stickers;
 mod sync;
 mod voice_capture;
 
@@ -1723,6 +1724,7 @@ pub fn run() {
             notes_crypto::notes_decrypt_bytes,
             list_linked_devices,
             save_cached_file,
+            signal_stickers::fetch_signal_sticker_blob,
             read_picked_photo,
             // Round 62, item 15 — dropped-file reads.
             read_dropped_file,

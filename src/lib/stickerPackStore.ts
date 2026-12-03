@@ -51,7 +51,7 @@ import {
   mergeSyncedPacks,
   relayManifestBytes,
   sha256HexOf,
-  sortStickerPacks,
+  orderStickerPacks,
   type ParsedStickerPack,
   type StickerPackFileChunk,
   type StickerPackMeta,
@@ -65,6 +65,8 @@ interface PackIndex {
   version: 1;
   packs: StickerPackMeta[];
   removedSyncedIds: string[];
+  /** Manual drag order (pack ids); empty/absent = alphabetical. */
+  packOrder?: string[];
 }
 
 let index: PackIndex | null = null;
@@ -116,6 +118,11 @@ async function loadIndex(): Promise<PackIndex> {
                   (id): id is string => typeof id === "string",
                 )
               : [],
+            packOrder: Array.isArray(raw.packOrder)
+              ? raw.packOrder.filter(
+                  (id): id is string => typeof id === "string",
+                )
+              : [],
           };
         }
       }
@@ -158,15 +165,51 @@ async function saveIndex(): Promise<void> {
   );
 }
 
-/** Every installed pack, alphabetical (the picker's order). */
+/** Every installed pack in display order (manual order wins). */
 export async function listStickerPacks(): Promise<StickerPackMeta[]> {
   const loaded = await loadIndex();
-  return sortStickerPacks(loaded.packs);
+  return orderStickerPacks(loaded.packs, loaded.packOrder ?? []);
 }
 
 /** The current list without loading (empty until the first load lands). */
 export function cachedStickerPacks(): StickerPackMeta[] {
-  return index === null ? [] : sortStickerPacks(index.packs);
+  return index === null ? [] : orderStickerPacks(index.packs, index.packOrder ?? []);
+}
+
+/** True once the user has drag-reordered packs on this desktop. */
+export function hasManualPackOrder(): boolean {
+  return (index?.packOrder?.length ?? 0) > 0;
+}
+
+/** Persist a manual pack order (mobile's drag reorder, per-device). */
+export async function reorderStickerPacks(ids: string[]): Promise<void> {
+  const loaded = await loadIndex();
+  loaded.packOrder = ids.filter((id) =>
+    loaded.packs.some((pack) => pack.id === id),
+  );
+  await saveIndex();
+  notify();
+}
+
+/**
+ * Rename a pack locally. A phone-synced pack keeps the local name
+ * until the next phone snapshot overwrites it (mobile's rule for
+ * linked devices).
+ */
+export async function renameStickerPack(
+  packId: string,
+  title: string,
+): Promise<void> {
+  const trimmed = title.trim();
+  if (trimmed === "") return;
+  const loaded = await loadIndex();
+  const pack = loaded.packs.find((p) => p.id === packId);
+  if (pack === undefined || pack.title === trimmed) return;
+  loaded.packs = loaded.packs.map((p) =>
+    p.id === packId ? { ...p, title: trimmed } : p,
+  );
+  await saveIndex();
+  notify();
 }
 
 export type InstallPackResult = "installed" | "already_installed";
@@ -213,6 +256,7 @@ export async function removeStickerPack(packId: string): Promise<void> {
   const pack = loaded.packs.find((p) => p.id === packId);
   if (pack === undefined) return;
   loaded.packs = loaded.packs.filter((p) => p.id !== packId);
+  loaded.packOrder = (loaded.packOrder ?? []).filter((id) => id !== packId);
   if (pack.source === "phone" && !loaded.removedSyncedIds.includes(packId)) {
     loaded.removedSyncedIds = [...loaded.removedSyncedIds, packId];
   }

@@ -57,9 +57,13 @@ describe("isReadOutgoing", () => {
     );
   });
 
-  test("delivered with a time is not read; incoming never is", () => {
+  test("a late delivered status does not demote a read stamp; incoming never is", () => {
     assert.equal(
       isReadOutgoing(message({ status: "delivered", readAt: NOW })),
+      true,
+    );
+    assert.equal(
+      isReadOutgoing(message({ status: "failed", readAt: NOW })),
       false,
     );
     assert.equal(

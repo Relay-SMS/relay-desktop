@@ -1,5 +1,5 @@
-import type { SyncAttachment } from "./types";
-import { isEmojiOnlyMessage } from "./twemoji";
+import type { SyncAttachment } from "./types.ts";
+import { isEmojiOnlyMessage } from "./twemoji.ts";
 
 /**
  * The Photos tab is real photos only — no GIFs, no stickers (Kristin,

@@ -125,6 +125,78 @@ export function StickerPackBubble({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [allBytesLocal, localPathsKey, transfer.transferId, manifest]);
 
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (transfer.kind === "pack" || !allBytesLocal) return;
+    let cancelled = false;
+    let url: string | null = null;
+    void (async () => {
+      const bytes = await reassemblePackZip(transfer);
+      if (bytes === null || cancelled) return;
+      const ext = transfer.extension ?? "";
+      const mime =
+        ext === "mp4"
+          ? "video/mp4"
+          : ext === "mov"
+            ? "video/quicktime"
+            : ext === "webm"
+              ? "video/webm"
+              : ext === "png"
+                ? "image/png"
+                : ext === "gif"
+                  ? "image/gif"
+                  : "image/webp";
+      url = URL.createObjectURL(
+        new Blob([bytes.buffer as ArrayBuffer], { type: mime }),
+      );
+      if (!cancelled) setBlobUrl(url);
+    })();
+    return () => {
+      cancelled = true;
+      if (url !== null) URL.revokeObjectURL(url);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allBytesLocal, localPathsKey, transfer.transferId, transfer.kind]);
+
+  if (transfer.kind !== "pack") {
+    const ext = transfer.extension ?? "";
+    const isVideo = ["mp4", "mov", "webm", "3gp", "mkv"].includes(ext);
+    return (
+      <div className="sticker-pack-bubble">
+        {blobUrl !== null && ext !== "tgs" ? (
+          isVideo ? (
+            <video src={blobUrl} controls style={{ maxWidth: 320 }} />
+          ) : (
+            <img
+              src={blobUrl}
+              alt={transfer.kind === "sticker" ? "Sticker" : "Photo"}
+              style={{
+                maxWidth: transfer.kind === "sticker" ? 180 : 320,
+                maxHeight: 320,
+              }}
+            />
+          )
+        ) : (
+          <span className="sticker-pack-bubble-subtitle">
+            {transfer.complete
+              ? "Loading…"
+              : `${transfer.incoming ? "Receiving" : "Sending"} ${
+                  transfer.kind === "sticker"
+                    ? "sticker"
+                    : isVideo
+                      ? "HD video"
+                      : "HD image"
+                }… ${transfer.parts.length} / ${transfer.total}`}
+          </span>
+        )}
+        {!transfer.complete && (
+          <progress value={transfer.parts.length} max={transfer.total} />
+        )}
+        {transfer.caption !== "" && <span>{transfer.caption}</span>}
+      </div>
+    );
+  }
+
   const canInstall =
     transfer.incoming &&
     allBytesLocal &&

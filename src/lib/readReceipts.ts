@@ -10,7 +10,7 @@
  * wire; this module formats it and computes the "read up to"
  * watermark the send side stamps.
  */
-import { formatTime } from "./dateGroups";
+import { formatTime } from "./dateGroups.ts";
 import type { Message } from "./types";
 
 /**
@@ -23,11 +23,18 @@ export function formatReadLabel(readAtMs: number): string {
   return `Read ${formatTime(new Date(readAtMs))}`;
 }
 
-/** True when this outgoing message was read by the peer (first-read time known). */
+/**
+ * True when this outgoing message was read by the peer (first-read
+ * time known). `readAt` is authoritative: a late carrier
+ * "delivered" frame can land after the read receipt (the peer may
+ * even have reacted already) and must not demote the bubble back
+ * to Delivered — mobile keeps showing Read from the same stamp.
+ * A failed send was never read, so it never shows the label.
+ */
 export function isReadOutgoing(message: Message): boolean {
   return (
     message.isOutgoing &&
-    message.status === "read" &&
+    message.status !== "failed" &&
     message.readAt !== undefined &&
     message.readAt !== null
   );

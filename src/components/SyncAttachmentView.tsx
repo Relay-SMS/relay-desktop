@@ -528,13 +528,19 @@ export function SyncAttachmentView({
   // without them a 4:3 box is closer than nothing (a square sticker
   // still grows 60px, not 240px).
   const isVisualMedia = kind === "image" || kind === "video" || isTgs;
+  // Every still image renders at the mockup's slightly-taller
+  // 223:302 proportion (cover-cropped), placeholder and loaded
+  // alike, so the swap grows nothing. GIFs and video keep their
+  // own aspect; stickers stay square.
   const mediaAspect =
-    attachment.width &&
-    attachment.height &&
-    attachment.width > 0 &&
-    attachment.height > 0
-      ? `${attachment.width} / ${attachment.height}`
-      : "4 / 3";
+    kind === "image" && !isSticker && attachment.mimeType !== "image/gif"
+      ? "223 / 302"
+      : attachment.width &&
+          attachment.height &&
+          attachment.width > 0 &&
+          attachment.height > 0
+        ? `${attachment.width} / ${attachment.height}`
+        : "4 / 3";
   const mediaPlaceholderClass = isVisualMedia
     ? `sync-media-placeholder${isSticker ? " sticker" : ""}`
     : "";

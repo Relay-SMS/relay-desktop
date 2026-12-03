@@ -108,9 +108,20 @@ import { ThreadPill } from "./ThreadPill";
 import { LinkPreviewCard } from "./LinkPreviewCard";
 import { ScheduleDialog } from "./ScheduleDialog";
 import { SyncAttachmentView, syncAttachmentLabel } from "./SyncAttachmentView";
+import { StickerPackBubble } from "./StickerPackBubble";
+import {
+  stickerPackTransfersByMessageId,
+  type StickerPackTransferEntry,
+} from "../lib/stickerPackOffer";
 import { PickerDrawer, type PickerTab } from "./PickerDrawer";
 import { StickerArt } from "./StickerArt";
 import { hoverActionsFor } from "../lib/bubbleHover";
+import {
+  MAX_STACK_LAYERS,
+  computeImageGroups,
+  imageGroupLabel,
+  type ImageGroup,
+} from "../lib/imageGroups";
 import {
   threadEmptyState,
   type AutoConnectState,
@@ -121,6 +132,7 @@ import {
   ChevronDownIcon,
   CloseCircleIcon,
   CopyIcon,
+  DownloadIcon,
   EmojiIcon,
   EncryptedLockIcon,
   GifIcon,
@@ -240,7 +252,16 @@ interface ThreadViewProps {
    * file rows' download icon calls it. Absent outside the desktop
    * app — the icon then does not render.
    */
-  onSaveAttachment?: (attachment: SyncAttachment) => void;
+  onSaveAttachment?: (
+    attachment: SyncAttachment,
+  ) => Promise<boolean> | void;
+  /**
+   * Save every attachment into one chosen folder (the grouped
+   * images' save-all button). Resolves how many copies landed.
+   */
+  onSaveAttachmentsMany?: (
+    attachments: SyncAttachment[],
+  ) => Promise<number>;
   /**
    * React to a message. Returns whether the tap applied — a tap on
    * someone else's same emoji is a no-op (round 54) and the caller
@@ -624,6 +645,7 @@ export function ThreadView({
   onRequestAttachment,
   onRetryAttachment,
   onSaveAttachment,
+  onSaveAttachmentsMany,
   onReact,
   onOpenLightbox,
   onReportSticker,
@@ -711,6 +733,34 @@ export function ThreadView({
   const [pendingDelete, setPendingDelete] = useState<Message | null>(null);
   const [pendingUnpin, setPendingUnpin] = useState(false);
   const [copiedOtpId, setCopiedOtpId] = useState<string | null>(null);
+  // Image grouping: the groups the user expanded in THIS thread
+  // visit (by leader message id). Leaving the thread regroups —
+  // the reset effect below clears it on every conversation switch.
+  const [expandedImageGroups, setExpandedImageGroups] = useState<
+    ReadonlySet<string>
+  >(new Set());
+  // Set on expand: the anchoring polyfill must hold scrollTop for
+  // that commit (expansion grows downward, the view must not move).
+  const expandHoldRef = useRef(false);
+  // The save confirmation toast ("Image saved" / "All 5 images
+  // saved") — desktop's first toast; it floats above the composer
+  // and clears itself.
+  const [saveToast, setSaveToast] = useState<string | null>(null);
+  const saveToastTimerRef = useRef<number | null>(null);
+  const showSaveToast = useCallback((text: string) => {
+    setSaveToast(text);
+    if (saveToastTimerRef.current !== null) {
+      window.clearTimeout(saveToastTimerRef.current);
+    }
+    saveToastTimerRef.current = window.setTimeout(
+      () => setSaveToast(null),
+      2600,
+    );
+  }, []);
+  useEffect(() => {
+    setExpandedImageGroups(new Set());
+    setSaveToast(null);
+  }, [conversation?.id]);
   const otpCopyTimerRef = useRef<number | null>(null);
   // A send refusal (the phone's exact words — the staged items can't
   // fit the MMS budget, or a file couldn't be prepared). Shown above
@@ -1075,7 +1125,11 @@ export function ThreadView({
       refreshScrollAnchor();
       return;
     }
-    if (prevHeight !== 0 && scrollAdjustRef.current === null) {
+    if (
+      prevHeight !== 0 &&
+      scrollAdjustRef.current === null &&
+      !expandHoldRef.current
+    ) {
       const anchorEl = anchorRowRef.current;
       const nextAnchorTop =
         anchorEl !== null && anchorEl.isConnected
@@ -1096,6 +1150,7 @@ export function ThreadView({
       );
       if (adjusted !== null) el.scrollTop = adjusted;
     }
+    expandHoldRef.current = false;
     refreshScrollAnchor();
   });
 
@@ -1552,6 +1607,86 @@ export function ThreadView({
     }
     return computeThreadPrefixes(windowedMessages, e2eNotices, new Date());
   }, [windowedMessages, e2eNotices, searchQuery]);
+
+  // Image grouping over the rendered window: consecutive
+  // image-only messages collapse into a stack (see imageGroups.ts).
+  // Searching shows matches, not the thread flow — no grouping
+  // there. An E2E notice above a message breaks the run so the
+  // notice never hides inside a stack.
+  const imageGroups = useMemo(() => {
+    if (searchQuery.trim() !== "") return new Map<string, ImageGroup>();
+    const breakBefore = new Set<string>();
+    for (const [id, rows] of threadPrefixes.byMessageId) {
+      if (rows.some((row) => row.kind !== "separator")) breakBefore.add(id);
+    }
+    return computeImageGroups(windowedMessages, stickerIds, breakBefore);
+  }, [windowedMessages, stickerIds, threadPrefixes, searchQuery]);
+
+  // Sticker-pack transfers: a custom pack's chunk messages
+  // collapse into ONE pack bubble (see stickerPackOffer.ts).
+  // Computed over the FULL thread, not the window, so a transfer
+  // sliced by the render window still knows its chunks; the
+  // first chunk message inside the window renders the bubble
+  // (the acting leader), the rest render nothing. Searching
+  // shows matches, not the thread flow — no collapsing there.
+  const stickerPackTransfers = useMemo(() => {
+    if (searchQuery.trim() !== "")
+      return new Map<string, StickerPackTransferEntry>();
+    return stickerPackTransfersByMessageId(messages);
+  }, [messages, searchQuery]);
+  const packActingLeaderIds = useMemo(() => {
+    const acting = new Set<string>();
+    const seen = new Set<string>();
+    for (const message of windowedMessages) {
+      const entry = stickerPackTransfers.get(message.id);
+      if (entry === undefined) continue;
+      const key = entry.transfer.leaderMessageId;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      acting.add(message.id);
+    }
+    return acting;
+  }, [windowedMessages, stickerPackTransfers]);
+
+  // Expand a stack downward: the anchoring polyfill holds
+  // scrollTop for the growth commit, and the pin releases (the
+  // user is reading the expanded images, not the thread tail).
+  const expandImageGroup = useCallback((group: ImageGroup) => {
+    expandHoldRef.current = true;
+    pinnedToBottomRef.current = false;
+    setExpandedImageGroups((prev) => {
+      const next = new Set(prev);
+      next.add(group.key);
+      return next;
+    });
+  }, []);
+
+  // Save one received image / a whole stack, with the toast
+  // confirmation. Cancel resolves 0/false — no toast then.
+  const saveOneImage = useCallback(
+    async (attachment: SyncAttachment) => {
+      if (!onSaveAttachment) return;
+      const saved = await onSaveAttachment(attachment);
+      if (saved) showSaveToast("Image saved");
+    },
+    [onSaveAttachment, showSaveToast],
+  );
+  const saveGroupImages = useCallback(
+    async (group: ImageGroup) => {
+      if (!onSaveAttachmentsMany) return;
+      const attachments = group.images.flatMap((image) =>
+        image.attachment !== null ? [image.attachment] : [],
+      );
+      if (attachments.length === 0) return;
+      const saved = await onSaveAttachmentsMany(attachments);
+      if (saved === attachments.length) {
+        showSaveToast(`All ${saved} images saved`);
+      } else if (saved > 0) {
+        showSaveToast(`${saved} of ${attachments.length} images saved`);
+      }
+    },
+    [onSaveAttachmentsMany, showSaveToast],
+  );
 
   // The contact name for E2E notice wordings (`%1$s` — resolved
   // locally, never sent over the wire). Null-safe: this runs before
@@ -2908,15 +3043,107 @@ export function ThreadView({
             </p>
           </div>
         )}
-        {windowedMessages.map((message, index) => {
+        {windowedMessages.map((rawMessage, index) => {
+          // Image grouping: a collapsed group's non-leader members
+          // render nothing (a hidden anchor keeps jump-to-message
+          // landing at the stack); the leader renders the stack —
+          // first image only, with the LAST member's time/status.
+          const imageGroup = imageGroups.get(rawMessage.id);
+          const isGroupLeader =
+            imageGroup !== undefined &&
+            imageGroup.messageIds[0] === rawMessage.id;
+          const groupCollapsed =
+            imageGroup !== undefined &&
+            !expandedImageGroups.has(imageGroup.key);
+          const groupExpanded =
+            imageGroup !== undefined && !groupCollapsed;
+          const groupPosition = imageGroup
+            ? imageGroup.messageIds.indexOf(rawMessage.id)
+            : 0;
           // Round 42: the day separator + E2E notice pills above
           // this bubble (separator first, then notices, then the
           // bubble). The row carries `data-timestamp` so the
           // floating pill can find the topmost visible message.
-          const prefix = threadPrefixes.byMessageId.get(message.id);
+          const prefix = threadPrefixes.byMessageId.get(rawMessage.id);
           const prefixRows = prefix?.map((row, i) =>
-            renderPrefixRow(row, `${message.id}-p${i}`),
+            renderPrefixRow(row, `${rawMessage.id}-p${i}`),
           );
+          // Sticker-pack transfer: the acting leader renders the
+          // one pack bubble; every other chunk message renders
+          // nothing (a hidden anchor keeps jump-to-message
+          // landing at the bubble, like the image stack).
+          const stickerPack = stickerPackTransfers.get(rawMessage.id);
+          const isPackLeader =
+            stickerPack !== undefined &&
+            packActingLeaderIds.has(rawMessage.id);
+          if (stickerPack !== undefined && !isPackLeader) {
+            return (
+              <Fragment key={rawMessage.id}>
+                {prefixRows}
+                <div
+                  id={`message-${rawMessage.id}`}
+                  data-timestamp={rawMessage.timestamp}
+                  className="image-group-hidden-anchor"
+                  aria-hidden="true"
+                />
+              </Fragment>
+            );
+          }
+          if (groupCollapsed && !isGroupLeader) {
+            return (
+              <Fragment key={rawMessage.id}>
+                {prefixRows}
+                <div
+                  id={`message-${rawMessage.id}`}
+                  data-timestamp={rawMessage.timestamp}
+                  className="image-group-hidden-anchor"
+                  aria-hidden="true"
+                />
+              </Fragment>
+            );
+          }
+          const groupLastMessage =
+            groupCollapsed && isGroupLeader && imageGroup
+              ? windowedMessages[
+                  index + imageGroup.messageIds.length - 1
+                ]
+              : undefined;
+          // The pack bubble carries its LAST chunk's time/status
+          // (the leader is just where it renders).
+          const packLastMessage =
+            isPackLeader && stickerPack !== undefined
+              ? messages.find(
+                  (m) => m.id === stickerPack.transfer.lastMessageId,
+                )
+              : undefined;
+          const message: Message =
+            groupCollapsed && isGroupLeader && imageGroup
+              ? {
+                  ...rawMessage,
+                  timestamp:
+                    groupLastMessage?.timestamp ?? rawMessage.timestamp,
+                  status: groupLastMessage?.status ?? rawMessage.status,
+                  readAt: groupLastMessage?.readAt ?? rawMessage.readAt,
+                  encrypted:
+                    groupLastMessage?.encrypted ?? rawMessage.encrypted,
+                  syncAttachments:
+                    imageGroup.images[0].attachment !== null
+                      ? [imageGroup.images[0].attachment]
+                      : rawMessage.syncAttachments,
+                  attachment:
+                    imageGroup.images[0].attachment !== null
+                      ? undefined
+                      : rawMessage.attachment,
+                }
+              : packLastMessage !== undefined
+                ? {
+                    ...rawMessage,
+                    timestamp: packLastMessage.timestamp,
+                    status: packLastMessage.status,
+                    readAt: packLastMessage.readAt,
+                    encrypted: packLastMessage.encrypted,
+                  }
+                : rawMessage;
           // E2E (§6.5): an undecryptable message renders as a
           // centered notice-style row, not a bubble — its body is
           // empty (the hub never sends the ciphertext) and there is
@@ -2946,13 +3173,22 @@ export function ThreadView({
           // window, so a missing neighbour (window edge) counts as a
           // run boundary. A decrypt-failed message already returned
           // above as a notice row — it never reaches a bubble.
-          const run = groupRunFlags(windowedMessages, index);
+          const runFlags = groupRunFlags(windowedMessages, index);
+          // A collapsed stack carries the run's avatar (bottom-left)
+          // even though the leader is not the run's last bubble.
+          const run =
+            (groupCollapsed && isGroupLeader) || isPackLeader
+              ? { ...runFlags, lastInRun: true }
+              : runFlags;
           // Round 73, item 3 — the timestamp run rule (mobile's
           // rule, ported): the time shows only on the LAST bubble
           // of a run from one sender. Computed over the rendered
           // window, like `groupRuns` above: a missing next
           // neighbour (window edge) counts as a run boundary.
-          const lastOfRun = isLastOfRun(message, windowedMessages[index + 1]);
+          const lastOfRun =
+            (groupCollapsed && isGroupLeader) ||
+            isPackLeader ||
+            isLastOfRun(rawMessage, windowedMessages[index + 1]);
           // Round 17 — a message that is only emoji (1–3) renders big
           // with no bubble background; the timestamp stays below the
           // emoji. Media messages never take the big-emoji path (mobile
@@ -3031,9 +3267,15 @@ export function ThreadView({
           // shows it (a failed send was never read). A `read` status
           // with no time (older hub) falls back to the plain "Read"
           // label after the time, like Delivered.
+          const effectiveLastId =
+            groupCollapsed && isGroupLeader && imageGroup
+              ? imageGroup.messageIds[imageGroup.messageIds.length - 1]
+              : isPackLeader && stickerPack !== undefined
+                ? stickerPack.transfer.lastMessageId
+                : message.id;
           const showRead =
             message.isOutgoing &&
-            message.id === lastOutgoing?.id &&
+            effectiveLastId === lastOutgoing?.id &&
             isReadOutgoing(message);
           // GAP 10 — live "Read" from presence (mobile round 70a,
           // `ReadReceiptPolicy.liveReadApplies`): while the 1:1 peer
@@ -3056,7 +3298,7 @@ export function ThreadView({
             !conversation.isGroup &&
             presenceStatus?.active === true &&
             message.isOutgoing &&
-            message.id === lastOutgoing?.id &&
+            effectiveLastId === lastOutgoing?.id &&
             message.encrypted &&
             message.status === "delivered" &&
             (message.readAt === undefined || message.readAt === null);
@@ -3086,7 +3328,7 @@ export function ThreadView({
             // of a run (no time, no status) shows no lone lock.
             const showStatus =
               message.isOutgoing &&
-              (message.id === lastOutgoing?.id ||
+              (effectiveLastId === lastOutgoing?.id ||
                 message.status === "failed");
             const hasMeta = showTime || message.edited || showStatus;
             if (!hasMeta) return null;
@@ -3153,12 +3395,25 @@ export function ThreadView({
           <div
             id={`message-${message.id}`}
             data-timestamp={message.timestamp}
-            className={`message-row${message.isOutgoing ? " outgoing" : " incoming"}${highlightedId === message.id ? " flash" : ""}${message.sendError ? " has-send-error" : ""}`}
+            className={`message-row${message.isOutgoing ? " outgoing" : " incoming"}${conversation?.isGroup && !isNote ? " in-group" : ""}${highlightedId === message.id ? " flash" : ""}${message.sendError ? " has-send-error" : ""}${groupExpanded ? " image-group-expanded" : ""}`}
+            style={
+              groupExpanded
+                ? { animationDelay: `${groupPosition * 45}ms` }
+                : undefined
+            }
           >
             <div className="message-row-bubble-wrap">
               <div
-                className={`bubble${bigEmoji ? " big-emoji" : ""}${hasVisualMedia ? " bubble-media" : ""}${isStickerMessage ? " bubble-sticker" : ""}${bubblePlain ? " bubble-plain" : ""}`}
-                onClick={(e) => handleBubbleClick(message, e.currentTarget)}
+                className={`bubble${bigEmoji ? " big-emoji" : ""}${hasVisualMedia ? " bubble-media" : ""}${isStickerMessage ? " bubble-sticker" : ""}${bubblePlain ? " bubble-plain" : ""}${groupCollapsed && isGroupLeader ? " image-stack-bubble" : ""}${!message.isOutgoing && hasVisualMedia ? " has-image-save" : ""}`}
+                onClick={(e) => {
+                  // A collapsed stack expands on click — no bubble
+                  // menu, no lightbox, until it is expanded.
+                  if (groupCollapsed && isGroupLeader && imageGroup) {
+                    expandImageGroup(imageGroup);
+                    return;
+                  }
+                  handleBubbleClick(message, e.currentTarget);
+                }}
               >
                 {/* Round 73, group UI — the sender's name above the
                     FIRST bubble of a consecutive run from that sender
@@ -3215,6 +3470,93 @@ export function ThreadView({
                     starts a drag on mousedown + a pixel of movement — which
                     swallows the click, so tapping a GIF/sticker never
                     opened the bubble popup and it could not be reacted to. */}
+                <div
+                  className="bubble-media-wrap"
+                  onClickCapture={(e) => {
+                    // Collapsed stack: any tap inside (the front
+                    // image would open the lightbox) expands instead.
+                    // The save-all button stops propagation itself.
+                    if (groupCollapsed && isGroupLeader && imageGroup) {
+                      e.stopPropagation();
+                      expandImageGroup(imageGroup);
+                    }
+                  }}
+                >
+                {groupCollapsed && isGroupLeader && imageGroup && (
+                  <>
+                    {/* Stack layers behind the front image: up to
+                        MAX_STACK_LAYERS total, the rest hide (the
+                        pill still counts them all). Decorative —
+                        no clicks, no save icons. */}
+                    {imageGroup.images
+                      .slice(1, MAX_STACK_LAYERS)
+                      .map((image, layerIndex) => (
+                        <div
+                          key={`${image.messageId}-${layerIndex}`}
+                          className="image-stack-layer"
+                          style={
+                            {
+                              "--stack-i": layerIndex + 1,
+                              zIndex: MAX_STACK_LAYERS - layerIndex,
+                            } as React.CSSProperties
+                          }
+                          aria-hidden="true"
+                        >
+                          {image.attachment !== null ? (
+                            <SyncAttachmentView
+                              attachment={image.attachment}
+                              messageId={image.messageId}
+                              progress={
+                                attachmentProgress[
+                                  image.attachment.isNote
+                                    ? noteAttachmentId(image.attachment.id)
+                                    : image.attachment.id
+                                ]
+                              }
+                              failed={failedAttachments.has(
+                                image.attachment.isNote
+                                  ? noteAttachmentId(image.attachment.id)
+                                  : image.attachment.id,
+                              )}
+                              empty={emptyAttachments.has(
+                                image.attachment.isNote
+                                  ? noteAttachmentId(image.attachment.id)
+                                  : image.attachment.id,
+                              )}
+                              isConnected={isConnected}
+                              isOutgoing={message.isOutgoing}
+                              onRequest={onRequestAttachment}
+                              onRetry={onRetryAttachment}
+                            />
+                          ) : (
+                            <img
+                              className="bubble-image photo"
+                              src={image.localUrl ?? ""}
+                              draggable={false}
+                              alt=""
+                            />
+                          )}
+                        </div>
+                      ))}
+                    <span className="image-group-pill">
+                      {imageGroupLabel(imageGroup.count)}
+                    </span>
+                    {!message.isOutgoing && onSaveAttachmentsMany && (
+                      <button
+                        type="button"
+                        className="image-save-button"
+                        aria-label={`Save all ${imageGroup.count} images`}
+                        title="Save all images"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void saveGroupImages(imageGroup);
+                        }}
+                      >
+                        <DownloadIcon size={20} />
+                      </button>
+                    )}
+                  </>
+                )}
                 {message.attachment?.packSticker && (
                   <StickerArt
                     packId={message.attachment.packSticker.packId}
@@ -3227,7 +3569,7 @@ export function ThreadView({
                   message.attachment.kind !== "file" &&
                   !message.attachment.packSticker && (
                   <img
-                    className={`bubble-image${message.attachment.kind === "sticker" ? " sticker" : ""}`}
+                    className={`bubble-image ${message.attachment.kind}${message.attachment.kind === "sticker" ? " sticker" : ""}`}
                     src={message.attachment.url}
                     draggable={false}
                     alt={
@@ -3235,8 +3577,7 @@ export function ThreadView({
                       attachmentLabel(message.attachment)
                     }
                     style={
-                      (message.attachment.kind === "gif" ||
-                        message.attachment.kind === "photo") &&
+                      message.attachment.kind === "gif" &&
                       message.attachment.width > 0 &&
                       message.attachment.height > 0
                         ? {
@@ -3255,11 +3596,26 @@ export function ThreadView({
                     </span>
                   </div>
                 )}
+                {/* Sticker-pack transfer leader: the one pack
+                    bubble (title from the pack manifest, "Add
+                    Stickers" install button when received) instead
+                    of a hash-named file row per chunk. */}
+                {isPackLeader && stickerPack !== undefined && (
+                  <StickerPackBubble
+                    transfer={stickerPack.transfer}
+                    isConnected={isConnected}
+                    failedAttachments={failedAttachments}
+                    emptyAttachments={emptyAttachments}
+                    onRequest={onRequestAttachment}
+                    onRetry={onRetryAttachment}
+                  />
+                )}
                 {/* Synced MMS attachments: placeholder → downloading →
                     real media, per file (Slice 4). The request fires
                     when the thread renders a placeholder whose bytes
                     are missing; a failed download shows tap-to-retry. */}
-                {message.syncAttachments?.map((syncAttachment) => {
+                {!isPackLeader &&
+                  message.syncAttachments?.map((syncAttachment) => {
                   // Round 36: App's progress/failed/empty sets key note
                   // attachments on the namespaced id (`note:<id>` — the
                   // MMS and note id spaces collide), so the lookups
@@ -3269,9 +3625,22 @@ export function ThreadView({
                     ? noteAttachmentId(syncAttachment.id)
                     : syncAttachment.id;
                   const isSticker = isSyncedSticker(syncAttachment);
+                  // Save button right of every received image
+                  // (stickers excluded; a collapsed stack gets the
+                  // save-all button instead of per-image ones).
+                  const showImageSave =
+                    !message.isOutgoing &&
+                    !isNote &&
+                    !(groupCollapsed && isGroupLeader) &&
+                    syncAttachment.mimeType.startsWith("image/") &&
+                    !isSticker &&
+                    onSaveAttachment !== undefined;
                   return (
-                  <SyncAttachmentView
+                  <div
                     key={syncAttachment.id}
+                    className="sync-attachment-wrap"
+                  >
+                  <SyncAttachmentView
                     attachment={syncAttachment}
                     messageId={message.id}
                     progress={attachmentProgress[progressKey]}
@@ -3290,8 +3659,24 @@ export function ThreadView({
                     onReportSticker={onReportSticker}
                     isSticker={isSticker}
                   />
+                  {showImageSave && (
+                    <button
+                      type="button"
+                      className="image-save-button"
+                      aria-label="Save image"
+                      title="Save image"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void saveOneImage(syncAttachment);
+                      }}
+                    >
+                      <DownloadIcon size={20} />
+                    </button>
+                  )}
+                  </div>
                   );
                 })}
+                </div>
                 {/* Link preview (mobile round 17): the first URL in the
                     body gets its Open Graph card above the text. Text
                     bubbles only — media bubbles show no card on mobile
@@ -3454,7 +3839,7 @@ export function ThreadView({
                   layout. The 3-dots opens the same popup the bubble
                   click opens; the emoji button opens the same popup in
                   reactions-only mode. Copy reuses the menu's action. */}
-              {hover.showRow && (
+              {hover.showRow && !(groupCollapsed && isGroupLeader) && (
                 <BubbleHoverActions
                   outgoing={message.isOutgoing}
                   showCopy={hover.showCopy}
@@ -3575,6 +3960,16 @@ export function ThreadView({
           </button>
         )}
       </div>
+
+      {saveToast !== null && (
+        <div
+          className="thread-toast"
+          role="status"
+          style={{ bottom: bottomBarHeight + 16 }}
+        >
+          {saveToast}
+        </div>
+      )}
 
       {/* Portaled to #overlay-root (a direct child of .app): the popup
           must paint above the scrolling message list, and WebKitGTK

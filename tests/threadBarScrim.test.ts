@@ -40,39 +40,32 @@ function rule(selector: string): string {
 
 describe("thread bar scrim — gradient feather, no glass", () => {
   test("the scrim tokens are the canvas tint in every theme", () => {
-    // Light / dark / AMOLED peaks and feather mid-stops.
+    // Light / dark / AMOLED peaks. The mask carries the falloff;
+    // there is no half token any more.
     assert.ok(css.includes("--bar-scrim-peak: rgba(255, 255, 255, 0.92);"));
-    assert.ok(css.includes("--bar-scrim-half: rgba(255, 255, 255, 0.46);"));
     assert.ok(css.includes("--bar-scrim-peak: rgba(27, 27, 27, 0.92);"));
-    assert.ok(css.includes("--bar-scrim-half: rgba(27, 27, 27, 0.46);"));
     assert.ok(css.includes("--bar-scrim-peak: rgba(0, 0, 0, 0.92);"));
-    assert.ok(css.includes("--bar-scrim-half: rgba(0, 0, 0, 0.46);"));
+    assert.ok(!css.includes("--bar-scrim-half"));
   });
 
-  test("the header layer extends 96px below the bar and feathers out", () => {
+  test("the header layer extends 160px below the bar, smoothstep feather", () => {
     const header = rule(".thread-header::before");
-    assert.ok(header.includes("inset: 0 0 -96px 0;"));
-    assert.ok(header.includes("var(--bar-scrim-peak) 0,"));
-    assert.ok(
-      header.includes("var(--bar-scrim-peak) calc(100% - 96px),"),
-    );
-    assert.ok(
-      header.includes("var(--bar-scrim-half) calc(100% - 48px),"),
-    );
+    assert.ok(header.includes("inset: 0 0 -160px 0;"));
+    assert.ok(header.includes("background: var(--bar-scrim-peak);"));
+    // Smoothstep mask starting 32px inside the bar (192px from the
+    // layer's far edge) so there is no slope break / visible line.
+    assert.ok(header.includes("#000 calc(100% - 192px),"));
+    assert.ok(header.includes("rgba(0, 0, 0, 0.5) calc(100% - 96px),"));
     assert.ok(header.includes("transparent 100%"));
     assert.ok(!header.includes("backdrop-filter"));
   });
 
-  test("the composer layer reaches 20px above the bar and feathers out", () => {
+  test("the composer layer reaches 160px above the bar, same feather", () => {
     const composer = rule(".composer::before");
-    assert.ok(composer.includes("inset: -20px 0 0 0;"));
-    assert.ok(composer.includes("var(--bar-scrim-peak) 0,"));
-    assert.ok(
-      composer.includes("var(--bar-scrim-peak) calc(100% - 20px),"),
-    );
-    assert.ok(
-      composer.includes("var(--bar-scrim-half) calc(100% - 10px),"),
-    );
+    assert.ok(composer.includes("inset: -160px 0 0 0;"));
+    assert.ok(composer.includes("background: var(--bar-scrim-peak);"));
+    assert.ok(composer.includes("#000 calc(100% - 192px),"));
+    assert.ok(composer.includes("rgba(0, 0, 0, 0.5) calc(100% - 96px),"));
     assert.ok(composer.includes("transparent 100%"));
     assert.ok(!composer.includes("backdrop-filter"));
   });

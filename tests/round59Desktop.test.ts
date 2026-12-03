@@ -88,18 +88,18 @@ describe("round 59 — media corners and sizing (items 2 and 3)", () => {
     );
   });
 
-  test("images cap at 350px wide, 450px tall, cropped and centered", () => {
+  test("images cap at 350px wide, 474px tall, cropped and centered", () => {
     const base = rule(".bubble-image");
     assert.ok(base.includes("width: 350px;"));
-    assert.ok(base.includes("max-height: 450px;"));
+    assert.ok(base.includes("max-height: 474px;"));
     assert.ok(base.includes("object-fit: cover;"));
   });
 
-  test("the video tile and the media placeholder share the 450px cap", () => {
+  test("the video tile caps at 450px, the media placeholder at 474px", () => {
     assert.ok(rule(".sync-video-tile").includes("max-height: 450px;"));
     assert.ok(
       rule(".sync-attachment.sync-media-placeholder").includes(
-        "max-height: 450px;",
+        "max-height: 474px;",
       ),
     );
   });

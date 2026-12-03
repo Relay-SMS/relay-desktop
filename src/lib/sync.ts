@@ -213,6 +213,10 @@ import {
   applySyncedStickerPacks,
 } from "./stickerPackStore";
 import { preparePackSticker } from "./stickerSendPrep";
+import {
+  parseVaultPinSettings,
+  type VaultPinSettings,
+} from "./vaultPin";
 import type {
   ActionRevertInfo,
   AvatarSource,
@@ -1228,6 +1232,15 @@ export interface SyncEngineCallbacks {
    * the app shell reads it.
    */
   onDisplaySettingsChanged?: (settings: DisplaySettings) => void;
+  /**
+   * Vault PIN gate — the phone's vault PIN state (`vault_pin`
+   * frame: `vault_pin_enabled` + `vault_pin_verifier`, a salted
+   * PBKDF2-HMAC-SHA512 verifier, never the raw PIN; sent after
+   * every snapshot and live on change/disable). The phone is the
+   * sole source, no write-back — this replaces the desktop's copy
+   * outright. Optional: only the app shell reads it.
+   */
+  onVaultPinSettingsChanged?: (settings: VaultPinSettings) => void;
   /**
    * Round 74 — the phone's OWN profile changed (`own_profile`
    * frame, sent after every sync and on any profile change).
@@ -5669,6 +5682,9 @@ export class SyncEngine {
         case "display_settings":
           this.onDisplaySettings(payload);
           break;
+        case "vault_pin":
+          this.onVaultPinSettings(payload);
+          break;
         case "own_profile":
           this.onOwnProfile(payload);
           break;
@@ -6867,6 +6883,17 @@ export class SyncEngine {
     const settings = parseDisplaySettings(payload);
     if (settings === null) return;
     this.callbacks.onDisplaySettingsChanged?.(settings);
+  }
+
+  /**
+   * Vault PIN gate — the `vault_pin` frame. A malformed frame
+   * parses to null and is dropped whole, keeping the last-known
+   * state — never half-apply (see vaultPin.ts for the rules).
+   */
+  private onVaultPinSettings(payload: Record<string, unknown>): void {
+    const settings = parseVaultPinSettings(payload);
+    if (settings === null) return;
+    this.callbacks.onVaultPinSettingsChanged?.(settings);
   }
 
   /**

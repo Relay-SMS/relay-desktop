@@ -71,6 +71,14 @@ export interface StickerPackMeta {
 export interface ParsedStickerPack {
   meta: StickerPackMeta;
   files: Map<string, Uint8Array>;
+  /**
+   * True when the pack itself carried no name and `meta.title` was
+   * derived instead (from the zip file name, or the generic
+   * fallback): the import UI offers that title in an editable
+   * name field before installing. A pack with its own name
+   * (Relay / Signal manifest title) installs as-is, no prompt.
+   */
+  titleIsDerived?: boolean;
 }
 
 export type PackImportErrorCode =
@@ -490,7 +498,7 @@ async function validateAndAssemble(
   meta: Omit<StickerPackMeta, "items" | "coverFile"> & { coverFile?: string },
   candidates: CandidateSticker[],
   normalize?: StickerNormalizer,
-  options: { allowOpaque?: boolean } = {},
+  options: { allowOpaque?: boolean; titleIsDerived?: boolean } = {},
 ): Promise<AssembleResult> {
   if (candidates.length === 0) return { ok: false, code: "empty" };
   if (candidates.length > MAX_STICKERS_PER_PACK) {
@@ -541,6 +549,7 @@ async function validateAndAssemble(
     pack: {
       meta: { ...meta, coverFile: cover, items },
       files,
+      titleIsDerived: options.titleIsDerived === true,
     },
   };
 }
@@ -553,7 +562,11 @@ function newPackId(): string {
  * Assemble a pack from loose images (a bare-image zip, or images
  * picked one by one). Files are renamed `0.webp`, `1.png`, … in
  * name order so the pack dir never carries a hostile or colliding
- * name. Non-sticker extensions are skipped; `.webm` is skipped too
+ * name. Non-image files are ignored silently (a zip's readme.txt,
+ * a stray .DS_Store): only sticker-extension files and files whose
+ * bytes are a WebP/PNG image (extensionless Signal-zip stickers, a
+ * misnamed file) take part. `.tgs` is extension-only — its gzip
+ * magic would also match any .gz archive. `.webm` is skipped too
  * (paused — never imported).
  */
 export async function assembleFromImages(
@@ -562,19 +575,35 @@ export async function assembleFromImages(
   author: string | null,
   normalize?: StickerNormalizer,
   emojis: Map<string, string> = new Map(),
+  options: { titleIsDerived?: boolean } = {},
 ): Promise<AssembleResult> {
   const sorted = [...images.entries()]
-    .filter(([name]) => ["webp", "png", "tgs"].includes(fileExtension(name)))
+    .filter(([name, bytes]) => {
+      const base = name.split(/[\\/]/).pop() ?? name;
+      if (base.startsWith(".")) return false;
+      if (["webp", "png", "tgs"].includes(fileExtension(name))) return true;
+      const detected = detectStickerFormat(bytes);
+      return detected === "webp" || detected === "png";
+    })
     .sort(([a], [b]) => a.localeCompare(b));
   if (sorted.length === 0) return { ok: false, code: "no_valid" };
   if (sorted.length > MAX_STICKERS_PER_PACK) {
     return { ok: false, code: "too_many" };
   }
-  const candidates = sorted.map(([name, bytes], index) => ({
-    file: `${index}.${fileExtension(name)}`,
-    emoji: emojis.get(name) ?? DEFAULT_STICKER_EMOJI,
-    bytes,
-  }));
+  const candidates = sorted.map(([name, bytes], index) => {
+    // The stored extension follows the bytes for rasters, so an
+    // extensionless or misnamed image is filed correctly.
+    const detected = detectStickerFormat(bytes);
+    const ext =
+      detected === "webp" || detected === "png"
+        ? detected
+        : fileExtension(name);
+    return {
+      file: `${index}.${ext}`,
+      emoji: emojis.get(name) ?? DEFAULT_STICKER_EMOJI,
+      bytes,
+    };
+  });
   return validateAndAssemble(
     {
       id: newPackId(),
@@ -585,13 +614,26 @@ export async function assembleFromImages(
     },
     candidates,
     normalize,
+    { titleIsDerived: options.titleIsDerived === true },
   );
 }
 
+/** The fallback title for a nameless zip: its file name without the extension. */
+function derivedZipTitle(zipFileName: string): string {
+  const base = (zipFileName.split(/[\\/]/).pop() ?? zipFileName)
+    .replace(/\.[^.]*$/, "")
+    .trim();
+  return base || "Stickers";
+}
+
 /**
- * Import a `.zip`: a Relay pack zip (has `manifest.json`) installs
- * from the manifest; any other zip of sticker images assembles a
- * pack (title from the zip file name, default emoji per image).
+ * Import a `.zip`: a Relay pack zip (a `manifest.json` in Relay's
+ * format) installs from the manifest; any other zip of sticker
+ * images assembles a pack (title from the zip file name, default
+ * emoji per image). Non-image entries (readme.txt, LICENSE,
+ * .DS_Store, a foreign pack's manifest.json, …) are ignored
+ * silently — never an error — and a zip with no usable sticker at
+ * all is `no_valid`, never an empty pack.
  */
 export async function assembleFromZip(
   zipBytes: Uint8Array,
@@ -601,21 +643,30 @@ export async function assembleFromZip(
   const entries = await readZipEntries(zipBytes);
   if (entries === null) return { ok: false, code: "io" };
   const manifestBytes = entries.get("manifest.json");
-  if (manifestBytes === undefined) {
-    const title =
-      (zipFileName.split(/[\\/]/).pop() ?? zipFileName).replace(/\.[^.]*$/, "") ||
-      "Stickers";
-    return assembleFromImages(entries, title, null, normalize);
+  const manifest =
+    manifestBytes === undefined ? null : parseRelayManifest(manifestBytes);
+  if (manifest === null || manifest.format !== STICKER_PACK_FORMAT) {
+    // No manifest, or a foreign pack's manifest.json — just
+    // another non-image auxiliary file. Assemble from the images.
+    // No name in the pack: the title is derived from the zip file
+    // name and flagged, so the import UI can offer it in an
+    // editable name field before installing.
+    return assembleFromImages(
+      entries,
+      derivedZipTitle(zipFileName),
+      null,
+      normalize,
+      new Map(),
+      { titleIsDerived: true },
+    );
   }
-  const manifest = parseRelayManifest(manifestBytes);
-  if (manifest === null) return { ok: false, code: "invalid" };
-  if (
-    manifest.format !== STICKER_PACK_FORMAT ||
-    manifest.version !== STICKER_PACK_VERSION ||
-    manifest.title.trim() === ""
-  ) {
+  if (manifest.version !== STICKER_PACK_VERSION) {
     return { ok: false, code: "invalid" };
   }
+  // A manifest with a blank title is a nameless pack, not a
+  // broken one: derive the title from the zip file name and
+  // flag it for the import UI's name field.
+  const titleIsDerived = manifest.title.trim() === "";
   if (manifest.stickers.length === 0) return { ok: false, code: "empty" };
   if (manifest.stickers.length > MAX_STICKERS_PER_PACK) {
     return { ok: false, code: "too_many" };
@@ -634,7 +685,9 @@ export async function assembleFromZip(
   return validateAndAssemble(
     {
       id,
-      title: manifest.title.trim(),
+      title: titleIsDerived
+        ? derivedZipTitle(zipFileName)
+        : manifest.title.trim(),
       author: manifest.author?.trim() || null,
       source: "imported",
       createdAt: Date.now(),
@@ -642,6 +695,7 @@ export async function assembleFromZip(
     },
     candidates,
     normalize,
+    { titleIsDerived },
   );
 }
 
@@ -675,10 +729,14 @@ export async function assembleFromSignal(
     manifest.coverId !== null
       ? candidates.find((c) => c.file.startsWith(`${manifest.coverId}.`))
       : undefined;
+  // A Signal manifest with a blank title is a nameless pack:
+  // flag the generic fallback so the import UI offers its
+  // name field instead of silently installing "Stickers".
+  const titleIsDerived = manifest.title.trim() === "";
   return validateAndAssemble(
     {
       id: packId,
-      title: manifest.title,
+      title: titleIsDerived ? "Stickers" : manifest.title.trim(),
       author: manifest.author,
       source: "imported",
       createdAt: Date.now(),
@@ -686,7 +744,7 @@ export async function assembleFromSignal(
     },
     candidates,
     normalize,
-    { allowOpaque: true },
+    { allowOpaque: true, titleIsDerived },
   );
 }
 
@@ -713,9 +771,18 @@ const MAX_ZIP_ENTRY_BYTES = 4 * 1024 * 1024;
 const MAX_ZIP_TOTAL_BYTES = 64 * 1024 * 1024;
 
 /**
- * Read a zip's entries, flattened to basenames (a pack zip's files
- * sit at the root; a nested folder's files still import, and no
- * entry name can ever become a path). Null on a malformed archive.
+ * Read a zip's sticker entries, flattened to basenames (a pack
+ * zip's files sit at the root; a nested folder's files still
+ * import, and no entry name can ever become a path). Non-image
+ * entries are skipped without decompressing or counting toward
+ * the size caps — a readme.txt or LICENSE can never fail or bloat
+ * the import — as are `__MACOSX/…` resource forks and other
+ * dotfiles (a `._cat.webp` fork carries a sticker extension but
+ * no image). Kept: the manifest, sticker-extension files, `.webm`
+ * (skipped later, like mobile's paused format), and extensionless
+ * files (a Signal zip names stickers by id; the assembler then
+ * keeps only the ones whose bytes are an image). Null on a
+ * malformed archive.
  */
 export async function readZipEntries(
   bytes: Uint8Array,
@@ -760,6 +827,15 @@ export async function readZipEntries(
     pos += 46 + nameLength + extraLength + commentLength;
     const base = name.split(/[\\/]/).pop() ?? "";
     if (base === "" || name.endsWith("/") || name.includes("__MACOSX")) {
+      continue;
+    }
+    if (base.startsWith(".")) continue;
+    const ext = fileExtension(base);
+    if (
+      base !== "manifest.json" &&
+      ext !== "" &&
+      !["webp", "png", "tgs", "webm"].includes(ext)
+    ) {
       continue;
     }
     if (uncompressedSize > MAX_ZIP_ENTRY_BYTES) return null;
@@ -1034,7 +1110,9 @@ export interface SignalManifest {
  * Minimal protobuf reader for the Signal sticker manifest:
  * `StickerPackManifest { title = 1, author = 2, cover = 3,
  * stickers = 4 }`, `Sticker { id = 1, emoji = 2 }`. Null on
- * malformed input or a missing/blank title.
+ * malformed input or no stickers. A missing/blank title parses
+ * as an empty title — a nameless pack, which the assembler flags
+ * so the import UI can offer a name field.
  */
 export function parseSignalManifestProto(bytes: Uint8Array): SignalManifest | null {
   let pos = 0;
@@ -1151,7 +1229,7 @@ export function parseSignalManifestProto(bytes: Uint8Array): SignalManifest | nu
     }
   }
   const cleanTitle = (title ?? "").trim();
-  if (cleanTitle === "" || stickerIds.length === 0) return null;
+  if (stickerIds.length === 0) return null;
   return {
     title: cleanTitle,
     author: author?.trim() || null,

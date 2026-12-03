@@ -1,0 +1,235 @@
+import { useEffect, useState } from "react";
+import { readCachedFile } from "../lib/attachments";
+import type { StickerPackTransfer } from "../lib/stickerPackOffer";
+import { installReceivedPackZip } from "../lib/stickerPackImport";
+import {
+  cachedStickerPacks,
+  listStickerPacks,
+  subscribeStickerPacks,
+} from "../lib/stickerPackStore";
+import { parseRelayManifest, readZipEntries } from "../lib/stickerPacks";
+import { formatBytes } from "./SyncAttachmentView";
+import { StickerIcon } from "./icons";
+
+interface PackManifestInfo {
+  id: string | null;
+  title: string;
+  stickerCount: number;
+}
+
+/**
+ * The one bubble a whole sticker-pack transfer renders as: the
+ * sticker icon, the pack's own title (from the manifest inside
+ * the reassembled zip — never the hash file name), its sticker
+ * count, and — for a received pack that is not installed yet —
+ * an "Add Stickers" button that installs the pack in Relay.
+ * The sender's bubble is the same minus the button. Mobile's
+ * `StickerPackBubble.kt` is the twin.
+ *
+ * Chunk bytes download lazily from the hub like every synced
+ * attachment: the bubble requests every missing chunk on render,
+ * and the title/button come alive once they land.
+ */
+export function StickerPackBubble({
+  transfer,
+  isConnected,
+  failedAttachments,
+  emptyAttachments,
+  onRequest,
+  onRetry,
+}: {
+  transfer: StickerPackTransfer;
+  isConnected: boolean;
+  failedAttachments: Set<string>;
+  emptyAttachments: Set<string>;
+  onRequest: (attachmentId: string, messageId: string) => void;
+  onRetry: (attachmentId: string, messageId: string) => void;
+}) {
+  const [manifest, setManifest] = useState<PackManifestInfo | null>(null);
+  const [installing, setInstalling] = useState(false);
+  const [installedHere, setInstalledHere] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [, setPacksVersion] = useState(0);
+
+  // Installed check: the local pack store (a pack installed on
+  // the phone also lands here through pack sync). The version
+  // bump re-renders so `cachedStickerPacks()` re-reads.
+  useEffect(() => {
+    void listStickerPacks().then(() => setPacksVersion((v) => v + 1));
+    return subscribeStickerPacks(() => setPacksVersion((v) => v + 1));
+  }, []);
+  const installed =
+    installedHere ||
+    (manifest?.id !== null &&
+      manifest?.id !== undefined &&
+      cachedStickerPacks().some((pack) => pack.id === manifest.id));
+
+  const missingParts = transfer.parts.filter(
+    (part) => part.attachment.localPath === null,
+  );
+  const failedParts = missingParts.filter((part) =>
+    failedAttachments.has(part.attachment.id),
+  );
+  const allBytesLocal = transfer.complete && missingParts.length === 0;
+
+  // Request-on-render for every missing chunk (the thread's lazy
+  // download rule). A failed download never auto-retries — the
+  // button below is its deliberate retry. Keyed on the missing
+  // ids so a thread re-render does not re-request in flight.
+  const requestKey = transfer.parts
+    .filter(
+      (part) =>
+        part.attachment.localPath === null &&
+        !failedAttachments.has(part.attachment.id) &&
+        !emptyAttachments.has(part.attachment.id),
+    )
+    .map((part) => `${part.attachment.id}:${part.messageId}`)
+    .join("|");
+  useEffect(() => {
+    if (!isConnected || requestKey === "") return;
+    for (const pair of requestKey.split("|")) {
+      const [attachmentId, messageId] = pair.split(":");
+      onRequest(attachmentId, messageId);
+    }
+  }, [requestKey, isConnected, onRequest]);
+
+  // The pack's own name, once every chunk's bytes are local: the
+  // manifest inside the reassembled zip.
+  const localPathsKey = transfer.parts
+    .map((part) => part.attachment.localPath ?? "")
+    .join("|");
+  useEffect(() => {
+    if (!allBytesLocal || manifest !== null) return;
+    let cancelled = false;
+    void (async () => {
+      const zipBytes = await reassemblePackZip(transfer);
+      if (zipBytes === null || cancelled) return;
+      const entries = await readZipEntries(zipBytes);
+      const manifestBytes = entries?.get("manifest.json");
+      const parsed =
+        manifestBytes === undefined
+          ? null
+          : parseRelayManifest(manifestBytes);
+      if (!cancelled && parsed !== null) {
+        setManifest({
+          id: parsed.id ?? null,
+          title: parsed.title,
+          stickerCount: parsed.stickers.length,
+        });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // localPathsKey stands in for the parts' paths landing.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allBytesLocal, localPathsKey, transfer.transferId, manifest]);
+
+  const canInstall =
+    transfer.incoming &&
+    allBytesLocal &&
+    manifest !== null &&
+    !installed &&
+    !installing;
+  const canRetryDownload =
+    transfer.incoming && failedParts.length > 0 && !installing;
+
+  const onAddStickers = async () => {
+    if (canRetryDownload) {
+      for (const part of failedParts) {
+        onRetry(part.attachment.id, part.messageId);
+      }
+      return;
+    }
+    if (!canInstall) return;
+    setInstalling(true);
+    setFailed(false);
+    const zipBytes = await reassemblePackZip(transfer);
+    const outcome =
+      zipBytes === null
+        ? { ok: false as const }
+        : await installReceivedPackZip(zipBytes);
+    setInstalling(false);
+    if (outcome.ok) setInstalledHere(true);
+    else setFailed(true);
+  };
+
+  const title =
+    manifest !== null && manifest.title.trim() !== ""
+      ? manifest.title
+      : "Sticker pack";
+  const subtitle =
+    manifest !== null
+      ? `${manifest.stickerCount} stickers`
+      : !transfer.complete
+        ? "Waiting for the rest of this pack…"
+        : failedParts.length > 0
+          ? "Couldn't download this pack"
+          : formatBytes(
+              transfer.parts.reduce(
+                (sum, part) => sum + part.attachment.sizeBytes,
+                0,
+              ),
+            );
+
+  return (
+    <div className="sticker-pack-bubble">
+      <div className="sticker-pack-bubble-head">
+        <StickerIcon size={28} />
+        <span className="sticker-pack-bubble-main">
+          <span className="sticker-pack-bubble-title">{title}</span>
+          <span className="sticker-pack-bubble-subtitle">{subtitle}</span>
+        </span>
+      </div>
+      {transfer.incoming && (
+        <button
+          type="button"
+          className="sticker-pack-add-button"
+          disabled={!canInstall && !canRetryDownload}
+          onClick={(e) => {
+            e.stopPropagation();
+            void onAddStickers();
+          }}
+        >
+          <StickerIcon size={14} />
+          {installed
+            ? "Pack added"
+            : installing
+              ? "Adding pack…"
+              : "Add Stickers"}
+        </button>
+      )}
+      {failed && (
+        <span className="sticker-pack-bubble-subtitle">
+          Couldn&apos;t add this pack. Try again.
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** Concatenates the transfer's chunk bytes in order; null when any part is missing. */
+async function reassemblePackZip(
+  transfer: StickerPackTransfer,
+): Promise<Uint8Array | null> {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (const part of transfer.parts) {
+    const localPath = part.attachment.localPath;
+    if (localPath === null) return null;
+    try {
+      const bytes = await readCachedFile(localPath);
+      chunks.push(bytes);
+      total += bytes.length;
+    } catch {
+      return null;
+    }
+  }
+  const zipBytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    zipBytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return zipBytes;
+}

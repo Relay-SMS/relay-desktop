@@ -2,6 +2,7 @@ import { Fragment, useEffect, useMemo, useState } from "react";
 import { emojiMatchesQuery } from "../lib/emojiData";
 import { openExternalUrl } from "../lib/externalOpen";
 import {
+  installNamedPack,
   installPackFromImages,
   installPackFromLink,
   installPackFromZipPick,
@@ -19,6 +20,7 @@ import {
   stickerMimeType,
   stickerPackSections,
   SUGGESTED_STICKER_SOURCES,
+  type ParsedStickerPack,
   type StickerPackMeta,
 } from "../lib/stickerPacks";
 import { STICKER_EMOJIS, stickerSvgUrl } from "../lib/twemoji";
@@ -365,13 +367,23 @@ function InstallPackDialog({
   const [error, setError] = useState<string | null>(null);
   const [imagePaths, setImagePaths] = useState<string[] | null>(null);
   const [packName, setPackName] = useState("");
+  // A nameless pack waiting on its name field: assembled but NOT
+  // installed. Confirm installs it under the chosen name; Cancel
+  // drops it and aborts the import. While it waits, the other
+  // sources are disabled (mobile shows a modal name dialog).
+  const [pendingName, setPendingName] = useState<{
+    pending: ParsedStickerPack;
+    draft: string;
+  } | null>(null);
 
   const run = async (work: () => Promise<PackInstallOutcome>) => {
     setBusy(true);
     setError(null);
     try {
       const outcome = await work();
-      if (!outcome.ok && !("cancelled" in outcome && outcome.cancelled)) {
+      if (!outcome.ok && "needsName" in outcome && outcome.needsName) {
+        setPendingName({ pending: outcome.pending, draft: outcome.suggestedName });
+      } else if (!outcome.ok && !("cancelled" in outcome && outcome.cancelled)) {
         setError(outcome.message);
       } else {
         onOutcome(outcome);
@@ -380,6 +392,8 @@ function InstallPackDialog({
       setBusy(false);
     }
   };
+
+  const naming = pendingName !== null;
 
   return (
     <Dialog title="Add sticker pack" cancelLabel="Close" onClose={onClose}>
@@ -394,13 +408,13 @@ function InstallPackDialog({
             type="text"
             placeholder="https://signal.art/addstickers/#pack_id=…"
             value={link}
-            disabled={busy}
+            disabled={busy || naming}
             onChange={(e) => setLink(e.currentTarget.value)}
           />
           <button
             type="button"
             className="dialog-button primary"
-            disabled={busy || link.trim() === ""}
+            disabled={busy || naming || link.trim() === ""}
             onClick={() => void run(() => installPackFromLink(link))}
           >
             Load pack
@@ -410,7 +424,7 @@ function InstallPackDialog({
           <button
             type="button"
             className="dialog-button secondary"
-            disabled={busy}
+            disabled={busy || naming}
             onClick={() => void run(installPackFromZipPick)}
           >
             Choose pack (.zip)
@@ -418,7 +432,7 @@ function InstallPackDialog({
           <button
             type="button"
             className="dialog-button secondary"
-            disabled={busy}
+            disabled={busy || naming}
             onClick={() => {
               void pickStickerImages().then((picked) => {
                 if ("paths" in picked) {
@@ -438,14 +452,14 @@ function InstallPackDialog({
               type="text"
               placeholder="Pack name"
               value={packName}
-              disabled={busy}
+              disabled={busy || naming}
               aria-label="Pack name"
               onChange={(e) => setPackName(e.currentTarget.value)}
             />
             <button
               type="button"
               className="dialog-button primary"
-              disabled={busy || packName.trim() === ""}
+              disabled={busy || naming || packName.trim() === ""}
               onClick={() =>
                 void run(() => installPackFromImages(imagePaths, packName))
               }
@@ -453,6 +467,61 @@ function InstallPackDialog({
               Add pack
             </button>
           </div>
+        )}
+        {pendingName !== null && (
+          <>
+            <p className="sticker-install-label">Name your pack</p>
+            <p className="dialog-body">
+              This pack doesn't have a name. Give it one, or keep the
+              suggested name.
+            </p>
+            <div className="sticker-install-row">
+              <input
+                className="picker-search"
+                type="text"
+                placeholder="Pack name"
+                value={pendingName.draft}
+                disabled={busy}
+                autoFocus
+                aria-label="Pack name"
+                onFocus={(e) => e.currentTarget.select()}
+                onChange={(e) =>
+                  setPendingName({ ...pendingName, draft: e.currentTarget.value })
+                }
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && pendingName.draft.trim() !== "") {
+                    void run(() =>
+                      installNamedPack(pendingName.pending, pendingName.draft),
+                    );
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="dialog-button primary"
+                disabled={busy || pendingName.draft.trim() === ""}
+                onClick={() =>
+                  void run(() =>
+                    installNamedPack(pendingName.pending, pendingName.draft),
+                  )
+                }
+              >
+                Add pack
+              </button>
+              <button
+                type="button"
+                className="dialog-button secondary"
+                disabled={busy}
+                onClick={() => {
+                  // Abort the import: nothing was installed.
+                  setPendingName(null);
+                  setError(null);
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          </>
         )}
         {busy && <p className="dialog-body">Adding pack…</p>}
         {error !== null && (

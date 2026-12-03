@@ -240,6 +240,7 @@ describe("assembleFromImages / assembleFromZip", () => {
     if (result.ok) {
       assert.equal(result.pack.meta.id, meta.id);
       assert.equal(result.pack.meta.title, "Dogs");
+      assert.equal(result.pack.titleIsDerived, false);
       assert.equal(result.pack.meta.author, "Sam");
       assert.equal(result.pack.meta.coverFile, "1.png");
       assert.equal(result.pack.meta.items[1].emoji, "🐕");
@@ -252,7 +253,136 @@ describe("assembleFromImages / assembleFromZip", () => {
     );
     const result = await assembleFromZip(zip, "my cats.zip");
     assert.equal(result.ok, true);
-    if (result.ok) assert.equal(result.pack.meta.title, "my cats");
+    if (result.ok) {
+      assert.equal(result.pack.meta.title, "my cats");
+      // Nameless pack: flagged so the import UI offers the name
+      // field prefilled with the derived title before installing.
+      assert.equal(result.pack.titleIsDerived, true);
+    }
+  });
+
+  test("a Relay zip with a blank manifest title is a nameless pack", async () => {
+    const zip = buildZip(
+      new Map<string, Uint8Array>([
+        [
+          "manifest.json",
+          relayManifestBytes({
+            format: "relay-sticker-pack",
+            version: 1,
+            title: "  ",
+            stickers: [{ file: "0.png", emoji: "😂" }],
+          }),
+        ],
+        ["0.png", pngBytes(512, 512)],
+      ]),
+    );
+    const result = await assembleFromZip(zip, "stickers-png-1.zip");
+    assert.equal(result.ok, true);
+    if (result.ok) {
+      assert.equal(result.pack.meta.title, "stickers-png-1");
+      assert.equal(result.pack.titleIsDerived, true);
+    }
+  });
+
+  test("a bare-image zip ignores non-image files silently", async () => {
+    const zip = buildZip(
+      new Map<string, Uint8Array>([
+        ["readme.txt", new TextEncoder().encode("thanks for downloading")],
+        ["cat.webp", webpBytes(512, 512, 0x10)],
+        ["LICENSE", new TextEncoder().encode("MIT")],
+        [".DS_Store", new Uint8Array([0, 1, 2])],
+        ["__MACOSX/._cat.webp", new Uint8Array([0, 5, 22, 7])],
+        ["dog.png", pngBytes(512, 512)],
+        ["notes.md", new TextEncoder().encode("# hi")],
+      ]),
+    );
+    const result = await assembleFromZip(zip, "pets.zip");
+    assert.equal(result.ok, true);
+    if (result.ok) {
+      assert.equal(result.pack.meta.title, "pets");
+      assert.deepEqual(
+        result.pack.meta.items.map((i) => i.file),
+        ["0.webp", "1.png"],
+      );
+    }
+  });
+
+  test("a Relay zip ignores a readme beside its manifest", async () => {
+    const zip = buildZip(
+      new Map<string, Uint8Array>([
+        [
+          "manifest.json",
+          relayManifestBytes({
+            format: "relay-sticker-pack",
+            version: 1,
+            title: "Cats",
+            stickers: [{ file: "0.webp", emoji: "😂" }],
+          }),
+        ],
+        ["readme.txt", new TextEncoder().encode("hello")],
+        ["0.webp", webpBytes(512, 512, 0x10)],
+      ]),
+    );
+    const result = await assembleFromZip(zip, "cats.zip");
+    assert.equal(result.ok, true);
+    if (result.ok) {
+      assert.equal(result.pack.meta.title, "Cats");
+      assert.equal(result.pack.meta.items.length, 1);
+    }
+  });
+
+  test("a foreign manifest beside images is ignored and the images import", async () => {
+    const zip = buildZip(
+      new Map<string, Uint8Array>([
+        [
+          "manifest.json",
+          new TextEncoder().encode('{"name":"someone elses pack format"}'),
+        ],
+        ["readme.txt", new TextEncoder().encode("hello")],
+        ["cat.webp", webpBytes(512, 512, 0x10)],
+      ]),
+    );
+    const result = await assembleFromZip(zip, "cats.zip");
+    assert.equal(result.ok, true);
+    if (result.ok) {
+      assert.equal(result.pack.meta.title, "cats");
+      assert.deepEqual(
+        result.pack.meta.items.map((i) => i.file),
+        ["0.webp"],
+      );
+    }
+  });
+
+  test("a zip of only non-images has no valid sticker", async () => {
+    const zip = buildZip(
+      new Map<string, Uint8Array>([
+        ["readme.txt", new TextEncoder().encode("hello")],
+        ["LICENSE", new TextEncoder().encode("MIT")],
+      ]),
+    );
+    assert.deepEqual(await assembleFromZip(zip, "empty.zip"), {
+      ok: false,
+      code: "no_valid",
+    });
+  });
+
+  test("extensionless sticker images in a zip import by content", async () => {
+    // A Signal pack zip names stickers by id, with no extension.
+    const zip = buildZip(
+      new Map<string, Uint8Array>([
+        ["0", webpBytes(512, 512, 0x10)],
+        ["1", pngBytes(512, 512)],
+        ["readme.txt", new TextEncoder().encode("hi")],
+      ]),
+    );
+    const result = await assembleFromZip(zip, "signal.zip");
+    assert.equal(result.ok, true);
+    if (result.ok) {
+      assert.deepEqual(
+        result.pack.meta.items.map((i) => i.file),
+        ["0.webp", "1.png"],
+      );
+    }
   });
 
   test("opaque stickers are rejected from own images and ZIPs", async () => {

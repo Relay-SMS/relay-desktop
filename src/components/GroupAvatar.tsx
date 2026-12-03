@@ -21,10 +21,10 @@ export interface GroupAvatarMember {
  * clean gap where the front mini overlaps the one behind. (The old
  * overlay `border` ring read as a stroke around the whole avatar,
  * including the outer edge where nothing needs separating, so it was
- * removed.) The disc scales with the slot, like the old ring did
- * (`size / 24`, at least 1px): 2px at the 48px list size, 3px at the
- * 80px detail-pane size — the fixed 2px disc read too thin in the
- * detail pane. Logical insets keep the diagonal correct in
+ * removed.) The disc scales with the slot (`size / 16`, at least
+ * 2px): 3px at the 48px list size, 5px at the 80px detail-pane
+ * size — the old 3px detail disc read too thin against the big
+ * minis. Logical insets keep the diagonal correct in
  * right-to-left layouts, like the phone's TopStart / BottomEnd
  * alignment.
  */
@@ -37,7 +37,7 @@ export function GroupAvatar({
 }) {
   const mini = Math.round((size * 2) / 3);
   // The backing disc's overhang, matching the old ring's scaling.
-  const disc = Math.max(1, Math.round(size / 24));
+  const disc = Math.max(2, Math.round(size / 16));
   const [first, second] = members;
   const miniBox = (placement: CSSProperties): CSSProperties => ({
     position: "absolute",

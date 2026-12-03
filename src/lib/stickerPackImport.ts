@@ -36,6 +36,7 @@ import {
   parseSignalManifestProto,
   STICKER_SIDE_PX,
   type AssembleResult,
+  type ParsedStickerPack,
   type StickerFormat,
   type StickerNormalizer,
 } from "./stickerPacks";
@@ -47,7 +48,16 @@ import {
 export type PackInstallOutcome =
   | { ok: true; message: string }
   | { ok: false; message: string }
-  | { ok: false; cancelled: true; message: "" };
+  | { ok: false; cancelled: true; message: "" }
+  | {
+      ok: false;
+      needsName: true;
+      /** The derived title to prefill the name field with. */
+      suggestedName: string;
+      /** The assembled pack, NOT installed yet — see `installNamedPack`. */
+      pending: ParsedStickerPack;
+      message: "";
+    };
 
 const CANCELLED: PackInstallOutcome = { ok: false, cancelled: true, message: "" };
 
@@ -55,8 +65,39 @@ async function finishInstall(result: AssembleResult): Promise<PackInstallOutcome
   if (!result.ok) {
     return { ok: false, message: packImportErrorMessage(result.code) };
   }
+  // A pack with its own name installs as-is. A nameless pack
+  // (derived title — a bare-image zip, a blank manifest title)
+  // waits for the name field: nothing is installed until the
+  // caller confirms a name via `installNamedPack`, and dropping
+  // `pending` aborts the import cleanly.
+  if (result.pack.titleIsDerived) {
+    return {
+      ok: false,
+      needsName: true,
+      suggestedName: result.pack.meta.title,
+      pending: result.pack,
+      message: "",
+    };
+  }
+  return installParsed(result.pack);
+}
+
+/** Completes a nameless pack's import under the name the user confirmed. */
+export async function installNamedPack(
+  pending: ParsedStickerPack,
+  name: string,
+): Promise<PackInstallOutcome> {
+  const title = name.trim() || pending.meta.title;
+  return installParsed({
+    ...pending,
+    meta: { ...pending.meta, title },
+    titleIsDerived: false,
+  });
+}
+
+async function installParsed(pack: ParsedStickerPack): Promise<PackInstallOutcome> {
   try {
-    const installed = await installStickerPack(result.pack);
+    const installed = await installStickerPack(pack);
     return {
       ok: true,
       message:
@@ -85,6 +126,32 @@ async function readPickedFile(path: string): Promise<Uint8Array | null> {
 
 function baseName(path: string): string {
   return path.split(/[\\/]/).pop() ?? path;
+}
+
+/**
+ * Install a pack received from a Relay contact (the pack bubble's
+ * "Add Stickers" button, reassembled from its chunk messages).
+ * Like mobile's received-pack path: never gated, and a nameless
+ * pack keeps its derived title — no name prompt in the thread.
+ * The stored source is `received`, so phone pack sync never
+ * overwrites it.
+ */
+export async function installReceivedPackZip(
+  zipBytes: Uint8Array,
+): Promise<PackInstallOutcome> {
+  const result = await assembleFromZip(
+    zipBytes,
+    "sticker-pack.zip",
+    normalizeStickerImage,
+  );
+  if (!result.ok) {
+    return { ok: false, message: packImportErrorMessage(result.code) };
+  }
+  return installParsed({
+    ...result.pack,
+    meta: { ...result.pack.meta, source: "received" },
+    titleIsDerived: false,
+  });
 }
 
 /** Install flow: pick a `.zip` pack. */

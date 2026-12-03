@@ -21,6 +21,7 @@ import { IncomingCallPopup } from "./components/IncomingCallPopup";
 import { ScheduleDialog } from "./components/ScheduleDialog";
 import { SyncDialog } from "./components/SyncDialog";
 import { SyncModePrompt } from "./components/SyncModePrompt";
+import { VaultPinGate } from "./components/VaultPinGate";
 import "./components/ChatColors.css";
 import {
   accentValueString,
@@ -41,6 +42,12 @@ import {
   readCachedFile,
 } from "./lib/attachments";
 import { useAttachmentSave } from "./lib/attachmentSave";
+import {
+  parseVaultPinSettings,
+  vaultPinGateActive,
+  vaultPinVerifierKey,
+  type VaultPinSettings,
+} from "./lib/vaultPin";
 import {
   AUTO_CONNECT_SCAN_TIMEOUT_SECS,
   clearsSuppression,
@@ -261,6 +268,7 @@ const SELECTED_CATEGORY_STORAGE_KEY = "relay.selectedCategory";
 const SELECTED_CUSTOM_CATEGORY_STORAGE_KEY = "relay.selectedCustomCategory";
 const SCHEDULED_STORAGE_KEY = "relay.scheduled";
 const DELAYED_SEND_SECONDS_STORAGE_KEY = "relay.delayed-send-seconds";
+const VAULT_PIN_STORAGE_KEY = "relay.vaultPin";
 const PINNED_MESSAGES_KEY = "relay.pinnedMessages";
 
 /**
@@ -678,6 +686,24 @@ function App() {
   // sync, so the pre-sync display is brief).
   const [encryptionSettings, setEncryptionSettings] =
     useState<EncryptionSettings>(DEFAULT_ENCRYPTION_SETTINGS);
+  // Vault PIN gate — the phone-synced verifier state
+  // (`vault_pin_enabled` / `vault_pin_verifier`, see vaultPin.ts).
+  // The last synced copy persists locally (a salted verifier, never
+  // the PIN) so the gate stands before the first sync of a session;
+  // the phone's next frame replaces it wholesale. No synced PIN =
+  // no gate. `vaultUnlocked` is session-only and resets whenever
+  // the Vault view is left.
+  const [vaultPinSettings, setVaultPinSettings] =
+    useState<VaultPinSettings | null>(() => {
+      const stored = loadJson<unknown>(VAULT_PIN_STORAGE_KEY, null);
+      return stored !== null && typeof stored === "object"
+        ? parseVaultPinSettings(stored as Record<string, unknown>)
+        : null;
+    });
+  const [vaultUnlocked, setVaultUnlocked] = useState(false);
+  useEffect(() => {
+    if (listView !== "vault") setVaultUnlocked(false);
+  }, [listView]);
   // Round 74 — the phone's OWN profile + every peer profile it
   // holds, from the `own_profile` / `peer_profiles` frames. The
   // phone is the source of truth: both replace wholesale on every
@@ -1236,6 +1262,32 @@ function App() {
         setShowAvatars(settings.showAvatars);
         setShowCategories(settings.showCategories);
         setPreviewLines(settings.previewLines);
+      },
+      // Vault PIN gate: the phone wins, the synced verifier state
+      // replaces the desktop's copy (and its local cache) outright.
+      // A changed verifier re-locks the Vault.
+      onVaultPinSettingsChanged: (settings) => {
+        setVaultPinSettings((prev) => {
+          const changed =
+            prev?.enabled !== settings.enabled ||
+            prev?.verifier?.hashBase64 !== settings.verifier?.hashBase64 ||
+            prev?.verifier?.saltBase64 !== settings.verifier?.saltBase64 ||
+            prev?.verifier?.iterations !== settings.verifier?.iterations;
+          if (changed) setVaultUnlocked(false);
+          return settings;
+        });
+        saveJson(VAULT_PIN_STORAGE_KEY, {
+          vault_pin_enabled: settings.enabled,
+          vault_pin_verifier:
+            settings.verifier === null
+              ? null
+              : {
+                  algorithm: settings.verifier.algorithm,
+                  salt_base64: settings.verifier.saltBase64,
+                  hash_base64: settings.verifier.hashBase64,
+                  iterations: settings.verifier.iterations,
+                },
+        });
       },
       // Round 74 — the phone's OWN profile: the phone wins, the
       // frame replaces the desktop's profile outright. A malformed
@@ -4686,6 +4738,7 @@ function App() {
   // tiles/rows AND the lightbox's Download button.
   const {
     requestSave,
+    requestSaveMany,
     pendingSaveId,
     saveFailedId,
   } = useAttachmentSave({
@@ -5768,6 +5821,7 @@ function App() {
             onRequestAttachment={requestAttachment}
             onRetryAttachment={retryAttachment}
             onSaveAttachment={requestSave}
+            onSaveAttachmentsMany={requestSaveMany}
             onReact={reactToMessage}
             onDeleteMessage={deleteMessage}
             onForward={forwardMessage}
@@ -6163,6 +6217,28 @@ function App() {
           direct child of .app it is still outside the thread pane's
           layer tree, so the scrolling message list can't paint over
           it (the reason for the portal in the first place). */}
+      {/* Vault PIN gate: an opaque overlay while the Vault (or an
+          open Vault note) is showing and this session has not
+          unlocked it. No synced/enabled PIN = no gate. Cancel
+          leaves the Vault and closes any open Vault note. */}
+      {vaultPinGateActive(vaultPinSettings) &&
+        !vaultUnlocked &&
+        (listView === "vault" || selected?.inVault === true) &&
+        vaultPinSettings?.verifier && (
+          <VaultPinGate
+            // Keyed by verifier identity: an unchanged verifier
+            // (the frame re-sends after every snapshot) keeps the
+            // gate's failure count / lockout; a changed verifier
+            // remounts it and resets the backoff.
+            key={vaultPinVerifierKey(vaultPinSettings.verifier)}
+            verifier={vaultPinSettings.verifier}
+            onUnlock={() => setVaultUnlocked(true)}
+            onCancel={() => {
+              setListView("conversations");
+              if (selected?.inVault) setSelectedId(null);
+            }}
+          />
+        )}
       <div id="overlay-root" />
       {/* PDF export: the print-only transcript, portaled to the body
           so it sits OUTSIDE .app (a child of .app would vanish with

@@ -1,0 +1,140 @@
+/**
+ * node:test for image grouping (`src/lib/imageGroups.ts`):
+ * consecutive image-only messages collapse into a stack group;
+ * captions, reactions, stickers, GIFs, direction/sender/day
+ * changes break runs. Run:
+ *
+ *   node --test --import ./tests/register-hooks.mjs tests/imageGroups.test.ts
+ */
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+
+const { computeImageGroups, imageGroupLabel, MAX_STACK_LAYERS } =
+  await import("../src/lib/imageGroups.ts");
+
+let seq = 0;
+function att(mimeType = "image/jpeg", extra: object = {}) {
+  seq++;
+  return {
+    id: `a${seq}`,
+    messageId: "",
+    mimeType,
+    fileName: `IMG_${seq}.jpg`,
+    sizeBytes: 1000,
+    width: null,
+    height: null,
+    durationMs: null,
+    localPath: "/cache/x",
+    ...extra,
+  };
+}
+function msg(extra: object = {}) {
+  seq++;
+  return {
+    id: `m${seq}`,
+    conversationId: "c1",
+    body: "",
+    isOutgoing: false,
+    timestamp: new Date(2026, 11, 2, 12, 0, seq % 60).getTime(),
+    status: "delivered",
+    syncAttachments: [att()],
+    ...extra,
+  };
+}
+const noStickers = new Set<string>();
+
+describe("computeImageGroups", () => {
+  test("two consecutive images group, label counts them", () => {
+    const a = msg();
+    const b = msg();
+    const groups = computeImageGroups([a, b] as never, noStickers);
+    assert.equal(groups.size, 2);
+    assert.equal(groups.get(a.id)?.count, 2);
+    assert.equal(groups.get(a.id)?.key, a.id);
+    assert.equal(imageGroupLabel(5), "5 Photos");
+    assert.equal(MAX_STACK_LAYERS, 5);
+  });
+
+  test("a single image does not group; >5 still counts all", () => {
+    assert.equal(computeImageGroups([msg()] as never, noStickers).size, 0);
+    const many = Array.from({ length: 7 }, () => msg());
+    const groups = computeImageGroups(many as never, noStickers);
+    assert.equal(groups.get(many[0].id)?.count, 7);
+    assert.equal(groups.get(many[0].id)?.images.length, 7);
+  });
+
+  test("one multi-image message groups alone", () => {
+    const m = msg({ syncAttachments: [att(), att(), att()] });
+    const groups = computeImageGroups([m] as never, noStickers);
+    assert.equal(groups.get(m.id)?.count, 3);
+  });
+
+  test("caption, reaction, gif, sticker, text break runs", () => {
+    const a = msg();
+    const captioned = msg({ body: "look" });
+    const b = msg();
+    assert.equal(
+      computeImageGroups([a, captioned, b] as never, noStickers).size,
+      0,
+    );
+    const gif = msg({ syncAttachments: [att("image/gif")] });
+    assert.equal(computeImageGroups([msg(), gif] as never, noStickers).size, 0);
+    const reacted = msg({ reaction: "❤️" });
+    assert.equal(
+      computeImageGroups([msg(), reacted] as never, noStickers).size,
+      0,
+    );
+    const stickerAtt = att("image/png", { width: 512, height: 512 });
+    const sticker = msg({ syncAttachments: [stickerAtt] });
+    assert.equal(
+      computeImageGroups([msg(), sticker] as never, noStickers).size,
+      0,
+    );
+    const classified = msg();
+    const classifiedId = classified.syncAttachments[0].id;
+    assert.equal(
+      computeImageGroups(
+        [msg(), classified] as never,
+        new Set([classifiedId]),
+      ).size,
+      0,
+    );
+  });
+
+  test("direction, sender and day changes break runs", () => {
+    assert.equal(
+      computeImageGroups(
+        [msg(), msg({ isOutgoing: true })] as never,
+        noStickers,
+      ).size,
+      0,
+    );
+    assert.equal(
+      computeImageGroups(
+        [msg({ address: "111" }), msg({ address: "222" })] as never,
+        noStickers,
+      ).size,
+      0,
+    );
+    const day1 = msg({
+      timestamp: new Date(2026, 11, 1, 23, 59).getTime(),
+    });
+    const day2 = msg({
+      timestamp: new Date(2026, 11, 2, 0, 1).getTime(),
+    });
+    assert.equal(computeImageGroups([day1, day2] as never, noStickers).size, 0);
+  });
+
+  test("breakBefore (notice pill) splits a run", () => {
+    const a = msg();
+    const b = msg();
+    const c = msg();
+    const groups = computeImageGroups(
+      [a, b, c] as never,
+      noStickers,
+      new Set([b.id]),
+    );
+    assert.equal(groups.has(a.id), false);
+    assert.equal(groups.get(b.id)?.count, 2);
+  });
+});

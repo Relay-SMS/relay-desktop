@@ -739,9 +739,18 @@ export function ThreadView({
   const [expandedImageGroups, setExpandedImageGroups] = useState<
     ReadonlySet<string>
   >(new Set());
-  // Set on expand: the anchoring polyfill must hold scrollTop for
-  // that commit (expansion grows downward, the view must not move).
-  const expandHoldRef = useRef(false);
+  // Set on expand: the exact scrollTop to hold while the stack
+  // expands downward, and when the hold expires. Captured at the
+  // tap and restored on every commit until expiry — expansion
+  // grows downward and the screen must not move, but the expanded
+  // images mount/resolve over several commits (placeholders, then
+  // display URLs), and a one-commit hold let those later commits'
+  // anchoring/pin adjustments push the tapped image out of view.
+  // A user scroll during the hold cancels it (scroll listener).
+  const expandHoldRef = useRef<{
+    scrollTop: number;
+    expiresAt: number;
+  } | null>(null);
   // The save confirmation toast ("Image saved" / "All 5 images
   // saved") — desktop's first toast; it floats above the composer
   // and clears itself.
@@ -1120,15 +1129,20 @@ export function ThreadView({
       // A conversation switch: the pin effect below owns the switch
       // (scroll to the bottom); the baseline resets here.
       anchorConversationRef.current = conversationId;
+      expandHoldRef.current = null;
       anchorRowRef.current = null;
       anchorContentTopRef.current = null;
       refreshScrollAnchor();
       return;
     }
-    if (
+    const expandHold = expandHoldRef.current;
+    if (expandHold !== null && Date.now() < expandHold.expiresAt) {
+      // Stack expanding downward: the screen stays exactly where
+      // the tap left it, whatever the growth commits do.
+      el.scrollTop = expandHold.scrollTop;
+    } else if (
       prevHeight !== 0 &&
-      scrollAdjustRef.current === null &&
-      !expandHoldRef.current
+      scrollAdjustRef.current === null
     ) {
       const anchorEl = anchorRowRef.current;
       const nextAnchorTop =
@@ -1150,7 +1164,12 @@ export function ThreadView({
       );
       if (adjusted !== null) el.scrollTop = adjusted;
     }
-    expandHoldRef.current = false;
+    if (
+      expandHoldRef.current !== null &&
+      Date.now() >= expandHoldRef.current.expiresAt
+    ) {
+      expandHoldRef.current = null;
+    }
     refreshScrollAnchor();
   });
 
@@ -1192,6 +1211,15 @@ export function ThreadView({
       return;
     }
     if (adjust?.kind === "hold") return;
+    // A stack expanding downward holds the screen (see
+    // expandHoldRef): a messages commit landing mid-expansion must
+    // not pin-scroll the tapped image out of view.
+    if (
+      expandHoldRef.current !== null &&
+      Date.now() < expandHoldRef.current.expiresAt
+    ) {
+      return;
+    }
     if (!searchQuery && (pinnedToBottomRef.current || switched)) {
       el.scrollTop = el.scrollHeight;
     }
@@ -1207,6 +1235,20 @@ export function ThreadView({
     const el = listRef.current;
     if (!el) return;
     const updatePinned = () => {
+      // The user scrolling during a stack expansion takes over:
+      // cancel the hold instead of fighting their gesture. (Our
+      // own restore sets the exact held value, so it never trips
+      // this.) While the hold runs, the pin stays released.
+      const expandHold = expandHoldRef.current;
+      if (expandHold !== null) {
+        if (Math.abs(el.scrollTop - expandHold.scrollTop) > 2) {
+          expandHoldRef.current = null;
+        } else if (Date.now() < expandHold.expiresAt) {
+          pinnedToBottomRef.current = false;
+          setScrolledUp(true);
+          return;
+        }
+      }
       pinnedToBottomRef.current =
         el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
       // Round 62, item 10 — the scroll-down arrow follows the pin:
@@ -1622,6 +1664,72 @@ export function ThreadView({
     return computeImageGroups(windowedMessages, stickerIds, breakBefore);
   }, [windowedMessages, stickerIds, threadPrefixes, searchQuery]);
 
+  // Incoming images slide up into the stack: when a collapsed
+  // group's count grows at the thread tail (a new incoming image
+  // forming or joining the stack), the leader row carries
+  // `image-stack-arriving` for the animation's length. Seeded on
+  // conversation switch and compared against the previous commit,
+  // so opening a thread, sliding the window, or clearing a search
+  // never replays it — only a genuinely new tail image does.
+  const [arrivingStackKey, setArrivingStackKey] = useState<string | null>(
+    null,
+  );
+  const arrivingStackTimerRef = useRef<number | null>(null);
+  const stackCountsRef = useRef<{
+    conversationId: string | null;
+    counts: Map<string, number> | null;
+    tailId: string | null;
+  }>({ conversationId: null, counts: null, tailId: null });
+  useEffect(() => {
+    if (searchQuery.trim() !== "") return;
+    const conversationId = conversation?.id ?? null;
+    const counts = new Map<string, number>();
+    for (const group of imageGroups.values()) {
+      counts.set(group.key, group.count);
+    }
+    const tail =
+      windowedMessages.length > 0
+        ? windowedMessages[windowedMessages.length - 1]
+        : null;
+    const prev = stackCountsRef.current;
+    stackCountsRef.current = {
+      conversationId,
+      counts,
+      tailId: tail?.id ?? null,
+    };
+    if (
+      prev.counts === null ||
+      prev.conversationId !== conversationId ||
+      tail === null ||
+      tail.isOutgoing ||
+      prev.tailId === tail.id
+    ) {
+      return;
+    }
+    const group = imageGroups.get(tail.id);
+    if (
+      group === undefined ||
+      expandedImageGroups.has(group.key) ||
+      (prev.counts.get(group.key) ?? 1) >= group.count
+    ) {
+      return;
+    }
+    setArrivingStackKey(group.key);
+    if (arrivingStackTimerRef.current !== null) {
+      window.clearTimeout(arrivingStackTimerRef.current);
+    }
+    arrivingStackTimerRef.current = window.setTimeout(
+      () => setArrivingStackKey(null),
+      400,
+    );
+  }, [
+    imageGroups,
+    windowedMessages,
+    conversation?.id,
+    searchQuery,
+    expandedImageGroups,
+  ]);
+
   // Sticker-pack transfers: a custom pack's chunk messages
   // collapse into ONE pack bubble (see stickerPackOffer.ts).
   // Computed over the FULL thread, not the window, so a transfer
@@ -1648,12 +1756,19 @@ export function ThreadView({
     return acting;
   }, [windowedMessages, stickerPackTransfers]);
 
-  // Expand a stack downward: the anchoring polyfill holds
-  // scrollTop for the growth commit, and the pin releases (the
-  // user is reading the expanded images, not the thread tail).
+  // Expand a stack downward: capture scrollTop at the tap and
+  // hold it across the expansion commits (800ms covers the deck
+  // animation + stagger and the expanded images resolving), and
+  // release the pin (the user is reading the expanded images, not
+  // the thread tail). The tapped image stays exactly in place;
+  // the rest slide out below it.
   const expandImageGroup = useCallback((group: ImageGroup) => {
-    expandHoldRef.current = true;
+    expandHoldRef.current = {
+      scrollTop: listRef.current?.scrollTop ?? 0,
+      expiresAt: Date.now() + 800,
+    };
     pinnedToBottomRef.current = false;
+    setScrolledUp(true);
     setExpandedImageGroups((prev) => {
       const next = new Set(prev);
       next.add(group.key);
@@ -3249,11 +3364,39 @@ export function ThreadView({
           );
           const isVoiceLabel = /^🎤 \d+:\d{2}$/.test(message.body.trim());
           const showCaption = hasCaption && !(hasAudioMedia && isVoiceLabel);
-          // Round 61 — a captioned non-sticker image renders its caption
-          // as its own normal bubble below the image (see the caption
-          // bubble below); stickers keep the surface-coloured caption.
+          // Caption rule: a captioned non-sticker image's caption is
+          // a bubble below the media; stickers keep the
+          // surface-coloured caption. JOINED to the image (one
+          // bubble, square image bottom) only for a single,
+          // ungrouped image — multi-image messages and image groups
+          // (collapsed stack or expanded) get regular text bubbles
+          // below the media/group instead. A collapsed stack renders
+          // every member's caption below it, in thread order, so
+          // grouping captioned images never hides words.
           const captionedMediaBubble =
             showCaption && hasVisualMedia && !isStickerMessage;
+          const visualMediaCount =
+            (message.syncAttachments ?? []).filter(
+              (a) =>
+                a.mimeType.startsWith("image/") ||
+                a.mimeType.startsWith("video/") ||
+                a.mimeType === "application/x-tgsticker" ||
+                (a.fileName ?? "").toLowerCase().endsWith(".tgs"),
+            ).length +
+            (message.attachment !== undefined &&
+            message.attachment.kind !== "file"
+              ? 1
+              : 0);
+          const groupCaptions =
+            groupCollapsed && isGroupLeader && imageGroup
+              ? imageGroup.captions
+              : [];
+          const joinedCaption =
+            captionedMediaBubble &&
+            imageGroup === undefined &&
+            visualMediaCount === 1;
+          const captionRendered =
+            captionedMediaBubble || groupCaptions.length > 0;
           // The hover strip (copy / react / 3-dots): hidden while the
           // message is still sending, like the click that does nothing
           // then; copy only with text, react only with a phone id.
@@ -3395,10 +3538,12 @@ export function ThreadView({
           <div
             id={`message-${message.id}`}
             data-timestamp={message.timestamp}
-            className={`message-row${message.isOutgoing ? " outgoing" : " incoming"}${conversation?.isGroup && !isNote ? " in-group" : ""}${highlightedId === message.id ? " flash" : ""}${message.sendError ? " has-send-error" : ""}${groupExpanded ? " image-group-expanded" : ""}`}
+            className={`message-row${message.isOutgoing ? " outgoing" : " incoming"}${conversation?.isGroup && !isNote ? " in-group" : ""}${highlightedId === message.id ? " flash" : ""}${message.sendError ? " has-send-error" : ""}${groupExpanded ? " image-group-expanded" : ""}${groupExpanded && groupPosition === 0 ? " image-group-expanded-leader" : ""}${groupCollapsed && isGroupLeader && imageGroup && arrivingStackKey === imageGroup.key ? " image-stack-arriving" : ""}`}
             style={
               groupExpanded
-                ? { animationDelay: `${groupPosition * 45}ms` }
+                ? {
+                    animationDelay: `${Math.min(groupPosition, 5) * 45}ms`,
+                  }
                 : undefined
             }
           >
@@ -3688,20 +3833,50 @@ export function ThreadView({
                     onContentChange={bumpContentTick}
                   />
                 )}
-                {captionedMediaBubble ? (
-                  // Round 61 — the caption under a non-sticker image is
-                  // its own normal bubble below the image (Kristin's
-                  // screenshots: the round-60 paint made a full-width
-                  // flat strip with square top corners). Same bubble as
-                  // a text message — fully rounded, content-sized, a
-                  // small gap under the image — carrying the caption
-                  // text and the timestamp line. The tap opens the same
-                  // bubble popup; stopPropagation keeps the outer media
-                  // bubble from opening it a second time. Stickers keep
-                  // the round-49 surface-coloured caption, never in a
-                  // bubble; captionless media keeps the overlay time.
+                {groupCaptions.length > 0 ? (
+                  // Collapsed stack: every member's caption as a
+                  // regular text bubble below the group, in thread
+                  // order; the time/status rides the last one. The
+                  // tap opens that member's bubble popup.
+                  groupCaptions.map((caption, captionIndex) => (
+                    <div
+                      key={caption.messageId}
+                      className={`bubble bubble-media-caption bubble-media-caption-regular${bubblePlain ? " bubble-plain" : ""}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleBubbleClick(
+                          windowedMessages.find(
+                            (m) => m.id === caption.messageId,
+                          ) ?? message,
+                          e.currentTarget,
+                        );
+                      }}
+                    >
+                      <BubbleText
+                        body={caption.body}
+                        mapsProvider={mapsProvider}
+                        onCall={onCall}
+                        avatarFor={avatarFor}
+                        resolveContactName={resolveContactName}
+                      />
+                      {captionIndex === groupCaptions.length - 1 &&
+                        renderMeta(false)}
+                    </div>
+                  ))
+                ) : captionedMediaBubble ? (
+                  // Single ungrouped image: the caption joins the
+                  // image as one bubble (square image bottom,
+                  // caption bar under it, regular-bubble padding).
+                  // Multi-image / expanded-group captions are
+                  // regular text bubbles below the media instead
+                  // (`.bubble-media-caption-regular`). The tap opens
+                  // the same bubble popup; stopPropagation keeps the
+                  // outer media bubble from opening it a second
+                  // time. Stickers keep the surface-coloured
+                  // caption, never in a bubble; captionless media
+                  // keeps the overlay time.
                   <div
-                    className={`bubble bubble-media-caption${bubblePlain ? " bubble-plain" : ""}`}
+                    className={`bubble bubble-media-caption${joinedCaption ? "" : " bubble-media-caption-regular"}${bubblePlain ? " bubble-plain" : ""}`}
                     onClick={(e) => {
                       e.stopPropagation();
                       handleBubbleClick(message, e.currentTarget);
@@ -3761,7 +3936,7 @@ export function ThreadView({
                 {/* The meta line lives inside the caption bubble for
                     captioned media (see renderMeta above); otherwise it
                     renders here as usual. */}
-                {!captionedMediaBubble &&
+                {!captionRendered &&
                   renderMeta(hasVisualMedia && !hasCaption)}
               </div>
               {/* The reaction emoji lives OUTSIDE the bubble but
@@ -3911,6 +4086,13 @@ export function ThreadView({
           ))}
         </div>
         </div>
+      </div>
+      {/* The floating date pill and scroll-down arrow render OUTSIDE
+          the list wrap (z-index 0 stacking context) as pane-level
+          siblings of the overlay bars, at z-index 31 — above the
+          header/footer feathers instead of washing out under them.
+          Their offsets already include the bar heights, and the
+          wrap spans the whole pane, so placement is unchanged. */}
         {/* Round 42 — the floating date pill (mobile's
             StickyDatePill): pinned top-center, 8px below the pinned
             banner when one shows. It labels the topmost visible
@@ -3959,7 +4141,6 @@ export function ThreadView({
             )}
           </button>
         )}
-      </div>
 
       {saveToast !== null && (
         <div

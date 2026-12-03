@@ -1,14 +1,18 @@
 /**
- * Image grouping in the thread: 2+ consecutive image-only messages
+ * Image grouping in the thread: 2+ consecutive image messages
  * (or one message carrying 2+ images) collapse into a stack with a
  * count pill; clicking expands them one-after-another. Pure logic —
  * ThreadView owns the rendering and the expanded state (reset on
  * conversation switch, so leaving a thread regroups).
  *
  * What counts as a groupable image message:
- *  - no caption text (a caption is its own bubble — grouping would
- *    hide words), no reply quote, no reaction (grouping would hide
- *    the reaction emoji), not decrypt-failed, not a failed send;
+ *  - caption text does NOT break grouping: captioned images group
+ *    always, and the group's captions ride along on the group
+ *    (`captions`, in thread order) so ThreadView can render them as
+ *    regular text bubbles below the stack — words are never hidden
+ *    inside it. A reply quote or a reaction still breaks a run
+ *    (grouping would hide them), as do decrypt-failed and failed
+ *    sends;
  *  - every attachment is a still image: synced `image/*` that is
  *    not a sticker (metadata check + the caller's classified set),
  *    or a local optimistic photo. GIFs, stickers, video, audio and
@@ -30,6 +34,12 @@ export interface GroupedImage {
   localUrl: string | null;
 }
 
+/** One member's caption text, carried on the group. */
+export interface GroupedCaption {
+  messageId: string;
+  body: string;
+}
+
 export interface ImageGroup {
   /** Stable key: the leader (first) message id. */
   key: string;
@@ -39,6 +49,12 @@ export interface ImageGroup {
   images: GroupedImage[];
   /** Total image count (the pill reads this, even past 5). */
   count: number;
+  /**
+   * Member captions in thread order (empty when none). Rendered as
+   * regular text bubbles below the stack — a joined caption bar is
+   * only for a single, ungrouped image.
+   */
+  captions: GroupedCaption[];
 }
 
 /** The stack shows at most this many layers; the rest hide. */
@@ -59,7 +75,8 @@ export function groupableImages(
   stickerIds: ReadonlySet<string>,
 ): GroupedImage[] | null {
   if (message.decryptFailed) return null;
-  if (message.body.trim() !== "") return null;
+  // Captions group too (see the header): the body rides on the
+  // group, it does not break the run.
   if (message.replyTo) return null;
   if (message.reaction) return null;
   if (message.status === "failed" || message.sendError) return null;
@@ -129,6 +146,12 @@ export function computeImageGroups(
         messageIds: run.map((entry) => entry.message.id),
         images,
         count: images.length,
+        captions: run
+          .filter((entry) => entry.message.body.trim() !== "")
+          .map((entry) => ({
+            messageId: entry.message.id,
+            body: entry.message.body,
+          })),
       };
       for (const entry of run) byMessageId.set(entry.message.id, group);
     }

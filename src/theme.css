@@ -1190,9 +1190,10 @@ button.list-banner {
   z-index: 30;
 }
 
-/* The bars' scrim layers extend 160px past the header/composer;
-   the bars' other rows (search, typing, staged, picker) must
-   paint ABOVE that feather, not wash out under it. */
+/* The bars' scrim layers extend past the header (160px) and the
+   composer (32px — see `.composer::before`); the bars' other rows
+   (search, typing, staged, picker) must paint ABOVE that feather,
+   not wash out under it. */
 .thread-top-bar > *:not(.thread-header),
 .thread-bottom-bar > *:not(.composer) {
   position: relative;
@@ -1900,7 +1901,10 @@ span.staged-chip-thumb svg {
   padding: 2px 14px 10px;
 }
 
-/* Image + caption as ONE joined bubble: the image spans the
+/* Image + caption as ONE joined bubble — SINGLE image only
+   (multi-image and grouped captions are regular text bubbles
+   below the media, `.bubble-media-caption-regular` below): the
+   image spans the
    full bubble width with rounded top / square bottom corners,
    and the caption is a bar directly under it — square top,
    rounded bottom (6px tail corner kept), no gap. Caption text
@@ -1927,6 +1931,10 @@ span.staged-chip-thumb svg {
   width: 100%;
   max-width: 100%;
   margin-top: 0;
+  /* The regular text bubble's padding (`.bubble` 10px 14px),
+     stated here so the joined bar keeps text-bubble proportions
+     even if the base bubble padding is ever retuned separately. */
+  padding: 10px 14px;
   border-radius: 0 0 18px 18px;
   flex-direction: row;
   align-items: flex-end;
@@ -1967,6 +1975,54 @@ span.staged-chip-thumb svg {
   flex-direction: column;
   align-items: stretch;
   gap: 2px;
+}
+
+/* Multi-image / grouped caption: a REGULAR text bubble below the
+   media (or below the whole stack), never joined — the image
+   keeps its full 24px rounding, the caption is content-sized,
+   fully rounded (6px tail kept), aligned to the message's side,
+   with the list's 4px row gap above it. Same padding and meta
+   treatment as a plain text bubble. These rules sit after the
+   joined rules above and match their specificity, so they win
+   the conflicts; the element carries both caption classes. */
+.bubble.bubble-media:has(> .bubble-media-caption-regular) {
+  gap: 4px;
+}
+
+.bubble.bubble-media:has(> .bubble-media-caption-regular)
+  .bubble-image:not(.sticker),
+.bubble.bubble-media:has(> .bubble-media-caption-regular)
+  .sync-video-tile {
+  border-radius: 24px;
+  clip-path: inset(0 round 24px);
+}
+
+.bubble.bubble-media > .bubble-media-caption-regular {
+  align-self: flex-start;
+  width: auto;
+  border-radius: 18px;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 2px;
+}
+
+.message-row.outgoing
+  .bubble.bubble-media
+  > .bubble-media-caption-regular {
+  align-self: flex-end;
+}
+
+/* A regular caption bubble's meta is a text bubble's meta — no
+   dark-scrim pill (that pill is for the joined bar's gradient). */
+.message-row.outgoing
+  .bubble.bubble-media
+  > .bubble-media-caption-regular
+  .bubble-meta {
+  background: transparent;
+  color: var(--bubble-meta-outgoing);
+  border-radius: 0;
+  padding: 0;
 }
 
 /* Link preview card (mobile round 17): the Open Graph image on top
@@ -2067,6 +2123,9 @@ span.staged-chip-thumb svg {
   position: absolute;
   right: 8px;
   bottom: 8px;
+  /* Above stack layers/front image on a collapsed image group
+     (time/status pill bottom-right, like mobile). */
+  z-index: 7;
   background: rgba(0, 0, 0, 0.5);
   color: #fff;
   border-radius: 8px;
@@ -2419,7 +2478,13 @@ span.staged-chip-thumb svg {
 .floating-date-pill {
   position: absolute;
   left: 50%;
-  z-index: 20;
+  /* Above the top bar (z-index 30) and its 160px feather: the pill
+     sits inside the feather's reach below the header, and at the
+     old z-index 20 inside the list wrap (z-index 0) the scrim
+     washed over it. ThreadView renders it outside the wrap, as a
+     pane-level sibling of the bars, so this z-index competes with
+     theirs directly. */
+  z-index: 31;
   transform: translate(-50%, 0);
   opacity: 1;
   transition:
@@ -2457,7 +2522,11 @@ span.staged-chip-thumb svg {
   position: absolute;
   right: 16px;
   bottom: 12px;
-  z-index: 20;
+  /* Above the bottom bar (z-index 30) and its feather, like the
+     floating date pill above the header feather — ThreadView
+     renders it outside the list wrap (z-index 0) so this competes
+     with the bars directly instead of washing out under them. */
+  z-index: 31;
   width: 40px;
   height: 40px;
   border: none;
@@ -2660,47 +2729,45 @@ span.staged-chip-thumb svg {
   isolation: isolate;
 }
 
-/* Composer scrim, mirroring the header: the layer reaches 160px
-   ABOVE the bar (it was 20px — a hard line over the messages),
-   feathering on the same smoothstep curve, starting 32px inside
-   the bar. Gradient only, no backdrop blur/glass. */
+/* Composer scrim: the same smoothstep feather as the header, but
+   shifted DOWN so it stops covering the last message at rest. The
+   layer reaches only 32px ABOVE the bar (the header keeps its
+   160px reach) and feathers over 64px in total, starting 32px
+   inside the bar — so the composer area itself stays feathered
+   (full scrim plateau across its lower half, half strength at its
+   top edge) while the last message, resting 16px above the bar
+   (the list's bottom padding), sits at 0.156 mask strength on its
+   bottom edge and clear above that, instead of the old 160px
+   reach washing ~0.84 over it. Gradient only, no blur/glass. */
 .composer::before {
   content: "";
   position: absolute;
-  inset: -160px 0 0 0;
+  inset: -32px 0 0 0;
   z-index: -1;
   pointer-events: none;
   background: var(--bar-scrim-peak);
   -webkit-mask-image: linear-gradient(
     to top,
-    #000 calc(100% - 192px),
-    rgba(0, 0, 0, 0.981) calc(100% - 176px),
-    rgba(0, 0, 0, 0.926) calc(100% - 160px),
-    rgba(0, 0, 0, 0.844) calc(100% - 144px),
-    rgba(0, 0, 0, 0.741) calc(100% - 128px),
-    rgba(0, 0, 0, 0.648) calc(100% - 112px),
-    rgba(0, 0, 0, 0.5) calc(100% - 96px),
-    rgba(0, 0, 0, 0.352) calc(100% - 80px),
-    rgba(0, 0, 0, 0.259) calc(100% - 64px),
-    rgba(0, 0, 0, 0.156) calc(100% - 48px),
-    rgba(0, 0, 0, 0.074) calc(100% - 32px),
-    rgba(0, 0, 0, 0.019) calc(100% - 16px),
+    #000 calc(100% - 64px),
+    rgba(0, 0, 0, 0.957) calc(100% - 56px),
+    rgba(0, 0, 0, 0.844) calc(100% - 48px),
+    rgba(0, 0, 0, 0.684) calc(100% - 40px),
+    rgba(0, 0, 0, 0.5) calc(100% - 32px),
+    rgba(0, 0, 0, 0.316) calc(100% - 24px),
+    rgba(0, 0, 0, 0.156) calc(100% - 16px),
+    rgba(0, 0, 0, 0.043) calc(100% - 8px),
     transparent 100%
   );
   mask-image: linear-gradient(
     to top,
-    #000 calc(100% - 192px),
-    rgba(0, 0, 0, 0.981) calc(100% - 176px),
-    rgba(0, 0, 0, 0.926) calc(100% - 160px),
-    rgba(0, 0, 0, 0.844) calc(100% - 144px),
-    rgba(0, 0, 0, 0.741) calc(100% - 128px),
-    rgba(0, 0, 0, 0.648) calc(100% - 112px),
-    rgba(0, 0, 0, 0.5) calc(100% - 96px),
-    rgba(0, 0, 0, 0.352) calc(100% - 80px),
-    rgba(0, 0, 0, 0.259) calc(100% - 64px),
-    rgba(0, 0, 0, 0.156) calc(100% - 48px),
-    rgba(0, 0, 0, 0.074) calc(100% - 32px),
-    rgba(0, 0, 0, 0.019) calc(100% - 16px),
+    #000 calc(100% - 64px),
+    rgba(0, 0, 0, 0.957) calc(100% - 56px),
+    rgba(0, 0, 0, 0.844) calc(100% - 48px),
+    rgba(0, 0, 0, 0.684) calc(100% - 40px),
+    rgba(0, 0, 0, 0.5) calc(100% - 32px),
+    rgba(0, 0, 0, 0.316) calc(100% - 24px),
+    rgba(0, 0, 0, 0.156) calc(100% - 16px),
+    rgba(0, 0, 0, 0.043) calc(100% - 8px),
     transparent 100%
   );
 }
@@ -7380,15 +7447,19 @@ button.detail-encrypt-box:hover {
 
 .image-save-button {
   position: absolute;
-  left: calc(100% + 10px);
+  /* 34px circle, 30px clear of the image (mockup gap plus a
+     bit, Kristin), existing download icon inside. Solid
+     surface-raised disc like mobile's surfaceVariant. */
+  left: calc(100% + 30px);
   top: 50%;
   transform: translateY(-50%);
-  width: 40px;
-  height: 40px;
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
   border: none;
-  background: rgba(0, 0, 0, 0.55);
-  color: #fff;
+  padding: 0;
+  background: var(--surface-raised);
+  color: var(--on-surface);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -7397,14 +7468,26 @@ button.detail-encrypt-box:hover {
   flex-shrink: 0;
 }
 
+.image-save-button svg {
+  display: block;
+  margin: auto;
+}
+
+/* On a collapsed stack the peek layers extend ~28px past the
+   front image (4 layers x 7px); the save disc clears them by
+   the same 30px, like the mobile grouped mockup. */
+.bubble.image-stack-bubble .image-save-button {
+  left: calc(100% + 58px);
+}
+
 .image-save-button:hover {
-  background: rgba(0, 0, 0, 0.75);
+  background: var(--surface-high);
 }
 
 /* The hover strip shares the inner side with the save button —
    shift it past the button on received-image rows. */
 .message-row.incoming:has(.image-save-button) .bubble-hover-actions {
-  left: calc(100% + 58px);
+  left: calc(100% + 72px);
 }
 
 /* Stack layers peek out toward the thread centre (right on
@@ -7462,17 +7545,78 @@ button.detail-encrypt-box:hover {
   overflow: hidden;
 }
 
-/* Expansion: each image settles in with a subtle bounce,
-   staggered by position (inline animation-delay). Transform
-   only — layout lands at once and scrollTop never moves. */
+/* Expansion, deck-of-cards: layout grows DOWNWARD at once (the
+   screen itself is held by ThreadView's expand hold — scrollTop
+   never moves), the tapped leader image stays exactly in place,
+   and each following image slides down out of the stack — it
+   starts up at the stack's position (translateY -72% of its own
+   height), fanned at the stack layers' rotation toward the
+   thread centre, then settles into its slot with a subtle
+   bounce, staggered by position (inline animation-delay, capped
+   in ThreadView). Transform/opacity only, so the animation
+   itself never shifts layout or scroll. */
 @keyframes image-group-expand {
   0% {
-    opacity: 0;
-    transform: translateY(-10px) scale(0.985);
+    opacity: 0.55;
+    transform: translateY(-72%) rotate(2.2deg) scale(0.96);
   }
   60% {
     opacity: 1;
-    transform: translateY(2px) scale(1.002);
+    transform: translateY(6px) rotate(-0.4deg) scale(1.002);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) rotate(0deg) scale(1);
+  }
+}
+
+@keyframes image-group-expand-outgoing {
+  0% {
+    opacity: 0.55;
+    transform: translateY(-72%) rotate(-2.2deg) scale(0.96);
+  }
+  60% {
+    opacity: 1;
+    transform: translateY(6px) rotate(0.4deg) scale(1.002);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) rotate(0deg) scale(1);
+  }
+}
+
+.message-row.image-group-expanded {
+  animation: image-group-expand 380ms cubic-bezier(0.22, 1.2, 0.36, 1) both;
+  transform-origin: 50% 0;
+}
+
+.message-row.outgoing.image-group-expanded {
+  animation-name: image-group-expand-outgoing;
+}
+
+/* The tapped image does not move. */
+.message-row.image-group-expanded-leader {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message-row.image-group-expanded {
+    animation: none;
+  }
+}
+
+/* An incoming image joining (or forming) a stack: the stack
+   slides up into place with the same subtle bounce as expansion.
+   ThreadView adds the class only when the group's count grows at
+   the thread tail — never on mount, window slides, or search. */
+@keyframes image-stack-arrive {
+  0% {
+    opacity: 0.4;
+    transform: translateY(24px) scale(0.985);
+  }
+  60% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1.002);
   }
   100% {
     opacity: 1;
@@ -7480,12 +7624,12 @@ button.detail-encrypt-box:hover {
   }
 }
 
-.message-row.image-group-expanded {
-  animation: image-group-expand 340ms cubic-bezier(0.22, 1.2, 0.36, 1) both;
+.message-row.image-stack-arriving .image-stack-bubble {
+  animation: image-stack-arrive 340ms cubic-bezier(0.22, 1.2, 0.36, 1) both;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .message-row.image-group-expanded {
+  .message-row.image-stack-arriving .image-stack-bubble {
     animation: none;
   }
 }

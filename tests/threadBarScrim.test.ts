@@ -60,14 +60,26 @@ describe("thread bar scrim — gradient feather, no glass", () => {
     assert.ok(!header.includes("backdrop-filter"));
   });
 
-  test("the composer layer reaches 160px above the bar, same feather", () => {
+  test("the composer feather is shifted down: 32px reach, 64px curve", () => {
+    // Shifted down so it stops covering the last message at rest
+    // (16px above the bar = 0.156 mask strength) while the
+    // composer area stays feathered (plateau 32px inside the bar,
+    // half strength at its top edge). The header keeps 160px.
     const composer = rule(".composer::before");
-    assert.ok(composer.includes("inset: -160px 0 0 0;"));
+    assert.ok(composer.includes("inset: -32px 0 0 0;"));
     assert.ok(composer.includes("background: var(--bar-scrim-peak);"));
-    assert.ok(composer.includes("#000 calc(100% - 192px),"));
-    assert.ok(composer.includes("rgba(0, 0, 0, 0.5) calc(100% - 96px),"));
+    assert.ok(composer.includes("#000 calc(100% - 64px),"));
+    assert.ok(composer.includes("rgba(0, 0, 0, 0.5) calc(100% - 32px),"));
+    assert.ok(composer.includes("rgba(0, 0, 0, 0.156) calc(100% - 16px),"));
     assert.ok(composer.includes("transparent 100%"));
     assert.ok(!composer.includes("backdrop-filter"));
+  });
+
+  test("date pill and scroll-down arrow paint above the feathers", () => {
+    // Bars are z-index 30; the pill/arrow sit inside the feathers'
+    // reach, so they render outside the list wrap at z-index 31.
+    assert.ok(rule(".floating-date-pill").includes("z-index: 31;"));
+    assert.ok(rule(".scroll-down-arrow").includes("z-index: 31;"));
   });
 
   test("no image-only veil/blur gating remains on the bars", () => {

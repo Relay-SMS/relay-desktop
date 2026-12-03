@@ -70,6 +70,37 @@ describe("group caption — the time drops to its own row in groups", () => {
     );
   });
 
+  test("joined caption padding matches the regular bubble", () => {
+    const body = rule(".bubble.bubble-media > .bubble-media-caption");
+    assert.ok(
+      body.includes("padding: 10px 14px;"),
+      "the joined caption bar must carry text-bubble padding",
+    );
+  });
+
+  test("multi/group caption is a regular bubble below the media", () => {
+    const body = rule(
+      ".bubble.bubble-media > .bubble-media-caption-regular",
+    );
+    assert.ok(body.includes("width: auto;"));
+    assert.ok(body.includes("border-radius: 18px;"));
+    assert.ok(body.includes("flex-direction: column;"));
+    assert.ok(
+      css.includes(
+        ".bubble.bubble-media:has(> .bubble-media-caption-regular)",
+      ),
+      "regular captions must un-join the image corners/gap",
+    );
+    assert.ok(
+      threadView.includes("bubble-media-caption-regular"),
+      "ThreadView must render group/multi captions as regular bubbles",
+    );
+    assert.ok(
+      threadView.includes("imageGroup.captions"),
+      "a collapsed stack must render every member caption below it",
+    );
+  });
+
   test("only group rows carry the in-group class, never notes", () => {
     assert.ok(
       threadView.includes(

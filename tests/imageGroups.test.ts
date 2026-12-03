@@ -1,7 +1,8 @@
 /**
  * node:test for image grouping (`src/lib/imageGroups.ts`):
- * consecutive image-only messages collapse into a stack group;
- * captions, reactions, stickers, GIFs, direction/sender/day
+ * consecutive image messages collapse into a stack group —
+ * captioned images group always, their captions riding on the
+ * group; reactions, stickers, GIFs, direction/sender/day
  * changes break runs. Run:
  *
  *   node --test --import ./tests/register-hooks.mjs tests/imageGroups.test.ts
@@ -69,14 +70,35 @@ describe("computeImageGroups", () => {
     assert.equal(groups.get(m.id)?.count, 3);
   });
 
-  test("caption, reaction, gif, sticker, text break runs", () => {
-    const a = msg();
-    const captioned = msg({ body: "look" });
+  test("captioned images group always, captions ride on the group", () => {
+    const a = msg({ body: "first" });
     const b = msg();
-    assert.equal(
-      computeImageGroups([a, captioned, b] as never, noStickers).size,
-      0,
+    const c = msg({ body: "third" });
+    const groups = computeImageGroups([a, b, c] as never, noStickers);
+    assert.equal(groups.get(a.id)?.count, 3);
+    assert.deepEqual(groups.get(a.id)?.captions, [
+      { messageId: a.id, body: "first" },
+      { messageId: c.id, body: "third" },
+    ]);
+    // A captioned multi-image message groups alone, caption kept.
+    const multi = msg({
+      body: "both",
+      syncAttachments: [att(), att()],
+    });
+    const multiGroups = computeImageGroups([multi] as never, noStickers);
+    assert.equal(multiGroups.get(multi.id)?.count, 2);
+    assert.deepEqual(multiGroups.get(multi.id)?.captions, [
+      { messageId: multi.id, body: "both" },
+    ]);
+    // Uncaptioned groups carry no captions.
+    const plain = computeImageGroups(
+      [msg(), msg()] as never,
+      noStickers,
     );
+    assert.deepEqual([...plain.values()][0].captions, []);
+  });
+
+  test("reaction, gif, sticker break runs", () => {
     const gif = msg({ syncAttachments: [att("image/gif")] });
     assert.equal(computeImageGroups([msg(), gif] as never, noStickers).size, 0);
     const reacted = msg({ reaction: "❤️" });

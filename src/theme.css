@@ -7447,14 +7447,16 @@ button.detail-encrypt-box:hover {
 
 .image-save-button {
   position: absolute;
-  /* 34px circle, 30px clear of the image (mockup gap plus a
-     bit, Kristin), existing download icon inside. Solid
-     surface-raised disc like mobile's surfaceVariant. */
+  /* 40px circle, 30px clear of the image (mockup gap plus a
+     bit, Kristin; the disc itself stays its original size,
+     only the position follows the mockup), existing download
+     icon inside. Solid surface-raised disc like mobile's
+     surfaceVariant. */
   left: calc(100% + 30px);
   top: 50%;
   transform: translateY(-50%);
-  width: 34px;
-  height: 34px;
+  width: 40px;
+  height: 40px;
   border-radius: 50%;
   border: none;
   padding: 0;
@@ -7487,7 +7489,7 @@ button.detail-encrypt-box:hover {
 /* The hover strip shares the inner side with the save button —
    shift it past the button on received-image rows. */
 .message-row.incoming:has(.image-save-button) .bubble-hover-actions {
-  left: calc(100% + 72px);
+  left: calc(100% + 78px);
 }
 
 /* Stack layers peek out toward the thread centre (right on

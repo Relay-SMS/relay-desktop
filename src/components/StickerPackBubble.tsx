@@ -9,7 +9,8 @@ import {
 } from "../lib/stickerPackStore";
 import { parseRelayManifest, readZipEntries } from "../lib/stickerPacks";
 import { formatBytes } from "./SyncAttachmentView";
-import { StickerIcon } from "./icons";
+import { PlayOverlayIcon, StickerIcon } from "./icons";
+import { useNearViewport } from "../lib/useNearViewport";
 
 // Reassembled HD media blob URLs, cached per transfer: opening
 // a thread with HD videos/photos must not re-read and re-copy
@@ -92,12 +93,17 @@ export function StickerPackBubble({
     .map((part) => `${part.attachment.id}:${part.messageId}`)
     .join("|");
   useEffect(() => {
-    if (!isConnected || requestKey === "") return;
+    // An incomplete transfer (chunk messages deleted / not yet
+    // arrived — the remnant of a deleted HD image) can never
+    // reassemble: requesting its chunk bytes only storms the
+    // phone for files that may be gone. Once sync delivers the
+    // last chunk message, complete flips and this requests.
+    if (!transfer.complete || !isConnected || requestKey === "") return;
     for (const pair of requestKey.split("|")) {
       const [attachmentId, messageId] = pair.split(":");
       onRequest(attachmentId, messageId);
     }
-  }, [requestKey, isConnected, onRequest]);
+  }, [requestKey, isConnected, onRequest, transfer.complete]);
 
   // The pack's own name, once every chunk's bytes are local: the
   // manifest inside the reassembled zip.
@@ -105,7 +111,7 @@ export function StickerPackBubble({
     .map((part) => part.attachment.localPath ?? "")
     .join("|");
   useEffect(() => {
-    if (!allBytesLocal || manifest !== null) return;
+    if (transfer.kind !== "pack" || !allBytesLocal || manifest !== null) return;
     let cancelled = false;
     void (async () => {
       const zipBytes = await reassemblePackZip(transfer);
@@ -134,8 +140,25 @@ export function StickerPackBubble({
   const [blobUrl, setBlobUrl] = useState<string | null>(
     () => mediaBlobCache.get(transfer.transferId) ?? null,
   );
+  // No <video> mounts in the thread until tapped: mounting one
+  // froze WebKitGTK/GStreamer probing on the UI thread (the
+  // SyncAttachmentView rule) — an HD video bubble mounting
+  // <video controls preload="none"> froze opening the thread
+  // even with the blob cached (Kristin 2026-12-03). The tile
+  // below is inert; the tap mounts the player, like the
+  // lightbox. Reassembly is likewise deferred: a video's bytes
+  // are not read/copied until tapped, and an image/sticker
+  // reassembles only near the viewport, so opening a thread
+  // full of HD media does no bulk work.
+  const [playing, setPlaying] = useState(false);
+  const [mediaRef, nearViewport] =
+    useNearViewport<HTMLDivElement>(transfer.transferId);
+  const ext0 = transfer.extension ?? "";
+  const isVideoTransfer = ["mp4", "mov", "webm", "3gp", "mkv"].includes(ext0);
   useEffect(() => {
     if (transfer.kind === "pack" || !allBytesLocal) return;
+    if (isVideoTransfer && !playing) return;
+    if (!isVideoTransfer && !nearViewport) return;
     if (mediaBlobCache.has(transfer.transferId)) {
       setBlobUrl(mediaBlobCache.get(transfer.transferId) ?? null);
       return;
@@ -169,16 +192,32 @@ export function StickerPackBubble({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [allBytesLocal, localPathsKey, transfer.transferId, transfer.kind]);
+  }, [allBytesLocal, localPathsKey, transfer.transferId, transfer.kind, playing, nearViewport, isVideoTransfer]);
 
   if (transfer.kind !== "pack") {
     const ext = transfer.extension ?? "";
     const isVideo = ["mp4", "mov", "webm", "3gp", "mkv"].includes(ext);
     return (
-      <div className="sticker-pack-bubble">
-        {blobUrl !== null && ext !== "tgs" ? (
+      <div className="sticker-pack-bubble" ref={mediaRef}>
+        {isVideo && !playing ? (
+          <button
+            type="button"
+            className="sync-video-tile"
+            style={{ width: 350, maxWidth: "100%", aspectRatio: "4 / 3" }}
+            onClick={(e) => {
+              e.stopPropagation();
+              setPlaying(true);
+            }}
+            aria-label="Play HD video"
+            title="Play HD video"
+          >
+            <span className="sync-video-play">
+              <PlayOverlayIcon size={44} />
+            </span>
+          </button>
+        ) : blobUrl !== null && ext !== "tgs" ? (
           isVideo ? (
-            <video src={blobUrl} controls preload="none" style={{ maxWidth: 350, width: "100%" }} />
+            <video src={blobUrl} controls autoPlay style={{ maxWidth: 350, width: "100%" }} />
           ) : (
             <img
               loading="lazy"

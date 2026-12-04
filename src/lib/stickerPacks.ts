@@ -1038,6 +1038,64 @@ function parseSignalLink(text: string): PackLink | null {
   };
 }
 
+
+/** A Relay-sent Signal-origin pack message (mobile twin). */
+export interface SignalPackMessage {
+  title: string | null;
+  packId: string;
+  packKeyHex: string;
+}
+
+const MAX_SIGNAL_PACK_TITLE_CHARS = 160;
+
+/**
+ * Parses a whole message body as a Signal pack offer: Relay's
+ * exact title-line + install-link shape, or a legacy link-only
+ * message. A link embedded in ordinary prose is not a pack card.
+ * The link is internal install payload only — renderers show the
+ * pack name/card and never render or linkify the URL. A legacy
+ * message's real name is not fetched until Add Stickers is tapped.
+ */
+export function parseSignalPackMessage(body: string): SignalPackMessage | null {
+  const lines = body
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+  if (lines.length === 1) {
+    const link = parseSignalLink(lines[0]);
+    return link?.kind === "signal"
+      ? { title: null, packId: link.packId, packKeyHex: link.packKeyHex }
+      : null;
+  }
+  if (lines.length !== 2) return null;
+  const [title, rawLink] = lines;
+  const link = parseSignalLink(rawLink);
+  if (
+    link?.kind !== "signal" ||
+    title.length > MAX_SIGNAL_PACK_TITLE_CHARS ||
+    title.toLowerCase().includes("signal.art/addstickers") ||
+    title.toLowerCase().includes("sgnl://addstickers")
+  ) {
+    return null;
+  }
+  return { title, packId: link.packId, packKeyHex: link.packKeyHex };
+}
+
+/** Preview/notification label for a Signal pack message, or null. */
+export function signalPackPreviewLabel(body: string): string | null {
+  const pack = parseSignalPackMessage(body);
+  if (pack === null) return null;
+  return pack.title === null || pack.title.trim() === ""
+    ? "🏷️ Sticker pack"
+    : `🏷️ Sticker pack: ${pack.title}`;
+}
+
+/** `text` with a Signal pack message replaced by its safe label. */
+export function hideSignalPackLink(text: string): string {
+  return signalPackPreviewLabel(text) ?? text;
+}
+
 export function hexToBytes(hex: string): Uint8Array | null {
   if (hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(hex)) return null;
   const out = new Uint8Array(hex.length / 2);

@@ -4432,7 +4432,18 @@ export class SyncEngine {
     if (!conversation) return;
     if (conversation.historyComplete) {
       const cached = await countMessages(conversationId).catch(() => 0);
-      if (cached > 0) return;
+      // A complete thread whose wire count exceeds the cache is
+      // missing messages (e.g. decrypted after an E2E rescue
+      // while this desktop was away): the preview updates from
+      // the conversation row, but the thread never re-walked.
+      // Repair like the round-50 re-walk instead of no-oping.
+      if (cached > 0 && (conversation.messageCount ?? 0) <= cached) return;
+      if ((conversation.messageCount ?? 0) > cached) {
+        await setConversationFrontier(conversationId, null, false);
+        this.fetchInFlight.add(conversationId);
+        await this.requestFetchPage(conversationId, "0");
+        return;
+      }
     }
     this.fetchInFlight.add(conversationId);
     await this.requestFetchPage(
@@ -6086,6 +6097,10 @@ export class SyncEngine {
           // filled the backfill window, so recompute this
           // conversation's sticky value from its cached messages.
           await this.backfillStickyCategory(conversationId);
+          // Render the repaired thread without a restart:
+          // gap-fill upserts used to fix SQLite while the
+          // open thread stayed stale.
+          await this.pushThread(conversationId);
           await this.pumpGapFill();
         }
       }

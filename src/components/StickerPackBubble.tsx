@@ -10,13 +10,20 @@ import {
   cachedVideoThumbnail,
   getVideoThumbnail,
 } from "../lib/videoThumbnails";
-import { installReceivedPackZip } from "../lib/stickerPackImport";
+import {
+  installReceivedPackZip,
+  installReceivedSignalPack,
+} from "../lib/stickerPackImport";
 import {
   cachedStickerPacks,
   listStickerPacks,
   subscribeStickerPacks,
 } from "../lib/stickerPackStore";
-import { parseRelayManifest, readZipEntries } from "../lib/stickerPacks";
+import {
+  parseRelayManifest,
+  readZipEntries,
+  type SignalPackMessage,
+} from "../lib/stickerPacks";
 import { formatBytes } from "./SyncAttachmentView";
 import { PlayOverlayIcon, StickerIcon } from "./icons";
 import { useNearViewport } from "../lib/useNearViewport";
@@ -313,7 +320,7 @@ export function StickerPackBubble({
               }
               style={
                 transfer.kind === "sticker"
-                  ? { maxWidth: 180, maxHeight: 320 }
+                  ? { maxWidth: 180, maxHeight: 320, objectFit: "contain" }
                   : {
                       // Uniform gallery tile, cover-cropped like
                       // mobile's collapsed stack (350×474).
@@ -411,6 +418,92 @@ export function StickerPackBubble({
           type="button"
           className="sticker-pack-add-button"
           disabled={!canInstall && !canRetryDownload}
+          onClick={(e) => {
+            e.stopPropagation();
+            void onAddStickers();
+          }}
+        >
+          <StickerIcon size={14} />
+          {installed
+            ? "Pack added"
+            : installing
+              ? "Adding pack…"
+              : "Add Stickers"}
+        </button>
+      )}
+      {failed && (
+        <span className="sticker-pack-bubble-subtitle">
+          Couldn&apos;t add this pack. Try again.
+        </span>
+      )}
+    </div>
+  );
+}
+
+/**
+ * A Signal-origin pack sent Relay-to-Relay: pack name plus, on
+ * the receiving side, an Add Stickers button that installs in
+ * Relay. The install link is internal payload only and is never
+ * rendered or linkified. Mobile's SignalStickerPackBubble twin.
+ */
+export function SignalStickerPackBubble({
+  pack,
+  incoming,
+}: {
+  pack: SignalPackMessage;
+  incoming: boolean;
+}) {
+  const [installing, setInstalling] = useState(false);
+  const [installedHere, setInstalledHere] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [, setPacksVersion] = useState(0);
+
+  useEffect(() => {
+    void listStickerPacks().then(() => setPacksVersion((v) => v + 1));
+    return subscribeStickerPacks(() => setPacksVersion((v) => v + 1));
+  }, []);
+  const installed =
+    installedHere || cachedStickerPacks().some((item) => item.id === pack.packId);
+  const canInstall = incoming && !installed && !installing;
+
+  const onAddStickers = async () => {
+    if (!canInstall) return;
+    setInstalling(true);
+    setFailed(false);
+    const outcome = await installReceivedSignalPack(pack);
+    setInstalling(false);
+    if (outcome.ok) setInstalledHere(true);
+    else setFailed(true);
+  };
+
+  return (
+    <div
+      className="sticker-pack-bubble"
+      onClick={
+        canInstall
+          ? (e) => {
+              e.stopPropagation();
+              void onAddStickers();
+            }
+          : undefined
+      }
+    >
+      <div className="sticker-pack-bubble-head">
+        <StickerIcon size={28} />
+        <span className="sticker-pack-bubble-main">
+          <span className="sticker-pack-bubble-title">
+            {pack.title?.trim() ? pack.title : "Sticker pack"}
+          </span>
+          {pack.title?.trim() ? (
+            <span className="sticker-pack-bubble-subtitle">Sticker pack</span>
+          ) : null}
+        </span>
+      </div>
+      {incoming && (
+        <button
+          type="button"
+          className="sticker-pack-add-button"
+          disabled={!canInstall}
           onClick={(e) => {
             e.stopPropagation();
             void onAddStickers();

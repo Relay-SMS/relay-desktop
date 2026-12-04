@@ -6,6 +6,7 @@ import { showComposerLock } from "../lib/e2e";
 import { formatScheduledFor } from "../lib/scheduleTime";
 import type { MessageCategory } from "../lib/categories";
 import { sectionConversations } from "../lib/listSections";
+import { hideSignalPackLink } from "../lib/stickerPacks";
 import {
   bulkSelection,
   bulkDeleteConfirmCopy,
@@ -212,7 +213,7 @@ export function ConversationList({
       list = list.filter(
         (c) =>
           c.title.toLowerCase().includes(trimmed) ||
-          c.lastMessage.toLowerCase().includes(trimmed),
+          hideSignalPackLink(c.lastMessage).toLowerCase().includes(trimmed),
       );
     }
     return list;
@@ -234,7 +235,7 @@ export function ConversationList({
     return sorted.filter(
       (s) =>
         s.title.toLowerCase().includes(trimmed) ||
-        s.body.toLowerCase().includes(trimmed),
+        hideSignalPackLink(s.body).toLowerCase().includes(trimmed),
     );
   }, [scheduled, trimmed]);
 
@@ -789,6 +790,7 @@ function ConversationRow({
   onClick: () => void;
   onContextMenu: (e: React.MouseEvent) => void;
 }) {
+  const preview = hideSignalPackLink(conversation.lastMessage);
   return (
     <button
       type="button"
@@ -842,16 +844,16 @@ function ConversationRow({
                     <span> · </span>
                   </>
                 )}
-                {conversation.lastMessage.startsWith("🏷️") ||
-                conversation.lastMessage.includes("relay-sticker") ? (
+                {preview.startsWith("🏷️") ||
+                preview.includes("relay-sticker") ? (
                   <>
                     <StickerIcon size={16} />{" "}
-                    {conversation.lastMessage.includes("relay-sticker")
+                    {preview.includes("relay-sticker")
                       ? "Sticker"
-                      : conversation.lastMessage.replace(/^🏷️\s*/, "")}
+                      : preview.replace(/^🏷️\s*/, "")}
                   </>
                 ) : (
-                  conversation.lastMessage
+                  preview
                 )}
               </>
             )}
@@ -963,7 +965,10 @@ function ScheduledRowItem({
               className={`bubble${locked ? "" : " bubble-plain"}`}
               style={accentVars}
             >
-              <div className="bubble-body">{item.body}</div>
+              {/* A scheduled Signal pack offer shows its label,
+                  never the install URL (the stored body still
+                  sends as-is). */}
+              <div className="bubble-body">{hideSignalPackLink(item.body)}</div>
               <div className="scheduled-bubble-when">
                 {formatScheduledFor(item.sendAt)}
               </div>

@@ -108,7 +108,15 @@ import { ThreadPill } from "./ThreadPill";
 import { LinkPreviewCard } from "./LinkPreviewCard";
 import { ScheduleDialog } from "./ScheduleDialog";
 import { SyncAttachmentView, syncAttachmentLabel } from "./SyncAttachmentView";
-import { ChunkedStackLayer, StickerPackBubble } from "./StickerPackBubble";
+import {
+  ChunkedStackLayer,
+  SignalStickerPackBubble,
+  StickerPackBubble,
+} from "./StickerPackBubble";
+import {
+  hideSignalPackLink,
+  parseSignalPackMessage,
+} from "../lib/stickerPacks";
 import { ensureChunkedMediaFile } from "../lib/chunkedMediaFile";
 import {
   stickerPackTransfersByMessageId,
@@ -575,7 +583,7 @@ function PhotoChipThumb({ file }: { file: File }) {
 
 /** Text fallback for a message with no body (quote / pinned preview). */
 function messageTextFallback(message: Message): string {
-  if (message.body) return message.body;
+  if (message.body) return hideSignalPackLink(message.body);
   if (message.attachment) return attachmentLabel(message.attachment);
   const first = message.syncAttachments?.[0];
   return first ? syncAttachmentLabel(first) : "";
@@ -3474,6 +3482,13 @@ export function ThreadView({
           const hasMedia =
             message.attachment !== undefined || hasSyncedVisualMedia;
           const hasCaption = message.body.trim().length > 0;
+          // A Signal-origin pack offer is a card, never a
+          // linkified URL bubble or a link-preview fetch.
+          const signalPack =
+            message.attachment === undefined &&
+            (message.syncAttachments ?? []).length === 0
+              ? parseSignalPackMessage(message.body)
+              : null;
           // The phone stores a voice message's body as its label
           // ("🎤 0:03") — the player already shows the duration, so
           // the label line under it would repeat it. Suppress the
@@ -3524,7 +3539,10 @@ export function ThreadView({
           // The hover strip (copy / react / 3-dots): hidden while the
           // message is still sending, like the click that does nothing
           // then; copy only with text, react only with a phone id.
-          const hover = hoverActionsFor(message);
+          const hover =
+            signalPack !== null
+              ? { ...hoverActionsFor(message), showCopy: false }
+              : hoverActionsFor(message);
           // Round 69, item 3(a) — read receipts (mobile round 68):
           // a read last-outgoing message shows "Read 2:34 PM" (the
           // peer's FIRST-read time) INSTEAD of "time • Delivered" —
@@ -3747,7 +3765,9 @@ export function ThreadView({
                     {message.replyTo.sender !== "" && (
                       <div className="bubble-quote-sender">{message.replyTo.sender}</div>
                     )}
-                    <div className="bubble-quote-body">{message.replyTo.body}</div>
+                    <div className="bubble-quote-body">
+                      {hideSignalPackLink(message.replyTo.body)}
+                    </div>
                   </div>
                 )}
                 {/* GIFs animate natively in the webview <img> (mobile needs
@@ -3911,6 +3931,12 @@ export function ThreadView({
                     onOpenLightbox={onOpenLightbox}
                   />
                 )}
+                {signalPack !== null && (
+                  <SignalStickerPackBubble
+                    pack={signalPack}
+                    incoming={!message.isOutgoing}
+                  />
+                )}
                 {/* Synced MMS attachments: placeholder → downloading →
                     real media, per file (Slice 4). The request fires
                     when the thread renders a placeholder whose bytes
@@ -4007,7 +4033,7 @@ export function ThreadView({
                     bubbles only — media bubbles show no card on mobile
                     either — and skipped on FAILED messages, where the
                     card tap would fight the tap-to-retry. */}
-                {!hasMedia && message.status !== "failed" && (
+                {!hasMedia && signalPack === null && message.status !== "failed" && (
                   <LinkPreviewCard
                     body={message.body}
                     onContentChange={bumpContentTick}
@@ -4075,7 +4101,8 @@ export function ThreadView({
                     {captionAnchorsReaction && reactionChip}
                   </div>
                 ) : (
-                  showCaption && (
+                  showCaption &&
+                  signalPack === null && (
                     <BubbleText
                       body={message.body}
                       mapsProvider={mapsProvider}
@@ -4580,11 +4607,11 @@ export function ThreadView({
                     packId={item.pack.packId}
                     file={item.pack.file}
                     emoji={item.emoji}
-                    className="staged-chip-thumb"
+                    className="staged-chip-thumb sticker-thumb"
                   />
                 ) : (
                   <img
-                    className="staged-chip-thumb"
+                    className="staged-chip-thumb sticker-thumb"
                     src={stickerSvgUrl(item.emoji)}
                     alt={item.emoji}
                   />
@@ -4642,7 +4669,9 @@ export function ThreadView({
                 <span className="reply-chip-label">
                   Replying to {replyTo.sender}
                 </span>
-                <span className="reply-chip-snippet">{replyTo.body}</span>
+                <span className="reply-chip-snippet">
+            {hideSignalPackLink(replyTo.body)}
+          </span>
               </div>
               <button
                 type="button"

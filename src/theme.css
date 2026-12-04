@@ -1862,6 +1862,15 @@ span.staged-chip-thumb svg {
   padding: 0;
 }
 
+/* A sticker bubble never clips its canvas: the media bubble's
+   overflow hidden + the base 18px radius would round-clip
+   artwork touching a corner (mobile parity — stickers float
+   bare and square). Photos/GIFs keep the rounded clip. */
+.bubble.bubble-media.bubble-sticker {
+  overflow: visible;
+  border-radius: 0;
+}
+
 /* The outgoing/incoming bubble backgrounds are 3-class selectors, so
    the 2-class rule above loses to them and stickers kept their blue
    (or grey) bubble. These match the big-emoji rules' specificity.
@@ -3126,6 +3135,13 @@ span.staged-chip-thumb svg {
   flex-shrink: 0;
 }
 
+/* A staged sticker keeps its whole canvas: contain, no rounded
+   clip (photos/GIFs above keep the square crop). */
+.staged-chip-thumb.sticker-thumb {
+  border-radius: 0;
+  object-fit: contain;
+}
+
 .voice-stub {
   display: flex;
   align-items: center;
@@ -3365,6 +3381,8 @@ span.staged-chip-thumb svg {
 .sticker-button img {
   width: 80px;
   height: 80px;
+  /* Whole canvas inside the cell, never cropped or stretched. */
+  object-fit: contain;
 }
 
 /* Round B — sticker packs in the picker: one scroll column of pack
@@ -8040,7 +8058,8 @@ button.detail-encrypt-box:hover {
   width: 44px;
   height: 44px;
   object-fit: contain;
-  border-radius: 8px;
+  /* No rounded clip over sticker artwork. */
+  border-radius: 0;
   display: flex;
   align-items: center;
   justify-content: center;

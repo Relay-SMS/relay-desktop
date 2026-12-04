@@ -332,6 +332,23 @@ describe("buildNotificationContent", () => {
     assert.deepEqual(content, { title: "Marie", body: "Hello there" });
   });
 
+  test("a Signal pack message shows its label, never the URL", () => {
+    const packId = "0123456789abcdef0123456789abcdef";
+    const packKey = "ab".repeat(32);
+    const content = buildNotificationContent(
+      makeMessage({
+        body: `Cats\nhttps://signal.art/addstickers/#pack_id=${packId}&pack_key=${packKey}`,
+      }),
+      makeConversation(),
+      "always",
+      false,
+    );
+    assert.deepEqual(content, {
+      title: "Marie",
+      body: "🏷️ Sticker pack: Cats",
+    });
+  });
+
   test("group: title is the group name, body is 'Sender: text'", () => {
     const content = buildNotificationContent(
       makeMessage({ senderName: "Curt" }),

@@ -31,6 +31,7 @@ import {
   STICKER_SIDE_PX,
   type AssembleResult,
   type ParsedStickerPack,
+  type SignalPackMessage,
   type StickerFormat,
   type StickerNormalizer,
 } from "./stickerPacks";
@@ -303,6 +304,24 @@ export async function installPackFromLink(
       normalizeStickerImage,
     ),
   );
+}
+
+/**
+ * Install a Signal-origin pack received in a thread (the pack
+ * card's Add Stickers button). The download happens only on that
+ * explicit tap. A nameless manifest installs under its derived
+ * title instead of prompting in the thread, like mobile.
+ */
+export async function installReceivedSignalPack(
+  pack: SignalPackMessage,
+): Promise<PackInstallOutcome> {
+  const outcome = await installPackFromLink(
+    `https://signal.art/addstickers/#pack_id=${pack.packId}&pack_key=${pack.packKeyHex}`,
+  );
+  if ("needsName" in outcome && outcome.needsName) {
+    return installNamedPack(outcome.pending, pack.title ?? outcome.suggestedName);
+  }
+  return outcome;
 }
 
 /**

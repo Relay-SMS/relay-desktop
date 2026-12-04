@@ -17,6 +17,7 @@ import {
   decryptSignalAttachment,
   deriveSignalKeys,
   hexToBytes,
+  hideSignalPackLink,
   manifestForPack,
   MAX_STICKERS_PER_PACK,
   mergeSyncedPacks,
@@ -24,6 +25,7 @@ import {
   packImportErrorMessage,
   parseRelayManifest,
   parseSignalManifestProto,
+  parseSignalPackMessage,
   parseStickerPackFileChunk,
   parseStickerPacksFrame,
   readZipEntries,
@@ -521,6 +523,28 @@ describe("pack links + Signal crypto", () => {
       classifyPackLink("https://signal.art/addstickers/#pack_id=xyz").kind,
       "unknown",
     );
+  });
+
+  test("parses Relay pack messages and hides the install link", () => {
+    const link = `https://signal.art/addstickers/#pack_id=${packId}&pack_key=${packKey}`;
+    assert.deepEqual(parseSignalPackMessage(`Cats and Dogs\n${link}`), {
+      title: "Cats and Dogs",
+      packId,
+      packKeyHex: packKey,
+    });
+    assert.equal(
+      hideSignalPackLink(`Cats and Dogs\n${link}`),
+      "🏷️ Sticker pack: Cats and Dogs",
+    );
+    assert.deepEqual(parseSignalPackMessage(link), {
+      title: null,
+      packId,
+      packKeyHex: packKey,
+    });
+    assert.equal(hideSignalPackLink(link), "🏷️ Sticker pack");
+    const prose = `here is that pack ${link} enjoy`;
+    assert.equal(parseSignalPackMessage(prose), null);
+    assert.equal(hideSignalPackLink(prose), prose);
   });
 
   test("decrypts a Signal attachment blob (HKDF + AES-CBC + HMAC)", async () => {

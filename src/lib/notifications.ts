@@ -100,6 +100,7 @@ import type {
   PreviewModeOption,
   SyncAttachment,
 } from "./types";
+import { hideSignalPackLink } from "./stickerPacks";
 
 /** Generic body when the preview mode hides the message text. */
 export const GENERIC_NOTIFICATION_BODY = "New message";
@@ -297,7 +298,7 @@ export function buildNotificationContent(
   if (!previewShowsText(previewMode, windowFocused)) {
     return { title, body: GENERIC_NOTIFICATION_BODY };
   }
-  const trimmed = message.body.trim();
+  const trimmed = hideSignalPackLink(message.body).trim();
   const text = trimmed !== "" ? trimmed : mediaOnlyLabel(message);
   // Groups name the sender ("Sender: text"); 1:1s don't need to —
   // the title already says who it is. A group message without a

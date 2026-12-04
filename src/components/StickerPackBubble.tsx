@@ -1,6 +1,12 @@
 import { useEffect, useState } from "react";
 import { readCachedFile } from "../lib/attachments";
-import type { StickerPackTransfer } from "../lib/stickerPackOffer";
+import {
+  chunkedMediaAttachmentId,
+  chunkedMediaMimeType,
+  type StickerPackTransfer,
+} from "../lib/stickerPackOffer";
+import { ensureChunkedMediaFile } from "../lib/chunkedMediaFile";
+import { getVideoThumbnail } from "../lib/videoThumbnails";
 import { installReceivedPackZip } from "../lib/stickerPackImport";
 import {
   cachedStickerPacks,
@@ -44,6 +50,7 @@ export function StickerPackBubble({
   emptyAttachments,
   onRequest,
   onRetry,
+  onOpenLightbox,
 }: {
   transfer: StickerPackTransfer;
   isConnected: boolean;
@@ -51,6 +58,8 @@ export function StickerPackBubble({
   emptyAttachments: Set<string>;
   onRequest: (attachmentId: string, messageId: string) => void;
   onRetry: (attachmentId: string, messageId: string) => void;
+  /** Open a complete HD photo/video in the lightbox (App-owned). */
+  onOpenLightbox?: (attachmentId: string) => void;
 }) {
   const [manifest, setManifest] = useState<PackManifestInfo | null>(null);
   const [installing, setInstalling] = useState(false);
@@ -150,14 +159,16 @@ export function StickerPackBubble({
   // are not read/copied until tapped, and an image/sticker
   // reassembles only near the viewport, so opening a thread
   // full of HD media does no bulk work.
-  const [playing, setPlaying] = useState(false);
   const [mediaRef, nearViewport] =
     useNearViewport<HTMLDivElement>(transfer.transferId);
   const ext0 = transfer.extension ?? "";
   const isVideoTransfer = ["mp4", "mov", "webm", "3gp", "mkv"].includes(ext0);
   useEffect(() => {
     if (transfer.kind === "pack" || !allBytesLocal) return;
-    if (isVideoTransfer && !playing) return;
+    // A video never reassembles into a thread blob: its tile
+    // shows an ffmpeg first frame (below) and the lightbox plays
+    // it through the runtime player.
+    if (isVideoTransfer) return;
     if (!isVideoTransfer && !nearViewport) return;
     if (mediaBlobCache.has(transfer.transferId)) {
       setBlobUrl(mediaBlobCache.get(transfer.transferId) ?? null);
@@ -192,38 +203,93 @@ export function StickerPackBubble({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [allBytesLocal, localPathsKey, transfer.transferId, transfer.kind, playing, nearViewport, isVideoTransfer]);
+  }, [allBytesLocal, localPathsKey, transfer.transferId, transfer.kind, nearViewport, isVideoTransfer]);
+
+  // HD video first frame: materialize the reassembled file near
+  // the viewport and capture one frame through the ffmpeg
+  // sidecar — no webview <video> ever mounts for the tile, so
+  // the still cannot freeze the thread (the grey tile with no
+  // still was Kristin 2026-12-04). Cached per synthetic id in
+  // videoThumbnails, one capture at a time.
+  const [videoThumb, setVideoThumb] = useState<string | null>(null);
+  useEffect(() => {
+    if (!isVideoTransfer || !allBytesLocal || !nearViewport) return;
+    let cancelled = false;
+    void (async () => {
+      const path = await ensureChunkedMediaFile(transfer);
+      if (path === null || cancelled) return;
+      const thumb = await getVideoThumbnail(
+        chunkedMediaAttachmentId(transfer),
+        path,
+        chunkedMediaMimeType(transfer.extension),
+        { forceFfmpeg: true },
+      );
+      if (!cancelled && thumb !== null) setVideoThumb(thumb);
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // localPathsKey re-runs as chunk bytes land.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isVideoTransfer, allBytesLocal, nearViewport, localPathsKey, transfer.transferId]);
 
   if (transfer.kind !== "pack") {
     const ext = transfer.extension ?? "";
     const isVideo = ["mp4", "mov", "webm", "3gp", "mkv"].includes(ext);
     return (
       <div className="sticker-pack-bubble" ref={mediaRef}>
-        {isVideo && !playing ? (
+        {isVideo ? (
           <button
             type="button"
             className="sync-video-tile"
             style={{ width: 350, maxWidth: "100%", aspectRatio: "4 / 3" }}
             onClick={(e) => {
               e.stopPropagation();
-              setPlaying(true);
+              // The lightbox is the viewer (like a normal video
+              // tile); inline play is only the no-lightbox
+              // fallback. A tap that did nothing was the bug
+              // (Kristin 2026-12-04).
+              if (onOpenLightbox && transfer.complete) {
+                onOpenLightbox(chunkedMediaAttachmentId(transfer));
+              }
             }}
             aria-label="Play HD video"
             title="Play HD video"
           >
+            {videoThumb !== null && (
+              <>
+                <img
+                  src={videoThumb}
+                  alt=""
+                  className="sync-video-thumb"
+                  draggable={false}
+                />
+                <span className="sync-video-thumb-dim" aria-hidden="true" />
+              </>
+            )}
             <span className="sync-video-play">
               <PlayOverlayIcon size={44} />
             </span>
           </button>
         ) : blobUrl !== null && ext !== "tgs" ? (
-          isVideo ? (
-            <video src={blobUrl} controls autoPlay style={{ maxWidth: 350, width: "100%" }} />
-          ) : (
+          (
             <img
               loading="lazy"
               decoding="async"
               src={blobUrl}
               alt={transfer.kind === "sticker" ? "Sticker" : "Photo"}
+              // A complete HD photo opens the lightbox on tap,
+              // like a normal photo; a sticker tap opens nothing.
+              onClick={
+                transfer.kind === "media" &&
+                transfer.complete &&
+                onOpenLightbox
+                  ? (e) => {
+                      e.stopPropagation();
+                      onOpenLightbox(chunkedMediaAttachmentId(transfer));
+                    }
+                  : undefined
+              }
               style={
                 transfer.kind === "sticker"
                   ? { maxWidth: 180, maxHeight: 320 }
@@ -234,6 +300,10 @@ export function StickerPackBubble({
                       height: 474,
                       maxWidth: "100%",
                       objectFit: "cover",
+                      cursor:
+                        transfer.complete && onOpenLightbox
+                          ? "pointer"
+                          : undefined,
                     }
               }
             />
@@ -366,4 +436,55 @@ async function reassemblePackZip(
     offset += chunk.length;
   }
   return zipBytes;
+}
+
+/**
+ * One chunked HD photo as a collapsed-stack layer behind the
+ * front image (image grouping): materializes the reassembled
+ * file and shows it cover-cropped by the stack-layer CSS.
+ * Decorative — the stack tap expands; no clicks of its own.
+ */
+export function ChunkedStackLayer({
+  transfer,
+}: {
+  transfer: StickerPackTransfer;
+}) {
+  const [url, setUrl] = useState<string | null>(
+    () => mediaBlobCache.get(transfer.transferId) ?? null,
+  );
+  useEffect(() => {
+    if (url !== null) return;
+    let cancelled = false;
+    void (async () => {
+      const path = await ensureChunkedMediaFile(transfer);
+      if (path === null || cancelled) return;
+      try {
+        const bytes = await readCachedFile(path);
+        if (cancelled) return;
+        const blobUrl = URL.createObjectURL(
+          new Blob([bytes.buffer as ArrayBuffer], {
+            type: chunkedMediaMimeType(transfer.extension),
+          }),
+        );
+        mediaBlobCache.set(transfer.transferId, blobUrl);
+        setUrl(blobUrl);
+      } catch {
+        // Layer stays blank behind the front image.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [transfer.transferId]);
+  if (url === null) return null;
+  return (
+    <img
+      className="bubble-image photo"
+      src={url}
+      draggable={false}
+      alt=""
+      style={{ objectFit: "cover" }}
+    />
+  );
 }

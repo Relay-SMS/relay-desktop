@@ -509,3 +509,31 @@ describe("runtimeCanvasStyle", () => {
   });
 });
 
+
+describe("lightboxItems chunked HD media", () => {
+  const chunk = (id: string, name: string, messageId: string) => ({
+    ...attachment(id, "application/octet-stream", messageId),
+    fileName: name,
+  });
+  test("a complete HD transfer is one synthetic item; chunks never appear", () => {
+    const t = "0123456789abcdef";
+    const items = lightboxItems([
+      message("m1", [chunk("a1", `relay-media-${t}-1-of-2.jpg.part`, "m1")]),
+      message("m2", [chunk("a2", `relay-media-${t}-2-of-2.jpg.part`, "m2")]),
+      message("m3", [attachment("a3", "image/jpeg", "m3")]),
+    ]);
+    assert.deepEqual(
+      items.map((i) => i.attachment.id),
+      ["chunked:m1", "a3"],
+    );
+    assert.equal(items[0].attachment.mimeType, "image/jpeg");
+    assert.equal(items[0].chunkedTransfer?.parts.length, 2);
+  });
+  test("an incomplete HD transfer is not in the rotation", () => {
+    const t = "0123456789abcdef";
+    const items = lightboxItems([
+      message("m1", [chunk("a1", `relay-media-${t}-1-of-3.mp4.part`, "m1")]),
+    ]);
+    assert.deepEqual(items, []);
+  });
+});

@@ -160,6 +160,7 @@ export type ProbeOutcome =
 export async function resolveVideoPath(
   absolutePath: string,
   invokeFn: RuntimeInvoke = invoke,
+  opts: { forceRuntime?: boolean } = {},
 ): Promise<ProbeOutcome> {
   let plan: MediaProbeResult;
   try {
@@ -187,7 +188,13 @@ export async function resolveVideoPath(
     `probe ${plan.kind} ${plan.width}x${plan.height} ${plan.fps}fps ` +
       `dur=${plan.durationSecs}s audio=${plan.hasAudio}${codecs}`,
   );
-  return plan.kind === "runtime" ? { path: "runtime", plan } : { path: "native" };
+  // forceRuntime: chunked HD videos never take the native blob
+  // <video> path — a multi-MB blob in WebKitGTK froze the app on
+  // play (Kristin 2026-12-04); the ffmpeg canvas player is the
+  // proven path and the probe plan carries its geometry either way.
+  return plan.kind === "runtime" || opts.forceRuntime === true
+    ? { path: "runtime", plan }
+    : { path: "native" };
 }
 
 // ---------------------------------------------------------------------------

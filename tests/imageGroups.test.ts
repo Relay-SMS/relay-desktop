@@ -53,10 +53,10 @@ describe("computeImageGroups", () => {
     assert.equal(groups.get(a.id)?.count, 2);
     assert.equal(groups.get(a.id)?.key, a.id);
     assert.equal(imageGroupLabel(5), "5 Photos");
-    assert.equal(MAX_STACK_LAYERS, 5);
+    assert.equal(MAX_STACK_LAYERS, 3);
   });
 
-  test("a single image does not group; >5 still counts all", () => {
+  test("a single image does not group; many still counts all", () => {
     assert.equal(computeImageGroups([msg()] as never, noStickers).size, 0);
     const many = Array.from({ length: 7 }, () => msg());
     const groups = computeImageGroups(many as never, noStickers);
@@ -158,5 +158,57 @@ describe("computeImageGroups", () => {
     );
     assert.equal(groups.has(a.id), false);
     assert.equal(groups.get(b.id)?.count, 2);
+  });
+
+  // Chunked HD photos: each transfer is several chunk messages
+  // (octet-stream .part attachments) collapsing to ONE photo.
+  function hdPhoto(transferHex: string, chunks = 2, ext = "jpg") {
+    return Array.from({ length: chunks }, (_, i) =>
+      msg({
+        isOutgoing: true,
+        syncAttachments: [
+          att("application/octet-stream", {
+            fileName: `relay-media-${transferHex}-${i + 1}-of-${chunks}.${ext}.part`,
+            localPath: "/cache/chunk",
+          }),
+        ],
+      }),
+    );
+  }
+
+  test("two sent HD photos group like normal photos", () => {
+    const a = hdPhoto("aaaaaaaaaaaaaaaa");
+    const b = hdPhoto("bbbbbbbbbbbbbbbb", 3);
+    const groups = computeImageGroups([...a, ...b] as never, noStickers);
+    const group = groups.get(a[0].id);
+    assert.equal(group?.count, 2);
+    assert.deepEqual(group?.messageIds, [a[0].id, b[0].id]);
+    assert.equal(group?.lastMessageId, b[0].id);
+    assert.equal(group?.images[0].chunkedTransfer?.transferId, "aaaaaaaaaaaaaaaa");
+    assert.equal(group?.images[0].attachment?.mimeType, "image/jpeg");
+    // Chunk messages map to the group (tail-arrival animation).
+    assert.equal(groups.get(b[2].id)?.key, a[0].id);
+  });
+
+  test("HD photo groups with a normal photo; HD video breaks", () => {
+    const a = hdPhoto("cccccccccccccccc");
+    const normal = msg({ isOutgoing: true });
+    const groups = computeImageGroups([...a, normal] as never, noStickers);
+    assert.equal(groups.get(a[0].id)?.count, 2);
+
+    const video = hdPhoto("dddddddddddddddd", 2, "mp4");
+    const after = msg({ isOutgoing: true });
+    const broken = computeImageGroups(
+      [...a, ...video, after] as never,
+      noStickers,
+    );
+    assert.equal(broken.size, 0);
+  });
+
+  test("incomplete HD photo does not group", () => {
+    const a = hdPhoto("eeeeeeeeeeeeeeee", 3).slice(0, 2);
+    const b = hdPhoto("ffffffffffffffff");
+    const groups = computeImageGroups([...a, ...b] as never, noStickers);
+    assert.equal(groups.size, 0);
   });
 });

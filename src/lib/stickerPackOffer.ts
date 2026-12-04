@@ -256,3 +256,87 @@ export function stickerPackTransfersByMessageId(
   }
   return byMessageId;
 }
+
+/** MIME type for a chunked-media extension (HD photo/video). */
+export function chunkedMediaMimeType(extension: string | null): string {
+  switch ((extension ?? "").toLowerCase()) {
+    case "jpg":
+    case "jpeg":
+      return "image/jpeg";
+    case "png":
+      return "image/png";
+    case "gif":
+      return "image/gif";
+    case "webp":
+      return "image/webp";
+    case "heic":
+      return "image/heic";
+    case "heif":
+      return "image/heif";
+    case "mp4":
+      return "video/mp4";
+    case "mov":
+      return "video/quicktime";
+    case "webm":
+      return "video/webm";
+    case "3gp":
+      return "video/3gpp";
+    case "mkv":
+      return "video/x-matroska";
+    default:
+      return "application/octet-stream";
+  }
+}
+
+/**
+ * The synthetic attachment id a whole HD transfer carries in the
+ * lightbox / detail-pane media tabs. Keyed on the leader message
+ * (unique in the conversation, stable across renders) — the chunk
+ * attachments themselves never appear there.
+ */
+export function chunkedMediaAttachmentId(
+  transfer: StickerPackTransfer,
+): string {
+  return `chunked:${transfer.leaderMessageId}`;
+}
+
+/** True for a synthetic HD-transfer attachment id (above). */
+export function isChunkedMediaAttachmentId(id: string): boolean {
+  return id.startsWith("chunked:");
+}
+
+/**
+ * The one synthetic attachment a complete HD photo/video transfer
+ * presents as outside the thread (lightbox, Photos/Videos tabs):
+ * the real MIME type from the chunk extension, the summed size,
+ * and no cached file — the reassembled file is materialized on
+ * demand (`ensureChunkedMediaFile`) and its path substituted in.
+ * Structurally a `SyncAttachment`.
+ */
+export function chunkedMediaAttachment(transfer: StickerPackTransfer): {
+  id: string;
+  messageId: string;
+  mimeType: string;
+  fileName: string;
+  sizeBytes: number;
+  width: null;
+  height: null;
+  durationMs: null;
+  localPath: null;
+} {
+  const ext = (transfer.extension ?? "bin").toLowerCase();
+  return {
+    id: chunkedMediaAttachmentId(transfer),
+    messageId: transfer.leaderMessageId,
+    mimeType: chunkedMediaMimeType(ext),
+    fileName: `relay-media-${transfer.transferId}.${ext}`,
+    sizeBytes: transfer.parts.reduce(
+      (sum, part) => sum + part.attachment.sizeBytes,
+      0,
+    ),
+    width: null,
+    height: null,
+    durationMs: null,
+    localPath: null,
+  };
+}

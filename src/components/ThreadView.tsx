@@ -108,7 +108,8 @@ import { ThreadPill } from "./ThreadPill";
 import { LinkPreviewCard } from "./LinkPreviewCard";
 import { ScheduleDialog } from "./ScheduleDialog";
 import { SyncAttachmentView, syncAttachmentLabel } from "./SyncAttachmentView";
-import { StickerPackBubble } from "./StickerPackBubble";
+import { ChunkedStackLayer, StickerPackBubble } from "./StickerPackBubble";
+import { ensureChunkedMediaFile } from "../lib/chunkedMediaFile";
 import {
   stickerPackTransfersByMessageId,
   type StickerPackTransferEntry,
@@ -1650,6 +1651,18 @@ export function ThreadView({
     return computeThreadPrefixes(windowedMessages, e2eNotices, new Date());
   }, [windowedMessages, e2eNotices, searchQuery]);
 
+  // Sticker-pack transfers: a custom pack's chunk messages
+  // collapse into ONE pack bubble (see stickerPackOffer.ts).
+  // Computed over the FULL thread, not the window, so a transfer
+  // sliced by the render window still knows its chunks; the
+  // first chunk message inside the window renders the bubble
+  // (the acting leader), the rest render nothing. Searching
+  // shows matches, not the thread flow — no collapsing there.
+  const stickerPackTransfers = useMemo(() => {
+    if (searchQuery.trim() !== "")
+      return new Map<string, StickerPackTransferEntry>();
+    return stickerPackTransfersByMessageId(messages);
+  }, [messages, searchQuery]);
   // Image grouping over the rendered window: consecutive
   // image-only messages collapse into a stack (see imageGroups.ts).
   // Searching shows matches, not the thread flow — no grouping
@@ -1661,8 +1674,13 @@ export function ThreadView({
     for (const [id, rows] of threadPrefixes.byMessageId) {
       if (rows.some((row) => row.kind !== "separator")) breakBefore.add(id);
     }
-    return computeImageGroups(windowedMessages, stickerIds, breakBefore);
-  }, [windowedMessages, stickerIds, threadPrefixes, searchQuery]);
+    return computeImageGroups(
+      windowedMessages,
+      stickerIds,
+      breakBefore,
+      stickerPackTransfers,
+    );
+  }, [windowedMessages, stickerIds, threadPrefixes, searchQuery, stickerPackTransfers]);
 
   // Incoming images slide up into the stack: when a collapsed
   // group's count grows at the thread tail (a new incoming image
@@ -1730,18 +1748,6 @@ export function ThreadView({
     expandedImageGroups,
   ]);
 
-  // Sticker-pack transfers: a custom pack's chunk messages
-  // collapse into ONE pack bubble (see stickerPackOffer.ts).
-  // Computed over the FULL thread, not the window, so a transfer
-  // sliced by the render window still knows its chunks; the
-  // first chunk message inside the window renders the bubble
-  // (the acting leader), the rest render nothing. Searching
-  // shows matches, not the thread flow — no collapsing there.
-  const stickerPackTransfers = useMemo(() => {
-    if (searchQuery.trim() !== "")
-      return new Map<string, StickerPackTransferEntry>();
-    return stickerPackTransfersByMessageId(messages);
-  }, [messages, searchQuery]);
   const packActingLeaderIds = useMemo(() => {
     const acting = new Set<string>();
     const seen = new Set<string>();
@@ -1812,9 +1818,18 @@ export function ThreadView({
   const saveGroupImages = useCallback(
     async (group: ImageGroup) => {
       if (!onSaveAttachmentsMany) return;
-      const attachments = group.images.flatMap((image) =>
-        image.attachment !== null ? [image.attachment] : [],
-      );
+      const attachments = (
+        await Promise.all(
+          group.images.map(async (image) => {
+            if (image.attachment === null) return null;
+            if (image.chunkedTransfer === undefined) return image.attachment;
+            const path = await ensureChunkedMediaFile(image.chunkedTransfer);
+            return path === null
+              ? null
+              : { ...image.attachment, localPath: path };
+          }),
+        )
+      ).filter((a) => a !== null);
       if (attachments.length === 0) return;
       const saved = await onSaveAttachmentsMany(attachments);
       if (saved === attachments.length) {
@@ -3240,11 +3255,15 @@ export function ThreadView({
               </Fragment>
             );
           }
-          const groupLastMessage =
+          const groupLastIndex =
             groupCollapsed && isGroupLeader && imageGroup
-              ? windowedMessages[
-                  index + imageGroup.messageIds.length - 1
-                ]
+              ? windowedMessages.findIndex(
+                  (m) => m.id === imageGroup.lastMessageId,
+                )
+              : -1;
+          const groupLastMessage =
+            groupLastIndex >= 0
+              ? windowedMessages[groupLastIndex]
               : undefined;
           // The pack bubble carries its LAST chunk's time/status
           // (the leader is just where it renders).
@@ -3331,7 +3350,7 @@ export function ThreadView({
             groupCollapsed && isGroupLeader && imageGroup
               ? isImageGroupLastOfRun(
                   groupLastMessage ?? rawMessage,
-                  windowedMessages[index + imageGroup.messageIds.length],
+                  windowedMessages[groupLastIndex + 1],
                 )
               : isPackLeader ||
                 isLastOfRun(rawMessage, windowedMessages[index + 1]);
@@ -3451,7 +3470,9 @@ export function ThreadView({
           // label after the time, like Delivered.
           const effectiveLastId =
             groupCollapsed && isGroupLeader && imageGroup
-              ? imageGroup.messageIds[imageGroup.messageIds.length - 1]
+              ? (imageGroup.images[imageGroup.images.length - 1]
+                  .chunkedTransfer?.lastMessageId ??
+                imageGroup.lastMessageId)
               : isPackLeader && stickerPack !== undefined
                 ? stickerPack.transfer.lastMessageId
                 : message.id;
@@ -3706,7 +3727,11 @@ export function ThreadView({
                           }
                           aria-hidden="true"
                         >
-                          {image.attachment !== null ? (
+                          {image.chunkedTransfer !== undefined ? (
+                            <ChunkedStackLayer
+                              transfer={image.chunkedTransfer}
+                            />
+                          ) : image.attachment !== null ? (
                             <SyncAttachmentView
                               attachment={image.attachment}
                               messageId={image.messageId}
@@ -3812,6 +3837,7 @@ export function ThreadView({
                     emptyAttachments={emptyAttachments}
                     onRequest={onRequestAttachment}
                     onRetry={onRetryAttachment}
+                    onOpenLightbox={onOpenLightbox}
                   />
                 )}
                 {/* Synced MMS attachments: placeholder → downloading →

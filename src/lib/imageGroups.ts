@@ -23,6 +23,13 @@
  *    visible between days).
  */
 import { isStickerAttachment } from "./stickers";
+import {
+  chunkedMediaAttachment,
+  chunkedMediaMimeType,
+  stickerPackTransfersByMessageId,
+  type StickerPackTransfer,
+  type StickerPackTransferEntry,
+} from "./stickerPackOffer";
 import type { Message, SyncAttachment } from "./types";
 
 /** One image inside a group: which message, and the attachment. */
@@ -32,6 +39,12 @@ export interface GroupedImage {
   attachment: SyncAttachment | null;
   /** Local photo URL (optimistic row), or null for synced. */
   localUrl: string | null;
+  /**
+   * Set when the image is a whole chunked HD photo: `attachment`
+   * is the synthetic whole-file attachment (no localPath until
+   * materialized — see chunkedMediaFile.ts).
+   */
+  chunkedTransfer?: StickerPackTransfer;
 }
 
 /** One member's caption text, carried on the group. */
@@ -55,6 +68,13 @@ export interface ImageGroup {
    * only for a single, ungrouped image.
    */
   captions: GroupedCaption[];
+  /**
+   * The last member's message id. With chunked HD members the
+   * member ids are not contiguous in the thread (hidden chunk
+   * messages sit between them), so the last member is named
+   * outright instead of derived from `messageIds.length`.
+   */
+  lastMessageId: string;
 }
 
 /** The stack shows at most this many layers; the rest hide. */
@@ -134,9 +154,22 @@ export function computeImageGroups(
   messages: readonly Message[],
   stickerIds: ReadonlySet<string>,
   breakBefore: ReadonlySet<string> = new Set(),
+  transfers?: ReadonlyMap<string, StickerPackTransferEntry>,
 ): Map<string, ImageGroup> {
   const byMessageId = new Map<string, ImageGroup>();
-  let run: { message: Message; images: GroupedImage[] }[] = [];
+  // Chunked HD photos group like normal photos (Kristin
+  // 2026-12-04: sent HD images did not group, non-HD did). The
+  // caller passes transfers computed over the FULL thread (a
+  // transfer sliced by the render window still knows its
+  // chunks); without it they are derived from `messages`.
+  const transferByMessageId =
+    transfers ?? stickerPackTransfersByMessageId([...messages]);
+  let run: {
+    message: Message;
+    images: GroupedImage[];
+    chunkMessageIds: string[];
+    caption: string;
+  }[] = [];
 
   const flush = () => {
     const images = run.flatMap((entry) => entry.images);
@@ -147,19 +180,61 @@ export function computeImageGroups(
         images,
         count: images.length,
         captions: run
-          .filter((entry) => entry.message.body.trim() !== "")
+          .filter((entry) => entry.caption.trim() !== "")
           .map((entry) => ({
             messageId: entry.message.id,
-            body: entry.message.body,
+            body: entry.caption,
           })),
+        lastMessageId: run[run.length - 1].message.id,
       };
-      for (const entry of run) byMessageId.set(entry.message.id, group);
+      for (const entry of run) {
+        byMessageId.set(entry.message.id, group);
+        // Every chunk message maps to the group too, so the
+        // tail-arrival animation sees an HD photo joining.
+        for (const id of entry.chunkMessageIds) byMessageId.set(id, group);
+      }
     }
     run = [];
   };
 
+  const seenTransfers = new Set<string>();
   for (const message of messages) {
-    const images = groupableImages(message, stickerIds);
+    const entry = transferByMessageId.get(message.id);
+    let images: GroupedImage[] | null;
+    let chunkMessageIds: string[] = [];
+    let caption = message.body;
+    if (entry !== undefined) {
+      // Only the first chunk message in view represents the
+      // transfer; the rest render nothing and must not break
+      // the run (they are hidden between visible bubbles).
+      if (seenTransfers.has(entry.transfer.transferId)) continue;
+      seenTransfers.add(entry.transfer.transferId);
+      const transfer = entry.transfer;
+      chunkMessageIds = transfer.parts.map((part) => part.messageId);
+      caption = transfer.caption;
+      const mimeType = chunkedMediaMimeType(transfer.extension);
+      images =
+        transfer.kind === "media" &&
+        transfer.complete &&
+        mimeType.startsWith("image/") &&
+        mimeType !== "image/gif" &&
+        !message.decryptFailed &&
+        !message.replyTo &&
+        !message.reaction &&
+        message.status !== "failed" &&
+        !message.sendError
+          ? [
+              {
+                messageId: message.id,
+                attachment: chunkedMediaAttachment(transfer),
+                localUrl: null,
+                chunkedTransfer: transfer,
+              },
+            ]
+          : null;
+    } else {
+      images = groupableImages(message, stickerIds);
+    }
     if (images === null) {
       flush();
       continue;
@@ -174,7 +249,7 @@ export function computeImageGroups(
     ) {
       flush();
     }
-    run.push({ message, images });
+    run.push({ message, images, chunkMessageIds, caption });
   }
   flush();
   return byMessageId;

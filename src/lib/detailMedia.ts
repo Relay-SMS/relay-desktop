@@ -7,6 +7,13 @@
  * device-verified) — the same split as `lightboxItems` in
  * `src/lib/lightbox.ts`.
  */
+import {
+  chunkedMediaAttachment,
+  chunkedMediaMimeType,
+  parseChunkName,
+  stickerPackTransfersByMessageId,
+  type StickerPackTransfer,
+} from "./stickerPackOffer";
 import { isStickerAttachment } from "./stickers";
 import type { Message, SyncAttachment } from "./types";
 import { isEmojiOnlyMessage } from "./twemoji";
@@ -16,6 +23,13 @@ export type DetailMediaTab = "photos" | "videos" | "files";
 export type DetailMediaItem = {
   attachment: SyncAttachment;
   date: number;
+  /**
+   * Set when the item is a whole chunked HD photo/video: the
+   * attachment is synthetic (no cached file) and the tile
+   * materializes the reassembled file from these chunks when it
+   * nears the viewport.
+   */
+  chunkedTransfer?: StickerPackTransfer;
   /** The message body is empty (or emoji-only) — the sticker check's text arm. */
   noText: boolean;
 };
@@ -72,8 +86,36 @@ export function collectDetailMediaItems(
   stickerIds: ReadonlySet<string>,
 ): DetailMediaItem[] {
   const collected: DetailMediaItem[] = [];
+  // Chunked HD media: one synthetic item per complete transfer
+  // (Photos for an HD image, Videos for an HD video — Kristin
+  // 2026-12-04, they were missing from both tabs); the chunk
+  // attachments themselves appear in NO tab.
+  const transfers = stickerPackTransfersByMessageId([...messages]);
   for (const message of messages) {
+    const entry = transfers.get(message.id);
+    if (
+      entry !== undefined &&
+      entry.isLeader &&
+      entry.transfer.kind === "media" &&
+      entry.transfer.complete
+    ) {
+      const mimeType = chunkedMediaMimeType(entry.transfer.extension);
+      const wanted =
+        (tab === "photos" &&
+          mimeType.startsWith("image/") &&
+          mimeType !== "image/gif") ||
+        (tab === "videos" && mimeType.startsWith("video/"));
+      if (wanted) {
+        collected.push({
+          attachment: chunkedMediaAttachment(entry.transfer),
+          date: message.timestamp,
+          noText: false,
+          chunkedTransfer: entry.transfer,
+        });
+      }
+    }
     for (const attachment of message.syncAttachments ?? []) {
+      if (parseChunkName(attachment.fileName) !== null) continue;
       // Round 60 — undecryptable ciphertext hides from every media
       // tab (see isUndecryptableMedia): the row is a dead download
       // that only reads as a glitch. The message itself stays in

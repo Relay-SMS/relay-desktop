@@ -101,6 +101,13 @@ export interface VideoThumbnailDeps {
   /** Milliseconds before the ffmpeg invoke is abandoned (default 15 s). */
   ffmpegTimeoutMs?: number;
   /**
+   * Capture through the ffmpeg sidecar even for MP4/WebM. Chunked
+   * HD videos use this: the native probe mounts a webview <video>
+   * over a multi-MB blob, the exact path that froze the desktop
+   * (Kristin 2026-12-03/04) — ffmpeg reads the file on disk.
+   */
+  forceFfmpeg?: boolean;
+  /**
    * TEMP-DIAG: capture logging (default: the diagnostics log).
    * Attachment ids are opaque numbers, safe to log.
    */
@@ -167,7 +174,7 @@ export function getVideoThumbnail(
   }
   const inflight = pending.get(attachmentId);
   if (inflight) return inflight;
-  const native = isThumbnailableVideoMime(mimeType);
+  const native = deps.forceFfmpeg !== true && isThumbnailableVideoMime(mimeType);
   log(
     "info",
     `thumbnail: ${attachmentId} capture via ${native ? "native probe" : "ffmpeg"}`,

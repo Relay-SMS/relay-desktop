@@ -1,0 +1,83 @@
+/**
+ * Materializing a chunked HD photo/video as one real cached file.
+ *
+ * Outside the thread (lightbox, Photos/Videos tabs) an HD transfer
+ * presents as ONE synthetic attachment with no cached file — its
+ * bytes live split across the chunk attachments. The first surface
+ * that needs the file (a lightbox open, a detail tile near the
+ * viewport) reassembles the chunks into
+ * `attachments/chunked/<transfer>-<leader>.<ext>` and every later
+ * surface reuses it. Reassembly only ever runs on that demand —
+ * never on thread open (the HD freeze, Kristin 2026-12-03).
+ */
+import {
+  cachedFileOk,
+  readCachedFile,
+  writeVerifiedFile,
+} from "./attachments";
+import type { StickerPackTransfer } from "./stickerPackOffer";
+
+/** The deterministic cache path for a transfer's reassembled file. */
+export function chunkedMediaCachePath(
+  transfer: StickerPackTransfer,
+): string {
+  const ext = (transfer.extension ?? "bin").toLowerCase();
+  return `attachments/chunked/${transfer.transferId}-${transfer.leaderMessageId}.${ext}`;
+}
+
+// One in-flight reassembly per transfer: the lightbox and a tile
+// can ask at once, and two writers racing the same .part file
+// would corrupt it.
+const inFlight = new Map<string, Promise<string | null>>();
+
+/**
+ * The reassembled file's cache path, writing it first if needed.
+ * Null when the transfer is incomplete or a chunk's bytes are not
+ * downloaded yet (the caller requests the missing chunks; a later
+ * call, once they land, succeeds).
+ */
+export function ensureChunkedMediaFile(
+  transfer: StickerPackTransfer,
+): Promise<string | null> {
+  const path = chunkedMediaCachePath(transfer);
+  const existing = inFlight.get(path);
+  if (existing !== undefined) return existing;
+  const work = (async (): Promise<string | null> => {
+    if (!transfer.complete) return null;
+    const total = transfer.parts.reduce(
+      (sum, part) => sum + part.attachment.sizeBytes,
+      0,
+    );
+    if (await cachedFileOk(path, total)) return path;
+    const chunks: Uint8Array[] = [];
+    let length = 0;
+    for (const part of transfer.parts) {
+      const localPath = part.attachment.localPath;
+      if (localPath === null) return null;
+      try {
+        const bytes = await readCachedFile(localPath);
+        chunks.push(bytes);
+        length += bytes.length;
+      } catch {
+        return null;
+      }
+    }
+    const whole = new Uint8Array(length);
+    let offset = 0;
+    for (const chunk of chunks) {
+      whole.set(chunk, offset);
+      offset += chunk.length;
+    }
+    try {
+      await writeVerifiedFile(path, whole);
+    } catch {
+      return null;
+    }
+    return path;
+  })();
+  inFlight.set(path, work);
+  void work.finally(() => {
+    if (inFlight.get(path) === work) inFlight.delete(path);
+  });
+  return work;
+}

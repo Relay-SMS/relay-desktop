@@ -11,7 +11,9 @@ import {
   readCachedFile,
   shouldRequestPhotoDownload,
 } from "../lib/attachments";
+import { ensureChunkedMediaFile } from "../lib/chunkedMediaFile";
 import { decryptNoteBytes } from "../lib/notesCrypto";
+import type { StickerPackTransfer } from "../lib/stickerPackOffer";
 import { GROUP_ORDER, groupFor, type DateGroup } from "../lib/dateGroups";
 import {
   collectDetailMediaItems,
@@ -1152,7 +1154,7 @@ function DetailMediaContent({
             </div>
           ) : (
             <div className="detail-media-grid">
-              {groupItems.map(({ attachment, noText }) => {
+              {groupItems.map(({ attachment, noText, chunkedTransfer }) => {
                 const progressKey = attachment.isNote
                   ? noteAttachmentId(attachment.id)
                   : attachment.id;
@@ -1160,6 +1162,7 @@ function DetailMediaContent({
                 <MediaTile
                   key={attachment.id}
                   attachment={attachment}
+                  chunkedTransfer={chunkedTransfer}
                   isVideo={tab === "videos"}
                   noText={noText}
                   isConnected={isConnected}
@@ -1220,6 +1223,7 @@ function DetailMediaContent({
  */
 function MediaTile({
   attachment,
+  chunkedTransfer,
   isVideo,
   noText,
   isConnected,
@@ -1234,6 +1238,8 @@ function MediaTile({
   saveFailed,
 }: {
   attachment: SyncAttachment;
+  /** Set for a chunked HD photo/video (synthetic attachment). */
+  chunkedTransfer?: StickerPackTransfer;
   isVideo: boolean;
   /** The message body is empty (or emoji-only) — the sticker check's text arm. */
   noText: boolean;
@@ -1253,9 +1259,13 @@ function MediaTile({
   savePending: boolean;
   saveFailed: boolean;
 }) {
-  const downloaded = attachment.localPath !== null;
+  // Chunked HD media: materialize the reassembled file when the
+  // tile nears the viewport (requesting missing chunk bytes);
+  // until then the synthetic attachment has no cached file.
+  const [chunkedPath, setChunkedPath] = useState<string | null>(null);
+  const localPath = chunkedPath ?? attachment.localPath;
+  const downloaded = localPath !== null;
   const downloading = progress !== undefined;
-  const localPath = attachment.localPath;
   // The display URL, from the cache when a previous mount resolved
   // it — a tab switch or a revisit remounts with the URL already
   // in hand (no null-src flash, no re-resolve). A first mount
@@ -1289,6 +1299,27 @@ function MediaTile({
   // Idle retries spent (the effect below): a dropped first request
   // gets two more chances, then the tile gives up until a remount.
   const [photoRetries, setPhotoRetries] = useState(0);
+  const chunkedPartsKey =
+    chunkedTransfer?.parts
+      .map((part) => part.attachment.localPath ?? "")
+      .join("|") ?? "";
+  useEffect(() => {
+    if (chunkedTransfer === undefined || !nearViewport) return;
+    let cancelled = false;
+    for (const part of chunkedTransfer.parts) {
+      if (part.attachment.localPath === null && isConnected) {
+        onRequestAttachment(part.attachment.id, part.messageId);
+      }
+    }
+    void ensureChunkedMediaFile(chunkedTransfer).then((path) => {
+      if (!cancelled && path !== null) setChunkedPath(path);
+    });
+    return () => {
+      cancelled = true;
+    };
+    // chunkedPartsKey re-runs this as chunk bytes land.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chunkedTransfer?.transferId, chunkedPartsKey, nearViewport, isConnected]);
   // Img-element remounts spent on a hung image (the stall timer
   // below): a blob URL that hangs like the asset URL did gets two
   // fresh img elements before the tile gives up until a remount.
@@ -1307,8 +1338,9 @@ function MediaTile({
     ) {
       return;
     }
+    if (chunkedTransfer !== undefined) return;
     onRequestAttachment(attachment.id, attachment.messageId, attachment.isNote);
-  }, [nearViewport, isVideo, downloaded, failed, downloading, isConnected, attachment.id, attachment.messageId, onRequestAttachment]);
+  }, [nearViewport, isVideo, downloaded, failed, downloading, isConnected, attachment.id, attachment.messageId, onRequestAttachment, chunkedTransfer]);
 
   // A download request the first attempt dropped (the invoke failed
   // while connected, or the download parked itself interrupted with
@@ -1335,7 +1367,9 @@ function MediaTile({
     if (photoRetries >= 2) return;
     const delay = photoRetries === 0 ? 5000 : 15000;
     const timer = window.setTimeout(() => {
-      onRequestAttachment(attachment.id, attachment.messageId, attachment.isNote);
+      if (chunkedTransfer === undefined) {
+        onRequestAttachment(attachment.id, attachment.messageId, attachment.isNote);
+      }
       setPhotoRetries((n) => n + 1);
     }, delay);
     return () => window.clearTimeout(timer);
@@ -1526,7 +1560,7 @@ function MediaTile({
       onRetryAttachment(attachment.id);
       return;
     }
-    if (isVideo && !downloading) {
+    if (isVideo && !downloading && chunkedTransfer === undefined) {
       onRequestAttachment(attachment.id, attachment.messageId, attachment.isNote);
     }
   };
@@ -1688,7 +1722,9 @@ function MediaTile({
         className={`detail-media-download${saveFailed ? " save-failed" : ""}`}
         onClick={(e) => {
           e.stopPropagation();
-          onSave(attachment);
+          onSave(
+            localPath !== null ? { ...attachment, localPath } : attachment,
+          );
         }}
         aria-label={`Download ${label}`}
         title={

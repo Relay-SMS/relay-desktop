@@ -288,3 +288,37 @@ describe("collectDetailMediaItems — note attachments, every type", () => {
     );
   });
 });
+
+describe("collectDetailMediaItems — chunked HD media", () => {
+  const chunk = (id: string, name: string, messageId: string) => ({
+    ...attachment(id, "application/octet-stream"),
+    messageId,
+    fileName: name,
+  });
+  test("HD photo in Photos, HD video in Videos, chunks in no tab", () => {
+    const t = "0123456789abcdef";
+    const u = "fedcba9876543210";
+    const messages = [
+      message("m1", [chunk("a1", `relay-media-${t}-1-of-2.jpg.part`, "m1")], 1),
+      message("m2", [chunk("a2", `relay-media-${t}-2-of-2.jpg.part`, "m2")], 2),
+      message("m3", [chunk("a3", `relay-media-${u}-1-of-2.mp4.part`, "m3")], 3),
+      message("m4", [chunk("a4", `relay-media-${u}-2-of-2.mp4.part`, "m4")], 4),
+    ];
+    assert.deepEqual(
+      collectDetailMediaItems(messages, "photos", EMPTY_STICKERS).map(
+        (i) => i.attachment.id,
+      ),
+      ["chunked:m1"],
+    );
+    assert.deepEqual(
+      collectDetailMediaItems(messages, "videos", EMPTY_STICKERS).map(
+        (i) => i.attachment.id,
+      ),
+      ["chunked:m3"],
+    );
+    assert.deepEqual(
+      collectDetailMediaItems(messages, "files", EMPTY_STICKERS),
+      [],
+    );
+  });
+});

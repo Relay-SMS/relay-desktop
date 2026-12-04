@@ -6,6 +6,12 @@
  * it; without one, the forward creates it).
  */
 import type { Conversation, Message, SyncAttachment } from "./types";
+import {
+  chunkedMediaAttachment,
+  parseChunkName,
+  stickerPackTransfersByMessageId,
+  type StickerPackTransfer,
+} from "./stickerPackOffer";
 import { isStickerAttachment } from "./stickers";
 import { isEmojiOnlyMessage } from "./twemoji";
 
@@ -13,6 +19,12 @@ import { isEmojiOnlyMessage } from "./twemoji";
 export interface LightboxItem {
   attachment: SyncAttachment;
   messageId: string;
+  /**
+   * Set when the item is a whole chunked HD photo/video: the
+   * attachment is synthetic (no cached file) and the lightbox
+   * materializes the reassembled file from these chunks on view.
+   */
+  chunkedTransfer?: StickerPackTransfer;
   /** The message body is empty (or emoji-only) — the sticker check's text arm. */
   noText: boolean;
 }
@@ -62,10 +74,33 @@ export function lightboxItems(
 ): LightboxItem[] {
   const { stickerIds, pinId } = options;
   const items: LightboxItem[] = [];
+  // Chunked HD media: one synthetic item per complete transfer at
+  // its leader message; the chunk attachments themselves never
+  // enter the rotation (Kristin 2026-12-04 — HD photos/videos
+  // tapped in the thread opened nothing and were missing here).
+  const transfers = stickerPackTransfersByMessageId(messages);
   for (const message of messages) {
+    const entry = transfers.get(message.id);
+    if (
+      entry !== undefined &&
+      entry.isLeader &&
+      entry.transfer.kind === "media" &&
+      entry.transfer.complete
+    ) {
+      const attachment = chunkedMediaAttachment(entry.transfer);
+      if (isLightboxMimeType(attachment.mimeType)) {
+        items.push({
+          attachment,
+          messageId: message.id,
+          noText: false,
+          chunkedTransfer: entry.transfer,
+        });
+      }
+    }
     const noText =
       message.body.trim() === "" || isEmojiOnlyMessage(message.body);
     for (const attachment of message.syncAttachments ?? []) {
+      if (parseChunkName(attachment.fileName) !== null) continue;
       if (isLightboxMimeType(attachment.mimeType)) {
         const pinned = pinId !== null && attachment.id === pinId;
         // Round 36: a note photo is a photo, never a sticker — and

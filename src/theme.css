@@ -7600,6 +7600,7 @@ button.detail-encrypt-box:hover {
 
 /* The front image paints above its stack layers. */
 .bubble.image-stack-bubble .sync-attachment-wrap,
+.bubble.image-stack-bubble > .bubble-media-wrap > .sticker-pack-bubble,
 .bubble.image-stack-bubble > .bubble-media-wrap > .bubble-image {
   position: relative;
   z-index: 6;

@@ -16,6 +16,7 @@ import {
   noteAttachmentId,
   readCachedFile,
 } from "../lib/attachments";
+import { ensureChunkedMediaFile } from "../lib/chunkedMediaFile";
 import { decryptNoteBytes } from "../lib/notesCrypto";
 import { voicePlayback } from "../lib/audioPlayback";
 import { formatDurationMs } from "../lib/audioWaveform";
@@ -333,7 +334,33 @@ export function MediaLightbox({
     attachment !== null && attachment.isNote
       ? noteAttachmentId(attachment.id)
       : attachmentId;
-  const localPath = attachment?.localPath ?? null;
+  // Chunked HD media: the synthetic attachment has no cached
+  // file — materialize the reassembled file on view (requesting
+  // any chunk bytes still missing), then treat it as downloaded.
+  const chunkedTransfer = item?.chunkedTransfer;
+  const [chunkedPath, setChunkedPath] = useState<string | null>(null);
+  const chunkedPartsKey =
+    chunkedTransfer?.parts
+      .map((part) => part.attachment.localPath ?? "")
+      .join("|") ?? "";
+  useEffect(() => {
+    setChunkedPath(null);
+    if (chunkedTransfer === undefined) return;
+    let cancelled = false;
+    void ensureChunkedMediaFile(chunkedTransfer).then((path) => {
+      if (!cancelled && path !== null) setChunkedPath(path);
+    });
+    return () => {
+      cancelled = true;
+    };
+    // chunkedPartsKey re-runs this as chunk bytes land.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chunkedTransfer?.transferId, chunkedPartsKey]);
+  const localPath = chunkedPath ?? attachment?.localPath ?? null;
+  const effectiveAttachment =
+    attachment !== null && localPath !== null
+      ? { ...attachment, localPath }
+      : attachment;
   const messageId = item?.messageId ?? null;
   const isVideo = attachment?.mimeType.startsWith("video/") ?? false;
   const downloaded = localPath !== null;
@@ -406,6 +433,14 @@ export function MediaLightbox({
     ) {
       return;
     }
+    if (chunkedTransfer !== undefined) {
+      for (const part of chunkedTransfer.parts) {
+        if (part.attachment.localPath === null) {
+          onRequestAttachment(part.attachment.id, part.messageId);
+        }
+      }
+      return;
+    }
     onRequestAttachment(attachmentId, messageId, attachment?.isNote);
   }, [
     attachmentId,
@@ -415,6 +450,7 @@ export function MediaLightbox({
     isConnected,
     onRequestAttachment,
     attachment?.isNote,
+    chunkedTransfer,
   ]);
 
   // Resolve the image URL when the cached path lands (or changes) —
@@ -512,7 +548,12 @@ export function MediaLightbox({
         playPath = noteTempPath;
       }
       const absPath = await absolutePathFor(playPath);
-      return { absPath, outcome: await resolveVideoPath(absPath) };
+      return {
+        absPath,
+        outcome: await resolveVideoPath(absPath, undefined, {
+          forceRuntime: chunkedTransfer !== undefined,
+        }),
+      };
     })()
       .then(async ({ absPath, outcome }) => {
         if (cancelled) return;
@@ -561,6 +602,7 @@ export function MediaLightbox({
     isVideo,
     attachment?.mimeType,
     attachment?.isNote,
+    chunkedTransfer,
   ]);
 
   // The runtime player: created when the probe plan lands, opened on
@@ -844,22 +886,28 @@ export function MediaLightbox({
   // Picking a target: send now when cached, or download first — the
   // target waits and the effect below sends when the bytes land.
   const pickTarget = (target: ForwardTarget) => {
-    if (attachment === null || forwardStatus !== null) return;
+    if (effectiveAttachment === null || forwardStatus !== null) return;
     setForwardError(null);
-    if (attachment.localPath === null) {
+    if (effectiveAttachment.localPath === null) {
       setPendingForwardTarget(target);
       setForwardStatus("Downloading…");
-      if (
+      if (chunkedTransfer !== undefined) {
+        for (const part of chunkedTransfer.parts) {
+          if (part.attachment.localPath === null) {
+            onRequestAttachment(part.attachment.id, part.messageId);
+          }
+        }
+      } else if (
         attachmentKey !== null &&
         failedAttachments.has(attachmentKey)
       ) {
-        onRetryAttachment(attachment.id, attachment.messageId);
+        onRetryAttachment(effectiveAttachment.id, effectiveAttachment.messageId);
       } else {
-        onRequestAttachment(attachment.id, attachment.messageId, attachment.isNote);
+        onRequestAttachment(effectiveAttachment.id, effectiveAttachment.messageId, effectiveAttachment.isNote);
       }
       return;
     }
-    void doSend(target, attachment);
+    void doSend(target, effectiveAttachment);
   };
 
   // A forward waiting on its download: the bytes landed — send. (Or
@@ -875,12 +923,12 @@ export function MediaLightbox({
       setForwardError("Couldn't download this file — tap the item to retry.");
       return;
     }
-    if (attachment.localPath !== null) {
+    if (effectiveAttachment?.localPath != null) {
       const target = pendingForwardTarget;
       setPendingForwardTarget(null);
-      void doSend(target, attachment);
+      void doSend(target, effectiveAttachment);
     }
-  }, [pendingForwardTarget, attachment, attachmentKey, failedAttachments, doSend]);
+  }, [pendingForwardTarget, effectiveAttachment, attachmentKey, failedAttachments, doSend]);
 
   // The forward picker lists, searched like NewGroupDialog
   // (case- and accent-insensitive names, digits against numbers).
@@ -1625,7 +1673,7 @@ export function MediaLightbox({
                       ? "Downloading…"
                       : "Download"
                 }
-                onClick={() => onDownload(attachment)}
+                onClick={() => effectiveAttachment !== null && onDownload(effectiveAttachment)}
               >
                 {downloadPending ? (
                   "Downloading…"

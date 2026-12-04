@@ -722,6 +722,8 @@ export function SyncAttachmentView({
     return (
       <img
         className={isSticker ? "bubble-image sync-media sticker" : "bubble-image sync-media"}
+        loading="lazy"
+        decoding="async"
         src={src}
         draggable={false}
         alt={attachment.fileName ?? "Photo"}

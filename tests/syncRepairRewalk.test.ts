@@ -332,6 +332,43 @@ describe("repair re-walk", () => {
     engine.dispose();
   });
 
+  test("a mismatch surviving a full re-walk does not re-walk again at the same count", async () => {
+    // HD-thread freeze guard (Kristin 2026-12-04): if the wire
+    // count still exceeds the cache after a complete re-walk, the
+    // same count must not trigger another whole-thread walk on
+    // the next conversation update.
+    seedKnownHub();
+    seedRepairScene();
+    const engine = new SyncEngine(makeCallbacks([]));
+    assert.equal(await engine.init(), true);
+    await driveToLive(engine);
+    await linkStub.emitSyncMessage({
+      type: "conversation_updated",
+      conversation: wireConversation(GROUP_ID, GROUP_ADDRESSES, 7),
+    });
+    await waitPastDebounce();
+    assert.deepEqual(linkStub.getRequestMessagesCalls(), [
+      { conversationId: GROUP_ID, beforeId: "0", limit: 200 },
+    ]);
+    // The walk completes but carries nothing new: 7 > 5 persists.
+    await linkStub.emitSyncMessage({
+      type: "messages_batch",
+      conversation_id: GROUP_ID,
+      has_more: false,
+      messages: [],
+    });
+    assert.equal((await dbStub.getConversation(GROUP_ID)).historyComplete, true);
+    await linkStub.emitSyncMessage({
+      type: "conversation_updated",
+      conversation: wireConversation(GROUP_ID, GROUP_ADDRESSES, 7),
+    });
+    await waitPastDebounce();
+    assert.deepEqual(linkStub.getRequestMessagesCalls(), [
+      { conversationId: GROUP_ID, beforeId: "0", limit: 200 },
+    ]);
+    engine.dispose();
+  });
+
   test("an ordinary new message never re-walks", async () => {
     // The phone sends `conversation_updated` (count N+1) BEFORE the
     // `message_new` — the debounce must let the live push close the

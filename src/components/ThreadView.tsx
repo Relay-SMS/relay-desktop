@@ -3816,6 +3816,8 @@ export function ThreadView({
                           {image.chunkedTransfer !== undefined ? (
                             <ChunkedStackLayer
                               transfer={image.chunkedTransfer}
+                              isConnected={isConnected}
+                              onRequest={onRequestAttachment}
                             />
                           ) : image.attachment !== null ? (
                             <SyncAttachmentView

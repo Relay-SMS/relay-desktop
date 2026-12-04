@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { readCachedFile } from "../lib/attachments";
+import { useEffect, useRef, useState } from "react";
+import { blobDisplayUrlFor, displayUrlFor, readCachedFile } from "../lib/attachments";
 import {
   chunkedMediaAttachmentId,
   chunkedMediaMimeType,
@@ -90,6 +90,14 @@ export function StickerPackBubble({
       manifest?.id !== undefined &&
       cachedStickerPacks().some((pack) => pack.id === manifest.id));
 
+  // Near-viewport gate for every bulk action below (chunk-byte
+  // requests, reassembly, video still): a thread window holds up
+  // to 60 messages, and an HD-heavy window mounting must not
+  // request/materialize every transfer in it at once — that
+  // burst froze opening HD threads (Kristin 2026-12-04). The ref
+  // attaches to whichever root renders (pack card or media tile).
+  const [mediaRef, nearViewport] =
+    useNearViewport<HTMLDivElement>(transfer.transferId);
   const missingParts = transfer.parts.filter(
     (part) => part.attachment.localPath === null,
   );
@@ -111,18 +119,36 @@ export function StickerPackBubble({
     )
     .map((part) => `${part.attachment.id}:${part.messageId}`)
     .join("|");
+  // Chunk ids already requested by this mount: requestKey changes
+  // every time a part lands, and re-requesting every still-missing
+  // chunk on each landing is O(chunks²) engine/DB lookups for one
+  // transfer. The downloader dedupes and re-queues interrupted
+  // downloads on reconnect, and a failed chunk waits for the
+  // deliberate retry — so once per mount is enough.
+  const requestedChunksRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     // An incomplete transfer (chunk messages deleted / not yet
     // arrived — the remnant of a deleted HD image) can never
     // reassemble: requesting its chunk bytes only storms the
     // phone for files that may be gone. Once sync delivers the
     // last chunk message, complete flips and this requests.
-    if (!transfer.complete || !isConnected || requestKey === "") return;
+    // Near-viewport only: every transfer in the render window
+    // requesting all its chunks on thread open froze HD threads.
+    if (
+      !transfer.complete ||
+      !isConnected ||
+      !nearViewport ||
+      requestKey === ""
+    ) {
+      return;
+    }
     for (const pair of requestKey.split("|")) {
+      if (requestedChunksRef.current.has(pair)) continue;
+      requestedChunksRef.current.add(pair);
       const [attachmentId, messageId] = pair.split(":");
       onRequest(attachmentId, messageId);
     }
-  }, [requestKey, isConnected, onRequest, transfer.complete]);
+  }, [requestKey, isConnected, nearViewport, onRequest, transfer.complete]);
 
   // The pack's own name, once every chunk's bytes are local: the
   // manifest inside the reassembled zip.
@@ -169,8 +195,6 @@ export function StickerPackBubble({
   // are not read/copied until tapped, and an image/sticker
   // reassembles only near the viewport, so opening a thread
   // full of HD media does no bulk work.
-  const [mediaRef, nearViewport] =
-    useNearViewport<HTMLDivElement>(transfer.transferId);
   const ext0 = transfer.extension ?? "";
   const isVideoTransfer = ["mp4", "mov", "webm", "3gp", "mkv"].includes(ext0);
   useEffect(() => {
@@ -185,24 +209,27 @@ export function StickerPackBubble({
       return;
     }
     let cancelled = false;
-    let url: string | null = null;
     void (async () => {
+      // Materialize once (serialized in chunkedMediaFile) and
+      // render via the asset URL — reassembling into a JS blob
+      // per visible HD image froze the thread at Loading…
+      // (Kristin 2026-12-04). Stickers keep the blob path (small,
+      // transparency); media photos use the file.
+      if (transfer.kind === "media") {
+        const path = await ensureChunkedMediaFile(transfer);
+        if (path === null || cancelled) return;
+        const url = await displayUrlFor(path).catch(() => null);
+        if (url === null || cancelled) return;
+        mediaBlobCache.set(transfer.transferId, url);
+        setBlobUrl(url);
+        return;
+      }
       const bytes = await reassemblePackZip(transfer);
       if (bytes === null || cancelled) return;
       const ext = transfer.extension ?? "";
       const mime =
-        ext === "mp4"
-          ? "video/mp4"
-          : ext === "mov"
-            ? "video/quicktime"
-            : ext === "webm"
-              ? "video/webm"
-              : ext === "png"
-                ? "image/png"
-                : ext === "gif"
-                  ? "image/gif"
-                  : "image/webp";
-      url = URL.createObjectURL(
+        ext === "png" ? "image/png" : ext === "gif" ? "image/gif" : "image/webp";
+      const url = URL.createObjectURL(
         new Blob([bytes.buffer as ArrayBuffer], { type: mime }),
       );
       mediaBlobCache.set(transfer.transferId, url);
@@ -305,6 +332,20 @@ export function StickerPackBubble({
                 transfer.kind === "media" ? "bubble-image photo" : undefined
               }
               draggable={false}
+              onError={() => {
+                // Asset URL didn't serve: blob fallback once.
+                void ensureChunkedMediaFile(transfer).then(async (path) => {
+                  if (path === null) return;
+                  const url = await blobDisplayUrlFor(
+                    path,
+                    chunkedMediaMimeType(transfer.extension),
+                  ).catch(() => null);
+                  if (url !== null) {
+                    mediaBlobCache.set(transfer.transferId, url);
+                    setBlobUrl(url);
+                  }
+                });
+              }}
               alt={transfer.kind === "sticker" ? "Sticker" : "Photo"}
               // A complete HD photo opens the lightbox on tap,
               // like a normal photo; a sticker tap opens nothing.
@@ -337,7 +378,21 @@ export function StickerPackBubble({
             />
           )
         ) : (
-          <span className="sticker-pack-bubble-subtitle">
+          <span
+            className="sticker-pack-bubble-subtitle"
+            style={
+              transfer.kind === "media"
+                ? {
+                    width: 350,
+                    height: 474,
+                    maxWidth: "100%",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }
+                : undefined
+            }
+          >
             {transfer.complete
               ? "Loading…"
               : `${transfer.incoming ? "Receiving" : "Sending"} ${
@@ -405,7 +460,7 @@ export function StickerPackBubble({
             );
 
   return (
-    <div className="sticker-pack-bubble">
+    <div className="sticker-pack-bubble" ref={mediaRef}>
       <div className="sticker-pack-bubble-head">
         <StickerIcon size={28} />
         <span className="sticker-pack-bubble-main">
@@ -560,26 +615,45 @@ async function reassemblePackZip(
  */
 export function ChunkedStackLayer({
   transfer,
+  isConnected = false,
+  onRequest,
 }: {
   transfer: StickerPackTransfer;
+  isConnected?: boolean;
+  onRequest?: (attachmentId: string, messageId: string) => void;
 }) {
   const [url, setUrl] = useState<string | null>(
     () => mediaBlobCache.get(transfer.transferId) ?? null,
   );
+  // Near-viewport only: every collapsed group in the render
+  // window materializing + reading + decoding its peek layers
+  // on thread open froze HD threads (Kristin 2026-12-04). The
+  // wrapper always renders so the observer has an element.
+  const [layerRef, nearViewport] =
+    useNearViewport<HTMLDivElement>(transfer.transferId);
+  const requestedChunksRef = useRef<Set<string>>(new Set());
   useEffect(() => {
+    if (!nearViewport || !transfer.complete) return;
+    // The peek layer's own chunk bytes: its leader bubble is
+    // hidden inside the collapsed group, so nothing else
+    // requests them until the group expands.
+    if (isConnected && onRequest) {
+      for (const part of transfer.parts) {
+        if (part.attachment.localPath !== null) continue;
+        const key = `${part.attachment.id}:${part.messageId}`;
+        if (requestedChunksRef.current.has(key)) continue;
+        requestedChunksRef.current.add(key);
+        onRequest(part.attachment.id, part.messageId);
+      }
+    }
     if (url !== null) return;
     let cancelled = false;
     void (async () => {
       const path = await ensureChunkedMediaFile(transfer);
       if (path === null || cancelled) return;
       try {
-        const bytes = await readCachedFile(path);
+        const blobUrl = await displayUrlFor(path);
         if (cancelled) return;
-        const blobUrl = URL.createObjectURL(
-          new Blob([bytes.buffer as ArrayBuffer], {
-            type: chunkedMediaMimeType(transfer.extension),
-          }),
-        );
         mediaBlobCache.set(transfer.transferId, blobUrl);
         setUrl(blobUrl);
       } catch {
@@ -596,16 +670,24 @@ export function ChunkedStackLayer({
   }, [
     transfer.transferId,
     transfer.complete,
+    nearViewport,
+    isConnected,
+    onRequest,
     transfer.parts.map((part) => part.attachment.localPath ?? "").join("|"),
   ]);
-  if (url === null) return null;
   return (
-    <img
-      className="bubble-image photo"
-      src={url}
-      draggable={false}
-      alt=""
-      style={{ objectFit: "cover" }}
-    />
+    <div ref={layerRef} style={{ width: "100%", height: "100%" }}>
+      {url !== null && (
+        <img
+          className="bubble-image photo"
+          loading="lazy"
+          decoding="async"
+          src={url}
+          draggable={false}
+          alt=""
+          style={{ objectFit: "cover" }}
+        />
+      )}
+    </div>
   );
 }

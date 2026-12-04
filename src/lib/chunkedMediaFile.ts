@@ -29,6 +29,16 @@ export function chunkedMediaCachePath(
 // can ask at once, and two writers racing the same .part file
 // would corrupt it.
 const inFlight = new Map<string, Promise<string | null>>();
+// Serialize reassemblies: several visible HD groups materializing
+// at once (each reading + concatenating multi-MB chunks in JS)
+// froze the thread at the Loading placeholders (Kristin
+// 2026-12-04). One at a time; later callers queue.
+let reassemblyQueue: Promise<unknown> = Promise.resolve();
+function enqueueReassembly<T>(work: () => Promise<T>): Promise<T> {
+  const run = reassemblyQueue.then(work, work);
+  reassemblyQueue = run.catch(() => {});
+  return run;
+}
 
 /**
  * The reassembled file's cache path, writing it first if needed.
@@ -42,7 +52,7 @@ export function ensureChunkedMediaFile(
   const path = chunkedMediaCachePath(transfer);
   const existing = inFlight.get(path);
   if (existing !== undefined) return existing;
-  const work = (async (): Promise<string | null> => {
+  const work = enqueueReassembly(async (): Promise<string | null> => {
     // A reassembled file from an earlier surface is authoritative:
     // chunk sizeBytes metadata need not sum to the actual bytes
     // (encrypted chunk overhead), and chunk localPaths can clear
@@ -77,7 +87,7 @@ export function ensureChunkedMediaFile(
       return null;
     }
     return path;
-  })();
+  });
   inFlight.set(path, work);
   void work.finally(() => {
     if (inFlight.get(path) === work) inFlight.delete(path);

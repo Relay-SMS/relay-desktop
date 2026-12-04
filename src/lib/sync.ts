@@ -2262,6 +2262,18 @@ export class SyncEngine {
   // set also clears on disconnect (its replies will never arrive).
   private fetchInFlight = new Set<string>();
   private fetchedThisSession = new Set<string>();
+  // Attachment requests currently resolving (DB lookup + downloader
+  // hand-off), keyed `attachmentId:messageId`: render-time request
+  // effects re-fire as chunk bytes land, and each repeat used to
+  // cost a SQLite lookup before the downloader's own dedupe saw it
+  // — O(chunks²) lookups per HD transfer on thread open.
+  private attachmentRequestsInFlight = new Set<string>();
+  // Repair re-walks already started this session, conversation id →
+  // wire message count at walk start: a count mismatch that
+  // survives a full re-walk must not re-walk on every sync /
+  // conversation update (an HD thread's walk re-upserts hundreds
+  // of chunk rows). A changed wire count allows one new walk.
+  private repairWalkTriedAtCount = new Map<string, number>();
   // Round 36: the same two sets for note fetch-on-open.
   private fetchNoteInFlight = new Set<string>();
   private fetchedNotesThisSession = new Set<string>();
@@ -2640,14 +2652,23 @@ export class SyncEngine {
           this.resolveAvatarUrl(row.number, row.avatarLocalPath as string),
         ),
     );
-    const conversations = await listConversations();
+    const conversations = await listConversations().catch(async () => {
+      // One retry: a crash can leave SQLite locked briefly, and
+      // a failed launch load otherwise shows an empty list until
+      // the next sync (Kristin 2026-12-04).
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      return listConversations();
+    });
     this.isGroupById = new Map(
       conversations.map((c) => [c.id, c.isGroup]),
     );
     // The list is loaded now: live `presence` frames for a known id
     // route on it from here on (see `onPresence`).
     this.conversationsLoaded = true;
-    const allMessages = await listAllMessages();
+    const allMessages = await listAllMessages().catch(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      return listAllMessages();
+    });
     // Round 36: the notes cache loads the same way (the db layer
     // decrypts on read). The note cursor seeds from the stored sync
     // state below, in `handleConnection`'s resume path — the load
@@ -2865,6 +2886,7 @@ export class SyncEngine {
       // state belongs to the old phone.
       this.fetchInFlight.clear();
       this.fetchedThisSession.clear();
+      this.repairWalkTriedAtCount.clear();
       // Round 36: note state belongs to the old phone too — its
       // saves can never ack or reconcile here, so they fail now
       // (their optimistic rows go, with an error each) instead of
@@ -3040,6 +3062,7 @@ export class SyncEngine {
     // next open re-fetches instead of trusting a wiped cache.
     this.fetchInFlight.clear();
     this.fetchedThisSession.clear();
+    this.repairWalkTriedAtCount.clear();
     // Round 36: the notes cache went with it too — the note rows,
     // the pending saves (their optimistic rows are gone), and the
     // note-attachment id set.
@@ -4245,6 +4268,22 @@ export class SyncEngine {
     isNote = false,
   ): Promise<void> {
     if (!this.hubId) return;
+    const requestKey = `${attachmentId}:${messageId}:${isNote ? "note" : "mms"}`;
+    if (this.attachmentRequestsInFlight.has(requestKey)) return;
+    this.attachmentRequestsInFlight.add(requestKey);
+    try {
+      await this.requestAttachmentInner(attachmentId, messageId, isNote);
+    } finally {
+      this.attachmentRequestsInFlight.delete(requestKey);
+    }
+  }
+
+  private async requestAttachmentInner(
+    attachmentId: string,
+    messageId: string,
+    isNote = false,
+  ): Promise<void> {
+    if (!this.hubId) return;
     // Note attachments resolve from the note cache FIRST when the
     // caller knows it is a note: the MMS and note id spaces
     // collide, so an MMS-first lookup can download the wrong
@@ -4439,6 +4478,14 @@ export class SyncEngine {
       // Repair like the round-50 re-walk instead of no-oping.
       if (cached > 0 && (conversation.messageCount ?? 0) <= cached) return;
       if ((conversation.messageCount ?? 0) > cached) {
+        if (
+          this.repairWalkAlreadyTried(
+            conversationId,
+            conversation.messageCount ?? 0,
+          )
+        ) {
+          return;
+        }
         await setConversationFrontier(conversationId, null, false);
         this.fetchInFlight.add(conversationId);
         await this.requestFetchPage(conversationId, "0");
@@ -5844,7 +5891,12 @@ export class SyncEngine {
       // would strand never-walked threads empty forever — gap-fill
       // only queues incomplete conversations, and the next FULL run's
       // gap-fill is what walks them.
-      await pruneConversations([...this.snapshotIds]);
+      // An empty snapshot never prunes a non-empty cache: a
+      // malformed/partial run after a crash must not wipe the
+      // list (Kristin 2026-12-04: reopened to no conversations).
+      if (this.snapshotIds.size > 0) {
+        await pruneConversations([...this.snapshotIds]);
+      }
       this.callbacks.onConversations(await listConversations());
     }
   }
@@ -5872,8 +5924,10 @@ export class SyncEngine {
       // incomplete (`history_complete` defaults to 0) — same rule as
       // conversations: a `new_only` run streams no note messages, so
       // gap-fill on the next FULL run is what walks them.
-      await notesDb.pruneNotes([...this.snapshotNoteIds]);
-      pruneNotePlacements(this.snapshotNoteIds);
+      if (this.snapshotNoteIds.size > 0) {
+        await notesDb.pruneNotes([...this.snapshotNoteIds]);
+        pruneNotePlacements(this.snapshotNoteIds);
+      }
       // Round 50 backups: a synced note claims its restored twin
       // (same title + created-at) — the phone is the source of
       // truth, so the restored copy goes (rows + files) and the
@@ -6167,6 +6221,27 @@ export class SyncEngine {
    * deletion, never a trigger. `new_only` runs never reach here
    * (their snapshot rows stay incomplete by design).
    */
+  /**
+   * Whether a repair re-walk for this conversation at this wire
+   * count already ran (or is running) this session. Records the
+   * attempt when it returns false. A mismatch that survives a
+   * full walk — the wire count includes rows this cache never
+   * holds — would otherwise re-walk the whole thread on every
+   * sync and conversation update; an HD thread's walk re-upserts
+   * hundreds of chunk rows and froze the desktop. A changed wire
+   * count is new evidence and allows one more walk.
+   */
+  private repairWalkAlreadyTried(
+    conversationId: string,
+    wireCount: number,
+  ): boolean {
+    if (this.repairWalkTriedAtCount.get(conversationId) === wireCount) {
+      return true;
+    }
+    this.repairWalkTriedAtCount.set(conversationId, wireCount);
+    return false;
+  }
+
   private async resetRepairMismatches(
     conversations: Conversation[],
     allMessages: Record<string, Message[]>,
@@ -6174,7 +6249,13 @@ export class SyncEngine {
     for (const conversation of conversations) {
       if (!conversation.historyComplete) continue;
       const cached = allMessages[conversation.id]?.length ?? 0;
-      if ((conversation.messageCount ?? 0) > cached) {
+      if (
+        (conversation.messageCount ?? 0) > cached &&
+        !this.repairWalkAlreadyTried(
+          conversation.id,
+          conversation.messageCount ?? 0,
+        )
+      ) {
         await setConversationFrontier(conversation.id, null, false);
       }
     }
@@ -6195,8 +6276,17 @@ export class SyncEngine {
     // Full refresh from the cache, then fill any incomplete history.
     // Round 35 — the sticky backfill runs BEFORE the refresh, so the
     // emitted list already carries the recomputed values.
-    const conversations = await listConversations();
-    const allMessages = await listAllMessages();
+    const conversations = await listConversations().catch(async () => {
+      // One retry: a crash can leave SQLite locked briefly, and
+      // a failed launch load otherwise shows an empty list until
+      // the next sync (Kristin 2026-12-04).
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      return listConversations();
+    });
+    const allMessages = await listAllMessages().catch(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      return listAllMessages();
+    });
     this.callbacks.onConversations(
       await this.backfillStickyCategories(conversations, allMessages),
     );
@@ -6604,6 +6694,14 @@ export class SyncEngine {
     if (!conversation || !conversation.historyComplete) return;
     const cached = await countMessages(conversationId).catch(() => 0);
     if ((conversation.messageCount ?? 0) <= cached) return;
+    if (
+      this.repairWalkAlreadyTried(
+        conversationId,
+        conversation.messageCount ?? 0,
+      )
+    ) {
+      return;
+    }
     await setConversationFrontier(conversationId, null, false);
     if (this.gapFillActive) {
       if (!this.gapFillQueue.includes(conversationId)) {
@@ -6633,6 +6731,9 @@ export class SyncEngine {
    * (the same rule as the category mutes).
    */
   private onCustomCategoriesFrame(payload: Record<string, unknown>): void {
+    // Malformed frame (no categories array) keeps last-known
+    // categories instead of replacing them with empty.
+    if (!Array.isArray(payload["categories"])) return;
     this.callbacks.onCustomCategories?.(parseCustomCategories(payload));
   }
 
@@ -6860,8 +6961,12 @@ export class SyncEngine {
   private onPresenceSnapshot(payload: Record<string, unknown>): void {
     const entries = parsePresenceSnapshot(payload);
     if (entries === null) return;
-    this.presenceByConversation.clear();
-    this.groupPresenceByConversation.clear();
+    // Merge forward-only, never clear: an empty/partial snapshot
+    // after a crash or hub restart must not erase last-known
+    // last-seen values (Kristin 2026-12-04: last seen vanished
+    // after a crash + empty reopen). Stale entries for deleted
+    // conversations are harmless — the header only reads the
+    // open conversation's id.
     for (const { conversationId, lastSeenMs, sender } of entries) {
       if (sender !== undefined) {
         // A sender-bearing entry for a known 1:1 conversation is a
@@ -6872,12 +6977,17 @@ export class SyncEngine {
           members = new Map<string, number>();
           this.groupPresenceByConversation.set(conversationId, members);
         }
-        members.set(canonicalSender(sender), lastSeenMs);
+        const memberKey = canonicalSender(sender);
+        if (lastSeenMs > (members.get(memberKey) ?? 0)) {
+          members.set(memberKey, lastSeenMs);
+        }
         continue;
       }
       // A sender-less entry for a known group names no member.
       if (this.isGroupById.get(conversationId) === true) continue;
-      this.presenceByConversation.set(conversationId, lastSeenMs);
+      if (lastSeenMs > (this.presenceByConversation.get(conversationId) ?? 0)) {
+        this.presenceByConversation.set(conversationId, lastSeenMs);
+      }
     }
     this.persistPresence();
     this.emitPresenceChanged();
@@ -7896,7 +8006,13 @@ export class SyncEngine {
    * the classification input `classifyConversation` reads.
    */
   private async refreshIsContact(): Promise<void> {
-    const conversations = await listConversations();
+    const conversations = await listConversations().catch(async () => {
+      // One retry: a crash can leave SQLite locked briefly, and
+      // a failed launch load otherwise shows an empty list until
+      // the next sync (Kristin 2026-12-04).
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      return listConversations();
+    });
     this.callbacks.onConversations(
       conversations.map((c) => ({
         ...c,
@@ -8700,7 +8816,13 @@ export class SyncEngine {
    * for a single conversation.
    */
   private async startGapFill(): Promise<void> {
-    const conversations = await listConversations();
+    const conversations = await listConversations().catch(async () => {
+      // One retry: a crash can leave SQLite locked briefly, and
+      // a failed launch load otherwise shows an empty list until
+      // the next sync (Kristin 2026-12-04).
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      return listConversations();
+    });
     this.gapFillQueue = conversations
       .filter((c) => !c.historyComplete)
       .map((c) => c.id);
@@ -8715,7 +8837,13 @@ export class SyncEngine {
       this.gapFillActive = false;
       return;
     }
-    const conversations = await listConversations();
+    const conversations = await listConversations().catch(async () => {
+      // One retry: a crash can leave SQLite locked briefly, and
+      // a failed launch load otherwise shows an empty list until
+      // the next sync (Kristin 2026-12-04).
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      return listConversations();
+    });
     const conversation = conversations.find((c) => c.id === id);
     const beforeId = conversation?.minSyncedId ?? "0";
     await this.requestPage(id, beforeId);

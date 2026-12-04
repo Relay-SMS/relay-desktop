@@ -60,7 +60,12 @@ let dbPromise: Promise<Database> | null = null;
 /** Lazily open the local cache database (created on first use). */
 export function getDb(): Promise<Database> {
   if (!dbPromise) {
-    dbPromise = Database.load("sqlite:relay.db");
+    dbPromise = Database.load("sqlite:relay.db").catch((error) => {
+      // Don't cache a rejected open forever (crash/lock at
+      // launch): the next caller retries the open.
+      dbPromise = null;
+      throw error;
+    });
   }
   return dbPromise;
 }

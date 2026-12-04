@@ -755,7 +755,7 @@ describe("round 71 — presence snapshot backfill", () => {
     }
   });
 
-  test("snapshot replaces wholesale — entries the phone no longer lists disappear", async () => {
+  test("snapshot merges forward — unlisted entries keep last-known last seen", async () => {
     const captured = { presence: [], groupPresence: [], updated: [] };
     const engine = newEngine(captured);
     try {
@@ -766,21 +766,22 @@ describe("round 71 — presence snapshot backfill", () => {
       await linkStub.emitSyncMessage(presenceFrame({}));
       assert.equal(captured.presence.length, 1);
       assert.ok(CONV_1 in captured.presence[0]);
-      // A snapshot listing only CONV_2 drops CONV_1.
+      // A snapshot listing only CONV_2 keeps CONV_1's last-known.
       await linkStub.emitSyncMessage(
         snapshotFrame({
           entries: [{ conversation_id: CONV_2, last_seen: SEEN_2_HOURS_AGO }],
         }),
       );
       assert.equal(captured.presence.length, 2);
-      assert.deepEqual(captured.presence[1], { [CONV_2]: SEEN_2_HOURS_AGO });
+      assert.equal(captured.presence[1][CONV_2], SEEN_2_HOURS_AGO);
+      assert.ok(CONV_1 in captured.presence[1]);
     } finally {
       engine.dispose();
       removeFakeBridge();
     }
   });
 
-  test("an empty snapshot clears the map", async () => {
+  test("an empty snapshot keeps last-known last seen", async () => {
     const captured = { presence: [], groupPresence: [], updated: [] };
     const engine = newEngine(captured);
     try {
@@ -791,7 +792,7 @@ describe("round 71 — presence snapshot backfill", () => {
       assert.equal(captured.presence.length, 1);
       await linkStub.emitSyncMessage(snapshotFrame({ entries: [] }));
       assert.equal(captured.presence.length, 2);
-      assert.deepEqual(captured.presence[1], {});
+      assert.ok(CONV_1 in captured.presence[1]);
     } finally {
       engine.dispose();
       removeFakeBridge();
@@ -1161,7 +1162,7 @@ describe("round 73 — group presence snapshot + persistence", () => {
     }
   });
 
-  test("a snapshot replaces the group map wholesale — unlisted members drop out, an empty group set clears it", async () => {
+  test("a snapshot merges the group map forward — unlisted members keep last-known", async () => {
     const captured = { presence: [], groupPresence: [], updated: [] };
     const engine = newEngine(captured);
     try {
@@ -1182,22 +1183,22 @@ describe("round 73 — group presence snapshot + persistence", () => {
           },
         },
       ]);
-      // A snapshot naming only Alice drops Bob — the phone is the
-      // source of truth and Bob has not been seen since the hub
-      // restarted (or the hub's in-memory map dropped him).
+      // A snapshot naming only Alice keeps Bob's last-known.
       await linkStub.emitSyncMessage(
         snapshotFrame([
           { conversation_id: CONV_GROUP, last_seen: 4000, sender: ALICE },
         ]),
       );
       assert.deepEqual(captured.groupPresence.at(-1), {
-        [CONV_GROUP]: { [ALICE_CANONICAL]: 4000 },
+        [CONV_GROUP]: { [ALICE_CANONICAL]: 4000, [BOB_CANONICAL]: 3000 },
       });
-      // A snapshot with no group entries at all clears the map.
+      // A snapshot with no group entries keeps last-known members.
       await linkStub.emitSyncMessage(
         snapshotFrame([{ conversation_id: CONV_1, last_seen: 5000 }]),
       );
-      assert.deepEqual(captured.groupPresence.at(-1), {});
+      assert.deepEqual(captured.groupPresence.at(-1), {
+        [CONV_GROUP]: { [ALICE_CANONICAL]: 4000, [BOB_CANONICAL]: 3000 },
+      });
     } finally {
       engine.dispose();
     }

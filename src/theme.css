@@ -6440,6 +6440,15 @@ button.sync-attachment.failed:hover {
   max-width: 280px;
 }
 
+/* Chunked HD media rides the same component, but its tile is
+   the normal 350px photo/video width — the pack bubble's 280px
+   cap squeezed the 350×474 tile (max-width: 100% on the img)
+   while its height stayed 474px. */
+.sticker-pack-bubble.chunked-media-bubble {
+  min-width: 0;
+  max-width: 350px;
+}
+
 .sticker-pack-bubble-head {
   display: flex;
   align-items: center;
@@ -7522,6 +7531,13 @@ button.detail-encrypt-box:hover {
   flex-shrink: 0;
 }
 
+/* Downloaded: circle at 75% opacity, disabled, checkmark on
+   top at full opacity (Kristin 2026-12-04). */
+.image-save-button.saved {
+  background: color-mix(in srgb, var(--surface-raised) 75%, transparent);
+  cursor: default;
+}
+
 .image-save-button svg {
   display: block;
   margin: auto;
@@ -7702,13 +7718,26 @@ button.detail-encrypt-box:hover {
   animation-name: image-group-expand-outgoing;
 }
 
-/* The tapped image does not move. */
+/* The tapped image does not move. A multi-photo message's row
+   does not move either — its extra photos spill per attachment
+   below, so a standard MMS group phases like separate-message
+   HD groups (Kristin 2026-12-04). */
 .message-row.image-group-expanded-leader {
   animation: none;
 }
 
+.sync-attachment-wrap.image-group-expanded-attachment {
+  animation: image-group-expand 1150ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transform-origin: 50% 0;
+}
+
+.message-row.outgoing .sync-attachment-wrap.image-group-expanded-attachment {
+  animation-name: image-group-expand-outgoing;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .message-row.image-group-expanded {
+  .message-row.image-group-expanded,
+  .sync-attachment-wrap.image-group-expanded-attachment {
     animation: none;
   }
 }

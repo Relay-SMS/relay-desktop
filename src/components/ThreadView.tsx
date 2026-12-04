@@ -134,6 +134,7 @@ import {
   CloseCircleIcon,
   CopyIcon,
   DownloadIcon,
+  SavedCheckmarkIcon,
   EmojiIcon,
   EncryptedLockIcon,
   GifIcon,
@@ -1805,15 +1806,32 @@ export function ThreadView({
     [topBarHeight],
   );
 
+  // Save discs already downloaded this session (attachment id,
+  // or `group:<key>`): after a save lands the disc disables at
+  // 75% circle opacity with Kristin's checkmark on top
+  // (2026-12-04).
+  const [savedSaveKeys, setSavedSaveKeys] = useState<ReadonlySet<string>>(
+    new Set(),
+  );
+  const markSaved = useCallback((key: string) => {
+    setSavedSaveKeys((prev) => new Set(prev).add(key));
+  }, []);
   // Save one received image / a whole stack, with the toast
   // confirmation. Cancel resolves 0/false — no toast then.
   const saveOneImage = useCallback(
     async (attachment: SyncAttachment) => {
       if (!onSaveAttachment) return;
       const saved = await onSaveAttachment(attachment);
-      if (saved) showSaveToast("Image saved");
+      if (saved) {
+        markSaved(attachment.id);
+        showSaveToast(
+          attachment.mimeType.startsWith("video/")
+            ? "Video saved"
+            : "Image saved",
+        );
+      }
     },
-    [onSaveAttachment, showSaveToast],
+    [onSaveAttachment, showSaveToast, markSaved],
   );
   const saveGroupImages = useCallback(
     async (group: ImageGroup) => {
@@ -1832,13 +1850,16 @@ export function ThreadView({
       ).filter((a) => a !== null);
       if (attachments.length === 0) return;
       const saved = await onSaveAttachmentsMany(attachments);
+      if (saved === attachments.length && saved > 0) {
+        markSaved(`group:${group.key}`);
+      }
       if (saved === attachments.length) {
         showSaveToast(`All ${saved} images saved`);
       } else if (saved > 0) {
         showSaveToast(`${saved} of ${attachments.length} images saved`);
       }
     },
-    [onSaveAttachmentsMany, showSaveToast],
+    [onSaveAttachmentsMany, showSaveToast, markSaved],
   );
 
   // The contact name for E2E notice wordings (`%1$s` — resolved
@@ -2440,21 +2461,34 @@ export function ThreadView({
     ]);
   };
 
-  // Like mobile (ThreadScreen): a GIF or sticker tap stages the file
-  // through the attachment path and closes the panel — the staged chip
-  // sits in the composer bar above, and Send dispatches it with the
-  // message.
+  // A GIF tap stages the file through the attachment path and
+  // closes the panel — the staged chip sits in the composer bar
+  // above, and Send dispatches it with the message. A sticker
+  // tap sends immediately (Kristin 2026-12-04, like mobile and
+  // like chunked stickers already did), alone: the draft and
+  // staged attachments are not consumed. In a note it stages
+  // into the note instead.
   const stageGif = (gif: KlipyGif) => {
     setStaged((prev) => [...prev, { kind: "gif", gif }]);
     setPickerOpen(false);
   };
 
   const stageSticker = (emoji: string, pack?: PackStickerRef) => {
-    setStaged((prev) => [
-      ...prev,
-      pack ? { kind: "sticker", emoji, pack } : { kind: "sticker", emoji },
-    ]);
+    const item: StagedItem = pack
+      ? { kind: "sticker", emoji, pack }
+      : { kind: "sticker", emoji };
     setPickerOpen(false);
+    if (isNote || sendDisabledReason !== null) {
+      setStaged((prev) => [...prev, item]);
+      return;
+    }
+    void (async () => {
+      const result = await onSendMedia(conversation.id, "", [item]);
+      if (!result.ok) {
+        setStageError(result.message);
+        setStaged((prev) => [...prev, item]);
+      }
+    })();
   };
 
   /**
@@ -3213,6 +3247,15 @@ export function ThreadView({
           const groupPosition = imageGroup
             ? imageGroup.messageIds.indexOf(rawMessage.id)
             : 0;
+          // A standard multi-photo MMS is ONE message carrying
+          // every photo: its extra photos animate per attachment
+          // below, so the row itself must not animate too (the
+          // leader row never does — that is why standard groups
+          // opened fast while separate-message HD groups spilled
+          // phased, Kristin 2026-12-04).
+          const groupMultiAttachment =
+            imageGroup !== undefined &&
+            (rawMessage.syncAttachments ?? []).length > 1;
           // Round 42: the day separator + E2E notice pills above
           // this bubble (separator first, then notices, then the
           // bubble). The row carries `data-timestamp` so the
@@ -3255,12 +3298,35 @@ export function ThreadView({
               </Fragment>
             );
           }
-          const groupLastIndex =
+          // HD members are transfer leaders: the group's last
+          // VISIBLE end is the last transfer's last chunk, not
+          // its leader — judging time/status from the leader
+          // (with hidden chunks after it) lost the timestamp /
+          // Delivered on a sent stack (Kristin 2026-12-04).
+          const groupLastEffectiveId =
             groupCollapsed && isGroupLeader && imageGroup
+              ? (imageGroup.images[imageGroup.images.length - 1]
+                  .chunkedTransfer?.lastMessageId ?? imageGroup.lastMessageId)
+              : undefined;
+          const groupLastIndex =
+            groupLastEffectiveId !== undefined
               ? windowedMessages.findIndex(
-                  (m) => m.id === imageGroup.lastMessageId,
+                  (m) => m.id === groupLastEffectiveId,
                 )
               : -1;
+          const nextAfterGroup =
+            groupLastIndex >= 0
+              ? windowedMessages
+                  .slice(groupLastIndex + 1)
+                  .find(
+                    (m) =>
+                      !(
+                        stickerPackTransfers.has(m.id) &&
+                        !packActingLeaderIds.has(m.id)
+                      ) &&
+                      imageGroups.get(m.id)?.key !== imageGroup?.key,
+                  )
+              : undefined;
           const groupLastMessage =
             groupLastIndex >= 0
               ? windowedMessages[groupLastIndex]
@@ -3350,7 +3416,7 @@ export function ThreadView({
             groupCollapsed && isGroupLeader && imageGroup
               ? isImageGroupLastOfRun(
                   groupLastMessage ?? rawMessage,
-                  windowedMessages[groupLastIndex + 1],
+                  nextAfterGroup,
                 )
               : isPackLeader ||
                 isLastOfRun(rawMessage, windowedMessages[index + 1]);
@@ -3618,7 +3684,7 @@ export function ThreadView({
           <div
             id={`message-${message.id}`}
             data-timestamp={message.timestamp}
-            className={`message-row${message.isOutgoing ? " outgoing" : " incoming"}${conversation?.isGroup && !isNote ? " in-group" : ""}${highlightedId === message.id ? " flash" : ""}${message.sendError ? " has-send-error" : ""}${groupExpanded ? " image-group-expanded" : ""}${groupExpanded && groupPosition === 0 ? " image-group-expanded-leader" : ""}${groupCollapsed && isGroupLeader && imageGroup && arrivingStackKey === imageGroup.key ? " image-stack-arriving" : ""}`}
+            className={`message-row${message.isOutgoing ? " outgoing" : " incoming"}${conversation?.isGroup && !isNote ? " in-group" : ""}${highlightedId === message.id ? " flash" : ""}${message.sendError ? " has-send-error" : ""}${groupExpanded ? " image-group-expanded" : ""}${groupExpanded && (groupPosition === 0 || groupMultiAttachment) ? " image-group-expanded-leader" : ""}${groupCollapsed && isGroupLeader && imageGroup && arrivingStackKey === imageGroup.key ? " image-stack-arriving" : ""}`}
             style={
               groupExpanded
                 ? {
@@ -3773,7 +3839,8 @@ export function ThreadView({
                     {!message.isOutgoing && onSaveAttachmentsMany && (
                       <button
                         type="button"
-                        className="image-save-button"
+                        className={`image-save-button${savedSaveKeys.has(`group:${imageGroup.key}`) ? " saved" : ""}`}
+                        disabled={savedSaveKeys.has(`group:${imageGroup.key}`)}
                         aria-label={`Save all ${imageGroup.count} images`}
                         title="Save all images"
                         onClick={(e) => {
@@ -3781,7 +3848,11 @@ export function ThreadView({
                           void saveGroupImages(imageGroup);
                         }}
                       >
-                        <DownloadIcon size={20} />
+                        {savedSaveKeys.has(`group:${imageGroup.key}`) ? (
+                          <SavedCheckmarkIcon size={17} />
+                        ) : (
+                          <DownloadIcon size={20} />
+                        )}
                       </button>
                     )}
                   </>
@@ -3846,6 +3917,17 @@ export function ThreadView({
                     are missing; a failed download shows tap-to-retry. */}
                 {!isPackLeader &&
                   message.syncAttachments?.map((syncAttachment) => {
+                  // Per-photo spill for a multi-photo message (see
+                  // groupMultiAttachment): every photo past the
+                  // group's first slides out phased, staggered by
+                  // its place in the whole group.
+                  const groupImagePosition =
+                    groupExpanded && groupMultiAttachment && imageGroup
+                      ? imageGroup.images.findIndex(
+                          (image) =>
+                            image.attachment?.id === syncAttachment.id,
+                        )
+                      : -1;
                   // Round 36: App's progress/failed/empty sets key note
                   // attachments on the namespaced id (`note:<id>` — the
                   // MMS and note id spaces collide), so the lookups
@@ -3862,13 +3944,21 @@ export function ThreadView({
                     !message.isOutgoing &&
                     !isNote &&
                     !(groupCollapsed && isGroupLeader) &&
-                    syncAttachment.mimeType.startsWith("image/") &&
+                    (syncAttachment.mimeType.startsWith("image/") ||
+                      syncAttachment.mimeType.startsWith("video/")) &&
                     !isSticker &&
                     onSaveAttachment !== undefined;
                   return (
                   <div
                     key={syncAttachment.id}
-                    className="sync-attachment-wrap"
+                    className={`sync-attachment-wrap${groupImagePosition > 0 ? " image-group-expanded-attachment" : ""}`}
+                    style={
+                      groupImagePosition > 0
+                        ? {
+                            animationDelay: `${Math.min(groupImagePosition, 5) * 90}ms`,
+                          }
+                        : undefined
+                    }
                   >
                   <SyncAttachmentView
                     attachment={syncAttachment}
@@ -3892,7 +3982,8 @@ export function ThreadView({
                   {showImageSave && (
                     <button
                       type="button"
-                      className="image-save-button"
+                      className={`image-save-button${savedSaveKeys.has(syncAttachment.id) ? " saved" : ""}`}
+                      disabled={savedSaveKeys.has(syncAttachment.id)}
                       aria-label="Save image"
                       title="Save image"
                       onClick={(e) => {
@@ -3900,7 +3991,11 @@ export function ThreadView({
                         void saveOneImage(syncAttachment);
                       }}
                     >
-                      <DownloadIcon size={20} />
+                      {savedSaveKeys.has(syncAttachment.id) ? (
+                        <SavedCheckmarkIcon size={17} />
+                      ) : (
+                        <DownloadIcon size={20} />
+                      )}
                     </button>
                   )}
                   </div>

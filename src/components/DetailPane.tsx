@@ -1441,7 +1441,11 @@ function MediaTile({
       return;
     }
     const resolve = () => {
-      displayUrlFor(localPath)
+      // Chunked HD tiles: blob URL directly (asset URL reuse
+      // left HD tiles grey — see MediaLightbox).
+      (chunkedTransfer !== undefined
+        ? blobDisplayUrlFor(localPath, attachment.mimeType)
+        : displayUrlFor(localPath))
         .then((url) => {
           if (!cancelled) setSrc(url);
         })

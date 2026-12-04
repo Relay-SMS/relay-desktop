@@ -152,6 +152,16 @@ export function shouldCaptureVideoThumbnail(args: {
  * sidecar (`captureFrameFfmpeg`) without reading a byte or
  * creating a video element.
  */
+/**
+ * Synchronous peek at an already-captured thumbnail, so a tile
+ * remounting on scroll-back shows its still on first paint
+ * instead of flashing the grey tile while the async lookup
+ * resolves (Kristin 2026-12-04). Null when not captured yet.
+ */
+export function cachedVideoThumbnail(attachmentId: string): string | null {
+  return cache.get(attachmentId) ?? null;
+}
+
 export function getVideoThumbnail(
   attachmentId: string,
   localPath: string,

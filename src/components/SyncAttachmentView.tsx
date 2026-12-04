@@ -16,6 +16,7 @@ import { imageHasAlpha, stickerVerdictBySize } from "../lib/stickers";
 import type { SyncAttachment } from "../lib/types";
 import { useNearViewport } from "../lib/useNearViewport";
 import {
+  cachedVideoThumbnail,
   getVideoThumbnail,
   shouldCaptureVideoThumbnail,
 } from "../lib/videoThumbnails";
@@ -296,7 +297,9 @@ export function SyncAttachmentView({
   }, []);
   // The captured video frame, once available — null while capturing
   // or when capture failed (the tile stays the plain dark tile).
-  const [thumbnail, setThumbnail] = useState<string | null>(null);
+  const [thumbnail, setThumbnail] = useState<string | null>(() =>
+    cachedVideoThumbnail(attachment.id),
+  );
   // Off-screen video tiles capture nothing: the ref sits on the
   // video tile button (it mounts only once the download lands —
   // the callback ref observes it when it appears). The id labels

@@ -6,7 +6,10 @@ import {
   type StickerPackTransfer,
 } from "../lib/stickerPackOffer";
 import { ensureChunkedMediaFile } from "../lib/chunkedMediaFile";
-import { getVideoThumbnail } from "../lib/videoThumbnails";
+import {
+  cachedVideoThumbnail,
+  getVideoThumbnail,
+} from "../lib/videoThumbnails";
 import { installReceivedPackZip } from "../lib/stickerPackImport";
 import {
   cachedStickerPacks,
@@ -211,18 +214,22 @@ export function StickerPackBubble({
   // the still cannot freeze the thread (the grey tile with no
   // still was Kristin 2026-12-04). Cached per synthetic id in
   // videoThumbnails, one capture at a time.
-  const [videoThumb, setVideoThumb] = useState<string | null>(null);
+  const [videoThumb, setVideoThumb] = useState<string | null>(() =>
+    cachedVideoThumbnail(chunkedMediaAttachmentId(transfer)),
+  );
   useEffect(() => {
     if (!isVideoTransfer || !allBytesLocal || !nearViewport) return;
     let cancelled = false;
     void (async () => {
       const path = await ensureChunkedMediaFile(transfer);
       if (path === null || cancelled) return;
+      // Native capture for MP4/WebM (ffmpeg sidecar lacks H.264
+      // decode — forcing it left the tile grey); captureFrame
+      // falls back to ffmpeg itself when native fails.
       const thumb = await getVideoThumbnail(
         chunkedMediaAttachmentId(transfer),
         path,
         chunkedMediaMimeType(transfer.extension),
-        { forceFfmpeg: true },
       );
       if (!cancelled && thumb !== null) setVideoThumb(thumb);
     })();
@@ -237,7 +244,10 @@ export function StickerPackBubble({
     const ext = transfer.extension ?? "";
     const isVideo = ["mp4", "mov", "webm", "3gp", "mkv"].includes(ext);
     return (
-      <div className="sticker-pack-bubble" ref={mediaRef}>
+      <div
+        className={`sticker-pack-bubble${transfer.kind === "media" ? " chunked-media-bubble" : ""}`}
+        ref={mediaRef}
+      >
         {isVideo ? (
           <button
             type="button"
@@ -277,6 +287,17 @@ export function StickerPackBubble({
               loading="lazy"
               decoding="async"
               src={blobUrl}
+              // HD photos carry the normal photo classes so they
+              // get the 24px rounded corners + clip-path (and the
+              // collapsed-stack tile sizing) like every other
+              // photo — without them the group front image (and
+              // any single HD photo) rendered square-cornered
+              // (Kristin 2026-12-04). Stickers stay unclassed:
+              // they float square at their own size.
+              className={
+                transfer.kind === "media" ? "bubble-image photo" : undefined
+              }
+              draggable={false}
               alt={transfer.kind === "sticker" ? "Sticker" : "Photo"}
               // A complete HD photo opens the lightbox on tap,
               // like a normal photo; a sticker tap opens nothing.
@@ -475,8 +496,15 @@ export function ChunkedStackLayer({
     return () => {
       cancelled = true;
     };
+    // Re-run when the transfer completes / chunk bytes land:
+    // a layer mounting while incomplete stayed blank (grey
+    // peek) until a scroll remounted it (Kristin 2026-12-04).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [transfer.transferId]);
+  }, [
+    transfer.transferId,
+    transfer.complete,
+    transfer.parts.map((part) => part.attachment.localPath ?? "").join("|"),
+  ]);
   if (url === null) return null;
   return (
     <img

@@ -43,12 +43,15 @@ export function ensureChunkedMediaFile(
   const existing = inFlight.get(path);
   if (existing !== undefined) return existing;
   const work = (async (): Promise<string | null> => {
+    // A reassembled file from an earlier surface is authoritative:
+    // chunk sizeBytes metadata need not sum to the actual bytes
+    // (encrypted chunk overhead), and chunk localPaths can clear
+    // on a resync — either made reuse fail after the first open
+    // (Kristin 2026-12-04: lightbox worked once, then stopped;
+    // Photos tiles grey). Any non-empty file at the deterministic
+    // path is the whole transfer.
+    if (await cachedFileOk(path, 0)) return path;
     if (!transfer.complete) return null;
-    const total = transfer.parts.reduce(
-      (sum, part) => sum + part.attachment.sizeBytes,
-      0,
-    );
-    if (await cachedFileOk(path, total)) return path;
     const chunks: Uint8Array[] = [];
     let length = 0;
     for (const part of transfer.parts) {

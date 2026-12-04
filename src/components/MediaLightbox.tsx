@@ -490,7 +490,12 @@ export function MediaLightbox({
         if (noteBlobUrl !== null) retireBlobUrl(noteBlobUrl);
       };
     }
-    displayUrlFor(localPath)
+    // Chunked HD: go straight to the blob URL — the asset URL for
+    // the reassembled file hung/failed on reuse (first open via
+    // the error fallback worked, later opens stayed blank).
+    (chunkedTransfer !== undefined
+      ? blobDisplayUrlFor(localPath, attachment?.mimeType ?? "image/jpeg")
+      : displayUrlFor(localPath))
       .then((url) => {
         if (!cancelled) setImgSrc(url);
       })
@@ -500,7 +505,7 @@ export function MediaLightbox({
     return () => {
       cancelled = true;
     };
-  }, [localPath, isVideo, attachment?.isNote, attachment?.mimeType]);
+    }, [localPath, isVideo, attachment?.isNote, attachment?.mimeType, chunkedTransfer]);
 
   // The image Blob-URL fallback is owned by the display-URL cache
   // (revoked only on eviction, never on unmount) — nothing to
@@ -550,9 +555,13 @@ export function MediaLightbox({
       const absPath = await absolutePathFor(playPath);
       return {
         absPath,
-        outcome: await resolveVideoPath(absPath, undefined, {
-          forceRuntime: chunkedTransfer !== undefined,
-        }),
+        // No forceRuntime for HD: the bundled ffmpeg lacks H.264/
+        // AAC decoders, so forcing the canvas player made a normal
+        // HD MP4 unplayable in-app (Kristin 2026-12-04). The probe
+        // decides — native MP4 plays in the lightbox <video> (the
+        // one sanctioned mount), runtime only for codecs the
+        // webview can't decode.
+        outcome: await resolveVideoPath(absPath),
       };
     })()
       .then(async ({ absPath, outcome }) => {
@@ -1574,6 +1583,14 @@ export function MediaLightbox({
                 ) : (
                   <img
                     key={attachment.id}
+                    ref={(el) => {
+                      // A cached image can finish loading before
+                      // onLoad attaches on reuse — check complete
+                      // so the layer never stays faded out.
+                      if (el !== null && el.complete && el.naturalWidth > 0) {
+                        setIncomingReady(true);
+                      }
+                    }}
                     className="lightbox-image"
                     src={imgSrc}
                     draggable={false}

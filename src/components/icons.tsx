@@ -965,6 +965,21 @@ export function CloudDownloadIcon(props: IconProps) {
   );
 }
 
+/** Kristin's checkmark (checkmark-393f46b7.svg, 17x17 viewBox,
+ * stroke #CECECE): on the save disc after a download. */
+export function SavedCheckmarkIcon(props: IconProps) {
+  return (
+    <Base {...props} viewBox="0 0 17 17" fill="none" stroke="#CECECE">
+      <path
+        d="M13.8125 4.25L6.375 12.75L3.1875 9.5625"
+        strokeWidth="1.7"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </Base>
+  );
+}
+
 /** Tray with a down arrow — download-outline.svg, 18x18 viewBox.
  * The lightbox Download button and the Files-tab save button (the
  * cloud mark above was the wrong icon in both places — this is the

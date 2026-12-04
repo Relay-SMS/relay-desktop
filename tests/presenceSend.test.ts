@@ -21,9 +21,8 @@
 import { describe, mock, test } from "node:test";
 import assert from "node:assert/strict";
 
-const { PresenceSender, PRESENCE_SEND_HEARTBEAT_MS } = await import(
-  "../src/lib/presenceSend.ts"
-);
+const { PresenceSender, PRESENCE_SEND_HEARTBEAT_MS, PRESENCE_IDLE_MS } =
+  await import("../src/lib/presenceSend.ts");
 
 type Frame = { conversationId: string; viewing: boolean };
 
@@ -137,6 +136,136 @@ describe("PresenceSender", () => {
       ]);
       mock.timers.tick(PRESENCE_SEND_HEARTBEAT_MS * 3);
       assert.equal(frames.length, 2);
+    } finally {
+      mock.timers.reset();
+      sender.dispose();
+    }
+  });
+
+  test("idle: no input for PRESENCE_IDLE_MS sends STOP and silences the heartbeat; activity resumes", () => {
+    const { sender, frames } = makeSender();
+    mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    try {
+      assert.equal(PRESENCE_IDLE_MS, 180_000);
+      sender.open("123");
+      // Heartbeats run, but no activity: at the idle deadline the
+      // STOP goes out (after the heartbeats before it).
+      mock.timers.tick(PRESENCE_IDLE_MS);
+      assert.deepEqual(frames.at(-1), {
+        conversationId: "123",
+        viewing: false,
+      });
+      assert.equal(sender.active, null);
+      const stoppedAt = frames.length;
+      mock.timers.tick(PRESENCE_SEND_HEARTBEAT_MS * 3);
+      assert.equal(frames.length, stoppedAt);
+      // Fresh input re-sends VIEWING and the heartbeat resumes.
+      sender.noteActivity();
+      assert.deepEqual(frames.at(-1), {
+        conversationId: "123",
+        viewing: true,
+      });
+      assert.equal(sender.active, "123");
+      mock.timers.tick(PRESENCE_SEND_HEARTBEAT_MS);
+      assert.deepEqual(frames.at(-1), {
+        conversationId: "123",
+        viewing: true,
+      });
+    } finally {
+      mock.timers.reset();
+      sender.dispose();
+    }
+  });
+
+  test("activity before the deadline keeps presence live past it", () => {
+    const { sender, frames } = makeSender();
+    mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    try {
+      sender.open("123");
+      mock.timers.tick(PRESENCE_IDLE_MS - 1_000);
+      sender.noteActivity();
+      mock.timers.tick(PRESENCE_IDLE_MS - 1_000);
+      // Still live: no STOP anywhere.
+      assert.equal(sender.active, "123");
+      assert.ok(frames.every((f) => f.viewing));
+    } finally {
+      mock.timers.reset();
+      sender.dispose();
+    }
+  });
+
+  test("suspended (minimized/unfocused) sends STOP once; returning re-sends VIEWING", () => {
+    const { sender, frames } = makeSender();
+    mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    try {
+      sender.open("123");
+      sender.setSuspended(true);
+      sender.setSuspended(true);
+      assert.deepEqual(frames, [
+        { conversationId: "123", viewing: true },
+        { conversationId: "123", viewing: false },
+      ]);
+      assert.equal(sender.active, null);
+      mock.timers.tick(PRESENCE_SEND_HEARTBEAT_MS * 3);
+      assert.equal(frames.length, 2);
+      // Input while suspended must not resurrect presence.
+      sender.noteActivity();
+      assert.equal(frames.length, 2);
+      sender.setSuspended(false);
+      assert.deepEqual(frames.at(-1), {
+        conversationId: "123",
+        viewing: true,
+      });
+      assert.equal(sender.active, "123");
+    } finally {
+      mock.timers.reset();
+      sender.dispose();
+    }
+  });
+
+  test("opening a thread while suspended sends nothing until the window returns", () => {
+    const { sender, frames } = makeSender();
+    mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    try {
+      sender.setSuspended(true);
+      sender.open("123");
+      mock.timers.tick(PRESENCE_SEND_HEARTBEAT_MS * 2);
+      assert.deepEqual(frames, []);
+      sender.setSuspended(false);
+      assert.deepEqual(frames, [{ conversationId: "123", viewing: true }]);
+      // Leaving while suspended: STOP already out, nothing more.
+      sender.setSuspended(true);
+      sender.stop();
+      assert.deepEqual(frames, [
+        { conversationId: "123", viewing: true },
+        { conversationId: "123", viewing: false },
+      ]);
+      sender.setSuspended(false);
+      assert.equal(frames.length, 2);
+    } finally {
+      mock.timers.reset();
+      sender.dispose();
+    }
+  });
+
+  test("switching threads while idle stays silent until activity, then views the new thread", () => {
+    const { sender, frames } = makeSender();
+    mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    try {
+      sender.open("123");
+      mock.timers.tick(PRESENCE_IDLE_MS);
+      assert.deepEqual(frames.at(-1), {
+        conversationId: "123",
+        viewing: false,
+      });
+      const stoppedAt = frames.length;
+      sender.open("456");
+      assert.equal(frames.length, stoppedAt);
+      sender.noteActivity();
+      assert.deepEqual(frames.at(-1), {
+        conversationId: "456",
+        viewing: true,
+      });
     } finally {
       mock.timers.reset();
       sender.dispose();

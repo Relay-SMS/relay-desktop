@@ -26,6 +26,7 @@ mod ringtone;
 mod signal_stickers;
 mod sync;
 mod voice_capture;
+mod window_state;
 
 use std::sync::Arc;
 
@@ -1603,6 +1604,15 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            // Window geometry first (see `window_state.rs`): the
+            // config starts the main window hidden, and this
+            // restores the size/position/maximized state from last
+            // shutdown (clamped to a visible monitor), shows the
+            // window, and records later resizes/moves. First, so
+            // nothing later in setup can leave the window hidden.
+            // Best-effort throughout — a missing or malformed state
+            // file just means the config defaults.
+            window_state::restore_and_track(app);
             app.manage(Arc::new(ChannelManager::new(app.handle().clone())));
             // Bluetooth HFP hands-free calling (Linux only — see
             // `hfp.rs`): the session manager plus its background

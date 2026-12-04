@@ -11,6 +11,12 @@ import { parseRelayManifest, readZipEntries } from "../lib/stickerPacks";
 import { formatBytes } from "./SyncAttachmentView";
 import { StickerIcon } from "./icons";
 
+// Reassembled HD media blob URLs, cached per transfer: opening
+// a thread with HD videos/photos must not re-read and re-copy
+// every chunk (and re-decode) on each mount — that froze the
+// desktop (Kristin 2026-12-03).
+const mediaBlobCache = new Map<string, string>();
+
 interface PackManifestInfo {
   id: string | null;
   title: string;
@@ -125,9 +131,15 @@ export function StickerPackBubble({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [allBytesLocal, localPathsKey, transfer.transferId, manifest]);
 
-  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [blobUrl, setBlobUrl] = useState<string | null>(
+    () => mediaBlobCache.get(transfer.transferId) ?? null,
+  );
   useEffect(() => {
     if (transfer.kind === "pack" || !allBytesLocal) return;
+    if (mediaBlobCache.has(transfer.transferId)) {
+      setBlobUrl(mediaBlobCache.get(transfer.transferId) ?? null);
+      return;
+    }
     let cancelled = false;
     let url: string | null = null;
     void (async () => {
@@ -149,11 +161,12 @@ export function StickerPackBubble({
       url = URL.createObjectURL(
         new Blob([bytes.buffer as ArrayBuffer], { type: mime }),
       );
+      mediaBlobCache.set(transfer.transferId, url);
       if (!cancelled) setBlobUrl(url);
     })();
     return () => {
+      // Cached URL stays alive for the next mount.
       cancelled = true;
-      if (url !== null) URL.revokeObjectURL(url);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [allBytesLocal, localPathsKey, transfer.transferId, transfer.kind]);
@@ -165,15 +178,25 @@ export function StickerPackBubble({
       <div className="sticker-pack-bubble">
         {blobUrl !== null && ext !== "tgs" ? (
           isVideo ? (
-            <video src={blobUrl} controls style={{ maxWidth: 320 }} />
+            <video src={blobUrl} controls preload="none" style={{ maxWidth: 350, width: "100%" }} />
           ) : (
             <img
+              loading="lazy"
+              decoding="async"
               src={blobUrl}
               alt={transfer.kind === "sticker" ? "Sticker" : "Photo"}
-              style={{
-                maxWidth: transfer.kind === "sticker" ? 180 : 320,
-                maxHeight: 320,
-              }}
+              style={
+                transfer.kind === "sticker"
+                  ? { maxWidth: 180, maxHeight: 320 }
+                  : {
+                      // Uniform gallery tile, cover-cropped like
+                      // mobile's collapsed stack (350×474).
+                      width: 350,
+                      height: 474,
+                      maxWidth: "100%",
+                      objectFit: "cover",
+                    }
+              }
             />
           )
         ) : (
@@ -186,7 +209,7 @@ export function StickerPackBubble({
                     : isVideo
                       ? "HD video"
                       : "HD image"
-                }… ${transfer.parts.length} / ${transfer.total}`}
+                }…`}
           </span>
         )}
         {!transfer.complete && (

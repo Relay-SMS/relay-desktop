@@ -6462,6 +6462,12 @@ button.sync-attachment.failed:hover {
   opacity: 0.7;
 }
 
+/* HD/sticker chunk progress: bar only, 12px tall (mobile parity). */
+.sticker-pack-bubble progress {
+  width: 100%;
+  height: 12px;
+}
+
 /* The smart-action capsule (mobile's AddStickersPill): border-only
    pill, sticker icon left of the label. */
 .sticker-pack-add-button {
@@ -7662,8 +7668,8 @@ button.detail-encrypt-box:hover {
     transform: translateY(-72%) rotate(2.2deg) scale(0.96);
   }
   60% {
-    opacity: 1;
-    transform: translateY(6px) rotate(-0.4deg) scale(1.002);
+    opacity: 0.92;
+    transform: translateY(-18%) rotate(0.8deg) scale(0.985);
   }
   100% {
     opacity: 1;
@@ -7677,8 +7683,8 @@ button.detail-encrypt-box:hover {
     transform: translateY(-72%) rotate(-2.2deg) scale(0.96);
   }
   60% {
-    opacity: 1;
-    transform: translateY(6px) rotate(0.4deg) scale(1.002);
+    opacity: 0.92;
+    transform: translateY(-18%) rotate(-0.8deg) scale(0.985);
   }
   100% {
     opacity: 1;
@@ -7687,7 +7693,7 @@ button.detail-encrypt-box:hover {
 }
 
 .message-row.image-group-expanded {
-  animation: image-group-expand 650ms cubic-bezier(0.22, 1.2, 0.36, 1) both;
+  animation: image-group-expand 1150ms cubic-bezier(0.22, 1, 0.36, 1) both;
   transform-origin: 50% 0;
 }
 

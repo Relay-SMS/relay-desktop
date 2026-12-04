@@ -1773,7 +1773,7 @@ export function ThreadView({
         if (el) {
           expandHoldRef.current = {
             scrollTop: el.scrollTop,
-            expiresAt: Date.now() + 1400,
+            expiresAt: Date.now() + 2400,
           };
         }
         setExpandedImageGroups((prev) => {
@@ -1790,7 +1790,7 @@ export function ThreadView({
           (topBarHeight + 16);
         if (Math.abs(target - el.scrollTop) > 4) {
           el.scrollTo({ top: target, behavior: "smooth" });
-          window.setTimeout(expand, 320);
+          window.setTimeout(expand, 550);
           return;
         }
       }
@@ -3370,7 +3370,8 @@ export function ThreadView({
           const hasVisualMedia =
             (message.attachment !== undefined &&
               message.attachment.kind !== "file") ||
-            hasSyncedVisualMedia;
+            hasSyncedVisualMedia ||
+            (isPackLeader && stickerPack?.transfer.kind !== "pack");
           // A synced attachment is a sticker when App classified it
           // after download (`stickerIds`) or the metadata already
           // says so (phone-rendered 512px sticker, `sticker-` file
@@ -3380,7 +3381,11 @@ export function ThreadView({
             stickerIds.has(a.id) || isStickerAttachment(a, message.body);
           const isStickerMessage =
             message.attachment?.kind === "sticker" ||
-            (message.syncAttachments ?? []).some(isSyncedSticker);
+            (message.syncAttachments ?? []).some(isSyncedSticker) ||
+            // A chunked single sticker renders through the pack
+            // bubble; it is still a sticker — no bubble
+            // background (Kristin 2026-12-03).
+            (isPackLeader && stickerPack?.transfer.kind === "sticker");
           const hasMedia =
             message.attachment !== undefined || hasSyncedVisualMedia;
           const hasCaption = message.body.trim().length > 0;

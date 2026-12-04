@@ -2918,7 +2918,49 @@ function App() {
       void engineRef.current?.sendPresence(conversationId, viewing);
     });
     presenceSenderRef.current = sender;
+    // Away/idle: a minimized/hidden or unfocused window, or a few
+    // minutes without input, must not keep telling the peer
+    // "Active now" (the phone/tablet stop presence when the
+    // thread stops being visible). The sender owns the state —
+    // STOP once on going away, VIEWING again on return — this
+    // effect only feeds it window and input events. Activity is
+    // reported only from a focused, visible window (a pointer
+    // drifting over an unfocused window is not use), and
+    // pointermove is throttled: it only needs to beat the idle
+    // timer, not track the mouse.
+    const syncSuspended = () => {
+      sender.setSuspended(document.hidden || !document.hasFocus());
+    };
+    let lastActivityAt = 0;
+    const onActivity = () => {
+      if (document.hidden || !document.hasFocus()) return;
+      const now = Date.now();
+      if (now - lastActivityAt < 10_000) return;
+      lastActivityAt = now;
+      sender.noteActivity();
+    };
+    const onFocus = () => {
+      lastActivityAt = Date.now();
+      syncSuspended();
+    };
+    document.addEventListener("visibilitychange", syncSuspended);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", syncSuspended);
+    window.addEventListener("pointerdown", onActivity);
+    window.addEventListener("pointermove", onActivity);
+    window.addEventListener("keydown", onActivity);
+    window.addEventListener("wheel", onActivity, { passive: true });
+    window.addEventListener("touchstart", onActivity, { passive: true });
+    syncSuspended();
     return () => {
+      document.removeEventListener("visibilitychange", syncSuspended);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", syncSuspended);
+      window.removeEventListener("pointerdown", onActivity);
+      window.removeEventListener("pointermove", onActivity);
+      window.removeEventListener("keydown", onActivity);
+      window.removeEventListener("wheel", onActivity);
+      window.removeEventListener("touchstart", onActivity);
       sender.dispose();
       presenceSenderRef.current = null;
     };

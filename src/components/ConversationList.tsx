@@ -24,7 +24,7 @@ import { TypingDots } from "./TypingDots";
 import type { TypingSendersByConversation } from "../lib/typing";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { Dialog } from "./Dialog";
-import { AlertCircleOutlineIcon, ArchiveIcon, CloseCircleIcon, CloseDrawerIcon, ConnectionLostIcon, FilterIcon, LockIcon, ScheduleIcon, SearchIcon, VolumeMuteIcon } from "./icons";
+import { AlertCircleOutlineIcon, ArchiveIcon, CloseCircleIcon, CloseDrawerIcon, ConnectionLostIcon, FilterIcon, LockIcon, ScheduleIcon, SearchIcon, StickerIcon, VolumeMuteIcon } from "./icons";
 
 export interface ConversationListActions {
   onTogglePin: (id: string) => void;
@@ -842,7 +842,17 @@ function ConversationRow({
                     <span> · </span>
                   </>
                 )}
-                {conversation.lastMessage}
+                {conversation.lastMessage.startsWith("🏷️") ||
+                conversation.lastMessage.includes("relay-sticker") ? (
+                  <>
+                    <StickerIcon size={16} />{" "}
+                    {conversation.lastMessage.includes("relay-sticker")
+                      ? "Sticker"
+                      : conversation.lastMessage.replace(/^🏷️\s*/, "")}
+                  </>
+                ) : (
+                  conversation.lastMessage
+                )}
               </>
             )}
           </span>

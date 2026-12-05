@@ -27,6 +27,7 @@ import {
 import { formatBytes } from "./SyncAttachmentView";
 import { PlayOverlayIcon, StickerIcon } from "./icons";
 import { useNearViewport } from "../lib/useNearViewport";
+import { diag } from "../lib/diag";
 
 // Reassembled HD media blob URLs, cached per transfer: opening
 // a thread with HD videos/photos must not re-read and re-copy
@@ -105,6 +106,26 @@ export function StickerPackBubble({
     failedAttachments.has(part.attachment.id),
   );
   const allBytesLocal = transfer.complete && missingParts.length === 0;
+  // Stale-path repair, once per mount: every chunk claims a
+  // localPath but materialization still fails (file gone/corrupt
+  // after a resync/wipe). Chunk requests normally fire only for
+  // localPath === null, so without this the bubble sits at
+  // "Loading…" forever. Re-requesting each part runs the
+  // downloader's stale-path check, which clears and re-downloads
+  // only the genuinely missing files.
+  const repairRequestedRef = useRef(false);
+  const requestStaleRepair = () => {
+    if (repairRequestedRef.current || !isConnected) return;
+    repairRequestedRef.current = true;
+    diag(
+      "warn",
+      `chunked ${transfer.kind}: materialize failed with all ` +
+        `${transfer.parts.length} parts local — stale-path repair`,
+    );
+    for (const part of transfer.parts) {
+      onRequest(part.attachment.id, part.messageId);
+    }
+  };
 
   // Request-on-render for every missing chunk (the thread's lazy
   // download rule). A failed download never auto-retries — the
@@ -150,6 +171,36 @@ export function StickerPackBubble({
     }
   }, [requestKey, isConnected, nearViewport, onRequest, transfer.complete]);
 
+  // Idle backstop for silently dropped chunk requests: the
+  // once-per-mount dedupe above marks a chunk requested before
+  // onRequest, so a downstream silent drop (engine hubId not yet
+  // set on first connect, DB miss, interrupted with no reconnect)
+  // strands it for the whole mount. While chunks are still
+  // missing, re-fire at 5s and 20s — the downloader dedupes
+  // active/queued ids, so a legitimate queue wait is a no-op.
+  // Failed/empty parts stay excluded (deliberate retry below).
+  useEffect(() => {
+    if (
+      !transfer.complete ||
+      !isConnected ||
+      !nearViewport ||
+      requestKey === ""
+    ) {
+      return;
+    }
+    const timers = [5000, 20000].map((delay) =>
+      window.setTimeout(() => {
+        for (const pair of requestKey.split("|")) {
+          const [attachmentId, messageId] = pair.split(":");
+          onRequest(attachmentId, messageId);
+        }
+      }, delay),
+    );
+    return () => {
+      for (const timer of timers) window.clearTimeout(timer);
+    };
+  }, [requestKey, isConnected, nearViewport, onRequest, transfer.complete]);
+
   // The pack's own name, once every chunk's bytes are local: the
   // manifest inside the reassembled zip.
   const localPathsKey = transfer.parts
@@ -185,6 +236,40 @@ export function StickerPackBubble({
   const [blobUrl, setBlobUrl] = useState<string | null>(
     () => mediaBlobCache.get(transfer.transferId) ?? null,
   );
+  // Asset-URL stall fallback (the DetailPane tile rule): an asset
+  // URL can hang with neither load nor error, stranding the HD
+  // image blank. After 5s unloaded, take the blob fallback once.
+  const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (
+      blobUrl === null ||
+      loadedUrl === blobUrl ||
+      blobUrl.startsWith("blob:") ||
+      blobUrl.startsWith("data:")
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      diag(
+        "info",
+        `chunked ${transfer.kind}: no image load in 5s — blob fallback`,
+      );
+      void ensureChunkedMediaFile(transfer).then(async (path) => {
+        if (path === null) return;
+        const url = await blobDisplayUrlFor(
+          path,
+          chunkedMediaMimeType(transfer.extension),
+        ).catch(() => null);
+        if (url !== null) {
+          mediaBlobCache.set(transfer.transferId, url);
+          setBlobUrl(url);
+        }
+      });
+    }, 5000);
+    return () => window.clearTimeout(timer);
+    // transfer identity is stable per mount; blobUrl drives this.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [blobUrl, loadedUrl]);
   // No <video> mounts in the thread until tapped: mounting one
   // froze WebKitGTK/GStreamer probing on the UI thread (the
   // SyncAttachmentView rule) — an HD video bubble mounting
@@ -217,7 +302,11 @@ export function StickerPackBubble({
       // transparency); media photos use the file.
       if (transfer.kind === "media") {
         const path = await ensureChunkedMediaFile(transfer);
-        if (path === null || cancelled) return;
+        if (path === null) {
+          if (!cancelled) requestStaleRepair();
+          return;
+        }
+        if (cancelled) return;
         const url = await displayUrlFor(path).catch(() => null);
         if (url === null || cancelled) return;
         mediaBlobCache.set(transfer.transferId, url);
@@ -256,14 +345,23 @@ export function StickerPackBubble({
     let cancelled = false;
     void (async () => {
       const path = await ensureChunkedMediaFile(transfer);
-      if (path === null || cancelled) return;
-      // Native capture for MP4/WebM (ffmpeg sidecar lacks H.264
-      // decode — forcing it left the tile grey); captureFrame
-      // falls back to ffmpeg itself when native fails.
+      if (path === null) {
+        if (!cancelled) requestStaleRepair();
+        return;
+      }
+      if (cancelled) return;
+      // ffmpeg sidecar ONLY, never the native webview probe: the
+      // probe reads the whole multi-MB reassembled file into JS
+      // and mounts a <video> over it — the documented synchronous
+      // WebKitGTK freeze (Kristin 2026-12-04, still freezing on
+      // 408d6088 because forceFfmpeg was never wired here). The
+      // sidecar lacks H.264 decode, so an MP4 still may stay grey
+      // — a grey tile with a play button beats a frozen thread.
       const thumb = await getVideoThumbnail(
         chunkedMediaAttachmentId(transfer),
         path,
         chunkedMediaMimeType(transfer.extension),
+        { forceFfmpeg: true },
       );
       if (!cancelled && thumb !== null) setVideoThumb(thumb);
     })();
@@ -332,6 +430,7 @@ export function StickerPackBubble({
                 transfer.kind === "media" ? "bubble-image photo" : undefined
               }
               draggable={false}
+              onLoad={() => setLoadedUrl(blobUrl)}
               onError={() => {
                 // Asset URL didn't serve: blob fallback once.
                 void ensureChunkedMediaFile(transfer).then(async (path) => {
@@ -393,15 +492,29 @@ export function StickerPackBubble({
                 : undefined
             }
           >
-            {transfer.complete
-              ? "Loading…"
-              : `${transfer.incoming ? "Receiving" : "Sending"} ${
+            {failedParts.length > 0 ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  for (const part of failedParts) {
+                    onRetry(part.attachment.id, part.messageId);
+                  }
+                }}
+              >
+                Couldn't load — Retry
+              </button>
+            ) : transfer.complete ? (
+              "Loading…"
+            ) : (
+              `${transfer.incoming ? "Receiving" : "Sending"} ${
                   transfer.kind === "sticker"
                     ? "sticker"
                     : isVideo
                       ? "HD video"
                       : "HD image"
-                }…`}
+                }…`
+            )}
           </span>
         )}
         {!transfer.complete && (

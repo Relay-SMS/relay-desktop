@@ -16,6 +16,7 @@ import {
   writeVerifiedFile,
 } from "./attachments";
 import type { StickerPackTransfer } from "./stickerPackOffer";
+import { diag } from "./diag";
 
 /** The deterministic cache path for a transfer's reassembled file. */
 export function chunkedMediaCachePath(
@@ -66,12 +67,26 @@ export function ensureChunkedMediaFile(
     let length = 0;
     for (const part of transfer.parts) {
       const localPath = part.attachment.localPath;
-      if (localPath === null) return null;
+      if (localPath === null) {
+        // Count-only diagnostic: distinguishes "chunk bytes never
+        // arrived" from the stale-path / write failures below.
+        diag(
+          "info",
+          `chunked ${transfer.kind}: materialize waiting on chunk bytes ` +
+            `(${transfer.parts.length} parts)`,
+        );
+        return null;
+      }
       try {
         const bytes = await readCachedFile(localPath);
         chunks.push(bytes);
         length += bytes.length;
       } catch {
+        diag(
+          "warn",
+          `chunked ${transfer.kind}: chunk file unreadable ` +
+            `(${transfer.parts.length} parts)`,
+        );
         return null;
       }
     }
@@ -84,6 +99,11 @@ export function ensureChunkedMediaFile(
     try {
       await writeVerifiedFile(path, whole);
     } catch {
+      diag(
+        "warn",
+        `chunked ${transfer.kind}: reassembled write failed ` +
+          `(${length} bytes)`,
+      );
       return null;
     }
     return path;

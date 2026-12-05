@@ -1401,6 +1401,14 @@ function MediaTile({
     const timer = window.setTimeout(() => {
       if (chunkedTransfer === undefined) {
         onRequestAttachment(attachment.id, attachment.messageId, attachment.isNote);
+      } else {
+        // Chunked HD gets the same idle backstop: a silently
+        // dropped chunk request otherwise strands the tile.
+        for (const part of chunkedTransfer.parts) {
+          if (part.attachment.localPath === null) {
+            onRequestAttachment(part.attachment.id, part.messageId);
+          }
+        }
       }
       setPhotoRetries((n) => n + 1);
     }, delay);
@@ -1549,6 +1557,10 @@ function MediaTile({
       attachment.id,
       localPath,
       attachment.mimeType,
+      // Chunked HD video: ffmpeg sidecar only — the native
+      // webview probe over the multi-MB reassembled file is the
+      // documented synchronous freeze (Kristin 2026-12-04).
+      chunkedTransfer !== undefined ? { forceFfmpeg: true } : undefined,
     ).then((thumb) => {
       if (!cancelled) setThumbnail(thumb);
     });
@@ -1563,6 +1575,7 @@ function MediaTile({
     attachment.id,
     attachment.mimeType,
     attachment.isNote,
+    chunkedTransfer,
   ]);
 
   const handleClick = async () => {
@@ -1722,6 +1735,8 @@ function MediaTile({
           <img
             key={`${src}:${imgRetries}`}
             src={src}
+            loading="lazy"
+            decoding="async"
             style={{ opacity: photoVisible ? 1 : 0 }}
             onLoad={handleImageLoad}
             onError={() => void handleImageError()}

@@ -686,6 +686,22 @@ export function ChunkedStackLayer({
           draggable={false}
           alt=""
           style={{ objectFit: "cover" }}
+          onError={() => {
+            // Asset URL didn't serve: blob fallback once, and
+            // replace the cached dead URL so the front bubble
+            // doesn't inherit it (Kristin 2026-12-04).
+            void ensureChunkedMediaFile(transfer).then(async (path) => {
+              if (path === null) return;
+              const blobUrl = await blobDisplayUrlFor(
+                path,
+                chunkedMediaMimeType(transfer.extension),
+              ).catch(() => null);
+              if (blobUrl !== null) {
+                mediaBlobCache.set(transfer.transferId, blobUrl);
+                setUrl(blobUrl);
+              }
+            });
+          }}
         />
       )}
     </div>

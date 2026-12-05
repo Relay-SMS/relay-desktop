@@ -813,7 +813,8 @@ export const DEFAULT_ENCRYPTION_SETTINGS: EncryptionSettings = {
 export type DisplaySettingKey =
   | "show_avatars"
   | "show_categories"
-  | "preview_lines";
+  | "preview_lines"
+  | "use_address_book_photos";
 
 /**
  * The phone's Display-settings snapshot (round 73 follow-up): the
@@ -826,6 +827,8 @@ export interface DisplaySettings {
   showAvatars: boolean;
   showCategories: boolean;
   previewLines: 1 | 2;
+  /** Address-book contact photo/name override the Relay profile when true (default). */
+  useAddressBookPhotos: boolean;
 }
 
 /**
@@ -840,6 +843,7 @@ export const DEFAULT_DISPLAY_SETTINGS: DisplaySettings = {
   showAvatars: true,
   showCategories: true,
   previewLines: 2,
+  useAddressBookPhotos: true,
 };
 
 /**
@@ -918,11 +922,18 @@ export function resolvePeerProfile(
   contactPhotoSrc: string | null | undefined,
   peer: PeerProfile | null | undefined,
   number: string,
+  useAddressBookPhotos: boolean = true,
 ): { displayName: string; avatarSrc: string | null } {
-  const displayName =
-    contactName?.trim() ? contactName : (peer?.displayName?.trim() ? peer.displayName : number);
-  const avatarSrc =
-    contactPhotoSrc?.trim() ? contactPhotoSrc : peerAvatarSrc(peer);
+  const contact = contactName?.trim() ? contactName : null;
+  const pushed = peer?.displayName?.trim() ? peer.displayName : null;
+  const displayName = useAddressBookPhotos
+    ? (contact ?? pushed ?? number)
+    : (pushed ?? contact ?? number);
+  const contactPhoto = contactPhotoSrc?.trim() ? contactPhotoSrc : null;
+  const pushedPhoto = peerAvatarSrc(peer);
+  const avatarSrc = useAddressBookPhotos
+    ? (contactPhoto ?? pushedPhoto)
+    : (pushedPhoto ?? contactPhoto);
   return { displayName, avatarSrc };
 }
 

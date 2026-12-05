@@ -546,10 +546,15 @@ export function parseDisplaySettings(
   const showAvatars = payload["show_avatars"];
   const showCategories = payload["show_categories"];
   const previewLines = payload["preview_lines"];
+  // Optional for hubs that predate the toggle: absent = the
+  // preserving-current-behaviour default (address book wins).
+  const useAddressBookPhotos = payload["use_address_book_photos"];
   if (
     typeof showAvatars !== "boolean" ||
     typeof showCategories !== "boolean" ||
-    (previewLines !== 1 && previewLines !== 2)
+    (previewLines !== 1 && previewLines !== 2) ||
+    (useAddressBookPhotos !== undefined &&
+      typeof useAddressBookPhotos !== "boolean")
   ) {
     return null;
   }
@@ -557,6 +562,7 @@ export function parseDisplaySettings(
     showAvatars,
     showCategories,
     previewLines,
+    useAddressBookPhotos: useAddressBookPhotos ?? true,
   };
 }
 
@@ -565,6 +571,7 @@ const DISPLAY_SETTING_KEYS: ReadonlySet<string> = new Set([
   "show_avatars",
   "show_categories",
   "preview_lines",
+  "use_address_book_photos",
 ]);
 
 /**
@@ -5879,6 +5886,9 @@ export class SyncEngine {
         this.snapshotIds.add(c.id);
         this.isGroupById.set(c.id, c.isGroup);
       }
+      // The list is known now even if loadCache hasn't run:
+      // live presence frames route on it (Kristin 2026-12-04).
+      this.conversationsLoaded = true;
       if (this.runMode === "new_only") {
         this.setProgress(this.imported + batch.length, this.total);
       }
@@ -6892,7 +6902,10 @@ export class SyncEngine {
     if (conversationId === "" || sender === "") return;
     if (typeof payload.viewing !== "boolean") return;
     // `t` is informational only — last-seen is receipt time.
-    if (!payload.viewing) return;
+    // A forwarded STOP stamps too (the hub never forwards
+    // boot-answer STOPs): the peer was viewing until now, and
+    // dropping it left nothing when VIEWING heartbeats were
+    // missed (Kristin 2026-12-04).
     // Round 73 — the conversation list has not loaded yet and this
     // id is unknown to it: group vs 1:1 is unknowable, so don't guess
     // and misroute a group member into the 1:1 map. The snapshot on
@@ -6992,6 +7005,13 @@ export class SyncEngine {
     this.persistPresence();
     this.emitPresenceChanged();
     this.emitGroupPresenceChanged();
+    // Count-only diagnostics: distinguishes an empty hub
+    // snapshot from a populated map hidden by the header's
+    // encrypted gate (Kristin 2026-12-04). No ids.
+    diag(
+      "info",
+      `presence snapshot entries=${entries.length} known1to1=${this.presenceByConversation.size} knownGroups=${this.groupPresenceByConversation.size}`,
+    );
   }
 
   /**

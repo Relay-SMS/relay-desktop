@@ -23,7 +23,19 @@
     ],
     "enableGTKAppId": true,
     "security": {
-      "csp": null
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": {
+          "allow": [
+            "$APPDATA/attachments/**",
+            "$APPDATA/avatars/**",
+            "$APPDATA/chat_backgrounds/**",
+            "$APPDATA/link_previews/**"
+          ],
+          "requireLiteralLeadingDot": false
+        }
+      }
     }
   },
   "bundle": {

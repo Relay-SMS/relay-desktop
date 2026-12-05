@@ -142,6 +142,8 @@ interface SettingsViewProps {
   onDensityChange: (value: ListDensityOption) => void;
   showAvatars: boolean;
   onShowAvatarsChange: (value: boolean) => void;
+  useAddressBookPhotos: boolean;
+  onUseAddressBookPhotosChange: (value: boolean) => void;
   showCategories: boolean;
   onShowCategoriesChange: (value: boolean) => void;
   previewLines: 1 | 2;
@@ -470,6 +472,8 @@ export function SettingsView({
   onDensityChange,
   showAvatars,
   onShowAvatarsChange,
+  useAddressBookPhotos,
+  onUseAddressBookPhotosChange,
   showCategories,
   onShowCategoriesChange,
   previewLines,
@@ -765,6 +769,19 @@ export function SettingsView({
                   checked={showAvatars}
                   label="Show avatars"
                   onToggle={() => onShowAvatarsChange(!showAvatars)}
+                />
+              }
+            />
+            <SettingRow
+              title="Use address book photos"
+              subtitle="Display contact photos from your address book if available"
+              control={
+                <SwitchControl
+                  checked={useAddressBookPhotos}
+                  label="Use address book photos"
+                  onToggle={() =>
+                    onUseAddressBookPhotosChange(!useAddressBookPhotos)
+                  }
                 />
               }
             />

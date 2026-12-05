@@ -231,7 +231,7 @@ describe("round 69 — presence engine state", () => {
     }
   });
 
-  test("STOP records nothing (last-seen is the last VIEWING) and emits nothing", async () => {
+  test("a forwarded STOP stamps last-seen (boot answers are never forwarded)", async () => {
     const captured = { presence: [], groupPresence: [], updated: [] };
     const engine = newEngine(captured);
     try {
@@ -240,7 +240,7 @@ describe("round 69 — presence engine state", () => {
       await teachOneToOne();
       await linkStub.emitSyncMessage(presenceFrame({}));
       await linkStub.emitSyncMessage(presenceFrame({ viewing: false }));
-      assert.equal(captured.presence.length, 1);
+      assert.equal(captured.presence.length, 2);
     } finally {
       engine.dispose();
       removeFakeBridge();
@@ -365,7 +365,7 @@ describe("round 69 — presence engine state", () => {
     }
   });
 
-  test("a group STOP records nothing for the member", async () => {
+  test("a group STOP stamps the member's last-seen", async () => {
     const captured = { presence: [], groupPresence: [], updated: [] };
     const engine = newEngine(captured);
     try {
@@ -397,7 +397,9 @@ describe("round 69 — presence engine state", () => {
           viewing: false,
         }),
       );
-      assert.equal(captured.groupPresence.length, 1);
+      // VIEWING and the forwarded STOP both stamp (boot-answer
+      // STOPs are never forwarded by the hub).
+      assert.equal(captured.groupPresence.length, 2);
     } finally {
       engine.dispose();
       removeFakeBridge();

@@ -258,6 +258,7 @@ const DENSITY_STORAGE_KEY = "relay.density";
 const SHOW_AVATARS_STORAGE_KEY = "relay.showAvatars";
 const SHOW_CATEGORIES_STORAGE_KEY = "relay.showCategories";
 const PREVIEW_LINES_STORAGE_KEY = "relay.previewLines";
+const USE_ADDRESS_BOOK_PHOTOS_STORAGE_KEY = "relay.useAddressBookPhotos";
 const SIGNATURE_STORAGE_KEY = "relay.signature";
 const NOTIFICATIONS_STORAGE_KEY = "relay.notifications";
 const PREVIEW_MODE_STORAGE_KEY = "relay.previewMode";
@@ -665,6 +666,11 @@ function App() {
     loadJson<boolean>(SHOW_CATEGORIES_STORAGE_KEY, true),
   );
   const [previewLines, setPreviewLines] = useState<1 | 2>(loadPreviewLines);
+  const [useAddressBookPhotos, setUseAddressBookPhotos] = useState<boolean>(
+    () => loadJson<boolean>(USE_ADDRESS_BOOK_PHOTOS_STORAGE_KEY, true),
+  );
+  const useAddressBookPhotosRef = useRef(useAddressBookPhotos);
+  useAddressBookPhotosRef.current = useAddressBookPhotos;
   const [signature, setSignature] = useState<string>(() =>
     loadJson<string>(SIGNATURE_STORAGE_KEY, ""),
   );
@@ -725,6 +731,17 @@ function App() {
   const lastSyncedOwnProfileRef = useRef<OwnProfile>(DEFAULT_OWN_PROFILE);
   const peerProfilesRef = useRef<Record<string, PeerProfile>>({});
   peerProfilesRef.current = peerProfiles;
+  // Pushed-profile-aware name for notification paths that run
+  // outside render (the central resolver is defined later).
+  const resolveDisplayNameForNotification = (address: string): string | null => {
+    const contact = engineRef.current?.resolveContactName(address) ?? null;
+    const pushed =
+      peerProfilesRef.current[peerProfileKey(address)]?.displayName;
+    const pushedName = pushed?.trim() ? pushed : null;
+    return useAddressBookPhotosRef.current
+      ? (contact ?? pushedName)
+      : (pushedName ?? contact);
+  };
   // Round 42 — E2E safety numbers (by peer address) + in-thread
   // notices (by conversation id), from the phone's full sets. The
   // phone is the source of truth: both replace wholesale on every
@@ -981,6 +998,7 @@ function App() {
     showAvatars,
     showCategories,
     previewLines,
+    useAddressBookPhotos,
   });
   const encryptionSettingsRef = useRef(encryptionSettings);
   encryptionSettingsRef.current = encryptionSettings;
@@ -1262,6 +1280,7 @@ function App() {
         setShowAvatars(settings.showAvatars);
         setShowCategories(settings.showCategories);
         setPreviewLines(settings.previewLines);
+        setUseAddressBookPhotos(settings.useAddressBookPhotos);
       },
       // Vault PIN gate: the phone wins, the synced verifier state
       // replaces the desktop's copy (and its local cache) outright.
@@ -1971,8 +1990,7 @@ function App() {
               const spec = initialsAvatarSpecForCall(
                 party,
                 conversation,
-                (address) =>
-                  engineRef.current?.resolveContactName(address) ?? null,
+                (address) => resolveDisplayNameForNotification(address),
               );
               const initialsPath = await ensureInitialsAvatarIcon(
                 spec,
@@ -2093,8 +2111,7 @@ function App() {
               const displayName =
                 address === null
                   ? null
-                  : (engineRef.current?.resolveContactName(address) ??
-                    null);
+                  : resolveDisplayNameForNotification(address);
               conversation = syntheticConversationForMessage(message, {
                 displayName,
                 isGroup:
@@ -2162,8 +2179,7 @@ function App() {
                   message,
                   conversation,
                   avatarAddress,
-                  (address) =>
-                    engineRef.current?.resolveContactName(address) ?? null,
+                  (address) => resolveDisplayNameForNotification(address),
                 );
                 const initialsPath = await ensureInitialsAvatarIcon(
                   spec,
@@ -2632,6 +2648,7 @@ function App() {
           setShowAvatars(last.showAvatars);
           setShowCategories(last.showCategories);
           setPreviewLines(last.previewLines);
+          setUseAddressBookPhotos(last.useAddressBookPhotos);
           setDialog({
             kind: "action-error",
             title: ACTION_ERROR_TITLES[action] ?? "Change not applied",
@@ -3374,6 +3391,9 @@ function App() {
     saveJson(PREVIEW_LINES_STORAGE_KEY, previewLines);
   }, [previewLines]);
   useEffect(() => {
+    saveJson(USE_ADDRESS_BOOK_PHOTOS_STORAGE_KEY, useAddressBookPhotos);
+  }, [useAddressBookPhotos]);
+  useEffect(() => {
     saveJson(SIGNATURE_STORAGE_KEY, signature);
   }, [signature]);
   useEffect(() => {
@@ -3523,14 +3543,19 @@ function App() {
         if (c.isGroup) return c;
         const address = c.phoneNumber ?? c.addresses?.[0] ?? null;
         if (address === null) return c;
-        if (engineRef.current?.resolveContactName(address) !== null) return c;
         const pushed = peerProfilesRef.current[peerProfileKey(address)]?.displayName;
         if (!pushed?.trim()) return c;
+        if (
+          useAddressBookPhotos &&
+          engineRef.current?.resolveContactName(address) !== null
+        ) {
+          return c;
+        }
         return { ...c, title: pushed };
       }),
       ...notes.map((note) => noteToConversation(note)),
     ],
-    [conversations, notes, peerProfiles, contactsVersion],
+    [conversations, notes, peerProfiles, contactsVersion, useAddressBookPhotos],
   );
 
   // Total unread across everything except archived conversations —
@@ -3966,20 +3991,26 @@ function App() {
   const resolveContactName = useCallback(
     (address: string) => {
       const contact = engineRef.current?.resolveContactName(address) ?? null;
-      if (contact !== null) return contact;
       const pushed = peerProfileFor(address)?.displayName;
-      return pushed?.trim() ? pushed : null;
+      const pushedName = pushed?.trim() ? pushed : null;
+      return useAddressBookPhotosRef.current
+        ? (contact ?? pushedName)
+        : (pushedName ?? contact);
     },
     [peerProfileFor],
   );
   const avatarFor = useCallback(
     (address: string) => {
       const contact = engineRef.current?.avatarFor(address) ?? null;
-      if (contact !== null) return contact;
       const peer = peerProfileFor(address);
       const src = peerAvatarSrc(peer);
-      if (src === null) return null;
-      return { src, path: null, version: peer?.updatedAtMs ?? null };
+      const pushed =
+        src === null
+          ? null
+          : { src, path: null, version: peer?.updatedAtMs ?? null };
+      return useAddressBookPhotosRef.current
+        ? (contact ?? pushed)
+        : (pushed ?? contact);
     },
     [peerProfileFor],
   );
@@ -4153,6 +4184,8 @@ function App() {
       setShowAvatars(value as boolean);
     } else if (setting === "show_categories") {
       setShowCategories(value as boolean);
+    } else if (setting === "use_address_book_photos") {
+      setUseAddressBookPhotos(value as boolean);
     } else {
       setPreviewLines(value as 1 | 2);
     }
@@ -5767,6 +5800,10 @@ function App() {
           showAvatars={showAvatars}
           onShowAvatarsChange={(value) =>
             changeDisplaySetting("show_avatars", value)
+          }
+          useAddressBookPhotos={useAddressBookPhotos}
+          onUseAddressBookPhotosChange={(value) =>
+            changeDisplaySetting("use_address_book_photos", value)
           }
           showCategories={showCategories}
           onShowCategoriesChange={(value) =>

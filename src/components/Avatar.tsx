@@ -121,6 +121,10 @@ export function Avatar({
     const seen = seenVersionRef.current;
     prevVersionRef.current = photoVersion;
     if (photoVersion !== null) seenVersionRef.current = true;
+    // Data-URL sources (pushed Relay avatars) have no file path:
+    // their src already changes with the bytes, and loadBlob
+    // would fail and mark a good avatar as failed.
+    if (photoPath === null) return;
     if (!seen || photoVersion === null || prev === photoVersion) return;
     fallbackTriedRef.current = true;
     void loadBlob().then((ok) => {

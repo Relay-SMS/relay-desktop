@@ -490,12 +490,10 @@ export function MediaLightbox({
         if (noteBlobUrl !== null) retireBlobUrl(noteBlobUrl);
       };
     }
-    // Chunked HD: go straight to the blob URL — the asset URL for
-    // the reassembled file hung/failed on reuse (first open via
-    // the error fallback worked, later opens stayed blank).
-    (chunkedTransfer !== undefined
-      ? blobDisplayUrlFor(localPath, attachment?.mimeType ?? "image/jpeg")
-      : displayUrlFor(localPath))
+    // Asset URL first (protocol enabled 2026-12-04 — it was
+    // never on, so chunked HD used to bypass to a full-file
+    // blob read); onError falls back to blob.
+    displayUrlFor(localPath)
       .then((url) => {
         if (!cancelled) setImgSrc(url);
       })

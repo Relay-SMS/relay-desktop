@@ -1103,6 +1103,17 @@ function DetailMediaContent({
     }));
   }, [items]);
 
+  // Window the grid: mounting every tile (observer + timers each)
+  // on thread open competed with the thread's own HD work and
+  // froze HD threads (Kristin 2026-12-04). First 60 tiles mount;
+  // "Show more" grows the window. Keyed by conversation at the
+  // call site, reset per tab below.
+  const [visibleCount, setVisibleCount] = useState(60);
+  useEffect(() => {
+    setVisibleCount(60);
+  }, [tab]);
+  let tileBudget = visibleCount;
+
   if (items.length === 0) {
     const label = tab === "photos" ? "Photos" : tab === "videos" ? "Videos" : "Files";
     return (
@@ -1126,7 +1137,11 @@ function DetailMediaContent({
 
   return (
     <>
-      {groups.map(({ group, items: groupItems }) => (
+      {groups.map(({ group, items: allGroupItems }) => {
+        const groupItems = allGroupItems.slice(0, Math.max(0, tileBudget));
+        tileBudget -= groupItems.length;
+        if (groupItems.length === 0) return null;
+        return (
         <div key={group} className="detail-media-group">
           <h4 className="detail-media-group-title">{group}</h4>
           {tab === "files" ? (
@@ -1181,7 +1196,17 @@ function DetailMediaContent({
             </div>
           )}
         </div>
-      ))}
+        );
+      })}
+      {items.length > visibleCount && (
+        <button
+          type="button"
+          className="detail-media-tab"
+          onClick={() => setVisibleCount((n) => n + 60)}
+        >
+          Show more
+        </button>
+      )}
     </>
   );
 }
@@ -1303,11 +1328,18 @@ function MediaTile({
     chunkedTransfer?.parts
       .map((part) => part.attachment.localPath ?? "")
       .join("|") ?? "";
+  // Chunk ids already requested by this mount: chunkedPartsKey
+  // changes on every landing, and re-requesting every missing
+  // part each time is O(chunks²) DB lookups (thread bubble rule).
+  const requestedChunksRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (chunkedTransfer === undefined || !nearViewport) return;
     let cancelled = false;
     for (const part of chunkedTransfer.parts) {
       if (part.attachment.localPath === null && isConnected) {
+        const key = `${part.attachment.id}:${part.messageId}`;
+        if (requestedChunksRef.current.has(key)) continue;
+        requestedChunksRef.current.add(key);
         onRequestAttachment(part.attachment.id, part.messageId);
       }
     }
@@ -1441,11 +1473,10 @@ function MediaTile({
       return;
     }
     const resolve = () => {
-      // Chunked HD tiles: blob URL directly (asset URL reuse
-      // left HD tiles grey — see MediaLightbox).
-      (chunkedTransfer !== undefined
-        ? blobDisplayUrlFor(localPath, attachment.mimeType)
-        : displayUrlFor(localPath))
+      // Asset URL first (protocol enabled 2026-12-04 — it was
+      // never on, so this used to bypass to a full-file blob
+      // read per HD tile); onError falls back to blob.
+      displayUrlFor(localPath)
         .then((url) => {
           if (!cancelled) setSrc(url);
         })

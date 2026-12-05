@@ -21,14 +21,20 @@ jobs:
         include:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+            rust-targets: x86_64-unknown-linux-gnu
+            ffmpeg-cache-key: ffmpeg-x86_64-unknown-linux-gnu-8.1.3-minimal-v3
             bundle: src-tauri/target/x86_64-unknown-linux-gnu/release/bundle
             artifact: relay-desktop-linux
           - os: macos-latest
-            target: aarch64-apple-darwin
-            bundle: src-tauri/target/aarch64-apple-darwin/release/bundle
+            target: universal-apple-darwin
+            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+            ffmpeg-cache-key: ffmpeg-universal-apple-darwin-8.1.3-minimal-v4
+            bundle: src-tauri/target/universal-apple-darwin/release/bundle
             artifact: relay-desktop-macos
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            rust-targets: x86_64-pc-windows-msvc
+            ffmpeg-cache-key: ffmpeg-x86_64-pc-windows-msvc-8.1.3-minimal-v3
             bundle: src-tauri/target/x86_64-pc-windows-msvc/release/bundle
             artifact: relay-desktop-windows
 
@@ -47,7 +53,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust-targets }}
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
@@ -65,7 +71,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: src-tauri/binaries
-          key: ffmpeg-${{ matrix.target }}-8.1.3-minimal-v3
+          key: ${{ matrix.ffmpeg-cache-key }}
 
       - name: Set up MSYS2 (Windows only)
         if: runner.os == 'Windows' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
@@ -75,8 +81,8 @@ jobs:
           update: true
           install: mingw-w64-x86_64-gcc make mingw-w64-x86_64-pkg-config diffutils
 
-      - name: Build minimal ffmpeg (Linux/macOS)
-        if: runner.os != 'Windows' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
+      - name: Build minimal ffmpeg (Linux)
+        if: runner.os == 'Linux' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           FFMPEG_VERSION=8.1.3
@@ -89,6 +95,54 @@ jobs:
           make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
           cp ffmpeg "$GITHUB_WORKSPACE/src-tauri/binaries/ffmpeg-${{ matrix.target }}"
           chmod +x "$GITHUB_WORKSPACE/src-tauri/binaries/ffmpeg-${{ matrix.target }}"
+          ls -la "$GITHUB_WORKSPACE/src-tauri/binaries/"
+
+      - name: Build minimal universal ffmpeg (macOS)
+        if: runner.os == 'macOS' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          FFMPEG_VERSION=8.1.3
+          mkdir -p src-tauri/binaries
+          curl -sSL -o /tmp/ffmpeg.tar.xz "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz"
+          rm -rf /tmp/ffmpeg-build && mkdir -p /tmp/ffmpeg-build
+          tar -xf /tmp/ffmpeg.tar.xz -C /tmp/ffmpeg-build
+          COMMON_ARGS=(
+            --disable-everything --enable-small --disable-doc
+            --disable-ffplay --disable-ffprobe --disable-network
+            --disable-autodetect --disable-debug --disable-x86asm
+            --enable-ffmpeg
+            --enable-demuxer=mov,matroska,avi
+            --enable-decoder=h263,mpeg4,amrnb,amrwb,h264,aac
+            --enable-encoder=rawvideo,pcm_s16le,mjpeg
+            --enable-parser=h263,mpeg4,amr,h264,aac
+            --enable-muxer=rawvideo,wav,mjpeg
+            --enable-filter=scale,format,fps,aresample
+            --enable-swscale --enable-swresample
+            --enable-protocol=file,pipe --disable-zlib
+          )
+          build_arch() {
+            arch="$1"
+            src="/tmp/ffmpeg-build/ffmpeg-${FFMPEG_VERSION}-${arch}"
+            cp -R "/tmp/ffmpeg-build/ffmpeg-${FFMPEG_VERSION}" "$src"
+            cd "$src"
+            ./configure "${COMMON_ARGS[@]}" \
+              --enable-cross-compile \
+              --target-os=darwin \
+              --arch="$arch" \
+              --cc="clang -arch $arch" \
+              --extra-cflags="-arch $arch" \
+              --extra-ldflags="-arch $arch"
+            make -j"$(sysctl -n hw.ncpu)"
+            file ffmpeg
+          }
+          build_arch arm64
+          build_arch x86_64
+          lipo -create \
+            "/tmp/ffmpeg-build/ffmpeg-${FFMPEG_VERSION}-arm64/ffmpeg" \
+            "/tmp/ffmpeg-build/ffmpeg-${FFMPEG_VERSION}-x86_64/ffmpeg" \
+            -output "$GITHUB_WORKSPACE/src-tauri/binaries/ffmpeg-universal-apple-darwin"
+          chmod +x "$GITHUB_WORKSPACE/src-tauri/binaries/ffmpeg-universal-apple-darwin"
+          lipo -info "$GITHUB_WORKSPACE/src-tauri/binaries/ffmpeg-universal-apple-darwin"
           ls -la "$GITHUB_WORKSPACE/src-tauri/binaries/"
 
       - name: Build minimal ffmpeg (Windows)

@@ -1,4 +1,4 @@
-# Relay Desktop CI — builds the app for Windows, macOS, and Linux.
+# Relay Desktop CI — Windows (incl. Store MSIX), universal macOS, and Linux.
 #
 # NOTE: this file cannot be pushed via the GitHub API (the GitHub App
 # cannot write workflow files). Add it through the GitHub web UI instead:
@@ -181,6 +181,51 @@ jobs:
         with:
           args: --target ${{ matrix.target }}
 
+
+
+      # Windows Store MSIX: package identity + restricted phone
+      # capabilities for Bluetooth calling. Store identity values are
+      # repository variables copied from Partner Center Product
+      # identity; until they are set this step is skipped and the
+      # normal Windows bundle still uploads. The .msixupload is
+      # unsigned; Microsoft re-signs after certification.
+      - name: Build Windows Store MSIX
+        if: runner.os == 'Windows' && vars.RELAY_MSIX_IDENTITY_NAME != ''
+        shell: pwsh
+        env:
+          RELAY_MSIX_IDENTITY_NAME: ${{ vars.RELAY_MSIX_IDENTITY_NAME }}
+          RELAY_MSIX_PUBLISHER: ${{ vars.RELAY_MSIX_PUBLISHER }}
+          RELAY_MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.RELAY_MSIX_PUBLISHER_DISPLAY_NAME }}
+          RELAY_MSIX_VERSION: ${{ vars.RELAY_MSIX_VERSION }}
+        run: |
+          $version = if ($env:RELAY_MSIX_VERSION) { $env:RELAY_MSIX_VERSION } else { '1.0.0.0' }
+          ./scripts/package-windows-msix.ps1 -Mode Store `
+            -IdentityName $env:RELAY_MSIX_IDENTITY_NAME `
+            -Publisher $env:RELAY_MSIX_PUBLISHER `
+            -PublisherDisplayName $env:RELAY_MSIX_PUBLISHER_DISPLAY_NAME `
+            -Version $version `
+            -OutputDir dist-windows-msix
+
+      # Self-signed sideload MSIX for the Windows tester: proves the
+      # restricted Bluetooth capability is honored before Store
+      # approval. Certificate is generated per run; trust only the
+      # exported .cer from the same artifact.
+      - name: Build Windows sideload-test MSIX
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/package-windows-msix.ps1 -Mode Sideload -OutputDir dist-windows-msix-sideload
+
+      - name: Upload Windows MSIX packages
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: relay-desktop-windows-msix
+          path: |
+            dist-windows-msix/*.msixupload
+            dist-windows-msix-sideload/*.msix
+            dist-windows-msix-sideload/*.cer
+          if-no-files-found: warn
 
       - name: Upload installers
         uses: actions/upload-artifact@v4

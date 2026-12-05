@@ -4,6 +4,8 @@ import {
   absolutePathFor,
   blobDisplayUrlFor,
   cachedDisplayUrl,
+  cachedThumbnailUrl,
+  ensurePhotoThumbnail,
   decryptNoteFileToTemp,
   deleteAttachmentFile,
   displayUrlFor,
@@ -37,7 +39,11 @@ import type {
   Message,
   SyncAttachment,
 } from "../lib/types";
-import { getVideoThumbnail } from "../lib/videoThumbnails";
+import {
+  cachedVideoThumbnail,
+  getVideoThumbnail,
+} from "../lib/videoThumbnails";
+import { thumbDataUrl } from "../lib/thumb";
 import { useNearViewport } from "../lib/useNearViewport";
 import type { ChatBackgroundPick } from "../lib/chatBackground";
 import { Avatar } from "./Avatar";
@@ -1301,13 +1307,15 @@ function MediaTile({
   // envelope.
   const [src, setSrc] = useState<string | null>(() =>
     localPath !== null && !isVideo && !attachment.isNote
-      ? cachedDisplayUrl(localPath)
+      ? (cachedThumbnailUrl(localPath) ?? cachedDisplayUrl(localPath))
       : null,
   );
   // A photo is invisible until its dimensions classify it (a real
   // photo fades in; a sticker never becomes visible).
   const [photoVisible, setPhotoVisible] = useState(false);
-  const [thumbnail, setThumbnail] = useState<string | null>(null);
+  const [thumbnail, setThumbnail] = useState<string | null>(
+    () => cachedVideoThumbnail(attachment.id) ?? thumbDataUrl(attachment.thumbBase64),
+  );
   const [openFailed, setOpenFailed] = useState(false);
   const fallbackTriedRef = useRef(false);
   // True once the current src's image has fired onLoad — the stall
@@ -1481,10 +1489,11 @@ function MediaTile({
       return;
     }
     const resolve = () => {
-      // Asset URL first (protocol enabled 2026-12-04 — it was
-      // never on, so this used to bypass to a full-file blob
-      // read per HD tile); onError falls back to blob.
-      displayUrlFor(localPath)
+      // Persistent disk thumbnail first (Kristin 2026-12-04):
+      // generated once, read from disk on every later mount/tab
+      // switch. Falls back to the original's asset URL.
+      ensurePhotoThumbnail(localPath, attachment.mimeType)
+        .then((thumb) => thumb ?? displayUrlFor(localPath))
         .then((url) => {
           if (!cancelled) setSrc(url);
         })
@@ -1560,7 +1569,7 @@ function MediaTile({
       // Chunked HD video: ffmpeg sidecar only — the native
       // webview probe over the multi-MB reassembled file is the
       // documented synchronous freeze (Kristin 2026-12-04).
-      chunkedTransfer !== undefined ? { forceFfmpeg: true } : undefined,
+      chunkedTransfer !== undefined || attachment.mimeType === "video/mp4" || attachment.mimeType === "video/quicktime" ? { forceFfmpeg: true } : undefined,
     ).then((thumb) => {
       if (!cancelled) setThumbnail(thumb);
     });

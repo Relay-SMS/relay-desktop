@@ -553,13 +553,15 @@ export function MediaLightbox({
       const absPath = await absolutePathFor(playPath);
       return {
         absPath,
-        // No forceRuntime for HD: the bundled ffmpeg lacks H.264/
-        // AAC decoders, so forcing the canvas player made a normal
-        // HD MP4 unplayable in-app (Kristin 2026-12-04). The probe
-        // decides — native MP4 plays in the lightbox <video> (the
-        // one sanctioned mount), runtime only for codecs the
-        // webview can't decode.
-        outcome: await resolveVideoPath(absPath),
+        // MP4/MOV always use the runtime canvas player: WebKitGTK
+        // may lack H.264 and native blob probing froze HD threads.
+        // The bundled sidecar decodes H.264/AAC.
+        outcome: await resolveVideoPath(absPath, undefined, {
+          forceRuntime:
+            chunkedTransfer !== undefined ||
+            attachment?.mimeType === "video/mp4" ||
+            attachment?.mimeType === "video/quicktime",
+        }),
       };
     })()
       .then(async ({ absPath, outcome }) => {

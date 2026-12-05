@@ -885,6 +885,38 @@ export async function setReaction(
 }
 
 /**
+ * Ask the hub to edit one of the user's own encrypted text
+ * messages. The hub validates (own + encrypted + an
+ * `e2e_message_id`) and answers with `message_updated` (the new
+ * body / `edited_at` / `edit_revision`) or an `action_result`
+ * refusal (`action: "edit_message"`). Rejects with "not connected"
+ * when no session is live.
+ */
+export async function editMessage(
+  messageId: string,
+  body: string,
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("edit_message", { messageId, body });
+}
+
+/**
+ * Ask the hub to delete one message: `scope: "me"` removes it from
+ * the user's own devices, `scope: "everyone"` also deletes it for
+ * the peer (own encrypted text only — the hub validates). The hub
+ * answers with `message_deleted` or an `action_result` refusal
+ * (`action: "delete_message"`). Rejects with "not connected" when
+ * no session is live.
+ */
+export async function deleteMessage(
+  messageId: string,
+  scope: "me" | "everyone",
+): Promise<void> {
+  requireTauri();
+  return invoke<void>("delete_message", { messageId, scope });
+}
+
+/**
  * Ask the hub to create a conversation with the given addresses (the
  * New Group flow). `addresses` is a non-empty array of normalized
  * numbers, exactly as stored in the contact directory; `customName`

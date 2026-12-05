@@ -1440,7 +1440,12 @@ button.list-banner {
 .message-list-content {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  /* No flex gap: hidden HD chunk anchors are flex items too, and
+     charging 4px per hidden chunk opened a huge gap between
+     expanded group images. Visible rows carry the spacing. */
+}
+.message-list-content > *:not(.image-group-hidden-anchor) {
+  margin-top: 4px;
 }
 
 .message-row {
@@ -2689,6 +2694,37 @@ span.staged-chip-thumb svg {
 
 .reply-chip-close:hover {
   background: var(--surface-raised);
+}
+
+/* E2E edit: explicit Save / Cancel in the editing chip (Enter also
+   saves, the X also cancels). */
+.edit-chip-button {
+  padding: 6px 14px;
+  border-radius: 16px;
+  font-size: 13px;
+  font-weight: 500;
+  background: var(--surface-raised);
+  color: var(--on-surface);
+  flex-shrink: 0;
+}
+
+.edit-chip-button.primary {
+  background: var(--brand);
+  color: var(--on-brand);
+}
+
+.edit-chip-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* Delete-scope choices in the delete dialog (Delete for me /
+   Delete for everyone), stacked above the Cancel row. */
+.delete-scope-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 16px;
 }
 
 /* Forward picker: the conversation list inside the dialog. */

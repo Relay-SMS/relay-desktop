@@ -314,10 +314,10 @@ describe("custom_categories engine plumbing", () => {
       type: "custom_categories",
       categories: "not-an-array",
     });
-    assert.deepEqual(received, [{ categories: [], assignments: new Map() }]);
+    assert.deepEqual(received, []);
     // The engine is still live: a later good frame arrives.
     await linkStub.emitSyncMessage(fullFrame());
-    assert.equal(received.length, 2);
-    assert.equal(received[1].categories.length, 2);
+    assert.equal(received.length, 1);
+    assert.equal(received[0].categories.length, 2);
   });
 });

@@ -397,5 +397,29 @@ pub fn migrations() -> Vec<Migration> {
         ",
             kind: MigrationKind::Up,
         },
+        Migration {
+            version: 16,
+            description: "tiny media preview thumb on attachments",
+            sql: "
+            ALTER TABLE attachments ADD COLUMN thumb_base64 TEXT;
+        ",
+            kind: MigrationKind::Up,
+        },
+        // E2E edit/delete: the hub's stable encrypted-message id
+        // (the edit / delete-for-everyone key), when the message
+        // was last edited, and the hub's edit counter (higher is
+        // newer — a stale batch must not overwrite a newer edit).
+        // NULL on every existing row: plain messages and rows
+        // synced before the hub sent the fields.
+        Migration {
+            version: 17,
+            description: "e2e edit/delete: e2e_message_id, edited_at, edit_revision on messages",
+            sql: "
+            ALTER TABLE messages ADD COLUMN e2e_message_id TEXT;
+            ALTER TABLE messages ADD COLUMN edited_at INTEGER;
+            ALTER TABLE messages ADD COLUMN edit_revision INTEGER;
+        ",
+            kind: MigrationKind::Up,
+        },
     ]
 }

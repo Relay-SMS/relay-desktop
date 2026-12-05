@@ -277,6 +277,10 @@ from it get `unknown_device`.
   enqueue a `set_pinned_message`; `message_id: null` unpins (null is
   sent explicitly). Errors with `"not connected"` when no session is
   live.
+- `edit_message(message_id, body) -> ()` / `delete_message(message_id,
+  scope) -> ()` (E2E edit/delete) — enqueue the matching action;
+  `scope` is `"me"` | `"everyone"`, anything else is refused here.
+  Errors with `"not connected"` when no session is live.
 - Event `sync-message`, emitted for every inbound sync frame (payload =
   the raw wire JSON, verbatim). Rust does no sync parsing — the
   TypeScript engine in `src/lib/sync.ts` owns the state machine.
@@ -392,7 +396,8 @@ any JS number-precision concern; the engine compares them with BigInt).
 | Server → client | `messages_batch` | `{"type":"messages_batch","conversation_id":"123","messages":[MESSAGE],"has_more":true,"next_before_id":"456"}` (newest first) |
 | Server → client | `sync_complete` | `{"type":"sync_complete","cursor_message_id":"98765"}` |
 | Server → client | `message_new` | `{"type":"message_new","message":MESSAGE}` |
-| Server → client | `message_updated` | `{"type":"message_updated","message_id":"789","conversation_id":"123","status":"delivered","reaction":"❤️"}` (partial: only changed fields) |
+| Server → client | `message_updated` | `{"type":"message_updated","message_id":"789","conversation_id":"123","status":"delivered","reaction":"❤️"}` (partial: only changed fields; an E2E edit carries `body` + `edited_at` + `edit_revision` + `e2e_message_id`) |
+| Server → client | `message_deleted` | `{"type":"message_deleted","message_id":"789","conversation_id":"123"}` (the row is gone — deleted for me on another device, or for everyone; the desktop drops the cached row + attachment files and tombstones the id so a late batch cannot resurrect it) |
 | Server → client | `conversation_updated` | `{"type":"conversation_updated","conversation":CONVERSATION}` (full row; `unread: 0` is the read-state signal — the phone only ever marks whole conversations read) |
 | Server → client | `conversation_deleted` | `{"type":"conversation_deleted","conversation_id":"123"}` |
 | Server → client | `sync_error` | `{"type":"sync_error","code":"hub_no_sms_access","message":"..."}` (codes: `hub_no_sms_access`, `hub_mirror_empty`, `internal`) |
@@ -401,7 +406,7 @@ any JS number-precision concern; the engine compares them with BigInt).
 Flow: one `sync_request` starts a server-driven stream (snapshot, then
 every conversation's messages newest-first for `full`; conversations
 only for `new_only`), ending in `sync_complete`. Live push
-(`message_new` / `message_updated` / `conversation_updated` /
+(`message_new` / `message_updated` / `message_deleted` / `conversation_updated` /
 `conversation_deleted`) runs from auth onwards, concurrently with the
 stream — upserts by id make duplicates harmless. Resume and repair are
 client-driven via `messages_request` with a `before_id` cursor.
@@ -516,11 +521,18 @@ acks it, and the live push corrects it either way.
 | Client → server | `set_pinned_message` | `{"type":"set_pinned_message","conversation_id":"123","message_id":"789"}` (`message_id: null` unpins) |
 | Server → client | `message_sent` | `{"type":"message_sent","client_message_id":"3f2a…c41d","message_id":"789","conversation_id":"123","status":"pending"}` (the send ack; `status` is the phone-side status at ack time, normally `pending`) |
 | Server → client | `message_failed` | `{"type":"message_failed","client_message_id":"3f2a…c41d","conversation_id":"123","code":"hub_not_default_sms","message":"…"}` (codes: `hub_not_default_sms`, `unknown_conversation`, `blocked_recipient`, `message_too_long`, `send_failed`, `internal`) |
-| Server → client | `action_result` | `{"type":"action_result","action":"set_pin","conversation_id":"123","ok":true}` (the ack for every action type; `action` echoes the request type, `message_id` present for `set_reaction` / `set_pinned_message`) |
+| Client → server | `edit_message` | `{"type":"edit_message","message_id":"789","body":"See you at 7"}` (own encrypted text only — the hub validates; no edit window) |
+| Client → server | `delete_message` | `{"type":"delete_message","message_id":"789","scope":"me"}` (`scope:"me"` removes it on all of the user's devices; `"everyone"` only for own encrypted text with an `e2e_message_id`) |
+| Server → client | `action_result` | `{"type":"action_result","action":"set_pin","conversation_id":"123","ok":true}` (the ack for every action type; `action` echoes the request type, `message_id` present for `set_reaction` / `set_pinned_message` / `edit_message` / `delete_message`) |
 
 **MESSAGE gains `client_message_id`** (optional): present only on
 messages this desktop sent — the phone stamps the key on the row at
 send time. It is matched in memory, never stored in `relay.db`.
+
+**MESSAGE gains the E2E edit fields** (optional): `e2e_message_id`
+(the edit/delete-for-everyone handle), `edited_at` (sets the Edited
+marker) and `edit_revision` (a stale lower revision never overwrites
+a newer body). Stored in `relay.db` (schema v17).
 
 ### The pending outbox (in-memory only)
 
@@ -555,8 +567,12 @@ sent.
 ### Write-back actions
 
 `markRead` / `markAllRead` / `setFlag` / `setReaction` /
-`setPinnedMessage` invoke the matching command after the UI applies
-the optimistic change. `action_result` with `ok: false` reverts it
+`setPinnedMessage` / `editMessage` / `deleteMessage` invoke the
+matching command after the UI applies the optimistic change. Edit
+and delete keep a backup until the hub confirms (`action_result` ok
+or the live `message_updated` / `message_deleted` echo); a refusal
+restores the row (and, for delete, its attachment rows — the files
+are only removed on confirmation). `action_result` with `ok: false` reverts it
 via `onActionReverted` (and a brief error dialog, except for
 mark-read, where the reappearing unread badge is the signal); the live
 `conversation_updated` / `message_updated` confirms a success. A

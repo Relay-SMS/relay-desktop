@@ -534,6 +534,136 @@ export async function readCachedFile(relativePath: string): Promise<Uint8Array> 
 }
 
 // ---------------------------------------------------------------------------
+// Persistent thumbnail cache (Kristin 2026-12-04: download once onto
+// disk, read cached thumbnails thereafter — tab switches and thread
+// revisits must not reload full-size originals). Thumbs live under
+// attachments/thumbs/v1/, keyed by a hash of the original's cache path (paths are
+// stable per attachment; a re-download to a new path mints a new
+// thumb). Versioned directory: bump v1 to invalidate wholesale.
+// ---------------------------------------------------------------------------
+
+function thumbHash(value: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+}
+
+/** Disk path of the persistent thumbnail for a cached original. */
+export function thumbnailPathFor(localPath: string): string {
+  return `attachments/thumbs/v1/${thumbHash(localPath)}.jpg`;
+}
+
+/** Sync peek: the thumb's display URL if already resolved this session. */
+export function cachedThumbnailUrl(localPath: string): string | null {
+  return cachedDisplayUrl(thumbnailPathFor(localPath));
+}
+
+const thumbPending = new Map<string, Promise<string | null>>();
+const thumbFailed = new Set<string>();
+
+/**
+ * The persistent thumbnail display URL for a cached photo, generating
+ * and writing it to disk on first use. JPEG/WebP only (PNG may carry
+ * transparency/stickers, GIF animates — those render the original).
+ * Null on any failure; the caller renders the original then.
+ */
+export async function ensurePhotoThumbnail(
+  localPath: string,
+  mimeType: string,
+): Promise<string | null> {
+  if (mimeType !== "image/jpeg" && mimeType !== "image/webp") return null;
+  const thumbPath = thumbnailPathFor(localPath);
+  const known = cachedDisplayUrl(thumbPath);
+  if (known !== null) return known;
+  if (thumbFailed.has(thumbPath)) return null;
+  const pending = thumbPending.get(thumbPath);
+  if (pending !== undefined) return pending;
+  const job = (async (): Promise<string | null> => {
+    try {
+      if (await cachedFileOk(thumbPath, 0)) {
+        return await displayUrlFor(thumbPath);
+      }
+      const bytes = await readCachedFile(localPath);
+      const blobUrl = URL.createObjectURL(
+        new Blob([bytes as BlobPart], { type: mimeType }),
+      );
+      try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => reject(new Error("thumb decode failed"));
+          el.src = blobUrl;
+        });
+        const scale = Math.min(
+          1,
+          720 / Math.max(img.naturalWidth, img.naturalHeight, 1),
+        );
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+        canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+        const ctx = canvas.getContext("2d");
+        if (ctx === null) return null;
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const jpeg = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob(resolve, "image/jpeg", 0.82),
+        );
+        if (jpeg === null) return null;
+        await writeVerifiedFile(
+          thumbPath,
+          new Uint8Array(await jpeg.arrayBuffer()),
+        );
+        return await displayUrlFor(thumbPath);
+      } finally {
+        URL.revokeObjectURL(blobUrl);
+      }
+    } catch {
+      thumbFailed.add(thumbPath);
+      return null;
+    } finally {
+      thumbPending.delete(thumbPath);
+    }
+  })();
+  thumbPending.set(thumbPath, job);
+  return job;
+}
+
+/** Persist a captured video frame (JPEG bytes) into the thumb cache. */
+export async function writeThumbnailBytes(
+  key: string,
+  jpeg: Uint8Array,
+): Promise<string | null> {
+  const thumbPath = `attachments/thumbs/v1/${thumbHash(key)}.jpg`;
+  try {
+    await writeVerifiedFile(thumbPath, jpeg);
+    return await displayUrlFor(thumbPath);
+  } catch {
+    return null;
+  }
+}
+
+/** The persisted video-frame thumb URL for a key, if it exists on disk. */
+export async function persistedThumbnailUrl(
+  key: string,
+): Promise<string | null> {
+  const thumbPath = `attachments/thumbs/v1/${thumbHash(key)}.jpg`;
+  const known = cachedDisplayUrl(thumbPath);
+  if (known !== null) return known;
+  try {
+    if (await cachedFileOk(thumbPath, 0)) {
+      return await displayUrlFor(thumbPath);
+    }
+  } catch {
+    // No disk cache available (tests/preview) — capture instead.
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
 // Download manager
 // ---------------------------------------------------------------------------
 
@@ -598,7 +728,6 @@ export function shouldRequestPhotoDownload(args: {
   nearViewport: boolean;
 }): boolean {
   return (
-    !args.isVideo &&
     !args.downloaded &&
     !args.failed &&
     !args.downloading &&
@@ -839,6 +968,26 @@ export class AttachmentDownloader {
       if (this.known.has(id)) this.queued.push(id);
     }
     this.interrupted.clear();
+    this.pump();
+  }
+
+  /**
+   * Forget one attachment entirely (its message was deleted): a
+   * queued/active download stops, late chunks find no state and are
+   * ignored, and the failed/interrupted marks go with it — nothing
+   * re-queues a deleted message's media on reconnect.
+   */
+  cancelDownload(attachmentId: string): void {
+    const state = this.active.get(attachmentId);
+    if (state !== undefined) {
+      this.clearStallTimer(state);
+      this.active.delete(attachmentId);
+    }
+    const index = this.queued.indexOf(attachmentId);
+    if (index !== -1) this.queued.splice(index, 1);
+    this.known.delete(attachmentId);
+    this.failed.delete(attachmentId);
+    this.interrupted.delete(attachmentId);
     this.pump();
   }
 

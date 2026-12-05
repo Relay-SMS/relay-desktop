@@ -23,6 +23,7 @@ export interface PackChunkAttachment {
   fileName: string | null;
   localPath: string | null;
   sizeBytes: number;
+  thumbBase64?: string | null;
   isNote?: boolean;
 }
 
@@ -31,6 +32,10 @@ export interface PackChunkMessage {
   id: string;
   body: string;
   isOutgoing: boolean;
+  /** Epoch ms of this chunk message (expiry clock). */
+  timestamp?: number;
+  /** This chunk could not be decrypted by the hub. */
+  decryptFailed?: boolean;
   address?: string;
   /** The optimistic local attachment — a chunk message has none. */
   attachment?: unknown;
@@ -63,18 +68,50 @@ export interface StickerPackTransfer {
   lastMessageId: string;
   /** Every chunk has arrived — the zip can be reassembled. */
   complete: boolean;
+  /** Timestamp of the last named chunk message chronologically
+   * (0 when unknown) — the receiving-card expiry clock. A late
+   * chunk moves it forward and revives an expired card. */
+  lastMessageTimestamp: number;
+  /** Any present chunk message failed decryption. */
+  decryptFailed: boolean;
   /** pack = sticker pack zip; sticker = one chunked sticker; media = HD photo/video. */
   kind: "pack" | "sticker" | "media";
   /** Sticker/media extension (webp/png/tgs/jpg/mp4/…), null for packs. */
   extension: string | null;
   /** Caption from the leader chunk (HD media), else "". */
   caption: string;
+  thumbBase64: string | null;
 }
 
 /** One chunk message's place in its transfer. */
 export interface StickerPackTransferEntry {
   transfer: StickerPackTransfer;
   isLeader: boolean;
+}
+
+/** Receiving card hides after this long without a new chunk (mobile). */
+export const RECEIVING_CARD_EXPIRY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Mobile's receiving-card expiry: an incoming, still-incomplete
+ * transfer whose last named chunk is older than 24h renders
+ * nothing (chunks stay collapsed; a late chunk revives it).
+ * Outgoing and complete transfers never expire. An unknown
+ * (0) timestamp never expires — no clock, no hiding.
+ */
+export function isReceivingCardExpired(
+  transfer: Pick<
+    StickerPackTransfer,
+    "incoming" | "complete" | "lastMessageTimestamp"
+  >,
+  now: number,
+): boolean {
+  return (
+    transfer.incoming &&
+    !transfer.complete &&
+    transfer.lastMessageTimestamp > 0 &&
+    now - transfer.lastMessageTimestamp > RECEIVING_CARD_EXPIRY_MS
+  );
 }
 
 /** Refuse absurd transfers (mobile's cap). */
@@ -177,6 +214,8 @@ export function stickerPackTransfersByMessageId(
     partsByIndex: Map<number, StickerPackChunkPart>;
     leaderMessageId: string;
     lastMessageId: string;
+    lastMessageTimestamp: number;
+    decryptFailed: boolean;
     messageIds: string[];
     kind: "pack" | "sticker" | "media";
     extension: string | null;
@@ -213,6 +252,8 @@ export function stickerPackTransfersByMessageId(
         partsByIndex: new Map(),
         leaderMessageId: message.id,
         lastMessageId: message.id,
+        lastMessageTimestamp: 0,
+        decryptFailed: false,
         messageIds: [],
         kind: chunk.kind,
         extension: chunk.extension,
@@ -226,6 +267,13 @@ export function stickerPackTransfersByMessageId(
       attachment: sole,
     });
     acc.lastMessageId = message.id;
+    // Messages arrive oldest-first; max() keeps the clock at the
+    // newest named chunk even if a re-send lands out of order.
+    acc.lastMessageTimestamp = Math.max(
+      acc.lastMessageTimestamp,
+      message.timestamp ?? 0,
+    );
+    if (message.decryptFailed) acc.decryptFailed = true;
     acc.messageIds.push(message.id);
   }
   const byMessageId = new Map<string, StickerPackTransferEntry>();
@@ -243,9 +291,12 @@ export function stickerPackTransfersByMessageId(
       complete:
         parts.length === acc.total &&
         parts.every((part, i) => part.index === i + 1),
+      lastMessageTimestamp: acc.lastMessageTimestamp,
+      decryptFailed: acc.decryptFailed,
       kind: acc.kind,
       extension: acc.extension,
       caption: acc.caption,
+      thumbBase64: parts.find((part) => part.index === 1)?.attachment.thumbBase64 ?? null,
     };
     for (const messageId of acc.messageIds) {
       byMessageId.set(messageId, {
@@ -323,6 +374,7 @@ export function chunkedMediaAttachment(transfer: StickerPackTransfer): {
   height: null;
   durationMs: null;
   localPath: null;
+  thumbBase64: string | null;
 } {
   const ext = (transfer.extension ?? "bin").toLowerCase();
   return {
@@ -338,5 +390,6 @@ export function chunkedMediaAttachment(transfer: StickerPackTransfer): {
     height: null,
     durationMs: null,
     localPath: null,
+    thumbBase64: transfer.thumbBase64,
   };
 }

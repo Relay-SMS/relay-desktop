@@ -105,8 +105,21 @@ export async function listAllMessages() {
   return byConversation;
 }
 
-export async function listMessages() {
-  return [];
+export async function listMessages(conversationId) {
+  return storedMessages
+    .filter((m) => m.conversationId === conversationId)
+    .sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0))
+    .map((m) => ({ ...m }));
+}
+
+/** The stored message rows, for assertions. */
+export function getStoredMessages() {
+  return storedMessages.map((m) => ({ ...m }));
+}
+
+/** The stored conversation rows, for assertions. */
+export function getStoredConversations() {
+  return storedConversations.map((c) => ({ ...c }));
 }
 
 export async function listContactPhones() {
@@ -203,8 +216,9 @@ export async function deleteConversation(id) {
 
 export async function deleteContactPhones() {}
 
-export async function getMessageById() {
-  return null;
+export async function getMessageById(id) {
+  const row = storedMessages.find((m) => m.id === id);
+  return row === undefined ? null : { ...row };
 }
 
 export async function markConversationRead() {}
@@ -226,7 +240,39 @@ export async function setLocalAvatar() {}
 
 export async function clearLocalAvatar() {}
 
-export async function updateMessageFields() {}
+export async function updateMessageFields(id, patch) {
+  const row = storedMessages.find((m) => m.id === id);
+  if (row === undefined) return;
+  for (const [key, value] of Object.entries(patch ?? {})) {
+    if (value === null && (key === "editedAt" || key === "editRevision" || key === "e2eMessageId")) {
+      delete row[key];
+      if (key === "editedAt") delete row.edited;
+    } else {
+      row[key] = value;
+    }
+  }
+  if (patch?.editedAt !== undefined && patch.editedAt !== null) {
+    row.edited = true;
+  }
+}
+
+/** E2E delete: remove the row, return its attachment ids + paths. */
+export async function deleteMessageRow(id) {
+  const row = storedMessages.find((m) => m.id === id);
+  storedMessages = storedMessages.filter((m) => m.id !== id);
+  return (row?.syncAttachments ?? []).map((a) => ({
+    id: a.id,
+    localPath: a.localPath ?? null,
+  }));
+}
+
+export async function updateConversationPreview(id, lastMessage, lastMessageAt) {
+  const row = storedConversations.find((c) => c.id === id);
+  if (row !== undefined) {
+    row.lastMessage = lastMessage;
+    row.lastMessageAt = lastMessageAt;
+  }
+}
 
 /** Round 50: the real COUNT, over the stored messages. */
 export async function countMessages(conversationId) {

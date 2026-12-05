@@ -1064,6 +1064,55 @@ async fn set_reaction(
     manager.send_sync_message(json).await
 }
 
+/// Ask the hub to edit one of the user's own encrypted text
+/// messages. The hub validates (own + encrypted + an
+/// `e2e_message_id`) and answers with `message_updated` or an
+/// `action_result` refusal (`action: "edit_message"`). Errors with
+/// "not connected" when no session is live. The JS side sends
+/// camelCase `messageId`.
+#[tauri::command]
+async fn edit_message(
+    message_id: String,
+    body: String,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "edit_message",
+        "message_id": message_id,
+        "body": body,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode edit message request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
+/// Ask the hub to delete one message: `scope: "me"` removes it from
+/// the user's own devices, `scope: "everyone"` also deletes it for
+/// the peer (own encrypted text only — the hub validates). The hub
+/// answers with `message_deleted` or an `action_result` refusal
+/// (`action: "delete_message"`). Errors with "not connected" when
+/// no session is live. The JS side sends camelCase `messageId`.
+#[tauri::command]
+async fn delete_message(
+    message_id: String,
+    scope: String,
+    manager: tauri::State<'_, Arc<ChannelManager>>,
+) -> Result<(), String> {
+    if !matches!(scope.as_str(), "me" | "everyone") {
+        return Err(format!("unknown delete scope: {scope}"));
+    }
+    let manager = manager.inner().clone();
+    let value = serde_json::json!({
+        "type": "delete_message",
+        "message_id": message_id,
+        "scope": scope,
+    });
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("cannot encode delete message request: {e}"))?;
+    manager.send_sync_message(json).await
+}
+
 /// Ask the hub to pin a message in its thread, or unpin it (Slice 3,
 /// second tier). `message_id: null` unpins — the field is always sent,
 /// null when unpinning, so the phone can tell "unpin" from "no message
@@ -1714,6 +1763,8 @@ pub fn run() {
             // Round 74: profile write-back.
             set_profile,
             set_reaction,
+            edit_message,
+            delete_message,
             set_pinned_message,
             create_conversation,
             set_contact_photo,

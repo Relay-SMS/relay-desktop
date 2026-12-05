@@ -62,6 +62,10 @@ import {
   type PendingDelayedSend,
 } from "../lib/delayedSend";
 import { planJumpToMessage } from "../lib/messageJump";
+import {
+  canEditOrDeleteForEveryone,
+  type DeleteMessageScope,
+} from "../lib/messageEditDelete";
 import { groupRunFlags } from "../lib/groupRuns";
 import { computeAttachMenuPosition } from "../lib/attachMenuPosition";
 import { isImageGroupLastOfRun, isLastOfRun } from "../lib/messageRuns";
@@ -119,6 +123,7 @@ import {
 } from "../lib/stickerPacks";
 import { ensureChunkedMediaFile } from "../lib/chunkedMediaFile";
 import {
+  isReceivingCardExpired,
   stickerPackTransfersByMessageId,
   type StickerPackTransferEntry,
 } from "../lib/stickerPackOffer";
@@ -290,7 +295,18 @@ interface ThreadViewProps {
    * radius — instead of the 350px rounded media treatment.
    */
   stickerIds?: ReadonlySet<string>;
-  onDeleteMessage: (conversationId: string, messageId: string) => void;
+  /**
+   * Delete one message. Notes ignore `scope` (an entry delete is
+   * always everywhere); a conversation message deletes for `me`
+   * (own devices) or `everyone` (own encrypted text only). A
+   * refusal resolves `{ok: false}` — the delete dialog stays open
+   * with the message.
+   */
+  onDeleteMessage: (
+    conversationId: string,
+    messageId: string,
+    scope: DeleteMessageScope,
+  ) => Promise<{ ok: true } | { ok: false; message: string }>;
   /** Forward is a send to another conversation (text only when linked). */
   onForward: (
     conversationId: string,
@@ -457,6 +473,17 @@ interface ThreadViewProps {
    */
   onEditNoteMessage?: (
     noteId: string,
+    messageId: string,
+    body: string,
+  ) => Promise<{ ok: true } | { ok: false; message: string }>;
+  /**
+   * E2E edit: edit one of the user's own encrypted text messages.
+   * Same contract as `onEditNoteMessage` — `{ok: false}` keeps the
+   * composer edit open with the message shown. Absent outside the
+   * desktop app (the bubble menu then offers no Edit).
+   */
+  onEditMessage?: (
+    conversationId: string,
     messageId: string,
     body: string,
   ) => Promise<{ ok: true } | { ok: false; message: string }>;
@@ -689,6 +716,7 @@ export function ThreadView({
   onSaveNoteMessage,
   onSaveNoteMedia,
   onEditNoteMessage,
+  onEditMessage,
   e2eNotices = [],
 }: ThreadViewProps) {
   // Round 36: note mode — the open row is a note, not a conversation.
@@ -739,8 +767,16 @@ export function ThreadView({
   const [editingMessage, setEditingMessage] = useState<Message | null>(null);
   const [editError, setEditError] = useState<string | null>(null);
   const preEditDraftRef = useRef<string | null>(null);
+  // E2E edit: the staged items + reply target the edit displaced,
+  // restored with the draft on save/cancel (an edit is text-only,
+  // so they cannot ride along). Notes keep their old behaviour
+  // (staged dropped, draft only).
+  const preEditStagedRef = useRef<StagedItem[] | null>(null);
+  const preEditReplyRef = useRef<ReplyTarget | null>(null);
   const [forwardMessage, setForwardMessage] = useState<Message | null>(null);
   const [pendingDelete, setPendingDelete] = useState<Message | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [pendingUnpin, setPendingUnpin] = useState(false);
   const [copiedOtpId, setCopiedOtpId] = useState<string | null>(null);
   // Image grouping: the groups the user expanded in THIS thread
@@ -1482,7 +1518,10 @@ export function ThreadView({
     setStageError(null);
     setEditingMessage(null);
     setEditError(null);
+    setDeleteError(null);
     preEditDraftRef.current = null;
+    preEditStagedRef.current = null;
+    preEditReplyRef.current = null;
     pendingJumpRef.current = null;
     // Round 42: the floating pill belongs to the old thread — a
     // stale label must never float over the new one.
@@ -1494,6 +1533,36 @@ export function ThreadView({
     setFloatingLabel(null);
     setFloatingVisible(false);
   }, [conversation?.id]);
+
+  // The message being edited / about to be deleted vanished (a
+  // delete from another device, a sync refresh): close the edit /
+  // dialog instead of acting on a row that no longer exists. The
+  // pre-edit draft/staged/reply restore like a cancel.
+  useEffect(() => {
+    if (
+      editingMessage !== null &&
+      !messages.some((m) => m.id === editingMessage.id)
+    ) {
+      setEditingMessage(null);
+      setEditError(null);
+      setDraft(preEditDraftRef.current ?? "");
+      if (!isNote) {
+        setStaged(preEditStagedRef.current ?? []);
+        setReplyTo(preEditReplyRef.current);
+      }
+      preEditDraftRef.current = null;
+      preEditStagedRef.current = null;
+      preEditReplyRef.current = null;
+    }
+    if (
+      pendingDelete !== null &&
+      !deleting &&
+      !messages.some((m) => m.id === pendingDelete.id)
+    ) {
+      setPendingDelete(null);
+      setDeleteError(null);
+    }
+  }, [messages, editingMessage, pendingDelete, deleting, isNote]);
 
   useEffect(() => {
     return () => {
@@ -2210,8 +2279,20 @@ export function ThreadView({
   // the phone drops the frame there anyway.
   useEffect(() => {
     if (isNote || !composerLocked || conversation === null) return;
-    onComposerTyping?.(conversation.id, draft.trim().length > 0);
-  }, [draft, conversation?.id, isNote, composerLocked, onComposerTyping]);
+    // Editing an existing message is not typing a new one — the
+    // draft holds the message's text, not a fresh composition.
+    onComposerTyping?.(
+      conversation.id,
+      editingMessage === null && draft.trim().length > 0,
+    );
+  }, [
+    draft,
+    conversation?.id,
+    isNote,
+    composerLocked,
+    editingMessage,
+    onComposerTyping,
+  ]);
 
   /**
    * Round 62, item 15 — the Tauri drag-drop event is the REAL drop
@@ -2330,6 +2411,10 @@ export function ThreadView({
     );
   }
 
+  // E2E edit mode: text-only — attach/picker/schedule/mic and
+  // staging all stand down until the edit saves or cancels.
+  const editingE2e = editingMessage !== null && !isNote;
+
   const send = async () => {
     // Round 36: a note isn't SMS — the default-app requirement
     // doesn't apply to saving an entry, so `hub-not-default`
@@ -2404,6 +2489,35 @@ export function ThreadView({
       setStageError(null);
       return;
     }
+    if (editingMessage !== null) {
+      // E2E edit (own encrypted text only — the bubble menu gates
+      // it): Enter / Save saves the edit, never a new message. An
+      // error keeps the edit open with the text intact; success
+      // restores the draft/staged/reply the edit displaced.
+      if (!body) return;
+      if (body === editingMessage.body) {
+        cancelEdit();
+        return;
+      }
+      const result = await onEditMessage?.(
+        conversation.id,
+        editingMessage.id,
+        body,
+      );
+      if (result !== undefined && !result.ok) {
+        setEditError(result.message);
+        return;
+      }
+      setEditingMessage(null);
+      setEditError(null);
+      setDraft(preEditDraftRef.current ?? "");
+      setStaged(preEditStagedRef.current ?? []);
+      setReplyTo(preEditReplyRef.current);
+      preEditDraftRef.current = null;
+      preEditStagedRef.current = null;
+      preEditReplyRef.current = null;
+      return;
+    }
     if (staged.length === 0) {
       if (!body) return;
       onSend(
@@ -2450,7 +2564,7 @@ export function ThreadView({
     files: FileList | File[] | null,
     kind: "photo" | "file",
   ) => {
-    if (!files) return;
+    if (!files || editingE2e) return;
     const picked = Array.from(files);
     const refused = picked.filter(
       (f) => kind === "file" && f.size > MMS_PAYLOAD_CAP_BYTES,
@@ -2477,11 +2591,13 @@ export function ThreadView({
   // staged attachments are not consumed. In a note it stages
   // into the note instead.
   const stageGif = (gif: KlipyGif) => {
+    if (editingE2e) return;
     setStaged((prev) => [...prev, { kind: "gif", gif }]);
     setPickerOpen(false);
   };
 
   const stageSticker = (emoji: string, pack?: PackStickerRef) => {
+    if (editingE2e) return;
     const item: StagedItem = pack
       ? { kind: "sticker", emoji, pack }
       : { kind: "sticker", emoji };
@@ -2507,6 +2623,7 @@ export function ThreadView({
    * refusal, never a staged clip that cannot send.
    */
   const stageVoice = (file: File, durationMs: number) => {
+    if (editingE2e) return;
     if (file.size > MMS_PAYLOAD_CAP_BYTES) {
       setStageError(MMS_CAP_MESSAGE);
       return;
@@ -2775,7 +2892,18 @@ export function ThreadView({
   // (it cannot ride along with the edit).
   const startEdit = (message: Message) => {
     preEditDraftRef.current = draft;
-    if (isNote) setStaged([]);
+    if (isNote) {
+      setStaged([]);
+    } else {
+      // E2E edit is text-only: stash the staged items + reply
+      // target so save/cancel can put them back untouched.
+      preEditStagedRef.current = staged;
+      preEditReplyRef.current = replyTo;
+      setStaged([]);
+      setReplyTo(null);
+      setPickerOpen(false);
+      setAttachOpen(false);
+    }
     setEditingMessage(message);
     setEditError(null);
     setDraft(message.body);
@@ -2787,7 +2915,13 @@ export function ThreadView({
     setEditingMessage(null);
     setEditError(null);
     setDraft(preEditDraftRef.current ?? "");
+    if (!isNote) {
+      setStaged(preEditStagedRef.current ?? []);
+      setReplyTo(preEditReplyRef.current);
+    }
     preEditDraftRef.current = null;
+    preEditStagedRef.current = null;
+    preEditReplyRef.current = null;
   };
 
   const startForward = (message: Message) => {
@@ -2825,9 +2959,22 @@ export function ThreadView({
     setPendingUnpin(false);
   };
 
-  const confirmDelete = () => {
-    if (!pendingDelete) return;
-    onDeleteMessage(conversation.id, pendingDelete.id);
+  const confirmDelete = async (scope: DeleteMessageScope) => {
+    if (!pendingDelete || deleting) return;
+    setDeleting(true);
+    setDeleteError(null);
+    const result = await onDeleteMessage(
+      conversation.id,
+      pendingDelete.id,
+      scope,
+    );
+    setDeleting(false);
+    if (!result.ok) {
+      // The dialog stays open with the reason — the message is
+      // back in the thread (App reverted the optimistic removal).
+      setDeleteError(result.message);
+      return;
+    }
     setPendingDelete(null);
   };
 
@@ -2882,7 +3029,7 @@ export function ThreadView({
   // early return for the request effect; this one is for render.
   const headerAvatar =
     threadAddress !== null ? (avatarFor?.(threadAddress) ?? null) : null;
-  const showMic = draft.trim().length === 0;
+  const showMic = draft.trim().length === 0 && !editingE2e;
   const popupMessage = popup
     ? messages.find((m) => m.id === popup.messageId)
     : undefined;
@@ -3293,6 +3440,29 @@ export function ThreadView({
               </Fragment>
             );
           }
+          // Receiving-card expiry (mobile parity, all kinds): an
+          // incoming incomplete transfer with no new chunk for
+          // 24h hides entirely — the leader renders the same
+          // hidden anchor as its collapsed chunks (no bubble, no
+          // row chrome, jump-to-message still lands here), and a
+          // late chunk moves the clock and revives the card.
+          if (
+            isPackLeader &&
+            stickerPack !== undefined &&
+            isReceivingCardExpired(stickerPack.transfer, Date.now())
+          ) {
+            return (
+              <Fragment key={rawMessage.id}>
+                {prefixRows}
+                <div
+                  id={`message-${rawMessage.id}`}
+                  data-timestamp={rawMessage.timestamp}
+                  className="image-group-hidden-anchor"
+                  aria-hidden="true"
+                />
+              </Fragment>
+            );
+          }
           if (groupCollapsed && !isGroupLeader) {
             return (
               <Fragment key={rawMessage.id}>
@@ -3382,7 +3552,16 @@ export function ThreadView({
           // nothing in v1 (the hub already re-probed
           // automatically). It keeps its `message-<id>` anchor so
           // jump-to-message still lands on it.
-          if (message.decryptFailed) {
+          // A complete chunked transfer with a decrypt-failed
+          // part is the same row: the bytes can never reassemble,
+          // so no bubble, no Loading, no retry (all kinds).
+          if (
+            message.decryptFailed ||
+            (isPackLeader &&
+              stickerPack !== undefined &&
+              stickerPack.transfer.complete &&
+              stickerPack.transfer.decryptFailed)
+          ) {
             return (
               <Fragment key={message.id}>
                 {prefixRows}
@@ -4522,6 +4701,18 @@ export function ThreadView({
                 </>
               ) : (
                 <>
+                  {/* E2E edit: only the user's own encrypted text
+                      with an e2e_message_id — no edit window. */}
+                  {onEditMessage !== undefined &&
+                    canEditOrDeleteForEveryone(popupMessage) && (
+                      <button
+                        type="button"
+                        className="bubble-menu-item"
+                        onClick={() => startEdit(popupMessage)}
+                      >
+                        Edit
+                      </button>
+                    )}
                   <button
                     type="button"
                     className="bubble-menu-item"
@@ -4550,6 +4741,7 @@ export function ThreadView({
                 className="bubble-menu-item destructive"
                 onClick={() => {
                   setPendingDelete(popupMessage);
+                  setDeleteError(null);
                   setPopup(null);
                 }}
               >
@@ -4694,6 +4886,25 @@ export function ThreadView({
                   {editingMessage.body}
                 </span>
               </div>
+              {!isNote && (
+                <>
+                  <button
+                    type="button"
+                    className="edit-chip-button"
+                    onClick={cancelEdit}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="edit-chip-button primary"
+                    onClick={() => void send()}
+                    disabled={draft.trim() === ""}
+                  >
+                    Save
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 className="reply-chip-close"
@@ -4811,7 +5022,7 @@ export function ThreadView({
                   }
                   setAttachOpen(true);
                 }}
-                disabled={composerDisabled}
+                disabled={composerDisabled || editingE2e}
                 aria-label="Attach photos or files"
                 aria-haspopup="menu"
                 aria-expanded={attachOpen}
@@ -4918,7 +5129,7 @@ export function ThreadView({
               >
                 <MicIcon size={24} />
               </button>
-            ) : !isNote ? (
+            ) : !isNote && !editingE2e ? (
               /* No physical send button on desktop — Enter sends (the form
                  submits). Once text is typed, this spot becomes the
                  schedule button instead: the alarm clock opens the
@@ -5051,16 +5262,58 @@ export function ThreadView({
       {pendingDelete && (
         <Dialog
           title="Delete message?"
-          body={
-            isNote
+          cancelLabel="Cancel"
+          onClose={() => {
+            if (!deleting) {
+              setPendingDelete(null);
+              setDeleteError(null);
+            }
+          }}
+        >
+          <p className="dialog-body">
+            {isNote
               ? "Delete this entry? It will be removed from this note on all your devices."
-              : "Delete this message? It will be removed from this conversation on this device."
-          }
-          confirmLabel="Delete"
-          destructive
-          onConfirm={confirmDelete}
-          onClose={() => setPendingDelete(null)}
-        />
+              : canEditOrDeleteForEveryone(pendingDelete)
+                ? "Delete this message for you, or for everyone in this conversation?"
+                : "Delete this message? It will be removed from this conversation on all your devices."}
+          </p>
+          {deleteError !== null && (
+            <p className="new-group-error">{deleteError}</p>
+          )}
+          <div className="delete-scope-actions">
+            {isNote ? (
+              <button
+                type="button"
+                className="dialog-button primary destructive"
+                disabled={deleting}
+                onClick={() => void confirmDelete("everyone")}
+              >
+                Delete
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="dialog-button primary destructive"
+                  disabled={deleting}
+                  onClick={() => void confirmDelete("me")}
+                >
+                  Delete for me
+                </button>
+                {canEditOrDeleteForEveryone(pendingDelete) && (
+                  <button
+                    type="button"
+                    className="dialog-button primary destructive"
+                    disabled={deleting}
+                    onClick={() => void confirmDelete("everyone")}
+                  >
+                    Delete for everyone
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </Dialog>
       )}
 
       {pendingUnpin && pinnedMessage && (

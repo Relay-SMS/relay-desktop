@@ -121,6 +121,7 @@ describe("parseDisplaySettings", () => {
         showAvatars: false,
         showCategories: false,
         previewLines: 1,
+        useAddressBookPhotos: true,
       },
     );
   });
@@ -197,11 +198,13 @@ describe("SyncEngine display settings", () => {
         showAvatars: false,
         showCategories: true,
         previewLines: 1,
+        useAddressBookPhotos: true,
       },
       {
         showAvatars: true,
         showCategories: false,
         previewLines: 2,
+        useAddressBookPhotos: true,
       },
     ]);
   });
@@ -231,6 +234,7 @@ describe("SyncEngine display settings", () => {
         showAvatars: true,
         showCategories: true,
         previewLines: 1,
+        useAddressBookPhotos: true,
       },
     ]);
   });

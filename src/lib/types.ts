@@ -580,10 +580,32 @@ export interface Message {
    */
   syncAttachments?: SyncAttachment[];
   /**
-   * True when a note entry was edited after it was saved (notes
-   * only — SMS has no editing). The marker shows under the bubble.
+   * True when this message was edited after it was sent/saved — a
+   * note entry, or an E2E message whose `editedAt` is set. The
+   * marker shows under the bubble.
    */
   edited?: boolean;
+  /**
+   * E2E edit/delete — the hub's stable id for this encrypted
+   * message (wire `e2e_message_id`), present only on encrypted
+   * messages the hub can edit/delete for everyone. Stored in
+   * `relay.db` (`e2e_message_id`, schema v17); absent on plain
+   * messages and on rows synced from an older hub.
+   */
+  e2eMessageId?: string | null;
+  /**
+   * E2E edit — when the message was last edited (epoch millis,
+   * wire `edited_at`). Sets `edited`; stored in `relay.db`
+   * (`edited_at`, schema v17).
+   */
+  editedAt?: number | null;
+  /**
+   * E2E edit — the hub's edit counter (wire `edit_revision`),
+   * higher is newer. A stale batch/`message_updated` carrying a
+   * lower revision never overwrites a newer body. Stored in
+   * `relay.db` (`edit_revision`, schema v17).
+   */
+  editRevision?: number | null;
   /**
    * E2E (§9.1) — true when this message was encrypted on the wire
    * (Relay-to-Relay 1:1 text). The thread shows a lock on its
@@ -620,6 +642,7 @@ export interface SyncAttachment {
   height: number | null;
   durationMs: number | null;
   localPath: string | null;
+  thumbBase64?: string | null;
   /**
    * Desktop-only (round 36, notes): this attachment belongs to a
    * note message — its cached file holds ENCRYPTED bytes, and its
@@ -723,6 +746,11 @@ export type WriteBackAction =
   | "set_blocked"
   | "set_reaction"
   | "set_pinned_message"
+  // E2E edit/delete — both carry a `message_id` (not a
+  // conversation), echoed by `action_result`, so they branch
+  // before the `conversation_id` guard in `onActionResult`.
+  | "edit_message"
+  | "delete_message"
   | "set_category_muted"
   // Round 57: the maps-provider write — it branches before the
   // `conversation_id` guard in `onActionResult` (it carries a

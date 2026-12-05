@@ -85,7 +85,8 @@ export function lightboxItems(
       entry !== undefined &&
       entry.isLeader &&
       entry.transfer.kind === "media" &&
-      entry.transfer.complete
+      entry.transfer.complete &&
+      !entry.transfer.decryptFailed
     ) {
       const attachment = chunkedMediaAttachment(entry.transfer);
       if (isLightboxMimeType(attachment.mimeType)) {

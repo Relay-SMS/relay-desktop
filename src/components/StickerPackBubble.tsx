@@ -28,6 +28,7 @@ import { formatBytes } from "./SyncAttachmentView";
 import { PlayOverlayIcon, StickerIcon } from "./icons";
 import { useNearViewport } from "../lib/useNearViewport";
 import { diag } from "../lib/diag";
+import { thumbDataUrl } from "../lib/thumb";
 
 // Reassembled HD media blob URLs, cached per transfer: opening
 // a thread with HD videos/photos must not re-read and re-copy
@@ -126,6 +127,25 @@ export function StickerPackBubble({
       onRequest(part.attachment.id, part.messageId);
     }
   };
+  // Materialize failure AFTER the one stale-path repair (or with
+  // no connection to repair through): the bubble must not sit at
+  // "Loading…"/grey forever — it flips to Couldn't load — Retry.
+  // Retry bumps the nonce, re-running the materialize effects;
+  // a repeat failure re-requests the stale-path repair.
+  const [materializeFailed, setMaterializeFailed] = useState(false);
+  const [materializeRetryNonce, setMaterializeRetryNonce] = useState(0);
+  const onMaterializeFailure = () => {
+    if (repairRequestedRef.current || !isConnected) {
+      setMaterializeFailed(true);
+    } else {
+      requestStaleRepair();
+    }
+  };
+  const retryMaterialize = () => {
+    repairRequestedRef.current = false;
+    setMaterializeFailed(false);
+    setMaterializeRetryNonce((n) => n + 1);
+  };
 
   // Request-on-render for every missing chunk (the thread's lazy
   // download rule). A failed download never auto-retries — the
@@ -211,13 +231,18 @@ export function StickerPackBubble({
     let cancelled = false;
     void (async () => {
       const zipBytes = await reassemblePackZip(transfer);
-      if (zipBytes === null || cancelled) return;
+      if (cancelled) return;
+      if (zipBytes === null) {
+        onMaterializeFailure();
+        return;
+      }
       const entries = await readZipEntries(zipBytes);
       const manifestBytes = entries?.get("manifest.json");
       const parsed =
         manifestBytes === undefined
           ? null
           : parseRelayManifest(manifestBytes);
+      if (!cancelled && parsed === null) onMaterializeFailure();
       if (!cancelled && parsed !== null) {
         setManifest({
           id: parsed.id ?? null,
@@ -231,7 +256,7 @@ export function StickerPackBubble({
     };
     // localPathsKey stands in for the parts' paths landing.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [allBytesLocal, localPathsKey, transfer.transferId, manifest]);
+  }, [allBytesLocal, localPathsKey, transfer.transferId, manifest, materializeRetryNonce]);
 
   const [blobUrl, setBlobUrl] = useState<string | null>(
     () => mediaBlobCache.get(transfer.transferId) ?? null,
@@ -255,7 +280,10 @@ export function StickerPackBubble({
         `chunked ${transfer.kind}: no image load in 5s — blob fallback`,
       );
       void ensureChunkedMediaFile(transfer).then(async (path) => {
-        if (path === null) return;
+        if (path === null) {
+          onMaterializeFailure();
+          return;
+        }
         const url = await blobDisplayUrlFor(
           path,
           chunkedMediaMimeType(transfer.extension),
@@ -303,18 +331,26 @@ export function StickerPackBubble({
       if (transfer.kind === "media") {
         const path = await ensureChunkedMediaFile(transfer);
         if (path === null) {
-          if (!cancelled) requestStaleRepair();
+          if (!cancelled) onMaterializeFailure();
           return;
         }
         if (cancelled) return;
         const url = await displayUrlFor(path).catch(() => null);
-        if (url === null || cancelled) return;
+        if (cancelled) return;
+        if (url === null) {
+          onMaterializeFailure();
+          return;
+        }
         mediaBlobCache.set(transfer.transferId, url);
         setBlobUrl(url);
         return;
       }
       const bytes = await reassemblePackZip(transfer);
-      if (bytes === null || cancelled) return;
+      if (cancelled) return;
+      if (bytes === null) {
+        onMaterializeFailure();
+        return;
+      }
       const ext = transfer.extension ?? "";
       const mime =
         ext === "png" ? "image/png" : ext === "gif" ? "image/gif" : "image/webp";
@@ -329,7 +365,7 @@ export function StickerPackBubble({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [allBytesLocal, localPathsKey, transfer.transferId, transfer.kind, nearViewport, isVideoTransfer]);
+  }, [allBytesLocal, localPathsKey, transfer.transferId, transfer.kind, nearViewport, isVideoTransfer, materializeRetryNonce]);
 
   // HD video first frame: materialize the reassembled file near
   // the viewport and capture one frame through the ffmpeg
@@ -346,7 +382,7 @@ export function StickerPackBubble({
     void (async () => {
       const path = await ensureChunkedMediaFile(transfer);
       if (path === null) {
-        if (!cancelled) requestStaleRepair();
+        if (!cancelled) onMaterializeFailure();
         return;
       }
       if (cancelled) return;
@@ -370,7 +406,7 @@ export function StickerPackBubble({
     };
     // localPathsKey re-runs as chunk bytes land.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isVideoTransfer, allBytesLocal, nearViewport, localPathsKey, transfer.transferId]);
+  }, [isVideoTransfer, allBytesLocal, nearViewport, localPathsKey, transfer.transferId, materializeRetryNonce]);
 
   if (transfer.kind !== "pack") {
     const ext = transfer.extension ?? "";
@@ -379,6 +415,11 @@ export function StickerPackBubble({
       <div
         className={`sticker-pack-bubble${transfer.kind === "media" ? " chunked-media-bubble" : ""}`}
         ref={mediaRef}
+        style={
+          transfer.kind === "media"
+            ? { position: "relative", maxWidth: 350 }
+            : undefined
+        }
       >
         {isVideo ? (
           <button
@@ -391,23 +432,35 @@ export function StickerPackBubble({
               // tile); inline play is only the no-lightbox
               // fallback. A tap that did nothing was the bug
               // (Kristin 2026-12-04).
-              if (onOpenLightbox && transfer.complete) {
+              if (failedParts.length > 0) {
+                for (const part of failedParts) {
+                  onRetry(part.attachment.id, part.messageId);
+                }
+              } else if (materializeFailed) {
+                retryMaterialize();
+              } else if (onOpenLightbox && transfer.complete) {
                 onOpenLightbox(chunkedMediaAttachmentId(transfer));
               }
             }}
             aria-label="Play HD video"
             title="Play HD video"
           >
-            {videoThumb !== null && (
+            {(videoThumb ?? thumbDataUrl(transfer.thumbBase64)) !== null && (
               <>
                 <img
-                  src={videoThumb}
+                  src={videoThumb ?? thumbDataUrl(transfer.thumbBase64) ?? ""}
+                  style={{ opacity: transfer.complete && allBytesLocal ? 1 : 0.5 }}
                   alt=""
                   className="sync-video-thumb"
                   draggable={false}
                 />
                 <span className="sync-video-thumb-dim" aria-hidden="true" />
               </>
+            )}
+            {(failedParts.length > 0 || materializeFailed) && (
+              <span className="sync-attachment-label">
+                Couldn&apos;t load — tap to retry
+              </span>
             )}
             <span className="sync-video-play">
               <PlayOverlayIcon size={44} />
@@ -434,7 +487,10 @@ export function StickerPackBubble({
               onError={() => {
                 // Asset URL didn't serve: blob fallback once.
                 void ensureChunkedMediaFile(transfer).then(async (path) => {
-                  if (path === null) return;
+                  if (path === null) {
+                    onMaterializeFailure();
+                    return;
+                  }
                   const url = await blobDisplayUrlFor(
                     path,
                     chunkedMediaMimeType(transfer.extension),
@@ -492,7 +548,9 @@ export function StickerPackBubble({
                 : undefined
             }
           >
-            {failedParts.length > 0 ? (
+            {thumbDataUrl(transfer.thumbBase64) !== null && !transfer.complete ? (
+              <img src={thumbDataUrl(transfer.thumbBase64) ?? ""} alt="" style={{ width: "100%", height: "100%", objectFit: "cover", opacity: 0.5 }} />
+            ) : failedParts.length > 0 ? (
               <button
                 type="button"
                 onClick={(e) => {
@@ -500,6 +558,16 @@ export function StickerPackBubble({
                   for (const part of failedParts) {
                     onRetry(part.attachment.id, part.messageId);
                   }
+                }}
+              >
+                Couldn't load — Retry
+              </button>
+            ) : materializeFailed ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  retryMaterialize();
                 }}
               >
                 Couldn't load — Retry
@@ -517,9 +585,22 @@ export function StickerPackBubble({
             )}
           </span>
         )}
-        {!transfer.complete && (
+        {!transfer.complete && transfer.kind === "media" ? (
+          <progress
+            value={transfer.parts.length}
+            max={transfer.total}
+            style={{
+              position: "absolute",
+              left: "50%",
+              top: "50%",
+              transform: "translate(-50%, -50%)",
+              width: "55%",
+              height: 12,
+            }}
+          />
+        ) : !transfer.complete ? (
           <progress value={transfer.parts.length} max={transfer.total} />
-        )}
+        ) : null}
         {transfer.caption !== "" && <span>{transfer.caption}</span>}
       </div>
     );
@@ -533,12 +614,17 @@ export function StickerPackBubble({
     !installing;
   const canRetryDownload =
     transfer.incoming && failedParts.length > 0 && !installing;
+  const canRetryLoad = materializeFailed && !installing;
 
   const onAddStickers = async () => {
     if (canRetryDownload) {
       for (const part of failedParts) {
         onRetry(part.attachment.id, part.messageId);
       }
+      return;
+    }
+    if (canRetryLoad) {
+      retryMaterialize();
       return;
     }
     if (!canInstall) return;
@@ -563,14 +649,16 @@ export function StickerPackBubble({
       ? `${manifest.stickerCount} stickers`
       : !transfer.complete
         ? "Waiting for the rest of this pack…"
-        : failedParts.length > 0
-          ? "Couldn't download this pack"
-          : formatBytes(
-              transfer.parts.reduce(
-                (sum, part) => sum + part.attachment.sizeBytes,
-                0,
-              ),
-            );
+        : materializeFailed
+          ? "Couldn't load this pack"
+          : failedParts.length > 0
+            ? "Couldn't download this pack"
+            : formatBytes(
+                transfer.parts.reduce(
+                  (sum, part) => sum + part.attachment.sizeBytes,
+                  0,
+                ),
+              );
 
   return (
     <div className="sticker-pack-bubble" ref={mediaRef}>
@@ -581,11 +669,11 @@ export function StickerPackBubble({
           <span className="sticker-pack-bubble-subtitle">{subtitle}</span>
         </span>
       </div>
-      {transfer.incoming && (
+      {(transfer.incoming || canRetryLoad) && (
         <button
           type="button"
           className="sticker-pack-add-button"
-          disabled={!canInstall && !canRetryDownload}
+          disabled={!canInstall && !canRetryDownload && !canRetryLoad}
           onClick={(e) => {
             e.stopPropagation();
             void onAddStickers();
@@ -596,7 +684,9 @@ export function StickerPackBubble({
             ? "Pack added"
             : installing
               ? "Adding pack…"
-              : "Add Stickers"}
+              : canRetryLoad && !canInstall
+                ? "Retry"
+                : "Add Stickers"}
         </button>
       )}
       {failed && (

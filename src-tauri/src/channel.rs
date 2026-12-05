@@ -92,6 +92,10 @@ const SYNC_MESSAGE_TYPES: &[&str] = &[
     "messages_batch",
     "message_new",
     "message_updated",
+    // E2E edit/delete: a message deleted on the hub (for me or for
+    // everyone) — without this the forwarder silently drops the
+    // frame and the deleted message lingers on this desktop.
+    "message_deleted",
     "conversation_updated",
     "conversation_deleted",
     "hub_status",
@@ -1458,6 +1462,7 @@ mod tests {
             "messages_batch",
             "message_new",
             "message_updated",
+            "message_deleted",
             "conversation_updated",
             "conversation_deleted",
             "hub_status",

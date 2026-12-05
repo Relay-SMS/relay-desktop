@@ -216,6 +216,7 @@ export function computeImageGroups(
       images =
         transfer.kind === "media" &&
         transfer.complete &&
+        !transfer.decryptFailed &&
         mimeType.startsWith("image/") &&
         mimeType !== "image/gif" &&
         !message.decryptFailed &&

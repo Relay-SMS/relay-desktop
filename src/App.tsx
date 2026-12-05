@@ -70,6 +70,10 @@ import {
   lightboxItems,
 } from "./lib/lightbox";
 import { MOCK_CONVERSATIONS, MOCK_MESSAGES } from "./lib/mockData";
+import {
+  previewAfterMessageChange,
+  type DeleteMessageScope,
+} from "./lib/messageEditDelete";
 import type { SettingsSectionId } from "./lib/settingsSections";
 import {
   CATEGORY_ORDER,
@@ -308,6 +312,8 @@ const ACTION_ERROR_TITLES: Record<string, string> = {
   set_muted: "Couldn't change the mute",
   set_blocked: "Couldn't change the block",
   set_reaction: "Couldn't send the reaction",
+  edit_message: "Couldn't edit the message",
+  delete_message: "Couldn't delete the message",
   set_pinned_message: "Couldn't pin this message",
   set_category_muted: "Couldn't change the category mute",
   set_maps_provider: "Couldn't change the maps app",
@@ -1102,6 +1108,14 @@ function App() {
     >
   >(new Map());
 
+  // E2E edit/delete backups: the row before the optimistic change
+  // (plus the pin a delete took with it), restored when the hub
+  // refuses. Cleared by the confirming push.
+  const messageEditBackupRef = useRef<Map<string, Message>>(new Map());
+  const messageDeleteBackupRef = useRef<
+    Map<string, { message: Message; pinned?: PinnedEntry }>
+  >(new Map());
+
   // Slice 3: ids of messages this session sent (optimistic `local-` ids
   // and their reconciled real ids) — a failed one is tappable to retry.
   // Anything else failed (sent from the phone, or before the last
@@ -1132,6 +1146,72 @@ function App() {
   // the phone is the source of truth.
   const [pinnedByConversation, setPinnedByConversation] =
     useState<Record<string, PinnedEntry>>(loadPinned);
+
+  /**
+   * Recompute one conversation's list preview after its latest
+   * message was edited/deleted, from the thread as it now stands.
+   * The hub's `conversation_updated` echo overwrites this with its
+   * own preview; until it lands, a deleted/edited text must not
+   * linger in the list (or list search, which reads the preview).
+   */
+  const refreshConversationPreview = (
+    conversationId: string,
+    messagesAfter: Message[],
+    changed: { timestamp: number; previousBody: string },
+  ) => {
+    const conversation = conversationsRef.current.find(
+      (c) => c.id === conversationId,
+    );
+    if (conversation === undefined) return;
+    const preview = previewAfterMessageChange(
+      messagesAfter,
+      changed,
+      conversation.lastMessage,
+      conversation.lastMessageAt,
+    );
+    if (preview === null) return;
+    setConversations((prev) =>
+      prev.map((c) =>
+        c.id === conversationId ? { ...c, ...preview } : c,
+      ),
+    );
+  };
+
+  /**
+   * Clear the per-message/per-attachment UI state a deleted
+   * message owned: its pin, retry mark, download progress/failed/
+   * empty marks, sticker classification, and an open lightbox on
+   * one of its attachments. Thread/search/detail surfaces derive
+   * from `messagesById`, so removing the row clears those.
+   */
+  const clearDeletedMessageState = (
+    conversationId: string,
+    messageId: string,
+    attachmentIds: string[],
+  ) => {
+    setPinnedByConversation((prev) => {
+      if (prev[conversationId]?.messageId !== messageId) return prev;
+      const next = { ...prev };
+      delete next[conversationId];
+      return next;
+    });
+    setRetryableIds((prev) => prev.filter((id) => id !== messageId));
+    if (attachmentIds.length > 0) {
+      const gone = new Set(attachmentIds);
+      setAttachmentProgress((prev) => {
+        if (!attachmentIds.some((id) => id in prev)) return prev;
+        const next = { ...prev };
+        for (const id of attachmentIds) delete next[id];
+        return next;
+      });
+      setFailedAttachmentIds((prev) => prev.filter((id) => !gone.has(id)));
+      setEmptyAttachmentIds((prev) => prev.filter((id) => !gone.has(id)));
+      setStickerIds((prev) => prev.filter((id) => !gone.has(id)));
+      setLightboxAttachmentId((prev) =>
+        prev !== null && gone.has(prev) ? null : prev,
+      );
+    }
+  };
 
   // Sync state, owned by the engine (`src/lib/sync.ts`): the dialog,
   // the mode prompt, and the error variant all read from here.
@@ -2211,13 +2291,59 @@ function App() {
           })();
         }
       },
-      onMessageUpdated: (conversationId, messageId, patch) =>
+      onMessageUpdated: (conversationId, messageId, patch) => {
+        const thread = messagesByIdRef.current[conversationId] ?? [];
+        const previous = thread.find((m) => m.id === messageId);
         setMessagesById((prev) => ({
           ...prev,
           [conversationId]: (prev[conversationId] ?? []).map((m) =>
             m.id === messageId ? { ...m, ...patch } : m,
           ),
-        })),
+        }));
+        // An E2E edit landed (the peer's, another device's, or the
+        // confirmation of this desktop's own): the backup is done,
+        // and the list preview follows the new body at once.
+        if (patch.body !== undefined || patch.editedAt !== undefined) {
+          messageEditBackupRef.current.delete(messageId);
+          if (previous !== undefined) {
+            refreshConversationPreview(
+              conversationId,
+              thread.map((m) =>
+                m.id === messageId ? { ...m, ...patch } : m,
+              ),
+              {
+                timestamp: previous.timestamp,
+                previousBody: previous.body,
+              },
+            );
+          }
+        }
+      },
+      onMessageDeleted: (conversationId, messageId, attachmentIds) => {
+        const thread = messagesByIdRef.current[conversationId] ?? [];
+        const previous =
+          thread.find((m) => m.id === messageId) ??
+          messageDeleteBackupRef.current.get(messageId)?.message;
+        messageDeleteBackupRef.current.delete(messageId);
+        messageEditBackupRef.current.delete(messageId);
+        setMessagesById((prev) => ({
+          ...prev,
+          [conversationId]: (prev[conversationId] ?? []).filter(
+            (m) => m.id !== messageId,
+          ),
+        }));
+        clearDeletedMessageState(conversationId, messageId, attachmentIds);
+        if (previous !== undefined) {
+          refreshConversationPreview(
+            conversationId,
+            thread.filter((m) => m.id !== messageId),
+            {
+              timestamp: previous.timestamp,
+              previousBody: previous.body,
+            },
+          );
+        }
+      },
       onConversationRead: (conversationId) => {
         setConversations((prev) =>
           prev.map((c) =>
@@ -2834,6 +2960,81 @@ function App() {
                 : m,
             ),
           }));
+          setDialog({
+            kind: "action-error",
+            title: ACTION_ERROR_TITLES[action] ?? "Change not applied",
+            body: info.message,
+          });
+          return;
+        }
+        if (action === "edit_message" && info.messageId) {
+          const backup = messageEditBackupRef.current.get(info.messageId);
+          messageEditBackupRef.current.delete(info.messageId);
+          if (backup !== undefined) {
+            const messageId = info.messageId;
+            const thread =
+              messagesByIdRef.current[backup.conversationId] ?? [];
+            setMessagesById((prev) => ({
+              ...prev,
+              [backup.conversationId]: (
+                prev[backup.conversationId] ?? []
+              ).map((m) =>
+                m.id === messageId
+                  ? {
+                      ...m,
+                      body: backup.body,
+                      edited: backup.edited,
+                      editedAt: backup.editedAt,
+                      editRevision: backup.editRevision,
+                      e2eMessageId: backup.e2eMessageId,
+                    }
+                  : m,
+              ),
+            }));
+            refreshConversationPreview(
+              backup.conversationId,
+              thread.map((m) =>
+                m.id === messageId ? { ...m, body: backup.body } : m,
+              ),
+              { timestamp: backup.timestamp, previousBody: "" },
+            );
+          }
+          setDialog({
+            kind: "action-error",
+            title: ACTION_ERROR_TITLES[action] ?? "Change not applied",
+            body: info.message,
+          });
+          return;
+        }
+        if (action === "delete_message" && info.messageId) {
+          const backup = messageDeleteBackupRef.current.get(info.messageId);
+          messageDeleteBackupRef.current.delete(info.messageId);
+          if (backup !== undefined) {
+            const { message } = backup;
+            const thread =
+              messagesByIdRef.current[message.conversationId] ?? [];
+            const restored = thread.some((m) => m.id === message.id)
+              ? thread
+              : [...thread, message].sort(
+                  (a, b) => a.timestamp - b.timestamp,
+                );
+            setMessagesById((prev) => ({
+              ...prev,
+              [message.conversationId]: restored,
+            }));
+            if (backup.pinned !== undefined) {
+              const pinned = backup.pinned;
+              setPinnedByConversation((prev) =>
+                prev[message.conversationId] === undefined
+                  ? { ...prev, [message.conversationId]: pinned }
+                  : prev,
+              );
+            }
+            refreshConversationPreview(message.conversationId, restored, {
+              timestamp: message.timestamp,
+              previousBody: "",
+            });
+          }
           setDialog({
             kind: "action-error",
             title: ACTION_ERROR_TITLES[action] ?? "Change not applied",
@@ -4927,26 +5128,193 @@ function App() {
     return true;
   };
 
-  const deleteMessage = (conversationId: string, messageId: string) => {
-    // Round 36: a note entry deletes through the note path (the
-    // phone deletes it too — unlike a conversation message, which
-    // is local-only).
+  /**
+   * Edit one of the user's own encrypted text messages (the bubble
+   * menu, E2E only — the menu gates eligibility, the hub validates
+   * again). Optimistic like a note edit: the bubble + preview show
+   * the new text at once, backed up for a revert. An invoke failure
+   * reverts here and returns the error so the composer keeps the
+   * edit open; a later hub refusal reverts via `onActionReverted`.
+   */
+  const editMessage = async (
+    conversationId: string,
+    messageId: string,
+    body: string,
+  ): Promise<{ ok: true } | { ok: false; message: string }> => {
+    if (!isTauri()) {
+      return { ok: false, message: "Editing a message needs the desktop app." };
+    }
+    const thread = messagesById[conversationId] ?? [];
+    const current = thread.find((m) => m.id === messageId);
+    if (current === undefined) {
+      return { ok: false, message: "That message is gone." };
+    }
+    if (!messageEditBackupRef.current.has(messageId)) {
+      messageEditBackupRef.current.set(messageId, current);
+    }
+    const trimmed = body.trim();
+    const optimistic: Message = {
+      ...current,
+      body: trimmed,
+      edited: true,
+      editedAt: Date.now(),
+      editRevision: (current.editRevision ?? 0) + 1,
+    };
+    setMessagesById((prev) => ({
+      ...prev,
+      [conversationId]: (prev[conversationId] ?? []).map((m) =>
+        m.id === messageId ? optimistic : m,
+      ),
+    }));
+    refreshConversationPreview(
+      conversationId,
+      thread.map((m) => (m.id === messageId ? optimistic : m)),
+      { timestamp: current.timestamp, previousBody: current.body },
+    );
+    const result = await engineRef.current?.editMessage(current, trimmed);
+    if (!result || !result.ok) {
+      const backup = messageEditBackupRef.current.get(messageId);
+      messageEditBackupRef.current.delete(messageId);
+      if (backup !== undefined) {
+        setMessagesById((prev) => ({
+          ...prev,
+          [conversationId]: (prev[conversationId] ?? []).map((m) =>
+            m.id === messageId
+              ? {
+                  ...m,
+                  body: backup.body,
+                  edited: backup.edited,
+                  editedAt: backup.editedAt,
+                  editRevision: backup.editRevision,
+                  e2eMessageId: backup.e2eMessageId,
+                }
+              : m,
+          ),
+        }));
+        refreshConversationPreview(
+          conversationId,
+          thread,
+          { timestamp: backup.timestamp, previousBody: "" },
+        );
+      }
+      return {
+        ok: false,
+        message:
+          result && !result.ok && result.message !== "not connected"
+            ? result.message
+            : "Couldn't reach your phone — the edit wasn't saved.",
+      };
+    }
+    return { ok: true };
+  };
+
+  /**
+   * Delete one message. A note entry deletes through the note
+   * path. An unsent (`local-`) row is dropped locally and its
+   * pending send with it — if the send lands anyway the engine
+   * deletes it for me on the hub instead of resurrecting it. A
+   * synced message deletes through the hub: `me` removes it from
+   * the user's own devices, `everyone` also for the peer (own
+   * encrypted text only). Optimistic, backed up for a revert; an
+   * invoke failure restores here and returns the error (the
+   * delete dialog stays open), a hub refusal reverts via
+   * `onActionReverted`.
+   */
+  const deleteMessage = async (
+    conversationId: string,
+    messageId: string,
+    scope: DeleteMessageScope = "me",
+  ): Promise<{ ok: true } | { ok: false; message: string }> => {
     if (isNoteRowId(conversationId)) {
       deleteNoteMessage(conversationId, messageId);
-      return;
+      return { ok: true };
+    }
+    const thread = messagesById[conversationId] ?? [];
+    const current = thread.find((m) => m.id === messageId);
+    if (current === undefined) return { ok: true };
+    if (messageId.startsWith("local-")) {
+      setMessagesById((prev) => ({
+        ...prev,
+        [conversationId]: (prev[conversationId] ?? []).filter(
+          (m) => m.id !== messageId,
+        ),
+      }));
+      clearDeletedMessageState(conversationId, messageId, []);
+      refreshConversationPreview(
+        conversationId,
+        thread.filter((m) => m.id !== messageId),
+        { timestamp: current.timestamp, previousBody: current.body },
+      );
+      engineRef.current?.dropPendingSend(messageId);
+      return { ok: true };
+    }
+    if (!isTauri()) {
+      return {
+        ok: false,
+        message: "Deleting a message needs the desktop app.",
+      };
+    }
+    if (!messageDeleteBackupRef.current.has(messageId)) {
+      const pinned = pinnedByConversation[conversationId];
+      messageDeleteBackupRef.current.set(messageId, {
+        message: current,
+        ...(pinned?.messageId === messageId ? { pinned } : {}),
+      });
     }
     setMessagesById((prev) => ({
       ...prev,
-      [conversationId]: (prev[conversationId] ?? []).filter((m) => m.id !== messageId),
+      [conversationId]: (prev[conversationId] ?? []).filter(
+        (m) => m.id !== messageId,
+      ),
     }));
-    // Deleting the pinned message clears the pin with it (local-only —
-    // message deletion doesn't sync in Slice 3).
-    setPinnedByConversation((prev) => {
-      if (prev[conversationId]?.messageId !== messageId) return prev;
-      const next = { ...prev };
-      delete next[conversationId];
-      return next;
-    });
+    clearDeletedMessageState(
+      conversationId,
+      messageId,
+      (current.syncAttachments ?? []).map((a) => a.id),
+    );
+    refreshConversationPreview(
+      conversationId,
+      thread.filter((m) => m.id !== messageId),
+      { timestamp: current.timestamp, previousBody: current.body },
+    );
+    const result = await engineRef.current?.deleteMessage(current, scope);
+    if (!result || !result.ok) {
+      const backup = messageDeleteBackupRef.current.get(messageId);
+      messageDeleteBackupRef.current.delete(messageId);
+      if (backup !== undefined) {
+        setMessagesById((prev) => {
+          const list = prev[conversationId] ?? [];
+          return {
+            ...prev,
+            [conversationId]: list.some((m) => m.id === messageId)
+              ? list
+              : [...list, backup.message].sort(
+                  (a, b) => a.timestamp - b.timestamp,
+                ),
+          };
+        });
+        if (backup.pinned !== undefined) {
+          const pinned = backup.pinned;
+          setPinnedByConversation((prev) =>
+            prev[conversationId] === undefined
+              ? { ...prev, [conversationId]: pinned }
+              : prev,
+          );
+        }
+        refreshConversationPreview(conversationId, thread, {
+          timestamp: current.timestamp,
+          previousBody: "",
+        });
+      }
+      return {
+        ok: false,
+        message:
+          result && !result.ok && result.message !== "not connected"
+            ? result.message
+            : "Couldn't reach your phone — the message wasn't deleted.",
+      };
+    }
+    return { ok: true };
   };
 
   /** Pin a message in its thread (Slice 3 write-back, second tier). */
@@ -5894,6 +6262,7 @@ function App() {
             onSaveNoteMessage={saveNoteMessage}
             onSaveNoteMedia={saveNoteMedia}
             onEditNoteMessage={editNoteMessage}
+            onEditMessage={editMessage}
             attachmentProgress={attachmentProgress}
             failedAttachments={failedAttachmentSet}
             emptyAttachments={emptyAttachmentSet}

@@ -1,6 +1,6 @@
 /**
  * SQLite cache API. The local cache lives in `relay.db` (schema in
- * `src-tauri/src/db.rs`, v14). The hub phone is the source of truth; this
+ * `src-tauri/src/db.rs`, v17). The hub phone is the source of truth; this
  * database only ever holds copies synced down from it — except rows
  * restored from a backup file (round 50, part 5), which are local-only
  * until the phone claims them (see the `restored` flag, schema v11:
@@ -126,6 +126,12 @@ interface MessageRow {
   encrypted?: number | null;
   /** E2E (schema v7) — absent on pre-migration rows. */
   decrypt_failed?: number | null;
+  /** E2E edit/delete (schema v17) — absent on pre-migration rows. */
+  e2e_message_id?: string | null;
+  /** E2E edit (schema v17) — absent on pre-migration rows. */
+  edited_at?: number | null;
+  /** E2E edit (schema v17) — absent on pre-migration rows. */
+  edit_revision?: number | null;
 }
 
 /** Rows of the `attachments` table, exactly as SQLite returns them. */
@@ -139,6 +145,7 @@ interface AttachmentRow {
   height: number | null;
   duration_ms: number | null;
   local_path: string | null;
+  thumb_base64?: string | null;
 }
 
 /** Rows of the `sync_state` table, exactly as SQLite returns them. */
@@ -274,6 +281,7 @@ function rowToAttachment(row: AttachmentRow): SyncAttachment {
     height: row.height,
     durationMs: row.duration_ms,
     localPath: row.local_path,
+    thumbBase64: row.thumb_base64 ?? null,
   };
 }
 
@@ -313,6 +321,17 @@ function rowToMessage(
     // reads as false everywhere the flags are consumed.
     encrypted: row.encrypted === 1,
     decryptFailed: row.decrypt_failed === 1,
+    // E2E edit/delete (schema v17): absent on pre-migration rows —
+    // no edit/delete-for-everyone until the hub re-sends the fields.
+    ...(row.e2e_message_id !== null && row.e2e_message_id !== undefined
+      ? { e2eMessageId: row.e2e_message_id }
+      : {}),
+    ...(row.edited_at !== null && row.edited_at !== undefined
+      ? { editedAt: row.edited_at, edited: true }
+      : {}),
+    ...(row.edit_revision !== null && row.edit_revision !== undefined
+      ? { editRevision: row.edit_revision }
+      : {}),
   };
 }
 
@@ -643,6 +662,12 @@ const MESSAGE_COLUMNS = [
   // E2E (schema v7): wire-owned, like the rest of the row.
   "encrypted",
   "decrypt_failed",
+  // E2E edit/delete (schema v17): wire-owned; the upsert below
+  // guards body/edited_at/edit_revision by revision so a stale
+  // batch never overwrites a newer edit.
+  "e2e_message_id",
+  "edited_at",
+  "edit_revision",
 ];
 
 /**
@@ -660,6 +685,23 @@ export async function upsertMessages(messages: Message[]): Promise<void> {
       // must not erase a first-read stamp already stored.
       if (c === "read_at") {
         return "read_at = COALESCE(excluded.read_at, messages.read_at)";
+      }
+      if (c === "body" || c === "edited_at" || c === "edit_revision") {
+        // Edit revisions are monotonic: a batch row carrying an
+        // older revision than the stored one (a page fetched
+        // before a live edit landed) must not resurrect the old
+        // body or clear the Edited marker.
+        return (
+          `${c} = CASE WHEN excluded.edit_revision IS NOT NULL ` +
+          "AND messages.edit_revision IS NOT NULL " +
+          `AND excluded.edit_revision < messages.edit_revision ` +
+          `THEN messages.${c} ELSE excluded.${c} END`
+        );
+      }
+      if (c === "e2e_message_id") {
+        // The id is stable once known — a row from an older hub
+        // (field absent) must not clear it.
+        return "e2e_message_id = COALESCE(excluded.e2e_message_id, messages.e2e_message_id)";
       }
       if (c === "status") {
         return (
@@ -697,6 +739,9 @@ export async function upsertMessages(messages: Message[]): Promise<void> {
         m.syncAttachments?.length ?? 0,
         m.encrypted ? 1 : 0,
         m.decryptFailed ? 1 : 0,
+        m.e2eMessageId ?? null,
+        m.editedAt ?? null,
+        m.editRevision ?? null,
       );
       if (m.syncAttachments) attachments.push(...m.syncAttachments);
     }
@@ -720,6 +765,7 @@ const ATTACHMENT_COLUMNS = [
   "height",
   "duration_ms",
   "local_path",
+  "thumb_base64",
 ];
 
 /**
@@ -734,8 +780,8 @@ export async function upsertAttachments(
   const db = await getDb();
   const update = ATTACHMENT_COLUMNS.slice(1)
     .map((c) =>
-      c === "local_path"
-        ? "local_path = COALESCE(excluded.local_path, attachments.local_path)"
+      c === "local_path" || c === "thumb_base64"
+        ? `${c} = COALESCE(excluded.${c}, attachments.${c})`
         : `${c} = excluded.${c}`,
     )
     .join(", ");
@@ -753,6 +799,7 @@ export async function upsertAttachments(
         a.height,
         a.durationMs,
         a.localPath,
+        a.thumbBase64 ?? null,
       );
     }
     await db.execute(
@@ -974,6 +1021,9 @@ export async function insertMessagesIgnore(messages: Message[]): Promise<number>
         0,
         m.encrypted ? 1 : 0,
         m.decryptFailed ? 1 : 0,
+        m.e2eMessageId ?? null,
+        m.editedAt ?? null,
+        m.editRevision ?? null,
       );
     }
     const result = await db.execute(
@@ -1124,6 +1174,14 @@ export interface MessageFieldPatch {
   starred?: boolean;
   /** Round 69, item 3(a) — the peer's first-read time (epoch ms). */
   readAt?: number | null;
+  /** E2E edit — the edited body. */
+  body?: string;
+  /** E2E edit — when it was edited (epoch ms; null clears). */
+  editedAt?: number | null;
+  /** E2E edit — the hub's edit counter (null clears). */
+  editRevision?: number | null;
+  /** E2E edit/delete — the hub's stable encrypted-message id. */
+  e2eMessageId?: string | null;
 }
 
 export async function updateMessageFields(
@@ -1161,12 +1219,65 @@ export async function updateMessageFields(
     sets.push(`starred = $${n++}`);
     values.push(patch.starred ? 1 : 0);
   }
+  if (patch.body !== undefined) {
+    sets.push(`body = $${n++}`);
+    values.push(patch.body);
+  }
+  if (patch.editedAt !== undefined) {
+    sets.push(`edited_at = $${n++}`);
+    values.push(patch.editedAt);
+  }
+  if (patch.editRevision !== undefined) {
+    sets.push(`edit_revision = $${n++}`);
+    values.push(patch.editRevision);
+  }
+  if (patch.e2eMessageId !== undefined) {
+    sets.push(`e2e_message_id = $${n++}`);
+    values.push(patch.e2eMessageId);
+  }
   if (sets.length === 0) return;
   values.push(id);
   const db = await getDb();
   await db.execute(
     `UPDATE messages SET ${sets.join(", ")} WHERE id = $${n}`,
     values,
+  );
+}
+
+/**
+ * Delete one message row and its attachment rows (E2E delete /
+ * delete-for-me). Returns the attachment ids + cached file paths so the
+ * caller can remove the bytes once the delete is confirmed — the
+ * files deliberately outlive an optimistic delete, so a hub
+ * refusal can restore the row with its media intact.
+ */
+export async function deleteMessageRow(
+  id: string,
+): Promise<{ id: string; localPath: string | null }[]> {
+  const db = await getDb();
+  const rows = await db.select<{ id: string; local_path: string | null }[]>(
+    "SELECT id, local_path FROM attachments WHERE message_id = $1",
+    [id],
+  );
+  await db.execute("DELETE FROM attachments WHERE message_id = $1", [id]);
+  await db.execute("DELETE FROM messages WHERE id = $1", [id]);
+  return rows.map((row) => ({ id: row.id, localPath: row.local_path }));
+}
+
+/**
+ * Set one conversation's list preview (text + time) — the local
+ * recompute after an edit/delete of its latest message, until the
+ * hub's `conversation_updated` echo overwrites it.
+ */
+export async function updateConversationPreview(
+  id: string,
+  lastMessage: string,
+  lastMessageAt: number,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    "UPDATE conversations SET last_message = $1, last_message_at = $2 WHERE id = $3",
+    [lastMessage, lastMessageAt, id],
   );
 }
 

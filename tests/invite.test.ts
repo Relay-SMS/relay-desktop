@@ -18,12 +18,12 @@ describe("INVITE_TEXT", () => {
   test("is the exact approved invite wording with the Relay site", () => {
     assert.equal(
       INVITE_TEXT,
-      "Join me on Relay for private SMS messaging across your devices. https://getrelaysms.com",
+      "Join me on Relay for private SMS messaging across your devices. https://getrelaysms.com/download/",
     );
   });
 
   test("ends with the Relay website link", () => {
-    assert.ok(INVITE_TEXT.endsWith("https://getrelaysms.com"));
+    assert.ok(INVITE_TEXT.endsWith("https://getrelaysms.com/download/"));
   });
 });
 

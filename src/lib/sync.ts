@@ -45,6 +45,7 @@ import {
   cacheRelativePath,
   cachedAvatarOk,
   deleteAttachmentFile,
+  thumbnailPathFor,
   displayUrlFor,
   isAvatarId,
   isNoteAttachmentId,
@@ -97,13 +98,15 @@ import {
   type ContactRow,
   type StaleAvatar,
 } from "./contacts";
-import { diag } from "./diag"; // Error log (local-only, see src/lib/diag.ts)
+import { diag } from "./diag";
+import { validThumbBase64 } from "./thumb"; // Error log (local-only, see src/lib/diag.ts)
 import { dialViaHfp } from "./hfp";
 import {
   countMessages,
   clearLocalAvatar,
   deleteContactPhones,
   deleteConversation,
+  deleteMessageRow,
   getConversation,
   getMessageById,
   getSyncState,
@@ -121,6 +124,7 @@ import {
   setConversationFrontier,
   setLocalAvatar,
   setStickyCategory,
+  updateConversationPreview,
   updateMessageFields,
   upsertContactPhones,
   upsertConversations,
@@ -148,8 +152,10 @@ import {
   conversationAction,
   createConversation as invokeCreateConversation,
   createNote as invokeCreateNote,
+  deleteMessage as invokeDeleteMessage,
   deleteNote as invokeDeleteNote,
   deleteNoteMessage as invokeDeleteNoteMessage,
+  editMessage as invokeEditMessage,
   dialRequest as invokeDialRequest,
   editNoteMessage as invokeEditNoteMessage,
   markAllRead as invokeMarkAllRead,
@@ -203,6 +209,10 @@ import {
 } from "./mediaPrep";
 import { formatPhoneNumberForDisplay } from "./phoneFormat";
 import { voiceLabel } from "./voiceRecorder";
+import {
+  previewAfterMessageChange,
+  type DeleteMessageScope,
+} from "./messageEditDelete";
 import { stickerSvgUrl } from "./twemoji";
 import {
   parseStickerPackFileChunk,
@@ -1110,7 +1120,7 @@ export interface SyncEngineCallbacks {
   ) => void;
   /** One live message arrived. */
   onMessageNew: (message: Message) => void;
-  /** One message's state changed (status / reaction / read / starred). */
+  /** One message's state changed (status / reaction / read / starred / E2E edit). */
   onMessageUpdated: (
     conversationId: string,
     messageId: string,
@@ -1124,8 +1134,26 @@ export interface SyncEngineCallbacks {
         | "reactionIsOwn"
         | "read"
         | "starred"
+        | "body"
+        | "edited"
+        | "editedAt"
+        | "editRevision"
+        | "e2eMessageId"
       >
     >,
+  ) => void;
+  /**
+   * One message was deleted on the hub (`message_deleted` — for me
+   * or for everyone, from any of the user's devices or the peer).
+   * The cache row + attachment files are already gone; the app
+   * drops the row from thread/preview/search state.
+   * `attachmentIds` names the media that went with it, so download
+   * progress / sticker / lightbox state can clear too.
+   */
+  onMessageDeleted: (
+    conversationId: string,
+    messageId: string,
+    attachmentIds: string[],
   ) => void;
   /** The phone marked a whole conversation read (`unread: 0`). */
   onConversationRead: (conversationId: string) => void;
@@ -1489,6 +1517,8 @@ const WRITE_BACK_ACTIONS: ReadonlySet<string> = new Set([
   "set_blocked",
   "set_reaction",
   "set_pinned_message",
+  "edit_message",
+  "delete_message",
   "set_category_muted",
   "set_maps_provider",
   // Round 62: the per-chat accent write — a `conversation_id`
@@ -1557,6 +1587,7 @@ function mapWireAttachment(
     width: asNumberOrNull(value.width),
     height: asNumberOrNull(value.height),
     durationMs: asNumberOrNull(value.duration_ms),
+    thumbBase64: validThumbBase64(value.thumb_base64),
     // Metadata only in Slice 2 — no bytes yet.
     localPath: null,
   };
@@ -1710,6 +1741,16 @@ export function mapWireMessage(
     // E2E (§9.1): omitted by older hubs — `asBool` defaults to false.
     encrypted: asBool(value.encrypted),
     decryptFailed: asBool(value.decrypt_failed),
+    // E2E edit/delete: omitted by older hubs / plain messages.
+    ...(asString(value.e2e_message_id, "") !== ""
+      ? { e2eMessageId: asString(value.e2e_message_id, "") }
+      : {}),
+    ...(asNumberOrNull(value.edited_at) !== null
+      ? { editedAt: asNumberOrNull(value.edited_at), edited: true }
+      : {}),
+    ...(asNumberOrNull(value.edit_revision) !== null
+      ? { editRevision: asNumberOrNull(value.edit_revision) }
+      : {}),
     // Slice 3 §2.3: present only on messages this desktop sent — the
     // key that reconciles a live push with its optimistic row.
     ...(asString(value.client_message_id, "") !== ""
@@ -1742,7 +1783,7 @@ function mapWireNoteAttachment(
   if (attachment === null) return null;
   // A note attachment: its cached bytes are the AES-256-GCM envelope
   // (§3.3), and its id lives in the note-attachment id space.
-  return { ...attachment, isNote: true };
+  return { ...attachment, isNote: true, thumbBase64: null };
 }
 
 /** One NOTE payload (§4.1): the hub's note row, stringified ids. */
@@ -2438,6 +2479,37 @@ export class SyncEngine {
    */
   private pendingCancelsById = new Set<string>();
 
+  // E2E edit/delete — optimistic actions awaiting the hub's word,
+  // by message id. The value is the pre-action row: an invoke
+  // failure or an `action_result` refusal restores it (cache +
+  // React via `onActionReverted`), and a delete's attachment files
+  // are removed only once the hub confirms. The `action_result`
+  // for these actions carries no conversation id, so the map is
+  // also how a refusal finds its conversation.
+  private pendingEdits = new Map<string, Message>();
+  private pendingDeletes = new Map<
+    string,
+    {
+      message: Message;
+      attachments: { id: string; localPath: string | null }[];
+    }
+  >();
+  /**
+   * Message ids deleted this session (optimistically, or by a
+   * `message_deleted` push): a batch / live push / update that was
+   * already in flight when the delete landed must never resurrect
+   * the row. A refused delete removes its id again. Bounded FIFO —
+   * after a restart the hub simply never re-sends the message, so
+   * the set only has to cover in-flight frames.
+   */
+  private deletedMessageIds = new Set<string>();
+  /**
+   * Client keys of optimistic sends the user deleted before their
+   * ack: if the send lands anyway, the real row is deleted-for-me
+   * on the hub and never shown (see `dropPendingSend`).
+   */
+  private droppedSendKeys = new Set<string>();
+
   constructor(callbacks: SyncEngineCallbacks) {
     this.callbacks = callbacks;
     // Round 36: fill in no-ops for any note callback the caller
@@ -2468,6 +2540,8 @@ export class SyncEngine {
       // Round 57: the same for the maps-provider callback — older
       // tests predate it.
       "onMapsProvider",
+      // E2E edit/delete: the same for the delete callback.
+      "onMessageDeleted",
     ] as const) {
       if (typeof cb[key] !== "function") cb[key] = () => {};
     }
@@ -3042,6 +3116,11 @@ export class SyncEngine {
     // The wipe drops the optimistic rows from React state too, so
     // their pending entries (and any retry) go with them.
     this.pendingSends.clear();
+    // E2E edit/delete state is keyed by the old hub's message ids.
+    this.pendingEdits.clear();
+    this.pendingDeletes.clear();
+    this.deletedMessageIds.clear();
+    this.droppedSendKeys.clear();
     this.reconciledSends.clear();
     this.pendingMediaSends.clear();
     this.linkingMedia.clear();
@@ -5497,6 +5576,249 @@ export class SyncEngine {
     }
   }
 
+  /**
+   * Drop an optimistic (`local-`) send the user deleted before its
+   * ack — no frame yet (the hub may never have stored it). If the
+   * ack / live push / batch still brings the real row, it is
+   * deleted-for-me on the hub and never shown, so the delete does
+   * not resurrect. A no-op for unknown ids.
+   */
+  dropPendingSend(messageId: string): void {
+    for (const [key, pending] of this.pendingSends) {
+      if (pending.id !== messageId) continue;
+      this.pendingSends.delete(key);
+      this.pendingMediaSends.delete(key);
+      this.droppedSendKeys.add(key);
+      while (this.droppedSendKeys.size > 200) {
+        const oldest = this.droppedSendKeys.values().next().value;
+        if (oldest === undefined) break;
+        this.droppedSendKeys.delete(oldest);
+      }
+      return;
+    }
+  }
+
+  /** A dropped send landed anyway: delete it for me, never show it. */
+  private async discardDroppedSend(message: Message): Promise<void> {
+    if (message.clientMessageId !== undefined) {
+      this.droppedSendKeys.delete(message.clientMessageId);
+    }
+    this.tombstoneMessage(message.id);
+    await invokeDeleteMessage(message.id, "me").catch(() => {});
+  }
+
+  /**
+   * Edit one of the user's own encrypted text messages. Optimistic
+   * in the cache (new body + Edited marker at once, revision bumped
+   * so a stale batch cannot overwrite it); the hub confirms with
+   * `message_updated` (authoritative body / `edited_at` /
+   * `edit_revision`) or refuses with `action_result`, which
+   * restores the backup here and reverts React via
+   * `onActionReverted`. An invoke failure (frame never left)
+   * restores the cache and returns `{ok: false}` instead — the
+   * caller reverts React and keeps the composer open, like a note
+   * edit. The returned `{ok}` only says whether the frame LEFT.
+   */
+  async editMessage(
+    message: Message,
+    body: string,
+  ): Promise<{ ok: true } | { ok: false; message: string }> {
+    const trimmed = body.trim();
+    if (trimmed === "") {
+      return { ok: false, message: "Write something first." };
+    }
+    if (!this.pendingEdits.has(message.id)) {
+      this.pendingEdits.set(message.id, message);
+    }
+    await updateMessageFields(message.id, {
+      body: trimmed,
+      editedAt: Date.now(),
+      editRevision: (message.editRevision ?? 0) + 1,
+    }).catch(() => {});
+    await this.refreshPreviewAfterChange(message.conversationId, {
+      timestamp: message.timestamp,
+      previousBody: message.body,
+    });
+    try {
+      await invokeEditMessage(message.id, trimmed);
+    } catch (err) {
+      await this.restorePendingEdit(message.id);
+      return {
+        ok: false,
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      };
+    }
+    return { ok: true };
+  }
+
+  /**
+   * Delete one message (`me`: the user's own devices only;
+   * `everyone`: also the peer — own encrypted text only, the hub
+   * validates). Optimistic: the cache row goes at once and the id
+   * is tombstoned, so an in-flight batch/push cannot resurrect it;
+   * the attachment FILES stay until the hub confirms
+   * (`message_deleted` / `action_result` ok), so a refusal can
+   * restore the row with its media intact. A refusal restores the
+   * cache here and reverts React via `onActionReverted`; an invoke
+   * failure restores and returns `{ok: false}` for the caller.
+   */
+  async deleteMessage(
+    message: Message,
+    scope: DeleteMessageScope,
+  ): Promise<{ ok: true } | { ok: false; message: string }> {
+    if (this.pendingDeletes.has(message.id)) return { ok: true };
+    this.tombstoneMessage(message.id);
+    const dbAttachments = await deleteMessageRow(message.id).catch(() => []);
+    // Merge the in-memory attachment paths too — a row the cache
+    // never held still has files to clean up on confirmation.
+    const attachments = [...dbAttachments];
+    for (const attachment of message.syncAttachments ?? []) {
+      if (!attachments.some((a) => a.id === attachment.id)) {
+        attachments.push({ id: attachment.id, localPath: attachment.localPath });
+      }
+    }
+    this.pendingDeletes.set(message.id, { message, attachments });
+    for (const attachment of message.syncAttachments ?? []) {
+      this.downloader.cancelDownload(attachment.id);
+    }
+    await this.refreshPreviewAfterChange(message.conversationId, {
+      timestamp: message.timestamp,
+      previousBody: message.body,
+    });
+    try {
+      await invokeDeleteMessage(message.id, scope);
+    } catch (err) {
+      await this.restorePendingDelete(message.id);
+      return {
+        ok: false,
+        message:
+          err instanceof Error
+            ? err.message
+            : "Couldn't reach your phone.",
+      };
+    }
+    return { ok: true };
+  }
+
+  /** Tombstone a deleted id (bounded FIFO — see the field comment). */
+  private tombstoneMessage(messageId: string): void {
+    this.deletedMessageIds.add(messageId);
+    while (this.deletedMessageIds.size > 2000) {
+      const oldest = this.deletedMessageIds.values().next().value;
+      if (oldest === undefined) break;
+      this.deletedMessageIds.delete(oldest);
+    }
+  }
+
+  /** Restore an optimistic edit's cache row from its backup. */
+  private async restorePendingEdit(messageId: string): Promise<void> {
+    const backup = this.pendingEdits.get(messageId);
+    this.pendingEdits.delete(messageId);
+    if (backup === undefined) return;
+    await updateMessageFields(messageId, {
+      body: backup.body,
+      editedAt: backup.editedAt ?? null,
+      editRevision: backup.editRevision ?? null,
+      e2eMessageId: backup.e2eMessageId ?? null,
+    }).catch(() => {});
+    await this.refreshPreviewAfterChange(backup.conversationId, {
+      timestamp: backup.timestamp,
+      previousBody: "",
+    });
+  }
+
+  /** Restore an optimistic delete's cache row from its backup. */
+  private async restorePendingDelete(messageId: string): Promise<void> {
+    const pending = this.pendingDeletes.get(messageId);
+    this.pendingDeletes.delete(messageId);
+    this.deletedMessageIds.delete(messageId);
+    if (pending === undefined) return;
+    const pathById = new Map(
+      pending.attachments.map((a) => [a.id, a.localPath]),
+    );
+    const restored: Message = {
+      ...pending.message,
+      ...(pending.message.syncAttachments !== undefined
+        ? {
+            syncAttachments: pending.message.syncAttachments.map((a) => ({
+              ...a,
+              localPath: pathById.get(a.id) ?? a.localPath,
+            })),
+          }
+        : {}),
+    };
+    await upsertMessages([restored]).catch(() => {});
+    await this.refreshPreviewAfterChange(restored.conversationId, {
+      timestamp: restored.timestamp,
+      previousBody: "",
+    });
+  }
+
+  /**
+   * The hub confirmed a delete this desktop asked for: the cached
+   * attachment files (and their thumbnails) go now, and React
+   * drops the row (idempotent — it already left optimistically).
+   * False when nothing was pending (the `message_deleted` push
+   * confirmed it first).
+   */
+  private async confirmPendingDelete(messageId: string): Promise<boolean> {
+    const pending = this.pendingDeletes.get(messageId);
+    if (pending === undefined) return false;
+    this.pendingDeletes.delete(messageId);
+    await this.deleteCachedAttachmentFiles(
+      pending.attachments
+        .map((a) => a.localPath)
+        .filter((path): path is string => path !== null && path !== ""),
+    );
+    this.callbacks.onMessageDeleted(
+      pending.message.conversationId,
+      messageId,
+      (pending.message.syncAttachments ?? []).map((a) => a.id),
+    );
+    return true;
+  }
+
+  /** Remove cached attachment bytes + their persistent thumbnails. */
+  private async deleteCachedAttachmentFiles(paths: string[]): Promise<void> {
+    for (const path of paths) {
+      await deleteAttachmentFile(path).catch(() => {});
+      await deleteAttachmentFile(thumbnailPathFor(path)).catch(() => {});
+    }
+  }
+
+  /**
+   * Recompute the stored conversation preview after its latest
+   * message was edited/deleted (see `previewAfterMessageChange`).
+   * The hub's `conversation_updated` echo overwrites this with its
+   * own preview whenever it lands.
+   */
+  private async refreshPreviewAfterChange(
+    conversationId: string,
+    changed: { timestamp: number; previousBody: string },
+  ): Promise<void> {
+    const conversation = await getConversation(conversationId).catch(
+      () => null,
+    );
+    if (conversation === null) return;
+    const messages = await listMessages(conversationId).catch(() => []);
+    const preview = previewAfterMessageChange(
+      messages,
+      changed,
+      conversation.lastMessage,
+      conversation.lastMessageAt,
+    );
+    if (preview !== null) {
+      await updateConversationPreview(
+        conversationId,
+        preview.lastMessage,
+        preview.lastMessageAt,
+      ).catch(() => {});
+    }
+  }
+
   private async ready(): Promise<boolean> {
     if (!this.initPromise) return false;
     return this.initPromise;
@@ -5618,6 +5940,9 @@ export class SyncEngine {
         case "message_updated":
           await this.onMessageUpdated(payload);
           break;
+        case "message_deleted":
+          await this.onMessageDeleted(payload);
+          break;
         case "conversation_updated":
           await this.onConversationUpdated(payload);
           break;
@@ -5709,7 +6034,7 @@ export class SyncEngine {
           this.onScheduleCancelled(payload);
           break;
         case "action_result":
-          this.onActionResult(payload);
+          await this.onActionResult(payload);
           break;
         case "attachment_chunk":
           await this.onAttachmentChunk(payload);
@@ -6097,17 +6422,34 @@ export class SyncEngine {
       .filter(isRecord)
       .map((m) => mapWireMessage(m, isGroup, this.directory))
       .filter((m): m is Message => m !== null);
+    // A page fetched before a delete landed can still carry the
+    // deleted row — it must never resurrect. The cursor/frontier
+    // below still advance over the whole page.
+    const storedBatch = batch.filter(
+      (m) =>
+        !this.deletedMessageIds.has(m.id) &&
+        (m.clientMessageId === undefined ||
+          !this.droppedSendKeys.has(m.clientMessageId)),
+    );
+    for (const m of batch) {
+      if (
+        m.clientMessageId !== undefined &&
+        this.droppedSendKeys.has(m.clientMessageId)
+      ) {
+        await this.discardDroppedSend(m);
+      }
+    }
     if (batch.length > 0) {
-      await this.resolveQuotes(batch);
-      await upsertMessages(batch);
+      await this.resolveQuotes(storedBatch);
+      await upsertMessages(storedBatch);
       // A batch can carry a fired scheduled message (the schedule
       // fired while the desktop was away): clear its local record
       // like the live push does.
-      this.noteFiredSchedules(batch);
+      this.noteFiredSchedules(storedBatch);
       // A batch can carry the real row for an own-sent media message
       // (the sync refresh after a send): link its staged files instead
       // of re-downloading them.
-      for (const m of batch) await this.linkStagedFiles(m);
+      for (const m of storedBatch) await this.linkStagedFiles(m);
       // The cursor advances only after the durable write (§7).
       for (const m of batch) {
         this.maxStoredId = maxId(this.maxStoredId, m.id);
@@ -6129,7 +6471,7 @@ export class SyncEngine {
       // walk-complete backfill below is their authority, and
       // `sync_complete` re-checks everything.
       if (!isGapFillReply && !isFetchReply) {
-        const chronological = [...batch].sort(
+        const chronological = [...storedBatch].sort(
           (a, b) =>
             a.timestamp - b.timestamp || compareIds(a.id, b.id),
         );
@@ -6473,6 +6815,39 @@ export class SyncEngine {
     const isGroup = this.isGroupById.get(conversationId) ?? false;
     const message = mapWireMessage(payload.message, isGroup, this.directory);
     if (!message) return;
+    if (this.deletedMessageIds.has(message.id)) {
+      // Deleted before this push landed — never resurrect it. The
+      // cursor still advances past it.
+      this.maxStoredId = maxId(this.maxStoredId, message.id);
+      await this.persistCursor();
+      // A send reconcile for the deleted row drops its optimistic
+      // row instead of stranding it as "sending".
+      if (
+        message.clientMessageId !== undefined &&
+        this.pendingSends.has(message.clientMessageId)
+      ) {
+        const optimistic = this.pendingSends.get(message.clientMessageId);
+        this.pendingSends.delete(message.clientMessageId);
+        this.pendingMediaSends.delete(message.clientMessageId);
+        if (optimistic !== undefined) {
+          this.callbacks.onMessageDeleted(
+            optimistic.conversationId,
+            optimistic.id,
+            [],
+          );
+        }
+      }
+      return;
+    }
+    if (
+      message.clientMessageId !== undefined &&
+      this.droppedSendKeys.has(message.clientMessageId)
+    ) {
+      await this.discardDroppedSend(message);
+      this.maxStoredId = maxId(this.maxStoredId, message.id);
+      await this.persistCursor();
+      return;
+    }
     await this.resolveQuotes([message]);
     // A fired scheduled message: clear the local Scheduled-view
     // record — the message now lives in the thread. Unlike a send
@@ -6560,6 +6935,9 @@ export class SyncEngine {
     const messageId = asString(payload.message_id, "");
     const conversationId = asString(payload.conversation_id, "");
     if (messageId === "" || conversationId === "") return;
+    // A deleted message stays deleted — a late update for it (an
+    // edit that raced the delete) must not resurrect the row.
+    if (this.deletedMessageIds.has(messageId)) return;
     const patch: MessageFieldPatch & {
       reaction?: string | null;
     } = {};
@@ -6618,8 +6996,57 @@ export class SyncEngine {
     }
     if (typeof payload.read === "boolean") patch.read = payload.read;
     if (typeof payload.starred === "boolean") patch.starred = payload.starred;
+    // E2E edit: the frame may carry the new body / edited_at /
+    // edit_revision / e2e_message_id (an edit from the peer, the
+    // phone, another linked device — or the confirmation of this
+    // desktop's own edit). A lower revision than the stored one is
+    // stale and its edit fields are dropped, unless it confirms an
+    // edit this desktop has in flight (the optimistic revision was
+    // a guess; the hub's word wins).
+    const existingBeforeEdit =
+      typeof payload.body === "string" ||
+      typeof payload.edited_at === "number" ||
+      typeof payload.edit_revision === "number" ||
+      typeof payload.e2e_message_id === "string"
+        ? await getMessageById(messageId).catch(() => null)
+        : null;
+    const incomingRevision =
+      typeof payload.edit_revision === "number"
+        ? payload.edit_revision
+        : null;
+    const staleEdit =
+      incomingRevision !== null &&
+      existingBeforeEdit !== null &&
+      existingBeforeEdit.editRevision !== undefined &&
+      existingBeforeEdit.editRevision !== null &&
+      incomingRevision < existingBeforeEdit.editRevision &&
+      !this.pendingEdits.has(messageId);
+    if (!staleEdit) {
+      if (typeof payload.body === "string") patch.body = payload.body;
+      if (typeof payload.edited_at === "number") {
+        patch.editedAt = payload.edited_at;
+      }
+      if (incomingRevision !== null) patch.editRevision = incomingRevision;
+      if (
+        typeof payload.e2e_message_id === "string" &&
+        payload.e2e_message_id !== ""
+      ) {
+        patch.e2eMessageId = payload.e2e_message_id;
+      }
+    }
     if (Object.keys(patch).length === 0) return;
     await updateMessageFields(messageId, patch);
+    if (patch.body !== undefined || patch.editedAt !== undefined) {
+      // This desktop's own edit is confirmed (or superseded by a
+      // newer one) — the backup has done its job.
+      this.pendingEdits.delete(messageId);
+      if (existingBeforeEdit !== null) {
+        await this.refreshPreviewAfterChange(conversationId, {
+          timestamp: existingBeforeEdit.timestamp,
+          previousBody: existingBeforeEdit.body,
+        });
+      }
+    }
     this.callbacks.onMessageUpdated(conversationId, messageId, {
       ...(patch.status !== undefined ? { status: patch.status } : {}),
       ...(patch.readAt !== undefined ? { readAt: patch.readAt } : {}),
@@ -6632,7 +7059,70 @@ export class SyncEngine {
         : {}),
       ...(patch.read !== undefined ? { read: patch.read } : {}),
       ...(patch.starred !== undefined ? { starred: patch.starred } : {}),
+      ...(patch.body !== undefined ? { body: patch.body } : {}),
+      ...(patch.editedAt !== undefined
+        ? { editedAt: patch.editedAt, edited: patch.editedAt !== null }
+        : {}),
+      ...(patch.editRevision !== undefined
+        ? { editRevision: patch.editRevision }
+        : {}),
+      ...(patch.e2eMessageId !== undefined
+        ? { e2eMessageId: patch.e2eMessageId }
+        : {}),
     });
+  }
+
+  /**
+   * A message was deleted on the hub (`message_deleted` — delete
+   * for me from another of the user's devices, delete for everyone
+   * by either side). The cache row, its attachment rows + files,
+   * and any in-flight download go; the id is tombstoned so an
+   * in-flight batch/push cannot resurrect it; React drops the row
+   * via `onMessageDeleted`. Idempotent: the echo of this desktop's
+   * own delete finds the row already gone and only cleans up.
+   */
+  private async onMessageDeleted(
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const messageId = asString(payload.message_id, "");
+    const conversationId = asString(payload.conversation_id, "");
+    if (messageId === "" || conversationId === "") return;
+    this.tombstoneMessage(messageId);
+    this.pendingEdits.delete(messageId);
+    const existing = await getMessageById(messageId).catch(() => null);
+    const attachments = await deleteMessageRow(messageId).catch(() => []);
+    const pending = this.pendingDeletes.get(messageId);
+    this.pendingDeletes.delete(messageId);
+    const attachmentIds = [
+      ...new Set([
+        ...attachments.map((a) => a.id),
+        ...(existing?.syncAttachments ?? []).map((a) => a.id),
+        ...(pending?.message.syncAttachments ?? []).map((a) => a.id),
+      ]),
+    ];
+    for (const attachmentId of attachmentIds) {
+      this.downloader.cancelDownload(attachmentId);
+    }
+    await this.deleteCachedAttachmentFiles(
+      [
+        ...attachments.map((a) => a.localPath),
+        ...(pending?.attachments.map((a) => a.localPath) ?? []),
+      ].filter(
+        (path): path is string => path !== null && path !== "",
+      ),
+    );
+    const changed = existing ?? pending?.message;
+    if (changed !== undefined && changed !== null) {
+      await this.refreshPreviewAfterChange(conversationId, {
+        timestamp: changed.timestamp,
+        previousBody: changed.body,
+      });
+    }
+    this.callbacks.onMessageDeleted(
+      conversationId,
+      messageId,
+      attachmentIds,
+    );
   }
 
   private async onConversationUpdated(
@@ -8333,7 +8823,7 @@ export class SyncEngine {
    * desktop's optimistic reaction matches and there is nothing to
    * revert.
    */
-  private onActionResult(payload: Record<string, unknown>): void {
+  private async onActionResult(payload: Record<string, unknown>): Promise<void> {
     const action = asString(payload.action, "");
     // `create_conversation` is NOT a write-back action — it carries
     // no `conversation_id` and made no optimistic change — so it
@@ -8590,6 +9080,50 @@ export class SyncEngine {
       });
       return;
     }
+    // E2E edit/delete carry a `message_id`, not a conversation —
+    // they branch here, before the `conversation_id` guard below
+    // would drop them. The pending map names the conversation (a
+    // payload `conversation_id`, when the hub echoes one, wins).
+    // `ok: true` confirms: an edit's backup clears (the
+    // `message_updated` carries the authoritative fields), a
+    // delete's attachment files go. A refusal restores the cache
+    // row from the backup and reverts React.
+    if (action === "edit_message" || action === "delete_message") {
+      const messageId = asString(payload.message_id, "");
+      if (messageId === "") return;
+      const pendingMessage =
+        action === "edit_message"
+          ? this.pendingEdits.get(messageId)
+          : this.pendingDeletes.get(messageId)?.message;
+      const conversationId =
+        asString(payload.conversation_id, "") ||
+        pendingMessage?.conversationId ||
+        "";
+      if (asBool(payload.ok)) {
+        if (action === "edit_message") {
+          this.pendingEdits.delete(messageId);
+        } else {
+          await this.confirmPendingDelete(messageId);
+        }
+        return;
+      }
+      if (action === "edit_message") {
+        await this.restorePendingEdit(messageId);
+      } else {
+        await this.restorePendingDelete(messageId);
+      }
+      this.callbacks.onActionReverted({
+        action,
+        ...(conversationId !== "" ? { conversationId } : {}),
+        messageId,
+        code: asString(payload.code, "internal"),
+        message: asString(
+          payload.message,
+          "Your phone couldn't apply this change.",
+        ),
+      });
+      return;
+    }
     if (!isWriteBackAction(action)) return;
     const conversationId = asString(payload.conversation_id, "");
     // Every action carries its conversation except `mark_all_read`,
@@ -8631,6 +9165,10 @@ export class SyncEngine {
     key: string,
     realMessage: Message,
   ): Promise<void> {
+    if (this.droppedSendKeys.has(key)) {
+      await this.discardDroppedSend(realMessage);
+      return;
+    }
     const optimistic = this.pendingSends.get(key);
     if (!optimistic) return;
     this.pendingSends.delete(key);

@@ -4,6 +4,8 @@ import {
   absolutePathFor,
   blobDisplayUrlFor,
   cachedDisplayUrl,
+  cachedThumbnailUrl,
+  ensurePhotoThumbnail,
   decryptNoteFileToTemp,
   deleteAttachmentFile,
   displayUrlFor,
@@ -20,6 +22,7 @@ import {
   getVideoThumbnail,
   shouldCaptureVideoThumbnail,
 } from "../lib/videoThumbnails";
+import { thumbDataUrl } from "../lib/thumb";
 import {
   DocumentIcon,
   DocumentPdfIcon,
@@ -275,7 +278,7 @@ export function SyncAttachmentView({
   // bytes, built fresh per mount (below).
   const [src, setSrc] = useState<string | null>(() =>
     localPath !== null && !attachment.isNote
-      ? cachedDisplayUrl(localPath)
+      ? (cachedThumbnailUrl(localPath) ?? cachedDisplayUrl(localPath))
       : null,
   );
   const [loadFailed, setLoadFailed] = useState(false);
@@ -298,7 +301,7 @@ export function SyncAttachmentView({
   // The captured video frame, once available — null while capturing
   // or when capture failed (the tile stays the plain dark tile).
   const [thumbnail, setThumbnail] = useState<string | null>(() =>
-    cachedVideoThumbnail(attachment.id),
+    cachedVideoThumbnail(attachment.id) ?? thumbDataUrl(attachment.thumbBase64),
   );
   // Off-screen video tiles capture nothing: the ref sits on the
   // video tile button (it mounts only once the download lands —
@@ -373,7 +376,8 @@ export function SyncAttachmentView({
         if (noteBlobUrl !== null) URL.revokeObjectURL(noteBlobUrl);
       };
     }
-    displayUrlFor(localPath)
+    ensurePhotoThumbnail(localPath, attachment.mimeType)
+      .then((thumb) => thumb ?? displayUrlFor(localPath))
       .then((url) => {
         if (!cancelled) setSrc(url);
       })
@@ -410,8 +414,12 @@ export function SyncAttachmentView({
       attachment.id,
       localPath,
       attachment.mimeType,
+      attachment.mimeType === "video/mp4" ||
+        attachment.mimeType === "video/quicktime"
+        ? { forceFfmpeg: true }
+        : undefined,
     ).then((thumb) => {
-      if (!cancelled) setThumbnail(thumb);
+      if (!cancelled && thumb !== null) setThumbnail(thumb);
     });
     return () => {
       cancelled = true;
@@ -574,6 +582,7 @@ export function SyncAttachmentView({
           }}
           title="Tap to retry the download"
         >
+          {thumbnail !== null && <img src={thumbnail} alt="" className="sync-video-thumb" style={{ opacity: 0.5 }} draggable={false} />}
           <span className="sync-attachment-label">{label}</span>
           <span className="sync-attachment-note">
             Couldn&apos;t download — tap to retry
@@ -591,6 +600,7 @@ export function SyncAttachmentView({
           className={`sync-attachment downloading ${mediaPlaceholderClass}`.trimEnd()}
           style={isVisualMedia ? { aspectRatio: mediaAspect } : undefined}
         >
+          {thumbnail !== null && <img src={thumbnail} alt="" className="sync-video-thumb" style={{ opacity: 0.5 }} draggable={false} />}
           <span className="sync-attachment-label">{label}</span>
           <span className="sync-attachment-downloading">
             <span className="sync-download-spinner" aria-hidden="true" />

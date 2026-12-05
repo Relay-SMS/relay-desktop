@@ -41,6 +41,10 @@ const deleteNoteCalls = [];
 const deleteNoteMessageCalls = [];
 const noteActionCalls = [];
 const requestNoteMessagesCalls = [];
+/** E2E edit/delete command calls, in order. */
+const editMessageCalls = [];
+const deleteMessageCalls = [];
+let failNextEditDeleteCount = 0;
 /** `requestMessages` calls, in order — the repair re-walk tests assert on them. */
 const requestMessagesCalls = [];
 /**
@@ -95,6 +99,9 @@ export function resetSyncLink() {
   requestMessagesCalls.length = 0;
   startSyncNoteCursors.length = 0;
   failNextNoteCommandCount = 0;
+  editMessageCalls.length = 0;
+  deleteMessageCalls.length = 0;
+  failNextEditDeleteCount = 0;
 }
 
 /** Numbers `requestAvatar` was called with, in order. */
@@ -630,6 +637,35 @@ export async function noteAction(action, noteId, value) {
 
 export function getNoteActionCalls() {
   return noteActionCalls.map((call) => ({ ...call }));
+}
+
+export function failNextEditDelete() {
+  failNextEditDeleteCount += 1;
+}
+
+function maybeFailEditDelete() {
+  if (failNextEditDeleteCount > 0) {
+    failNextEditDeleteCount -= 1;
+    throw new Error("not connected");
+  }
+}
+
+export async function editMessage(messageId, body) {
+  editMessageCalls.push({ messageId, body });
+  maybeFailEditDelete();
+}
+
+export function getEditMessageCalls() {
+  return editMessageCalls.map((call) => ({ ...call }));
+}
+
+export async function deleteMessage(messageId, scope) {
+  deleteMessageCalls.push({ messageId, scope });
+  maybeFailEditDelete();
+}
+
+export function getDeleteMessageCalls() {
+  return deleteMessageCalls.map((call) => ({ ...call }));
 }
 
 export async function requestNoteMessages(noteId, beforeId, limit) {

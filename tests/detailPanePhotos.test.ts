@@ -314,10 +314,10 @@ describe("shouldRequestPhotoDownload (the tile's request gate)", () => {
     assert.equal(shouldRequestPhotoDownload(idlePhoto), true);
   });
 
-  test("a video never requests (it waits for a tap)", () => {
+  test("a video requests too (download once, Kristin 2026-12-04)", () => {
     assert.equal(
       shouldRequestPhotoDownload({ ...idlePhoto, isVideo: true }),
-      false,
+      true,
     );
   });
 

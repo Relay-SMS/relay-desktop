@@ -72,6 +72,9 @@ const SCHEMA = `
   ALTER TABLE messages ADD COLUMN attachments_count INTEGER NOT NULL DEFAULT 0;
   ALTER TABLE messages ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0;
   ALTER TABLE messages ADD COLUMN decrypt_failed INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE messages ADD COLUMN e2e_message_id TEXT;
+  ALTER TABLE messages ADD COLUMN edited_at INTEGER;
+  ALTER TABLE messages ADD COLUMN edit_revision INTEGER;
   ALTER TABLE messages ADD COLUMN read_at INTEGER; -- schema v14: first-read time for read receipts
   CREATE TABLE IF NOT EXISTS attachments (
       id TEXT PRIMARY KEY,

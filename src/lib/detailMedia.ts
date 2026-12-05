@@ -97,7 +97,8 @@ export function collectDetailMediaItems(
       entry !== undefined &&
       entry.isLeader &&
       entry.transfer.kind === "media" &&
-      entry.transfer.complete
+      entry.transfer.complete &&
+      !entry.transfer.decryptFailed
     ) {
       const mimeType = chunkedMediaMimeType(entry.transfer.extension);
       const wanted =

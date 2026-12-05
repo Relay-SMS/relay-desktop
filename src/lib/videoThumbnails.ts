@@ -63,7 +63,12 @@
  * (absolute path) — it never re-downloads from the phone.
  */
 import { invoke } from "@tauri-apps/api/core";
-import { absolutePathFor, readCachedFile } from "./attachments";
+import {
+  absolutePathFor,
+  persistedThumbnailUrl,
+  readCachedFile,
+  writeThumbnailBytes,
+} from "./attachments";
 import { diag, type DiagLevel } from "./diag";
 import {
   is3gpMimeType,
@@ -195,13 +200,36 @@ export function getVideoThumbnail(
     attachmentId,
     log,
   };
-  const job = native
+  const capture = native
     ? queue.then(() => captureFrame(localPath, mimeType, context))
     : queue.then(() => captureFrameFfmpeg(localPath, context));
-  queue = job.then(
+  queue = capture.then(
     () => undefined,
     () => undefined,
   );
+  // Persistent disk thumb first (Kristin 2026-12-04): a frame
+  // captured in an earlier session renders from disk, no re-capture.
+  const job = (async (): Promise<string | null> => {
+    const persisted = await persistedThumbnailUrl(
+      `video:${attachmentId}:${localPath}`,
+    );
+    if (persisted !== null) return persisted;
+    const thumb = await capture;
+    if (thumb !== null && thumb.startsWith("data:image/jpeg;base64,")) {
+      try {
+        const binary = atob(thumb.slice("data:image/jpeg;base64,".length));
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        await writeThumbnailBytes(
+          `video:${attachmentId}:${localPath}`,
+          bytes,
+        );
+      } catch {
+        // Disk write is best-effort; the data URL still renders.
+      }
+    }
+    return thumb;
+  })();
   const result = job.then((thumb) => {
     cache.set(attachmentId, thumb);
     pending.delete(attachmentId);
